@@ -1,0 +1,12 @@
+# License — TBD
+
+The license model for Smid is a strategic decision deferred until v1.0. Options on the table:
+
+- **Open core.** Compiler and runtime open under a permissive license; advanced approximate-algorithm library and tenant tooling closed.
+- **Source-available.** All code visible; commercial use gated by license.
+- **Fully proprietary.** Closed source.
+- **Permissive (Apache 2.0 / MIT).** Fully open.
+
+Until the decision is made, **all rights are reserved**. Do not redistribute or use this code except as explicitly permitted by Neul Labs. If you want to evaluate Smid commercially, contact Neul Labs directly.
+
+This file is a placeholder. The decision and final license text will land before the v1.0 release. See [docs/00-vision.md](docs/00-vision.md) and the relevant ADR in `docs/adr/` once the call is made.

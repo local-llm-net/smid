@@ -1,0 +1,67 @@
+# Rust
+target/
+Cargo.lock.bak
+**/*.rs.bk
+*.pdb
+
+# Build outputs
+*.smid
+*.cubin
+*.ptx
+*.so
+*.dylib
+*.dll
+*.a
+
+# Analysis bundles + caches (large; never check in)
+.smid-cache/
+.analysis-bundles/
+*.bundle
+
+# Calibration sets (often proprietary)
+calibration/local/
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python (for tooling helpers, calibration scripts)
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Docker build context noise
+.dockerignore.local
+
+# Local secrets / credentials
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# vast.ai / R2 / AWS scratch
+.vastai/
+.aws-credentials.local
+.r2-credentials.local
+
+# Profiling artifacts
+*.svg
+*.profraw
+flamegraph.svg
+perf.data*
+
+# Documentation render output
+_site/
+.lychee.cache
