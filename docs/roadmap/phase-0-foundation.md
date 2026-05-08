@@ -44,8 +44,8 @@ Demonstrate that the end-to-end pipeline runs and produces a working inference b
 - `crates/dispatcher/`: Rust service that pulls jobs from a queue, calls `Provider::provision`, watches for webhooks, writes accounting.
 - R2 buckets provisioned: `smid-artifacts`, `smid-bundles`, `smid-binaries`, `smid-bench`. Lifecycle policies in place.
 - `onstart.sh` boilerplate in `crates/dispatcher/templates/`.
-- **Benchmark harness v0**: pinned Docker images for vLLM 0.7.x, SGLang 0.4.x, TensorRT-LLM 0.16.x, llama.cpp b3850-ish (these are illustrative pins; refresh at Phase 0 kickoff). Reproducible workload spec for `chat-mixed`. Markdown + JSON report.
-- First end-to-end test: `smid bench --binary llama-3-8b-h100.smid --baselines vllm,sglang --workload chat-mixed --hardware h100-sxm-80gb` returns a comparison report on an A100 spot box (using a smaller model variant) and an H100 PCIe spot box (using Llama-3-8B).
+- **Benchmark harness v0**: pinned Docker images for vLLM 0.7.x, SGLang 0.4.x, TensorRT-LLM 0.16.x, llama.cpp b3850-ish (illustrative pins; refresh at Phase 0 kickoff). Reproducible workload spec for `chat-mixed`. Markdown + JSON report. **TRT-LLM image is built and tagged but is not yet in the active comparison set** — TRT-LLM's engine-build step is heavyweight and the Smid binary needs to be stable enough to feed it in TRT-LLM's expected shape; Phase 1 promotes it. Active comparison in Phase 0 is vLLM + SGLang (GPU) + llama.cpp (CPU).
+- First end-to-end test: `smid bench --binary llama-3-8b-h100.smid --baselines vllm,sglang --workload chat-mixed --hardware h100-sxm-80gb` returns a comparison report on an A100 spot box (smoke pass with a smaller model variant in compatibility mode) and an H100 PCIe spot box (the headline run, Llama-3-8B).
 
 ## Critical path
 
@@ -74,6 +74,8 @@ Week 12:     Phase 0 demo + retrospective.
 - Megakernel fusion across multiple blocks — Phase 1.
 - Weight-structure analysis (low-rank, sparse, codebook) — Phase 1.
 - Sensitivity analysis — Phase 2.
+- Mistral / Qwen architectures — Phase 1.
+- Phi / Gemma / DeepSeek architectures — Phase 2.
 - CPU target — Phase 3.
 - LoRA — Phase 4.
 - Continuous batching with chunked prefill — Phase 1 (Lane D).

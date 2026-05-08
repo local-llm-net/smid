@@ -8,7 +8,7 @@ Smid produces inference binaries that are 3× the throughput of vendor stacks at
 
 ## Exit criteria
 
-- Llama-3-8B + Llama-3-70B + Mistral 7B + Qwen 2.5 produce binaries that hit ≥ 3× TRT-LLM, ≥ 3.5× vLLM, ≥ 3× SGLang at MMLU drop ≤ 1.0%.
+- Llama-3-8B + Llama-3-70B + Mistral 7B + Qwen 2.5 (carried over from Phase 1) **plus Phi 3 + Gemma 2 + DeepSeek (dense path) newly added** produce binaries that hit ≥ 3× TRT-LLM, ≥ 3.5× vLLM, ≥ 3× SGLang at MMLU drop ≤ 1.0%.
 - Quality regression detector live: any binary whose runtime fingerprint diverges from the compile-time fingerprint by > threshold raises an alert.
 - Calibration-set distribution UX: defaults shipped + production-traffic sampling tool first cut.
 - Selection optimiser handles graphs of ≥ 10⁵ ops in < 60 s.
@@ -21,6 +21,7 @@ Smid produces inference binaries that are 3× the throughput of vendor stacks at
 - Sensitivity-analysis framework: gradient method first; Hessian and empirical methods as opt-in.
 - Per-tile error-budget format (rkyv archive); part of the analysis bundle.
 - Quality-fingerprint format (calibration set + expected output hashes embedded in the `.smid` binary).
+- **Phi 3 + Gemma 2 + DeepSeek (dense path) architecture support** in ingestion. DeepSeek MoE layers are out of scope; v1 ingestion errors out clearly on MoE checkpoints.
 
 ### Lane B
 
@@ -75,8 +76,8 @@ This is a longer serial path than Phase 0/1. Mitigation: Lanes B/C/D parallelise
 
 ## Out of Phase 2 scope
 
-- ILP solver — Phase 4.
-- Learned policy — Phase 6+.
+- ILP solver — Phase 6+ (post-GA, customer-pull driven).
+- Learned policy — Phase 6+ (research-grade).
 - CPU target — Phase 3.
 - LoRA — Phase 4.
 

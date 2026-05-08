@@ -62,7 +62,7 @@ subject to:  per-op error ≤ per-op budget
              applicability constraints satisfied
 ```
 
-Discrete optimization over algorithm choices per op. v1 uses greedy with backtracking; v2 escalates small subgraphs to ILP; v3 is research-grade learned policy.
+Discrete optimization over algorithm choices per op. The solver evolves over iterations, not project versions: the first iteration (Phase 2 / `v0.3`) is greedy with backtracking; the second (Phase 6+ post-GA) escalates small subgraphs to ILP; the third (research-grade) is a learned policy.
 
 ### 4. Compilation — [docs/07-compilation.md](07-compilation.md)
 
@@ -100,7 +100,7 @@ A Rust process built on `axum` + `tokio`. It memory-maps the binary, exposes the
 
 Same compile pipeline, different algorithm libraries and code generators per target. The same model compiled for GPU and CPU produces *different binaries* with *different algorithm choices*. The calibration and analysis bundle is shared (target-independent); selection and downstream stages diverge.
 
-A "hybrid" deployment mode — embeddings + sampling on CPU, transformer body on GPU — is in scope for v1.1+, not v1.0. See [docs/targets/README.md](targets/README.md).
+A "hybrid" deployment mode — embeddings + sampling on CPU, transformer body on GPU — is in scope for **v1.0** (Phase 5 Lane C). See [docs/targets/README.md](targets/README.md).
 
 ## Offline vs. runtime
 

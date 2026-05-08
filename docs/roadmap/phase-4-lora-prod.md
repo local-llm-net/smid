@@ -24,7 +24,7 @@ A paying tenant runs Smid in production with their own LoRA. Production observab
 - LoRA loader (compatible with HuggingFace `peft` LoRA format).
 - Per-LoRA recompile entrypoint (`smid lora compile`).
 - Pinned-base mode metadata in the IR + bundle.
-- A100 + L40S + B200 ingestion-side coverage (tile-shape constraints differ; A100 has no FP8).
+- A100 + L40S + B200 **target-bundle layouts** (per-target weight repacking + capability descriptors, feeding Lane C's new backends). Ingestion itself is target-independent; the work here is the bundle-layout side that pairs with Lane C's codegen.
 
 ### Lane B
 
@@ -73,7 +73,7 @@ Either branch ships v0.5 cleanly; the difference is the third LoRA mode being av
 - B200 production-ready (GA) — Phase 5.
 - Multi-GPU tensor-parallel codegen — Phase 5.
 - Hybrid CPU+GPU — Phase 5.
-- ILP solver in selection — Phase 5 if needed.
+- ILP solver in selection — Phase 6+ (post-GA, customer-pull driven).
 - AMD MI300X — Phase 6+.
 
 ## See also

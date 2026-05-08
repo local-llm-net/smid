@@ -63,6 +63,8 @@ For most tests, A100 40 GB is the default lane:
 
 Escalate to **H100 PCIe spot** ($0.70/hr) only for tests that exercise SM_90-specific features (FP8 tensor cores, TMA, distributed shared memory). Escalate to **H200** ($2.00 spot) only for tests requiring the larger HBM. Escalate to **B200** on-demand only when FP4 codegen needs verification — spot inventory is thin until mid-2026.
 
+> **A100 plays two roles.** From Phase 0 onward A100 is the *default test substrate* — Phase 0–3 binaries built for H100 run on A100 in compatibility mode (Hopper-class backend, FP8 disabled). A100 only becomes a *first-class production backend* with target-aware selection retuning in v0.5 (Phase 4); see [../targets/hardware-matrix.md](../targets/hardware-matrix.md). When this doc says "default test lane", we mean the test substrate, not the backend target.
+
 ## The bootstrap pattern (`onstart.sh`)
 
 vast.ai's bootstrap mechanism is the `onstart` script you pass at create time. It runs as root inside the container after the image starts. There is **no native job-completion webhook** — you implement that yourself.

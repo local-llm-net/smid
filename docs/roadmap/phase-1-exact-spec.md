@@ -15,6 +15,7 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 ## Exit criteria
 
 - Llama-3-8B + Llama-3-70B both compile to working binaries on H100 SXM and H200 SXM.
+- **Mistral 7B + Qwen 2.5 architectures land** (similar Llama-family decoder shape; small lift).
 - Throughput on `chat-mixed` ≥ 1.5× TRT-LLM, ≥ 1.7× vLLM, ≥ 1.5× SGLang at exact quality (MMLU drop < 0.1%).
 - Throughput on `long-context-decode` ≥ 2× the same baselines (where megakernel fusion buys the most).
 - Benchmark harness v1 reports against TRT-LLM + vLLM + SGLang on H100/H200 with reproducibility protocol.
@@ -27,6 +28,7 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 - Weight-structure analysis pipeline: low-rank / sparse / codebook / outlier per tile, content-addressed by weight hash.
 - Per-tile metadata format (rkyv archive).
 - Analysis bundle versioning (the schema is now > v1; we exercise the migration path).
+- **Mistral 7B + Qwen 2.5 architecture support** in ingestion (`--arch mistral` / `--arch qwen`). Sliding-window attention metadata and Qwen RoPE settings carried into IR for per-head algorithm selection.
 
 ### Lane B
 
@@ -67,6 +69,7 @@ Phase 1 has fewer hard inter-lane dependencies than Phase 0 — the IR and trait
 
 - Approximation — Phase 2.
 - Sensitivity analysis — Phase 2.
+- Phi / Gemma / DeepSeek architectures — Phase 2.
 - CPU — Phase 3.
 
 ## See also

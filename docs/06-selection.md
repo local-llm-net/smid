@@ -21,7 +21,15 @@ Discrete optimization over a graph with O(10⁴–10⁵) ops and ~5–20 candida
 
 ## Three solver strategies
 
-### v1 — Greedy with backtracking
+The labels below — *first-iteration / second-iteration / third-iteration* — are **the solver's own iteration count**, not the project's `v0.x` version tags. Mapping to project phases:
+
+| Solver iteration | Project phase | Project tag |
+|---|---|---|
+| First — greedy + backtracking | Phase 2 | `v0.3` |
+| Second — ILP for small subgraphs | Phase 6+ (post-GA, customer-pull driven) | `v1.1+` |
+| Third — learned policy | Phase 6+ (research-grade) | `v1.x+` |
+
+### First iteration — Greedy with backtracking (Phase 2 / `v0.3`)
 
 Pick cheapest algorithm per op that satisfies the local error budget. Then validate global quality on the calibration set. If global validation passes, ship. If it fails, identify the worst contributors (highest individual error contribution) and tighten their local budgets / re-select.
 
@@ -41,17 +49,17 @@ loop {
 }
 ```
 
-Fast (minutes per recompile after the first). Suboptimal vs. global ILP. Good enough for v1 — proven empirically that greedy + backtrack hits within ~10% of ILP on toy graphs.
+Fast (minutes per recompile after the first). Suboptimal vs. a global ILP. Good enough for `v1.0` — proven empirically that greedy + backtrack hits within ~10% of ILP on toy graphs.
 
-### v2 — ILP for small subgraphs, greedy stitching
+### Second iteration — ILP for small subgraphs, greedy stitching (Phase 6+)
 
 Identify connected subgraphs of "interesting" ops (matmul + attention + softmax patterns), formulate the per-subgraph selection as an ILP, solve with `coin-or-cbc` or `highs`. Stitch subgraph solutions greedily across boundaries.
 
-Better quality, longer compile time. Phase 4 deliverable; not blocking v1.
+Better quality, longer compile time. **Post-GA, customer-pull driven** per [roadmap/phase-6-post-ga.md](roadmap/phase-6-post-ga.md). Not blocking v1.0.
 
-### v3 — Learned policy
+### Third iteration — Learned policy (Phase 6+)
 
-Train a policy network (small transformer, attention over op nodes) to propose algorithm assignments, validated by exact evaluation on the calibration set. Research-grade; Phase 6+. Useful primarily for cases where the cost model is mis-specified relative to actual hardware behaviour.
+Train a policy network (small transformer, attention over op nodes) to propose algorithm assignments, validated by exact evaluation on the calibration set. Research-grade. Useful primarily for cases where the cost model is mis-specified relative to actual hardware behaviour.
 
 ## Output
 
@@ -107,6 +115,6 @@ Cost breakdown (estimated):
 
 ## Open questions
 
-- **Cost model accuracy.** v1 cost models are static analytical estimates; reality has cache effects, contention, etc. Phase 4 plan: calibrate the cost model against actual measurements on each target SKU.
+- **Cost model accuracy.** First-pass cost models are static analytical estimates; reality has cache effects, contention, etc. Phase 4 plan: calibrate the cost model against actual measurements on each target SKU.
 - **Solver choice escalation.** When does a graph deserve the ILP cost? Heuristic: graphs where greedy backtracks more than 3 times.
 - **Pareto-cost vs. Pareto-quality.** The current formulation minimizes cost subject to a quality floor. Some users may want the inverse — maximize quality subject to a cost ceiling. Recompile-different-target-quality is currently the workaround; v1.x exposes the inverse formulation as an option.

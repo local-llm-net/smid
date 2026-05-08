@@ -25,11 +25,11 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 
 | Family | Arch hint | Status |
 |---|---|---|
-| Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Phase 0 primary |
-| Mistral 7B / 8x7B (dense layers only — MoE deferred) | `mistral` | Phase 0 |
-| Qwen 2 / 2.5 | `qwen` | Phase 0 |
-| Phi 3 / 3.5 | `phi` | Phase 1 |
-| Gemma 2 | `gemma` | Phase 1 |
+| Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Phase 0 primary (8B + 70B Instruct) |
+| Mistral 7B (dense layers only — MoE deferred) | `mistral` | Phase 1 |
+| Qwen 2 / 2.5 | `qwen` | Phase 1 |
+| Phi 3 / 3.5 | `phi` | Phase 2 |
+| Gemma 2 | `gemma` | Phase 2 |
 | DeepSeek V2 / V3 (dense layers; MoE post-GA) | `deepseek` | Phase 2 (dense path) |
 
 Out of scope for v1:

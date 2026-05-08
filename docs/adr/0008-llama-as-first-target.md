@@ -15,7 +15,7 @@ Phase 0 has to bring the whole pipeline up on *some* model. Candidates:
 
 ## Decision
 
-**Llama 3 8B for the smoke test; Llama 3 70B for "this is real."** Mistral / Qwen / DeepSeek (dense layers only) are Phase 0–1 stretch goals. MoE is post-v1.
+**Llama 3 8B for the smoke test; Llama 3 70B for "this is real."** in Phase 0. Mistral 7B + Qwen 2.5 land in Phase 1 (small architectural lift on top of Llama). Phi 3 + Gemma 2 + DeepSeek (dense path only) land in Phase 2. MoE / SSM are post-v1.
 
 ## Consequences
 
@@ -39,14 +39,14 @@ Phase 0 has to bring the whole pipeline up on *some* model. Candidates:
 
 ## Phase 1 expansion
 
-- Mistral 7B Instruct
-- Qwen 2.5 7B / 14B / 72B Instruct
-- Phi 3 / 3.5 Instruct (Phase 1 stretch)
-- Gemma 2 (Phase 1 stretch)
+- Mistral 7B Instruct (sliding-window attention by default; per-head algorithm selection handles it).
+- Qwen 2.5 7B / 14B / 72B Instruct (different RoPE settings than Llama).
 
-## Phase 2+ expansion
+## Phase 2 expansion
 
-- DeepSeek V2 / V3 (dense path; MoE deferred to v1.1+)
+- Phi 3 / 3.5 Instruct.
+- Gemma 2.
+- DeepSeek V2 / V3 (dense path; MoE deferred to v1.1+).
 
 ## Alternatives considered
 

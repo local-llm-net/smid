@@ -71,7 +71,7 @@ This is the phase the original spec said "ARM is roadmap, not v1." The user expl
 - Head-to-head reports per CPU SKU.
 - AWS spot lanes wired into dispatcher (`AwsSpotProvider` impl).
 - Latitude.sh hourly bare metal lane (`LatitudeProvider` impl) for `.metal`-required tests.
-- A100 + L40S **GPU** coverage opens (Lane D infrastructure work, not a backend port — the same Hopper-class GPU codegen handles both with FP8 disabled on A100).
+- **L40S GPU CI coverage opens** as a less-common spot SKU (A100 has been the default test lane since Phase 0). Both run on the same Hopper-class GPU codegen with FP8 disabled on A100 / GDDR6-aware tile sizing on L40S; production backends with target-aware selection retuning land in Phase 4.
 - **Always-hot CPU CI re-evaluated at end of phase** based on measured run-volume. If we're crossing the ~150 test-hours/SKU/month threshold, we revive the Hetzner lane.
 
 ## Critical path

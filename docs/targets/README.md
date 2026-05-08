@@ -41,14 +41,14 @@ Hardware priority is not "biggest fleet by GPU count." It's:
 
 See [hardware-matrix.md](hardware-matrix.md) for the full ranked table.
 
-## Hybrid deployments (v1.0+)
+## Hybrid deployments (v1.0)
 
 A "hybrid" deployment compiles different ops to different targets in one binary:
 
 - Embedding lookup + sampling on CPU (cheap, latency-tolerant)
 - Transformer body on GPU (compute-heavy)
 
-This is in scope for v1.0 (Phase 5 Lane C). Earlier phases ship homogeneous deployments only.
+**This is in scope for v1.0** (Phase 5 Lane C). Earlier phases ship homogeneous deployments only. (Note: this overrules the original spec drafts which had hybrid deployment in v1.1+; the roadmap brought it forward to v1.0 GA.)
 
 ## See also
 

@@ -36,6 +36,7 @@ A machine-readable copy is at [hardware-matrix.tsv](hardware-matrix.tsv). The ma
 | Apple M3/M4 | 2023–24 | varies (Accelerate AMX) | n/a | n/a | unified, very high BW | 546–800 | n/a (dev only) | n/a | n/a | **dev only** | v0.4 |
 
 Notes:
+- **A100 plays two roles** in the roadmap: (i) it is the **default test substrate** from Phase 0 onward (cheapest spot on vast.ai; Phase 0–3 binaries built for H100 run on A100 in compatibility mode via the same Hopper-class backend with FP8 disabled), and (ii) it becomes a **first-class production backend** with target-aware selection retuning in v0.5 (Phase 4). The "first phase" column reflects role (ii). See [../development/vastai-workflow.md](../development/vastai-workflow.md) and [../development/cost-model.md](../development/cost-model.md).
 - B200 numbers are dense FP8 (4,500); the 9 PFLOPS marketing figure is sparse. FP4 dense ≈ 9,000 TFLOPS, sparse ≈ 18,000.
 - H100/H200 share the same compute die; H200 only changes the memory subsystem (HBM3e). Both share the same Smid backend; H200 retunes selection for higher BW.
 - MI300X HBM is huge (192 GB) — the strongest argument for it is single-GPU 70B+ at FP16 without tensor parallel.

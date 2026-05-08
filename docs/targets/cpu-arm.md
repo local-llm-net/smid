@@ -39,7 +39,7 @@ The Apple AMX path uses Accelerate framework's `BNNS*` and `vDSP*` interfaces. T
 - Neoverse V2 cores, 72 per Grace CPU
 - Used in GH200 (Grace + H100), GB200 (Grace + 2× B200) superchips. Always paired with NVIDIA GPUs
 
-**Why P3:** Grace is interesting only in **hybrid mode**: embedding + sampling on Grace, transformer body on the attached GPU, NVLink-C2C cache-coherent at 900 GB/s. That's a v1.1+ hybrid mode (see [README.md](README.md) for hybrid-deployment scope).
+**Why P3:** Grace is interesting only in **hybrid mode**: embedding + sampling on Grace, transformer body on the attached GPU, NVLink-C2C cache-coherent at 900 GB/s. The hybrid runtime infrastructure itself ships in v1.0 (with x86 CPU + Hopper/Blackwell GPU combos), but Grace-specific support waits for v1.1+ because the test hardware is GH200/GB200-only. See [README.md](README.md).
 
 ## Snapdragon X (Oryon) — aspirational
 
