@@ -1,0 +1,28 @@
+[package]
+name = "smid-codegen-cpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "CPU code generation: Cranelift + clang intrinsics"
+
+[dependencies]
+smid-ir = { workspace = true }
+smid-algorithms = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-jit = { workspace = true }
+cc = { workspace = true }
+cpufeatures = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+name = "smid_codegen_cpu"

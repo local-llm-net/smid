@@ -1,0 +1,138 @@
+//! Checkpoint format parsers.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use safetensors::SafeTensors;
+
+/// Supported checkpoint formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointFormat {
+    /// HuggingFace safetensors format.
+    Safetensors,
+    /// PyTorch native format.
+    Pytorch,
+    /// GGUF quantized format.
+    Gguf,
+}
+
+/// Metadata for a single tensor in a checkpoint.
+#[derive(Debug, Clone)]
+pub struct TensorMeta {
+    pub name: String,
+    pub shape: Vec<u32>,
+    pub dtype: safetensors::Dtype,
+    pub file: PathBuf,
+}
+
+/// Inspect a checkpoint directory and determine its format.
+pub fn inspect_checkpoint(path: &Path) -> Result<CheckpointFormat> {
+    if path.join("model.safetensors.index.json").exists()
+        || path.extension().and_then(|s| s.to_str()) == Some("safetensors")
+    {
+        Ok(CheckpointFormat::Safetensors)
+    } else if path.join("pytorch_model.bin").exists()
+        || path.extension().and_then(|s| s.to_str()) == Some("bin")
+    {
+        Ok(CheckpointFormat::Pytorch)
+    } else if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        Ok(CheckpointFormat::Gguf)
+    } else {
+        anyhow::bail!("unable to detect checkpoint format for {}", path.display())
+    }
+}
+
+/// Load tensor metadata from a safetensors checkpoint (directory or single file).
+pub fn load_safetensors_meta(path: &Path) -> Result<Vec<TensorMeta>> {
+    let mut metas = Vec::new();
+
+    if path.is_file() {
+        let file_metas = read_safetensors_file(path)?;
+        metas.extend(file_metas);
+    } else {
+        let index_path = path.join("model.safetensors.index.json");
+        let files: Vec<PathBuf> = if index_path.exists() {
+            let index: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&index_path)?)?;
+            let weight_map = index
+                .get("weight_map")
+                .and_then(|v| v.as_object())
+                .context("missing weight_map in index.json")?;
+            let mut unique_files: Vec<PathBuf> = weight_map
+                .values()
+                .filter_map(|v| v.as_str().map(|s| path.join(s)))
+                .collect();
+            unique_files.sort();
+            unique_files.dedup();
+            unique_files
+        } else {
+            std::fs::read_dir(path)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                .collect()
+        };
+
+        for file in files {
+            let file_metas = read_safetensors_file(&file)?;
+            metas.extend(file_metas);
+        }
+    }
+
+    Ok(metas)
+}
+
+fn read_safetensors_file(path: &Path) -> Result<Vec<TensorMeta>> {
+    let data = std::fs::read(path)?;
+    let tensors = SafeTensors::deserialize(&data)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let mut metas = Vec::with_capacity(tensors.names().len());
+    for name in tensors.names() {
+        let view = tensors.tensor(&name)?;
+        metas.push(TensorMeta {
+            name: name.clone(),
+            shape: view.shape().iter().map(|&d| d as u32).collect(),
+            dtype: view.dtype(),
+            file: path.to_path_buf(),
+        });
+    }
+    Ok(metas)
+}
+
+/// Compute a content-addressed hash for a file.
+pub fn hash_file(path: &Path) -> Result<[u8; 32]> {
+    let data = std::fs::read(path)?;
+    Ok(blake3::hash(&data).into())
+}
+
+/// Group tensor metadata by logical layer.
+pub fn group_by_layer(metas: &[TensorMeta]) -> HashMap<String, Vec<&TensorMeta>> {
+    let mut groups: HashMap<String, Vec<&TensorMeta>> = HashMap::new();
+    for meta in metas {
+        let layer = extract_layer_name(&meta.name);
+        groups.entry(layer).or_default().push(meta);
+    }
+    groups
+}
+
+fn extract_layer_name(name: &str) -> String {
+    // e.g. "model.layers.3.self_attn.q_proj.weight" -> "layer_3"
+    // e.g. "model.embed_tokens.weight" -> "embedding"
+    // e.g. "lm_head.weight" -> "lm_head"
+    if name.starts_with("model.layers.") {
+        let parts: Vec<&str> = name.split('.').collect();
+        if parts.len() >= 3 {
+            return format!("layer_{}", parts[2]);
+        }
+    }
+    if name.contains("embed_tokens") {
+        return "embedding".into();
+    }
+    if name.contains("lm_head") {
+        return "lm_head".into();
+    }
+    if name.contains("norm") {
+        return "norm".into();
+    }
+    "other".into()
+}

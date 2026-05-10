@@ -1,0 +1,94 @@
+[workspace]
+members = [
+    "crates/smid-ir",
+    "crates/smid-ingest",
+    "crates/smid-cache",
+    "crates/smid-algorithms",
+    "crates/smid-analysis",
+    "crates/smid-selection",
+    "crates/smid-codegen-cuda",
+    "crates/smid-codegen-cpu",
+    "crates/smid-runtime",
+    "crates/smid-dispatcher",
+    "crates/vastai-client",
+    "crates/smid-bench",
+    "crates/smid-eval",
+    "crates/smid-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+authors = ["Neul Labs <hello@neul-labs.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/neul-labs/smid"
+
+[workspace.dependencies]
+# Serialisation & storage
+rkyv = { version = "0.8", features = ["bytecheck"] }
+sled = "0.34"
+memmap2 = "0.9"
+blake3 = "1"
+
+# Server
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+hyper = "1"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+metrics = "0.23"
+metrics-exporter-prometheus = "0.15"
+
+# ML / weights
+safetensors = "0.4"
+tokenizers = "0.20"
+hf-hub = "0.3"
+
+# GPU runtime path
+cudarc = { version = "0.13", features = ["cuda-12060", "cublas", "cublaslt", "nvrtc"] }
+
+# CPU codegen path
+cranelift-codegen = "0.110"
+cranelift-frontend = "0.110"
+cranelift-module = "0.110"
+cranelift-jit = "0.110"
+cc = "1"
+cpufeatures = "0.2"
+
+# Errors
+thiserror = "1"
+anyhow = "1"
+
+# Async / HTTP
+reqwest = { version = "0.12", features = ["json"] }
+async-stream = "0.3"
+uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Testing
+criterion = "0.5"
+proptest = "1"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Internal crates (used by other workspace members)
+smid-ir = { path = "crates/smid-ir" }
+smid-ingest = { path = "crates/smid-ingest" }
+smid-cache = { path = "crates/smid-cache" }
+smid-algorithms = { path = "crates/smid-algorithms" }
+smid-analysis = { path = "crates/smid-analysis" }
+smid-selection = { path = "crates/smid-selection" }
+smid-codegen-cuda = { path = "crates/smid-codegen-cuda" }
+smid-codegen-cpu = { path = "crates/smid-codegen-cpu" }
+smid-runtime = { path = "crates/smid-runtime" }
+smid-dispatcher = { path = "crates/smid-dispatcher" }
+vastai-client = { path = "crates/vastai-client" }
+smid-bench = { path = "crates/smid-bench" }
+smid-eval = { path = "crates/smid-eval" }

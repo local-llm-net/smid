@@ -1,0 +1,23 @@
+[package]
+name = "smid-selection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "Constrained algorithm selection: greedy optimizer with backtracking"
+
+[dependencies]
+smid-ir = { workspace = true }
+smid-algorithms = { workspace = true }
+smid-analysis = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lib]
+name = "smid_selection"

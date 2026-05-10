@@ -1,0 +1,79 @@
+//! End-to-end pipeline integration test.
+//!
+//! Validates that all pipeline stages connect correctly:
+//! 1. IR construction (ingest)
+//! 2. Algorithm selection
+//! 3. CPU codegen
+//! 4. GPU codegen
+//! 5. Archive serialization
+
+use std::sync::Arc;
+
+use smid_algorithms::{default_catalog, op_kind_of};
+use smid_codegen_cpu::emitter::emit as emit_cpu;
+use smid_codegen_cuda::emitter::emit_and_compile as emit_gpu;
+use smid_ingest::ir_builder::{build_llama_ir, LlamaConfig};
+use smid_ir::archive::{serialize, IrArchive};
+use smid_selection::optimizer::select;
+
+#[test]
+fn e2e_pipeline_smoke() {
+    // 1. Build a simplified Llama IR module.
+    let config = LlamaConfig {
+        vocab_size: 128,
+        hidden_size: 32,
+        num_layers: 2,
+        num_heads: 4,
+        num_kv_heads: 4,
+        intermediate_size: 64,
+        max_position_embeddings: 128,
+        rms_norm_eps: 1e-5,
+    };
+    let module = build_llama_ir(&config, &[]);
+    module.validate_ssa().expect("IR must be valid SSA");
+
+    // 2. Select exact-only algorithms.
+    let catalog = default_catalog();
+    let bundle = smid_analysis::bundle::AnalysisBundle {};
+    let target = smid_algorithms::algorithm::Target { id: "test".into() };
+    let selection = select(&module, &bundle, &catalog, &target).expect("selection must succeed");
+    assert!(!selection.choices.is_empty());
+    assert_eq!(selection.choices.len(), module.nodes.len());
+
+    // Verify every node has a matching algorithm.
+    for choice in &selection.choices {
+        let expected_kind = op_kind_of(&module.nodes[choice.node_id.0 as usize].op);
+        assert_eq!(choice.op_kind, expected_kind);
+    }
+
+    // 3. CPU codegen emits a file.
+    let cpu_tmp = tempfile::tempdir().unwrap();
+    let cpu_files = emit_cpu(&module, cpu_tmp.path()).expect("CPU codegen must succeed");
+    assert!(!cpu_files.is_empty());
+    for path in &cpu_files {
+        assert!(
+            path.exists(),
+            "CPU output file must exist: {}",
+            path.display()
+        );
+    }
+
+    // 4. GPU codegen emits a file.
+    let gpu_tmp = tempfile::tempdir().unwrap();
+    let gpu_files = emit_gpu(&module, gpu_tmp.path()).expect("GPU codegen must succeed");
+    assert!(!gpu_files.is_empty());
+    for path in &gpu_files {
+        assert!(
+            path.exists(),
+            "GPU output file must exist: {}",
+            path.display()
+        );
+    }
+
+    // 5. Archive round-trip.
+    let archive_bytes = serialize(&module).expect("serialization must succeed");
+    let archive = IrArchive::parse(&archive_bytes).expect("deserialization must succeed");
+    assert_eq!(archive.module().inputs.len(), module.inputs.len());
+    assert_eq!(archive.module().outputs.len(), module.outputs.len());
+    assert_eq!(archive.module().nodes.len(), module.nodes.len());
+}

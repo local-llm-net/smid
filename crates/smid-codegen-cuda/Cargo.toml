@@ -1,0 +1,24 @@
+[package]
+name = "smid-codegen-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "GPU code generation: CUDA kernels via CUTLASS + nvcc"
+
+[dependencies]
+smid-ir = { workspace = true }
+smid-algorithms = { workspace = true }
+cudarc = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+cc = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+name = "smid_codegen_cuda"

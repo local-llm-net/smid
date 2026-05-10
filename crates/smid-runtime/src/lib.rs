@@ -1,0 +1,14 @@
+//! OpenAI-compatible inference runtime.
+//!
+//! Thin Rust process that loads a `.smid` binary, exposes an HTTP API,
+//! manages a paged KV cache, handles continuous batching, and streams tokens.
+
+#![warn(missing_docs)]
+
+pub mod api;
+pub mod cache;
+pub mod server;
+
+pub use api::*;
+pub use cache::*;
+pub use server::*;

@@ -1,0 +1,38 @@
+[package]
+name = "smid-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "Smid command-line interface: ingest, analyze, select, compile, serve"
+
+[[bin]]
+name = "smid"
+path = "src/main.rs"
+
+[dependencies]
+smid-ir = { workspace = true }
+smid-ingest = { workspace = true }
+smid-cache = { workspace = true }
+smid-algorithms = { workspace = true }
+smid-analysis = { workspace = true }
+smid-selection = { workspace = true }
+smid-codegen-cuda = { workspace = true }
+smid-codegen-cpu = { workspace = true }
+smid-runtime = { workspace = true }
+smid-dispatcher = { workspace = true }
+smid-bench = { workspace = true }
+smid-eval = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"

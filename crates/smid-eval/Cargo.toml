@@ -1,0 +1,25 @@
+[package]
+name = "smid-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "Quality evaluation: MMLU, HellaSwag, GSM8K, custom evals"
+
+[dependencies]
+smid-runtime = { workspace = true }
+smid-cache = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lib]
+name = "smid_eval"

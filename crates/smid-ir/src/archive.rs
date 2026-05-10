@@ -1,0 +1,265 @@
+//! IR archive format: magic header + rkyv payload.
+//!
+//! Layout:
+//! ```text
+//!  0..5   MAGIC   [u8; 5]   b"SMID\\0"
+//!  5..9   RKYV_MAJOR u32    rkyv crate major version
+//!  9..13  SCHEMA_VER u32    IR schema version
+//!  13..21 RESERVED   u64     Future feature flags
+//!  21..32 PADDING    [u8; 11] Alignment padding
+//!  32..   PAYLOAD    [u8]    rkyv serialized IrModule
+//! ```
+
+use crate::IrModule;
+
+/// Archive magic bytes.
+pub const MAGIC: &[u8] = b"SMID\0";
+
+/// Current rkyv major version stored in header.
+pub const RKYV_MAJOR: u32 = 0;
+
+/// Current IR schema version.
+pub const SCHEMA_VERSION: u32 = 0;
+
+/// Size of the fixed header in bytes.
+/// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.
+pub const HEADER_SIZE: usize = 32;
+
+/// Serialize an `IrModule` into the archive format.
+///
+/// Returns a `Vec<u8>` containing the full archive.
+pub fn serialize(module: &IrModule) -> Result<Vec<u8>, ArchiveError> {
+    let payload = rkyv::to_bytes::<rkyv::rancor::Error>(module)
+        .map_err(|e| ArchiveError::Serialize(format!("{e:?}")))?;
+    let mut out = Vec::with_capacity(HEADER_SIZE + payload.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&RKYV_MAJOR.to_le_bytes());
+    out.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // reserved
+    out.extend_from_slice(&[0u8; 11]); // padding to 32 bytes
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// An owned IR archive with guaranteed alignment for zero-copy access.
+#[derive(Debug)]
+pub struct IrArchive {
+    data: rkyv::util::AlignedVec,
+}
+
+impl IrArchive {
+    /// Parse raw archive bytes into an aligned, validated archive.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ArchiveError> {
+        if bytes.len() < HEADER_SIZE {
+            return Err(ArchiveError::TooShort);
+        }
+        let magic = &bytes[0..5];
+        if magic != MAGIC {
+            return Err(ArchiveError::BadMagic(magic.to_vec()));
+        }
+        let rkyv_major = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        if rkyv_major != RKYV_MAJOR {
+            return Err(ArchiveError::RkyvVersionMismatch {
+                expected: RKYV_MAJOR,
+                found: rkyv_major,
+            });
+        }
+        let schema_ver = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+        if schema_ver != SCHEMA_VERSION {
+            return Err(ArchiveError::SchemaVersionMismatch {
+                expected: SCHEMA_VERSION,
+                found: schema_ver,
+            });
+        }
+        let payload = &bytes[HEADER_SIZE..];
+        let mut data: rkyv::util::AlignedVec = rkyv::util::AlignedVec::with_capacity(payload.len());
+        data.extend_from_slice(payload);
+        // Validate that the payload is a valid archived module.
+        let _: &rkyv::Archived<IrModule> =
+            rkyv::access::<rkyv::Archived<IrModule>, rkyv::rancor::Error>(&data)
+                .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
+        Ok(Self { data })
+    }
+
+    /// Zero-copy access to the archived IR module.
+    pub fn module(&self) -> &rkyv::Archived<IrModule> {
+        // Safe: we validated this in `parse` and the buffer is immutable.
+        rkyv::access::<rkyv::Archived<IrModule>, rkyv::rancor::Error>(&self.data).unwrap()
+    }
+
+    /// Convert the archive back into a flat `Vec<u8>` for storage.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_SIZE + self.data.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&RKYV_MAJOR.to_le_bytes());
+        out.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&[0u8; 11]);
+        out.extend_from_slice(&self.data);
+        out
+    }
+}
+
+/// Errors that can occur during archive (de)serialization.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ArchiveError {
+    #[error("archive too short")]
+    TooShort,
+    #[error("bad magic: expected SMID\\0, got {0:?}")]
+    BadMagic(Vec<u8>),
+    #[error("rkyv version mismatch: expected {expected}, found {found}")]
+    RkyvVersionMismatch { expected: u32, found: u32 },
+    #[error("schema version mismatch: expected {expected}, found {found}")]
+    SchemaVersionMismatch { expected: u32, found: u32 },
+    #[error("serialization failed: {0}")]
+    Serialize(String),
+    #[error("deserialization failed: {0}")]
+    Deserialize(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::*;
+    use crate::types::TensorType;
+    use crate::weights::WeightRef;
+    use crate::{Node, NodeId, TensorId};
+
+    fn make_test_module() -> IrModule {
+        IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 32,
+                        n: 64,
+                        k: 128,
+                        a_dtype: DType::F16,
+                        b_dtype: DType::F16,
+                        c_dtype: DType::F16,
+                        b_is_weight: true,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Softmax(Softmax { dim: 1 }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let module = make_test_module();
+        module.validate_ssa().unwrap();
+        let bytes = serialize(&module).unwrap();
+        assert_eq!(&bytes[0..5], MAGIC);
+        assert_eq!(
+            u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]),
+            RKYV_MAJOR
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]),
+            SCHEMA_VERSION
+        );
+        assert_eq!(&bytes[13..21], &[0u8; 8]); // reserved
+        assert_eq!(&bytes[21..32], &[0u8; 11]); // padding
+        let archive = IrArchive::parse(&bytes).unwrap();
+        let archived = archive.module();
+        assert_eq!(archived.inputs.len(), 1);
+        assert_eq!(archived.outputs.len(), 1);
+        assert_eq!(archived.nodes.len(), 2);
+    }
+
+    #[test]
+    fn bad_magic() {
+        let mut bytes = vec![0u8; HEADER_SIZE + 10];
+        bytes[0..5].copy_from_slice(b"BAD\0\0");
+        let result = IrArchive::parse(&bytes);
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            ArchiveError::BadMagic(vec![b'B', b'A', b'D', 0, 0])
+        );
+    }
+
+    #[test]
+    fn too_short() {
+        let result = IrArchive::parse(b"SMID");
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), ArchiveError::TooShort);
+    }
+
+    #[test]
+    fn rkyv_version_mismatch() {
+        let mut bytes = vec![0u8; HEADER_SIZE + 10];
+        bytes[0..5].copy_from_slice(MAGIC);
+        bytes[5..9].copy_from_slice(&1u32.to_le_bytes());
+        let result = IrArchive::parse(&bytes);
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            ArchiveError::RkyvVersionMismatch {
+                expected: RKYV_MAJOR,
+                found: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn schema_version_mismatch() {
+        let mut bytes = vec![0u8; HEADER_SIZE + 10];
+        bytes[0..5].copy_from_slice(MAGIC);
+        bytes[9..13].copy_from_slice(&1u32.to_le_bytes());
+        let result = IrArchive::parse(&bytes);
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            ArchiveError::SchemaVersionMismatch {
+                expected: SCHEMA_VERSION,
+                found: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn archive_to_bytes_roundtrip() {
+        let module = make_test_module();
+        let bytes = serialize(&module).unwrap();
+        let archive = IrArchive::parse(&bytes).unwrap();
+        let rebuilt = archive.to_bytes();
+        let archive2 = IrArchive::parse(&rebuilt).unwrap();
+        assert_eq!(archive2.module().inputs.len(), 1);
+    }
+
+    #[test]
+    fn weight_ref_roundtrip() {
+        let w = WeightRef {
+            hash: [0u8; 32],
+            shape: vec![4096, 4096],
+            dtype: DType::F16,
+            on_disk: Some("/tmp/weight.safetensors".to_string()),
+        };
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&w).unwrap();
+        let archived: &rkyv::Archived<WeightRef> =
+            rkyv::access::<rkyv::Archived<WeightRef>, rkyv::rancor::Error>(&payload).unwrap();
+        assert_eq!(archived.hash.as_slice(), &[0u8; 32]);
+        assert_eq!(archived.shape.as_slice(), &[4096, 4096]);
+    }
+
+    #[test]
+    fn tensor_type_size() {
+        let t = TensorType {
+            shape: vec![2, 4],
+            dtype: DType::F16,
+        };
+        assert_eq!(t.num_elements(), 8);
+        assert_eq!(t.size_bytes(), 16);
+    }
+}
