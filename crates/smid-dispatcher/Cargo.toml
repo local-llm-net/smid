@@ -18,9 +18,19 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 sled = { workspace = true }
+aws-config = { workspace = true }
+aws-sdk-ec2 = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+aws-smithy-types = { workspace = true }
+blake3 = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+smid-cache = { workspace = true }
+vastai-client = { workspace = true }
 
 [dev-dependencies]
 tokio-test = "0.4"
+tempfile = "3"
 
 [lib]
 name = "smid_dispatcher"

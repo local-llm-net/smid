@@ -4,23 +4,29 @@ This directory documents the day-to-day workflow of building Smid: how the code 
 
 | Doc | Topic |
 |---|---|
+| **[autonomous-loop.md](autonomous-loop.md)** | **Agent playbook: verify → diagnose → fix → re-verify. Test layer cake (L0–L4), component tags, CLI commands, bright lines. Read this first.** |
+| [vastai-workflow.md](vastai-workflow.md) | GPU dev/test on vast.ai: orchestrator flow, `/persistent` vs `/scratch`, heartbeats, cost ceilings. |
+| [object-storage.md](object-storage.md) | Hetzner Object Storage key layout, schemas for telemetry/dedup/heartbeats/failure capture. |
 | [local-development.md](local-development.md) | No-GPU dev path; CPU dev mode; what runs where. |
-| [vastai-workflow.md](vastai-workflow.md) | GPU dev/test on vast.ai: API, `onstart.sh`, bidding, hot pools. |
 | [cpu-dev.md](cpu-dev.md) | CPU dev/test: hourly cloud only; AWS spot + Latitude.sh. |
-| [object-storage.md](object-storage.md) | Cloudflare R2 bucket layout, presigned URLs, content-addressed protocol. |
-| [ci-pipeline.md](ci-pipeline.md) | The unified dispatcher; `Provider` trait; build → spawn → run → teardown. |
+| [ci-pipeline.md](ci-pipeline.md) | The unified dispatcher (older scaffolding; new work lands in `smid-orchestrate`). |
 | [cost-model.md](cost-model.md) | `$/successful-test` for GPU; variable-only for CPU; saturation invariants. |
 | [cross-compilation.md](cross-compilation.md) | macOS dev → Linux/x86_64 + CUDA. |
+| [test-plan.md](test-plan.md) | Pre-loop test design; superseded for active iteration by autonomous-loop.md. |
 
-## Two principles
+## Three principles
 
 ### 1. Idle hardware is a control-plane bug
 
-Rented GPU instances are either running, fetching the next job (≤60 s), or torn down. Idle > 60 s on a rented GPU is a routing bug, not a fact of life. The dispatcher panics in dev and alarms in prod. See [cost-model.md](cost-model.md).
+Rented GPU instances are either running, fetching the next job, or torn down. The orchestrator's idle watchdog enforces this (default 5 min); see [cost-model.md](cost-model.md).
 
 ### 2. CPU is hourly, no standing infrastructure
 
-For Phase 0/1/2, CPU testing is **on-demand cloud spawn from a developer's laptop or a single CI runner**. No always-hot Hetzner Robot dedicated. No CPU dispatcher. The break-even for always-hot bare metal is ~150 test-hours/SKU/month at ≥80% saturation; we won't approach that pre-v0.4. Re-evaluate at the v0.4 → v0.5 boundary.
+For Phase 0/1/2, CPU testing is **on-demand cloud spawn from a developer's laptop or a single CI runner**. No always-hot Hetzner Robot dedicated. No CPU dispatcher.
+
+### 3. Cost ceilings are enforced in code, not docs
+
+Per-job ($1) and per-session ($20) ceilings live in `SpendTracker::check`. The orchestrator refuses to provision when the `Provider` trait isn't wired — so an accidental `smid orchestrate` while iterating cannot spend money. The vast.ai `Provider` impl, when added, must respect both ceilings. See [autonomous-loop.md §5](autonomous-loop.md#5-bright-lines-do-not-cross).
 
 ## The architecture
 

@@ -33,6 +33,7 @@ pub enum Op {
     KvRead(KvRead),
     KvWrite(KvWrite),
     Sample(Sample),
+    RotaryPositionEmbedding(RotaryPositionEmbedding),
 }
 
 /// Matrix multiplication: `C = A @ B`.
@@ -46,6 +47,8 @@ pub struct MatMul {
     pub b_dtype: DType,
     pub c_dtype: DType,
     pub b_is_weight: bool,
+    /// Checkpoint tensor name for the B weight (if `b_is_weight`).
+    pub weight_name: Option<String>,
 }
 
 /// Generalized tensor contraction (einsum-equivalent).
@@ -89,6 +92,7 @@ pub enum ElementwiseExpr {
     Relu,
     Add,
     Mul,
+    Rsqrt,
 }
 
 /// Embedding / gather lookup.
@@ -137,4 +141,21 @@ pub struct KvWrite {
 #[rkyv(derive(Debug))]
 pub struct Sample {
     pub vocab_size: u32,
+}
+
+/// Rotary position embedding (RoPE).
+///
+/// Applies a rotation to pairs of elements in the last dimension.
+/// Used after Q and K projections in transformer attention.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct RotaryPositionEmbedding {
+    /// Number of attention heads.
+    pub num_heads: u32,
+    /// Dimension per head.
+    pub head_dim: u32,
+    /// RoPE theta base frequency (default 10000.0).
+    pub rope_theta: f32,
+    /// Maximum sequence length for precomputed frequency table.
+    pub max_position_embeddings: u32,
 }

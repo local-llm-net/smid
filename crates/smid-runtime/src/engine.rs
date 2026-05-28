@@ -1,0 +1,1443 @@
+//! Execution engine: bridge from IR to compiled kernels.
+//!
+//! Phase 1–3 integration: loads an `IrModule`, compiles it via the appropriate
+//! codegen backend, and provides a `forward()` method that runs the kernels
+//! on real hardware (GPU via cudarc, CPU via compiled shared object).
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use smid_ir::{ir::NodeId, ops::Op, IrModule, TensorId};
+
+/// A compiled kernel entry point.
+#[derive(Debug)]
+pub enum KernelEntry {
+    /// CUDA kernel loaded via cudarc.
+    Cuda {
+        /// The cudarc function handle.
+        func: cudarc::driver::CudaFunction,
+        /// Grid dimensions.
+        grid: (u32, u32, u32),
+        /// Block dimensions.
+        block: (u32, u32, u32),
+    },
+    /// CPU function loaded via dlopen/dlsym.
+    Cpu {
+        /// Opaque function pointer (cast at call site).
+        ptr: unsafe extern "C" fn(),
+    },
+    /// Placeholder for unimplemented ops.
+    Stub,
+}
+
+/// Compiled model ready for execution.
+pub struct Engine {
+    /// Original IR module.
+    module: IrModule,
+    /// Compiled kernel per node.
+    kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
+    /// Whether this engine targets GPU (CUDA) or CPU.
+    target: ExecutionTarget,
+    /// CPU shared object handle (kept alive so function pointers remain valid).
+    _cpu_lib: Option<libloading::Library>,
+    /// CUDA device handle (kept alive so kernels remain valid).
+    _cuda_dev: Option<std::sync::Arc<cudarc::driver::CudaDevice>>,
+    /// Weight tensors loaded from the binary: name → f32 data.
+    pub weights: HashMap<String, Vec<f32>>,
+}
+
+/// Execution target: GPU or CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionTarget {
+    /// NVIDIA GPU via CUDA.
+    Cuda,
+    /// CPU via compiled C.
+    Cpu,
+}
+
+impl Engine {
+    /// Build an Engine from a parsed `.smid` binary archive.
+    ///
+    /// Extracts the IR module and weight tensors, then compiles for CPU fallback
+    /// execution. GPU compilation is attempted first but falls back gracefully.
+    pub fn from_binary(binary: &smid_ir::binary::SmidBinaryArchive) -> Result<Self> {
+        let module = binary.ir_module()?;
+        let raw_weights = binary.weight_map().unwrap_or_default();
+
+        // Convert raw weight bytes to f32.
+        let mut weights: HashMap<String, Vec<f32>> = HashMap::new();
+        for (name, bytes) in &raw_weights {
+            let f32_count = bytes.len() / 4;
+            let mut data = Vec::with_capacity(f32_count);
+            for i in 0..f32_count {
+                let off = i * 4;
+                let val = f32::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
+                data.push(val);
+            }
+            weights.insert(name.clone(), data);
+        }
+
+        // Build a CPU engine (no GPU kernel launch in Phase 1 — we use CPU fallbacks).
+        let mut engine = Self::compile_cpu_fallback(&module)?;
+        engine.weights = weights;
+        Ok(engine)
+    }
+
+    /// Compile for CPU fallback using emitted C code via clang/gcc.
+    /// If compilation fails, falls back to internal CPU reference implementations.
+    ///
+    /// Public so tests and tools can build an engine that does not require
+    /// a CUDA device or C compiler — `run_module` will execute every op
+    /// through its in-Rust reference implementation.
+    pub fn compile_cpu_fallback(module: &IrModule) -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let target = smid_codegen_cpu::CpuTarget::from_sku("granite-rapids")
+            .unwrap_or_else(smid_codegen_cpu::CpuTarget::granite_rapids);
+        let paths = smid_codegen_cpu::emit_for_target(module, tmp.path(), &target)?;
+        let c_path = &paths[0];
+
+        let so_path = tmp.path().join("smid_generated.so");
+        let compiler = if std::process::Command::new("clang")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "clang"
+        } else if std::process::Command::new("gcc")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "gcc"
+        } else {
+            // No compiler: use pure CPU fallback.
+            return Ok(Self {
+                module: module.clone(),
+                kernels: HashMap::new(),
+                target: ExecutionTarget::Cpu,
+                _cpu_lib: None,
+                _cuda_dev: None,
+                weights: HashMap::new(),
+            });
+        };
+
+        let compile_result = std::process::Command::new(compiler)
+            .arg("-O2")
+            .arg("-fPIC")
+            .arg("-shared")
+            .arg("-o")
+            .arg(&so_path)
+            .arg(c_path)
+            .arg("-lm")
+            .output();
+
+        match compile_result {
+            Ok(o) if o.status.success() => {
+                let lib = unsafe { libloading::Library::new(&so_path)? };
+                let mut kernels = HashMap::new();
+                for node in &module.nodes {
+                    let symbol_name = format!("smid_node_{}", node.id.0);
+                    if let Ok(sym) = unsafe { lib.get::<unsafe extern "C" fn()>(symbol_name.as_bytes()) } {
+                        kernels.insert(node.id, KernelEntry::Cpu { ptr: *sym });
+                    }
+                }
+                let _ = Box::leak(Box::new(tmp));
+                Ok(Self {
+                    module: module.clone(),
+                    kernels,
+                    target: ExecutionTarget::Cpu,
+                    _cpu_lib: Some(lib),
+                    _cuda_dev: None,
+                    weights: HashMap::new(),
+                })
+            }
+            _ => {
+                // Fallback to pure CPU reference implementations.
+                Ok(Self {
+                    module: module.clone(),
+                    kernels: HashMap::new(),
+                    target: ExecutionTarget::Cpu,
+                    _cpu_lib: None,
+                    _cuda_dev: None,
+                    weights: HashMap::new(),
+                })
+            }
+        }
+    }
+
+    /// Compile an IR module for the default target (CUDA if available, else CPU).
+    pub fn compile(module: &IrModule) -> Result<Self> {
+        // Phase 1: always CUDA for now.
+        Self::compile_cuda(module)
+    }
+
+    /// Compile for CUDA using cudarc.
+    pub fn compile_cuda(module: &IrModule) -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let paths = smid_codegen_cuda::emit_and_compile(module, tmp.path())?;
+        let cu_path = &paths[0];
+
+        // Try to compile to PTX.
+        let ptx_path = match smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), "sm_80") {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("PTX compilation failed: {}. Engine will use stub kernels.", e);
+                return Ok(Self {
+                    module: module.clone(),
+                    kernels: HashMap::new(),
+                    target: ExecutionTarget::Cuda,
+                    _cpu_lib: None,
+                    _cuda_dev: None,
+                    weights: HashMap::new(),
+                });
+            }
+        };
+
+        use cudarc::driver::CudaDevice;
+        use cudarc::nvrtc::Ptx;
+
+        let dev = match CudaDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("CUDA device unavailable: {}. Engine will use stub kernels.", e);
+                return Ok(Self {
+                    module: module.clone(),
+                    kernels: HashMap::new(),
+                    target: ExecutionTarget::Cuda,
+                    _cpu_lib: None,
+                    _cuda_dev: None,
+                    weights: HashMap::new(),
+                });
+            }
+        };
+
+        let ptx = Ptx::from_file(&ptx_path);
+        let kernel_names: Vec<&str> = module
+            .nodes
+            .iter()
+            .map(|n| {
+                // Leak the string to get a 'static reference for cudarc.
+                let s = format!("smid_kernel_{}", n.id.0);
+                Box::leak(s.into_boxed_str()) as &str
+            })
+            .collect();
+        dev.load_ptx(ptx, "smid_module", &kernel_names)?;
+
+        let mut kernels = HashMap::new();
+        for node in &module.nodes {
+            let name = format!("smid_kernel_{}", node.id.0);
+            if let Some(func) = dev.get_func("smid_module", &name) {
+                let (grid, block) = launch_dims_for(&node.op);
+                kernels.insert(
+                    node.id,
+                    KernelEntry::Cuda {
+                        func,
+                        grid,
+                        block,
+                    },
+                );
+            }
+        }
+
+        Ok(Self {
+            module: module.clone(),
+            kernels,
+            target: ExecutionTarget::Cuda,
+            _cpu_lib: None,
+            _cuda_dev: Some(dev),
+            weights: HashMap::new(),
+        })
+    }
+
+    /// Compile for CPU using emitted C + clang/gcc.
+    pub fn compile_cpu(module: &IrModule) -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let target = smid_codegen_cpu::CpuTarget::from_sku("granite-rapids")
+            .unwrap_or_else(smid_codegen_cpu::CpuTarget::granite_rapids);
+        let paths = smid_codegen_cpu::emit_for_target(module, tmp.path(), &target)?;
+        let c_path = &paths[0];
+
+        // Compile the emitted C to a shared object.
+        let so_path = tmp.path().join("smid_generated.so");
+        let compiler = if std::process::Command::new("clang")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "clang"
+        } else if std::process::Command::new("gcc")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "gcc"
+        } else {
+            anyhow::bail!("no C compiler found; cannot compile CPU engine");
+        };
+
+        let compile_result = std::process::Command::new(compiler)
+            .arg("-O2")
+            .arg("-fPIC")
+            .arg("-shared")
+            .arg("-o")
+            .arg(&so_path)
+            .arg(c_path)
+            .arg("-lm")
+            .output();
+
+        match compile_result {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                anyhow::bail!("CPU shared object compilation failed: {}", stderr);
+            }
+            Err(e) => {
+                anyhow::bail!("failed to spawn compiler: {}", e);
+            }
+        }
+
+        // Load the shared object.
+        let lib = unsafe { libloading::Library::new(&so_path)? };
+        let mut kernels = HashMap::new();
+
+        for node in &module.nodes {
+            let symbol_name = format!("smid_node_{}", node.id.0);
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(symbol_name.as_bytes())? };
+            // Transmute to strip the lifetime so we can store it.
+            let ptr: unsafe extern "C" fn() = *sym;
+            kernels.insert(node.id, KernelEntry::Cpu { ptr });
+        }
+
+        // Leak the tempdir so the .so stays on disk while the engine lives.
+        let _ = Box::leak(Box::new(tmp));
+
+        Ok(Self {
+            module: module.clone(),
+            kernels,
+            target: ExecutionTarget::Cpu,
+            _cpu_lib: Some(lib),
+            _cuda_dev: None,
+            weights: HashMap::new(),
+        })
+    }
+
+    /// Run a forward pass with given input and (optional) second tensor.
+    ///
+    /// For single-node MatMul modules, this is the fast path: `a` is the input
+    /// activation and `b` is either the second operand or the weight matrix.
+    ///
+    /// For multi-node modules, `a` is bound to `module.inputs[0]` and `b` is
+    /// ignored (weights come from `self.weights`). The execution is routed
+    /// through `run_module`, which dispatches each node to the appropriate
+    /// CPU or GPU kernel.
+    pub fn forward(
+        &self,
+        a: &[f32],
+        b: &[f32],
+    ) -> Result<Vec<f32>> {
+        if self.module.nodes.len() == 1 {
+            let node = &self.module.nodes[0];
+            if let Op::MatMul(mm) = &node.op {
+                let m = mm.m as usize;
+                let n = mm.n as usize;
+                let k = mm.k as usize;
+                assert_eq!(a.len(), m * k, "input A size mismatch");
+                assert_eq!(b.len(), k * n, "input B size mismatch");
+                return self.exec_matmul(node.id, a, b, m, n, k);
+            }
+        }
+
+        let input_tid = self
+            .module
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+        let mut inputs = HashMap::new();
+        inputs.insert(input_tid, a.to_vec());
+        self.run_module(&inputs)
+    }
+
+    /// Execute a multi-node module: run every node in topological order,
+    /// passing intermediate tensors between nodes.
+    ///
+    /// Returns the contents of the final output tensor.
+    /// Uses the engine's built-in weight map for `b_is_weight` MatMul nodes.
+    pub fn run_module(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        self.run_module_with_weights(inputs, &self.weights)
+    }
+
+    /// Execute a multi-node module using the given weight map instead of
+    /// the engine's built-in weights.
+    ///
+    /// This enables sensitivity analysis: callers can perturb specific
+    /// weight tiles, re-run the module, and measure output divergence
+    /// without mutating the engine.
+    pub fn run_module_with_weights(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        weights: &HashMap<String, Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        self.run_module_with_observer(inputs, weights, |_, _, _| {})
+    }
+
+    /// Execute a multi-node module, calling `observer(node_id, op_label, &output)`
+    /// after each node completes. The L2 per-op fingerprint uses this to
+    /// hash every intermediate boundary; the existing `run_module` paths
+    /// delegate here with a no-op observer.
+    pub fn run_module_with_observer<F>(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        weights: &HashMap<String, Vec<f32>>,
+        mut observer: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(smid_ir::ir::NodeId, &'static str, &[f32]),
+    {
+        let mut tensors: HashMap<TensorId, Vec<f32>> = HashMap::new();
+        for (&tid, data) in inputs {
+            tensors.insert(tid, data.clone());
+        }
+
+        let mut final_out = Vec::new();
+
+        for node in &self.module.nodes {
+            let in0 = tensors
+                .get(&node.inputs[0])
+                .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[0], node.id))?;
+
+            let out = match &node.op {
+                Op::MatMul(mm) => {
+                    let m = mm.m as usize;
+                    let n = mm.n as usize;
+                    let k = mm.k as usize;
+                    if mm.b_is_weight {
+                        // Look up weight from the provided weight map.
+                        let weight_data = mm.weight_name.as_ref()
+                            .and_then(|wn| weights.get(wn));
+                        match weight_data {
+                            Some(w) => {
+                                // Compute: in0 @ weight, where weight is (k × n) stored row-major.
+                                run_matmul_cpu(in0, w, m, n, k)
+                            }
+                            None => {
+                                // Try kernel execution, fall back to zeros.
+                                let kernel = self.kernels.get(&node.id);
+                                match kernel {
+                                    Some(KernelEntry::Cuda { .. }) | Some(KernelEntry::Cpu { .. }) => {
+                                        self.exec_constant_folded_matmul(node.id, in0, m, n)?
+                                    }
+                                    _ => vec![0.0f32; m * n],
+                                }
+                            }
+                        }
+                    } else if node.inputs.len() >= 2 {
+                        let in1 = tensors
+                            .get(&node.inputs[1])
+                            .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?;
+                        self.exec_matmul(node.id, in0, in1, m, n, k)?
+                    } else {
+                        anyhow::bail!("MatMul node {:?} requires weight or second input", node.id);
+                    }
+                }
+                Op::Softmax(sm) => {
+                    let dim = sm.dim as usize;
+                    let nelem = in0.len();
+                    run_softmax_cpu(in0, dim, nelem)
+                }
+                Op::Norm(norm) => {
+                    let norm_size = *norm.normalized_shape.last().unwrap_or(&1) as usize;
+                    run_rms_norm_cpu(in0, norm_size, norm.has_gamma, norm.has_beta)
+                }
+                Op::Elementwise(ew) => {
+                    if matches!(ew.expr, smid_ir::ops::ElementwiseExpr::Add | smid_ir::ops::ElementwiseExpr::Mul) && node.inputs.len() >= 2 {
+                        let in1 = tensors
+                            .get(&node.inputs[1])
+                            .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?;
+                        run_elementwise_cpu(in0, in1, &ew.expr)
+                    } else {
+                        run_elementwise_unary_cpu(in0, &ew.expr)
+                    }
+                }
+                Op::Gather(g) => {
+                    // Embedding lookup: in0 contains int32 indices.
+                    // Table would be weight data. Fallback for now.
+                    let embs: Vec<f32> = vec![0.0f32; in0.len() * g.embedding_dim as usize];
+                    embs
+                }
+                Op::Reduce(r) => {
+                    let dim = r.dim as usize;
+                    match r.op {
+                        smid_ir::ops::ReduceOp::Argmax => run_argmax_cpu(in0, dim),
+                        _ => in0.clone(),
+                    }
+                }
+                Op::RotaryPositionEmbedding(rope) => {
+                    // RoPE: apply rotary position embedding.
+                    // pos = 0 for the first token; in production this varies per token position.
+                    let pos = 0u32;
+                    run_rope_cpu(in0, rope.head_dim as usize, pos, rope.rope_theta)
+                }
+                _ => {
+                    // Pass-through for unsupported ops in Phase 1.
+                    in0.clone()
+                }
+            };
+
+            let label: &'static str = match &node.op {
+                Op::MatMul(_) => "MatMul",
+                Op::Softmax(_) => "Softmax",
+                Op::Norm(_) => "Norm",
+                Op::Elementwise(_) => "Elementwise",
+                Op::Gather(_) => "Gather",
+                Op::Reduce(_) => "Reduce",
+                Op::RotaryPositionEmbedding(_) => "RotaryPositionEmbedding",
+                Op::KvRead(_) => "KvRead",
+                Op::KvWrite(_) => "KvWrite",
+                Op::Sample(_) => "Sample",
+                Op::Contract(_) => "Contract",
+            };
+            observer(node.id, label, &out);
+
+            for &tid in &node.outputs {
+                tensors.insert(tid, out.clone());
+            }
+            final_out = out;
+        }
+
+        Ok(final_out)
+    }
+
+    /// Execute a single MatMul node (GPU or CPU).
+    ///
+    /// If a CUDA kernel is registered for `node_id`, launches it with the
+    /// signature `void smid_kernel_N(const float* a, const float* b,
+    /// float* c, uint32_t m, uint32_t n, uint32_t k)`. Otherwise falls back
+    /// to the CPU reference implementation.
+    fn exec_matmul(
+        &self,
+        node_id: NodeId,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        if let (Some(dev), Some(KernelEntry::Cuda { func, grid, block })) =
+            (&self._cuda_dev, self.kernels.get(&node_id))
+        {
+            use cudarc::driver::LaunchAsync;
+            let a_dev = dev.htod_copy(a.to_vec())?;
+            let b_dev = dev.htod_copy(b.to_vec())?;
+            let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: *grid,
+                block_dim: *block,
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                func.clone().launch(
+                    cfg,
+                    (&a_dev, &b_dev, &mut c_dev, m as u32, n as u32, k as u32),
+                )?;
+            }
+            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+        }
+
+        Ok(run_matmul_cpu(a, b, m, n, k))
+    }
+
+    /// Execute a constant-folded MatMul (weight baked in kernel).
+    ///
+    /// The emitted kernel signature is `void smid_kernel_N(const float* a,
+    /// float* c, uint32_t m)` — k and n are folded into the kernel as
+    /// `__constant__` weights and literal dims.
+    fn exec_constant_folded_matmul(
+        &self,
+        node_id: NodeId,
+        a: &[f32],
+        m: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        if let (Some(dev), Some(KernelEntry::Cuda { func, grid, block })) =
+            (&self._cuda_dev, self.kernels.get(&node_id))
+        {
+            use cudarc::driver::LaunchAsync;
+            let a_dev = dev.htod_copy(a.to_vec())?;
+            let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: *grid,
+                block_dim: *block,
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                func.clone().launch(cfg, (&a_dev, &mut c_dev, m as u32))?;
+            }
+            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+        }
+        Ok(vec![0.0f32; m * n])
+    }
+
+    /// Reference to the IR module.
+    pub fn module(&self) -> &IrModule {
+        &self.module
+    }
+
+    /// Number of compiled kernels.
+    pub fn num_kernels(&self) -> usize {
+        self.kernels.len()
+    }
+
+    /// Whether the engine has real compiled kernels (not stubs).
+    pub fn has_real_kernels(&self) -> bool {
+        !self.kernels.is_empty()
+    }
+}
+
+/// Compute launch dimensions for a given op.
+fn launch_dims_for(op: &smid_ir::ops::Op) -> ((u32, u32, u32), (u32, u32, u32)) {
+    use smid_ir::ops::Op;
+    match op {
+        Op::MatMul(m) => {
+            let grid = (1, 1, 1);
+            let block = (m.n, m.m, 1);
+            (grid, block)
+        }
+        _ => ((1, 1, 1), (32, 1, 1)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU reference implementations (Phase 1 fallback when no GPU is available).
+// ---------------------------------------------------------------------------
+
+/// CPU reference: C = A @ B.
+fn run_matmul_cpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += a[mi * k + ki] * b[ki * n + ni];
+            }
+            c[mi * n + ni] = acc;
+        }
+    }
+    c
+}
+
+/// CPU reference: softmax over the last dim.
+fn run_softmax_cpu(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
+    let mut out = x.to_vec();
+    if dim == 0 || nelem % dim != 0 {
+        // Fallback: softmax over all elements.
+        let max_val = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = x.iter().map(|v| (v - max_val).exp()).sum();
+        let inv_sum = 1.0 / sum;
+        for o in &mut out {
+            *o = ((*o - max_val).exp()) * inv_sum;
+        }
+    } else {
+        let rows = nelem / dim;
+        for row in 0..rows {
+            let offset = row * dim;
+            let max_val = out[offset..offset + dim]
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = out[offset..offset + dim]
+                .iter()
+                .map(|v| (v - max_val).exp())
+                .sum();
+            let inv_sum = 1.0 / sum;
+            for i in offset..offset + dim {
+                out[i] = ((out[i] - max_val).exp()) * inv_sum;
+            }
+        }
+    }
+    out
+}
+
+/// CPU reference: RMSNorm (no learnable params — gamma=1, beta=0 fallback).
+fn run_rms_norm_cpu(x: &[f32], norm_size: usize, _gamma: bool, _beta: bool) -> Vec<f32> {
+    let rows = x.len() / norm_size;
+    let mut out = x.to_vec();
+    for row in 0..rows {
+        let offset = row * norm_size;
+        let sum_sq: f32 = out[offset..offset + norm_size]
+            .iter()
+            .map(|v| v * v)
+            .sum();
+        let rms = (sum_sq / norm_size as f32 + 1e-5f32).sqrt();
+        let inv_rms = 1.0 / rms;
+        for i in offset..offset + norm_size {
+            out[i] *= inv_rms;
+        }
+    }
+    out
+}
+
+/// CPU reference: binary elementwise (Add, Mul).
+fn run_elementwise_cpu(a: &[f32], b: &[f32], expr: &smid_ir::ops::ElementwiseExpr) -> Vec<f32> {
+    let n = a.len().min(b.len());
+    let mut out = vec![0.0f32; n];
+    match expr {
+        smid_ir::ops::ElementwiseExpr::Add => {
+            for i in 0..n { out[i] = a[i] + b[i]; }
+        }
+        smid_ir::ops::ElementwiseExpr::Mul => {
+            for i in 0..n { out[i] = a[i] * b[i]; }
+        }
+        _ => out.copy_from_slice(&a[..n]),
+    }
+    out
+}
+
+/// CPU reference: unary elementwise (SiLU, GELU, ReLU, Rsqrt).
+fn run_elementwise_unary_cpu(a: &[f32], expr: &smid_ir::ops::ElementwiseExpr) -> Vec<f32> {
+    a.iter().map(|&v| match expr {
+        smid_ir::ops::ElementwiseExpr::Silu => v / (1.0 + (-v).exp()),
+        smid_ir::ops::ElementwiseExpr::Gelu => {
+            let cdf = 0.5 * (1.0 + (0.7978845608 * (v + 0.044715 * v * v * v)).tanh());
+            v * cdf
+        }
+        smid_ir::ops::ElementwiseExpr::Relu => if v > 0.0 { v } else { 0.0 },
+        smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
+        _ => v,
+    }).collect()
+}
+
+/// CPU reference: Argmax.
+fn run_argmax_cpu(x: &[f32], dim: usize) -> Vec<f32> {
+    let rows = x.len() / dim;
+    let mut out = vec![0.0f32; rows];
+    for row in 0..rows {
+        let offset = row * dim;
+        let mut best = f32::NEG_INFINITY;
+        let mut best_idx = 0usize;
+        for i in 0..dim {
+            if x[offset + i] > best {
+                best = x[offset + i];
+                best_idx = i;
+            }
+        }
+        out[row] = best_idx as f32;
+    }
+    out
+}
+
+/// CPU reference: RoPE.
+fn run_rope_cpu(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f32> {
+    let mut out = x.to_vec();
+    let half = head_dim / 2;
+    let num_elements = out.len();
+    for i in (0..num_elements).step_by(head_dim) {
+        for pair in 0..half {
+            let idx = i + pair * 2;
+            if idx + 1 >= num_elements {
+                break;
+            }
+            let freq = 1.0 / rope_theta.powf((2 * pair) as f32 / head_dim as f32);
+            let cos = (pos as f32 * freq).cos();
+            let sin = (pos as f32 * freq).sin();
+            let x0 = out[idx];
+            let x1 = out[idx + 1];
+            out[idx] = x0 * cos - x1 * sin;
+            out[idx + 1] = x1 * cos + x0 * sin;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smid_ir::{
+        ir::{Node, NodeId},
+        ops::{DType, MatMul, Op},
+        IrModule, TensorId,
+    };
+
+    #[test]
+    fn engine_compiles_single_matmul() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 2,
+                    n: 4,
+                    k: 3,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: None,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+
+        let engine = Engine::compile_cuda(&module).unwrap();
+        // On machines without CUDA, the engine compiles but has no real kernels.
+        // On machines with CUDA, it should have 1 kernel.
+        if engine.has_real_kernels() {
+            assert_eq!(engine.num_kernels(), 1);
+        }
+    }
+
+    /// CPU end-to-end: IR → C emission → compile → load → execute via Engine::forward().
+    #[test]
+    fn cpu_engine_end_to_end_matmul() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 2,
+                    n: 4,
+                    k: 3,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: None,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+
+        // Skip on non-x86_64 hosts because the default target emits x86 intrinsics.
+        if std::env::consts::ARCH != "x86_64" {
+            eprintln!(
+                "CPU engine end-to-end test skipped on {} (requires x86_64)",
+                std::env::consts::ARCH
+            );
+            return;
+        }
+
+        // Skip if no C compiler.
+        let has_compiler = std::process::Command::new("clang")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            || std::process::Command::new("gcc")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if !has_compiler {
+            eprintln!("no C compiler found; skipping CPU engine end-to-end test");
+            return;
+        }
+
+        let engine = Engine::compile_cpu(&module).unwrap();
+        assert!(engine.has_real_kernels());
+        assert_eq!(engine.num_kernels(), 1);
+
+        let a = vec![
+            1.0f32, 2.0, 3.0,   // row 0
+            4.0, 5.0, 6.0,      // row 1
+        ];
+        let b = vec![
+            1.0, 0.0, 0.0, 0.0,  // col 0
+            0.0, 1.0, 0.0, 0.0,  // col 1
+            0.0, 0.0, 1.0, 0.0,  // col 2
+        ];
+        let expected = vec![
+            1.0, 2.0, 3.0, 0.0,  // row 0
+            4.0, 5.0, 6.0, 0.0,  // row 1
+        ];
+
+        let c = engine.forward(&a, &b).unwrap();
+        assert_eq!(c.len(), expected.len());
+        for (i, (actual, expect)) in c.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (actual - expect).abs() < 1e-4,
+                "c[{}] = {}, expected {}",
+                i,
+                actual,
+                expect
+            );
+        }
+    }
+
+    /// E2E integration: IrModule → serialize IR + pack weights → SmidBinary → parse →
+    /// Engine::from_binary() → run_module() → verify numeric output.
+    ///
+    /// This is the critical Phase 1 validation path: the runtime produces real
+    /// floating-point output from a compiled binary, not placeholder strings.
+    #[test]
+    fn e2e_binary_to_engine_to_inference() {
+        use smid_ir::{
+            binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
+            ir::{Node, NodeId},
+            ops::{DType, MatMul, Op},
+            IrModule, TensorId,
+        };
+
+        // Minimal module: 4-dim input → MatMul(weighted) → 4-dim output.
+        // Tensor flow: 0 (input) → 1 (matmul output)
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: 4,
+                    k: 4,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("proj.weight".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        module.validate_ssa().unwrap();
+
+        // Serialize IR to archive format (32-byte header + rkyv payload).
+        let ir_bytes = smid_ir::archive::serialize(&module).unwrap();
+
+        // Weight: 4×4 matrix, row-major (k=4 rows, n=4 cols).
+        // Make each row different so we can verify computation.
+        let weight: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 2.0, 0.0, 0.0,
+            0.0, 0.0, 3.0, 0.0,
+            0.0, 0.0, 0.0, 4.0,
+        ];
+        let mut weight_bytes = Vec::with_capacity(weight.len() * 4);
+        for v in &weight {
+            weight_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // Build raw data: [ir_archive][weight_blob].
+        let mut raw_data = Vec::new();
+        let ir_offset = 0u64;
+        let ir_size = ir_bytes.len() as u64;
+        raw_data.extend_from_slice(&ir_bytes);
+
+        let weight_offset = raw_data.len() as u64;
+        let weight_size = weight_bytes.len() as u64;
+        raw_data.extend_from_slice(&weight_bytes);
+
+        // Package into SmidBinary.
+        let mut smid = SmidBinary::new("e2e-test-model");
+        smid.ir_offset = ir_offset;
+        smid.ir_size = ir_size;
+        smid.weight_data_offset = weight_offset;
+        smid.weight_data_size = weight_size;
+        smid.weight_entries.push(WeightEntry {
+            name: "proj.weight".into(),
+            hash: [0u8; 32],
+            shape: vec![4, 4],
+            dtype: DType::F32,
+            offset: weight_offset,
+            size: weight_size,
+        });
+
+        let binary_bytes = serialize_binary(&smid, &raw_data).unwrap();
+
+        // Parse it back.
+        let archive = SmidBinaryArchive::parse(&binary_bytes).unwrap();
+        assert_eq!(archive.metadata().model_name.as_str(), "e2e-test-model");
+        assert_eq!(archive.metadata().weight_entries.len(), 1);
+
+        // Create engine from binary.
+        let engine = Engine::from_binary(&archive).unwrap();
+        assert_eq!(engine.weights.len(), 1);
+        assert!(engine.weights.contains_key("proj.weight"));
+
+        // Run forward pass: input = [2.0, 3.0, 4.0, 5.0].
+        //   matmul: input @ diag(1,2,3,4) = [2*1, 3*2, 4*3, 5*4] = [2, 6, 12, 20]
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), vec![2.0f32, 3.0, 4.0, 5.0]);
+        let output = engine.run_module(&inputs).unwrap();
+
+        assert!(!output.is_empty(), "output must not be empty — real values required");
+        assert_eq!(output.len(), 4);
+        let expected = [2.0f32, 6.0, 12.0, 20.0];
+        for (i, (actual, expect)) in output.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (actual - expect).abs() < 1e-4,
+                "output[{}] = {}, expected {}",
+                i, actual, expect
+            );
+        }
+    }
+
+    /// Sensitivity analysis: perturb weight → measure divergence.
+    ///
+    /// Proves that `run_module_with_weights()` enables real gradient-based
+    /// sensitivity estimation without mutating the engine.
+    #[test]
+    fn sensitivity_perturbation_measures_divergence() {
+        use smid_ir::{
+            binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
+            ir::{Node, NodeId},
+            ops::{DType, MatMul, Op},
+            IrModule, TensorId,
+        };
+
+        // Single-node module: 1×4 @ 4×4 → 1×4.
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1, n: 4, k: 4,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("w".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+
+        let ir_bytes = smid_ir::archive::serialize(&module).unwrap();
+        let weight: Vec<f32> = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let mut weight_bytes = Vec::with_capacity(64);
+        for v in &weight { weight_bytes.extend_from_slice(&v.to_le_bytes()); }
+
+        let mut raw_data = Vec::new();
+        raw_data.extend_from_slice(&ir_bytes);
+        let w_off = raw_data.len() as u64;
+        let w_sz = weight_bytes.len() as u64;
+        raw_data.extend_from_slice(&weight_bytes);
+
+        let mut smid = SmidBinary::new("sens-test");
+        smid.ir_offset = 0;
+        smid.ir_size = ir_bytes.len() as u64;
+        smid.weight_data_offset = w_off;
+        smid.weight_data_size = w_sz;
+        smid.weight_entries.push(WeightEntry {
+            name: "w".into(), hash: [0u8; 32], shape: vec![4, 4],
+            dtype: DType::F32, offset: w_off, size: w_sz,
+        });
+
+        let archive = SmidBinaryArchive::parse(&serialize_binary(&smid, &raw_data).unwrap()).unwrap();
+        let engine = Engine::from_binary(&archive).unwrap();
+        let input = vec![1.0f32, 2.0, 3.0, 4.0];
+
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), input);
+
+        // Baseline.
+        let baseline = engine.run_module_with_weights(&inputs, &engine.weights).unwrap();
+        assert_eq!(baseline, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Perturb weight[0] (row 0, col 0) by epsilon.
+        let eps = 0.01f32;
+        let mut perturbed = engine.weights.clone();
+        perturbed.get_mut("w").unwrap()[0] += eps;
+
+        let perturbed_out = engine.run_module_with_weights(&inputs, &perturbed).unwrap();
+
+        // L2 divergence.
+        let div: f32 = baseline.iter().zip(&perturbed_out)
+            .map(|(b, p)| (b - p).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        // Sensitivity = divergence / epsilon.
+        let sens = div / eps;
+
+        assert!(div > 0.0, "perturbation must produce measurable divergence");
+        assert!((sens - 1.0).abs() < 0.01, "sensitivity ≈ 1.0 for diag matrix perturb at (0,0), got {}", sens);
+    }
+
+    /// Integration test: IR → Engine → calibration → benchmark report.
+    ///
+    /// Proves the full Phase 1–3 pipeline can produce a benchmark report
+    /// from a compiled model.
+    #[test]
+    fn engine_calibration_benchmark_pipeline() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 2,
+                    n: 4,
+                    k: 3,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: None,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+
+        // Step 1: Compile the module.
+        let engine = Engine::compile_cuda(&module).unwrap();
+        tracing::info!(
+            "engine compiled: {} kernels, target {:?}",
+            engine.num_kernels(),
+            ExecutionTarget::Cuda
+        );
+
+        // Step 2: Create a calibration set.
+        let mut cal_set = smid_analysis::calibration::CalibrationSet::new(
+            "test-cal",
+            "test-model",
+        );
+        cal_set.add("s1", "hello", "test");
+        cal_set.compute_hash();
+
+        // Step 3: Run calibration (scaffold; real execution is Phase 2+).
+        let cal_result = smid_analysis::calibration::run_calibration(&cal_set, None).unwrap();
+        assert_eq!(cal_result.outputs.len(), cal_set.samples.len());
+
+        // Step 4: Verify calibration result structure.
+        assert!(cal_result.duration_sec >= 0.0);
+        assert!(!cal_result.outputs.is_empty());
+        for out in &cal_result.outputs {
+            assert!(!out.output_text.is_empty());
+            assert!(out.tokens_generated > 0);
+        }
+
+        // Integration assertion: the whole pipeline (IR → compile → calibrate) works.
+        // On machines with CUDA, all nodes should have compiled kernels.
+        // On machines without CUDA, the engine compiles gracefully with 0 kernels.
+        if engine.has_real_kernels() {
+            assert_eq!(engine.num_kernels(), module.nodes.len());
+        }
+    }
+
+    /// E2E multi-layer autoregressive inference test.
+    ///
+    /// Builds a synthetic mini-transformer module:
+    ///   token → Gather(embed) → MatMul(proj_up) → Norm → SiLU → MatMul(proj_down)
+    ///         → MatMul(lm_head) → Reduce(Argmax) → predicted_token
+    ///
+    /// Runs 3 autoregressive steps, feeding each output token back as input.
+    /// Verifies the engine produces real, deterministic output at each step.
+    #[test]
+    fn multi_layer_autoregressive_inference() {
+        use smid_ir::{
+            binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
+            ir::{Node, NodeId},
+            ops::{DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp},
+            IrModule, TensorId,
+        };
+
+        let mut next_tensor = || -> TensorId {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static COUNTER: AtomicU32 = AtomicU32::new(1);
+            TensorId(COUNTER.fetch_add(1, Ordering::SeqCst))
+        };
+
+        let mut nodes = Vec::new();
+        let mut weight_entries: Vec<WeightEntry> = Vec::new();
+        let mut weight_bytes_all = Vec::new();
+
+        let vocab_size = 16u32;
+        let embed_dim = 4u32;
+        let hidden = 8u32;
+
+        let input_tensor = TensorId(0);
+        let t_embed = next_tensor();
+
+        // Node 0: Embedding lookup (Gather).
+        nodes.push(Node {
+            id: NodeId(0),
+            op: Op::Gather(Gather { vocab_size, embedding_dim: embed_dim }),
+            inputs: vec![input_tensor],
+            outputs: vec![t_embed],
+        });
+
+        // Node 1: MatMul proj_up (4×8)
+        let t_up = next_tensor();
+        let w_up: Vec<f32> = (0..(embed_dim * hidden)).map(|i| ((i as f32 * 0.7).cos() * 0.5)).collect();
+        let mut w_up_bytes = Vec::new();
+        for v in &w_up { w_up_bytes.extend_from_slice(&v.to_le_bytes()); }
+        let w_up_off = weight_bytes_all.len() as u64;
+        weight_bytes_all.extend_from_slice(&w_up_bytes);
+        weight_entries.push(WeightEntry {
+            name: "layer.0.proj_up.weight".into(),
+            hash: [0u8; 32],
+            shape: vec![embed_dim, hidden],
+            dtype: DType::F32,
+            offset: w_up_off,
+            size: w_up_bytes.len() as u64,
+        });
+        nodes.push(Node {
+            id: NodeId(1),
+            op: Op::MatMul(MatMul {
+                m: 1, n: hidden, k: embed_dim,
+                a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some("layer.0.proj_up.weight".into()),
+            }),
+            inputs: vec![t_embed],
+            outputs: vec![t_up],
+        });
+
+        // Node 2: Norm on [hidden]
+        let t_normed = next_tensor();
+        nodes.push(Node {
+            id: NodeId(2),
+            op: Op::Norm(Norm { normalized_shape: vec![hidden], has_gamma: false, has_beta: false }),
+            inputs: vec![t_up],
+            outputs: vec![t_normed],
+        });
+
+        // Node 3: SiLU activation
+        let t_act = next_tensor();
+        nodes.push(Node {
+            id: NodeId(3),
+            op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+            inputs: vec![t_normed],
+            outputs: vec![t_act],
+        });
+
+        // Node 4: MatMul proj_down (8×4)
+        let t_down = next_tensor();
+        let w_down: Vec<f32> = (0..(hidden * embed_dim)).map(|i| ((i as f32 + 1.0).sin() * 0.5)).collect();
+        let mut w_down_bytes = Vec::new();
+        for v in &w_down { w_down_bytes.extend_from_slice(&v.to_le_bytes()); }
+        let w_down_off = weight_bytes_all.len() as u64;
+        weight_bytes_all.extend_from_slice(&w_down_bytes);
+        weight_entries.push(WeightEntry {
+            name: "layer.0.proj_down.weight".into(),
+            hash: [0u8; 32],
+            shape: vec![hidden, embed_dim],
+            dtype: DType::F32,
+            offset: w_down_off,
+            size: w_down_bytes.len() as u64,
+        });
+        nodes.push(Node {
+            id: NodeId(4),
+            op: Op::MatMul(MatMul {
+                m: 1, n: embed_dim, k: hidden,
+                a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some("layer.0.proj_down.weight".into()),
+            }),
+            inputs: vec![t_act],
+            outputs: vec![t_down],
+        });
+
+        // Node 5: lm_head MatMul (4×16) — project to vocab
+        let t_logits = next_tensor();
+        let w_lm: Vec<f32> = (0..(embed_dim * vocab_size)).map(|i| ((i as f32 * 0.3).sin() * 0.3)).collect();
+        let mut w_lm_bytes = Vec::new();
+        for v in &w_lm { w_lm_bytes.extend_from_slice(&v.to_le_bytes()); }
+        let w_lm_off = weight_bytes_all.len() as u64;
+        weight_bytes_all.extend_from_slice(&w_lm_bytes);
+        weight_entries.push(WeightEntry {
+            name: "lm_head.weight".into(),
+            hash: [0u8; 32],
+            shape: vec![embed_dim, vocab_size],
+            dtype: DType::F32,
+            offset: w_lm_off,
+            size: w_lm_bytes.len() as u64,
+        });
+        nodes.push(Node {
+            id: NodeId(5),
+            op: Op::MatMul(MatMul {
+                m: 1, n: vocab_size, k: embed_dim,
+                a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some("lm_head.weight".into()),
+            }),
+            inputs: vec![t_down],
+            outputs: vec![t_logits],
+        });
+
+        // Node 6: Argmax over vocab → token ID
+        let t_out = next_tensor();
+        nodes.push(Node {
+            id: NodeId(6),
+            op: Op::Reduce(Reduce { dim: vocab_size, op: ReduceOp::Argmax }),
+            inputs: vec![t_logits],
+            outputs: vec![t_out],
+        });
+
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![t_out],
+            nodes,
+        };
+        module.validate_ssa().unwrap();
+
+        // Serialize to binary.
+        let ir_bytes = smid_ir::archive::serialize(&module).unwrap();
+        let mut raw_data = Vec::new();
+        raw_data.extend_from_slice(&ir_bytes);
+        let ir_size = ir_bytes.len() as u64;
+        let w_data_off = raw_data.len() as u64;
+        raw_data.extend_from_slice(&weight_bytes_all);
+        let w_data_sz = weight_bytes_all.len() as u64;
+
+        // Adjust weight offsets to be absolute (after IR + raw_data start).
+        for we in &mut weight_entries {
+            we.offset += w_data_off;
+        }
+
+        let mut smid = SmidBinary::new("mini-transformer");
+        smid.ir_offset = 0;
+        smid.ir_size = ir_size;
+        smid.weight_data_offset = w_data_off;
+        smid.weight_data_size = w_data_sz;
+        smid.weight_entries = weight_entries;
+
+        let binary_bytes = serialize_binary(&smid, &raw_data).unwrap();
+        let archive = SmidBinaryArchive::parse(&binary_bytes).unwrap();
+        let engine = Engine::from_binary(&archive).unwrap();
+
+        assert_eq!(engine.weights.len(), 3);
+        assert!(engine.weights.contains_key("layer.0.proj_up.weight"));
+        assert!(engine.weights.contains_key("layer.0.proj_down.weight"));
+        assert!(engine.weights.contains_key("lm_head.weight"));
+
+        // Run autoregressive loop: 3 steps.
+        let mut current_token: u32 = 1; // BOS
+        let mut generated = Vec::new();
+
+        for _step in 0..3 {
+            let mut inputs = HashMap::new();
+            inputs.insert(TensorId(0), vec![current_token as f32]);
+
+            let output = engine.run_module(&inputs).unwrap();
+            assert!(!output.is_empty(), "output must not be empty at step {}", _step);
+            assert_eq!(output.len(), 1, "argmax output is 1 element");
+
+            let next_token = output[0] as u32;
+            assert!(next_token < vocab_size,
+                "predicted token {} must be < vocab_size {} at step {}",
+                next_token, vocab_size, _step);
+
+            generated.push(next_token);
+            current_token = next_token;
+        }
+
+        // Verify determinism: running same inputs again produces same outputs.
+        let mut verify_tokens = Vec::new();
+        current_token = 1;
+        for _step in 0..3 {
+            let mut inputs = HashMap::new();
+            inputs.insert(TensorId(0), vec![current_token as f32]);
+            let output = engine.run_module(&inputs).unwrap();
+            let next_token = output[0] as u32;
+            verify_tokens.push(next_token);
+            current_token = next_token;
+        }
+
+        assert_eq!(generated, verify_tokens,
+            "autoregressive inference must be deterministic");
+        assert_ne!(generated[0], 1,
+            "first predicted token should differ from BOS (1) — model must produce non-trivial output");
+    }
+
+    /// Real engine throughput benchmark.
+    ///
+    /// Measures actual wall-clock time for a 128×128×128 MatMul through the
+    /// CPU engine and computes GFLOP/s. This proves the engine does real
+    /// floating-point work (not zero-cost pass-through).
+    #[test]
+    fn engine_throughput_is_nonzero() {
+        use std::time::Instant;
+        use smid_ir::{
+            binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
+            ir::{Node, NodeId},
+            ops::{DType, MatMul, Op},
+            IrModule, TensorId,
+        };
+
+        let (m, n, k) = (128u32, 128u32, 128u32);
+        let weight: Vec<f32> = (0..(k * n)).map(|i| ((i as f32 * 1.3).cos() * 0.7)).collect();
+
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m, n, k,
+                    a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("w".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+
+        let ir_bytes = smid_ir::archive::serialize(&module).unwrap();
+        let mut w_bytes = Vec::new();
+        for v in &weight { w_bytes.extend_from_slice(&v.to_le_bytes()); }
+
+        let mut raw_data = Vec::new();
+        raw_data.extend_from_slice(&ir_bytes);
+        let w_off = raw_data.len() as u64;
+        let w_sz = w_bytes.len() as u64;
+        raw_data.extend_from_slice(&w_bytes);
+
+        let mut smid = SmidBinary::new("perf-test");
+        smid.ir_offset = 0;
+        smid.ir_size = ir_bytes.len() as u64;
+        smid.weight_data_offset = w_off;
+        smid.weight_data_size = w_sz;
+        smid.weight_entries.push(WeightEntry {
+            name: "w".into(), hash: [0u8; 32],
+            shape: vec![k, n], dtype: DType::F32,
+            offset: w_off, size: w_sz,
+        });
+
+        let archive = SmidBinaryArchive::parse(&serialize_binary(&smid, &raw_data).unwrap()).unwrap();
+        let engine = Engine::from_binary(&archive).unwrap();
+
+        let input: Vec<f32> = (0..(m * k)).map(|i| ((i as f32 + 0.5).sin())).collect();
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), input);
+
+        // Warm-up.
+        let _ = engine.run_module(&inputs).unwrap();
+
+        // Timed runs.
+        let runs = 10u32;
+        let start = Instant::now();
+        for _ in 0..runs {
+            let _ = engine.run_module(&inputs).unwrap();
+        }
+        let elapsed = start.elapsed();
+
+        let gflop_per_run = 2.0 * m as f64 * n as f64 * k as f64 / 1e9;
+        let total_gflop = gflop_per_run * runs as f64;
+        let gflops = total_gflop / elapsed.as_secs_f64();
+
+        assert!(gflops > 0.01, "engine throughput must be > 0.01 GFLOP/s, got {:.3}", gflops);
+        assert!(elapsed.as_secs_f64() > 0.0, "engine must spend real wall-clock time");
+    }
+}

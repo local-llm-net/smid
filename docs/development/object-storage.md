@@ -1,119 +1,115 @@
 # Object Storage
 
-Cloudflare R2 is the source-of-truth store for build artifacts, analysis bundles, calibration sets, and benchmark result blobs. Free egress is decisive at our scale: a 70B-class artifact is ~140 GB and gets pulled onto rented test boxes repeatedly during a benchmark-day burst. S3 egress at ~$0.05–$0.09/GB would cost more than the GPUs.
+**Hetzner Object Storage** (S3-compatible) is the source-of-truth store for everything smid writes during a campaign: build artefacts, analysis bundles, `.smid` binaries, per-run telemetry, failure captures, reproducers, instance heartbeats, and volume inventories. We use it because:
 
-| Provider | Storage $/GB-mo | Egress $/GB | Notes |
-|---|---|---|---|
-| **Cloudflare R2** | ~$0.015 | **$0** | Class-A ops $4.50/M, Class-B $0.36/M. **Chosen.** |
-| AWS S3 (Standard) | ~$0.023 | $0.05–$0.09 | Egress kills you fast |
-| Backblaze B2 | ~$0.006 | $0.01 (free up to 3× monthly storage) | Cheaper storage; egress metered |
-| Wasabi | ~$0.0069 | $0 (with caveats) | 90-day min retention; egress-cap |
+- S3-compatible API → `aws-sdk-s3` plus an endpoint override works unchanged.
+- Storage cost is competitive (~€0.005/GB-month).
+- Egress is metered but cheap; the volumes the orchestrator writes are small (telemetry is tiny JSON, artefacts are gated by dedup).
+- Hetzner accepts the same per-bucket scoped credentials we already use.
 
-R2 is S3-API-compatible: `aws-sdk-rust` and `rclone` work with an endpoint override.
+Earlier drafts of this doc named Cloudflare R2 as the target; the workspace shipped against Hetzner from 2026-05 onward. The code in `crates/smid-storage` is provider-agnostic — any S3-compatible endpoint works via `S3ObjectStore::from_env(endpoint, bucket)` — but the default endpoint helper is `hetzner_endpoint("fsn1")` (or `hel1`, `nbg1`).
+
+## Where it lives in code
+
+| Crate | Purpose |
+|---|---|
+| `smid-storage` | Hetzner-aware S3 client + key-layout helpers + record schemas (telemetry, dedup, heartbeats, failure capture, reproducer, volume inventory). |
+| `smid-orchestrate` | Reads/writes those records during a campaign. |
+| `smid-cli`         | `smid storage list/heartbeats/volume-layout/volume-inventory`, `smid telemetry summary/triage`. |
+
+Read [`crates/smid-storage/src/paths.rs`](../../crates/smid-storage/src/paths.rs) for the canonical key layout in code; everything below mirrors what's there.
 
 ## Bucket layout
 
-We use one bucket per environment plus one for benchmark results.
+We use a single Hetzner bucket per environment (default `smid-bucket`). The schema is **stable**: the orchestrator, instance side, and CLI all import the path helpers from `smid_storage::paths`, so layout drift is a compile error rather than a runtime mystery.
 
 ```
-s3://smid-artifacts/                    # build outputs
-├── <git_sha>/
-│   ├── <target>/                       # x86_64-cuda12.6-h100, x86_64-genoa, aarch64-graviton4
-│   │   ├── runner.tar.zst               # CI runner agent + binary
-│   │   ├── manifest.json                # what's in the archive
-│   │   └── checksums.txt
-│   └── ...
-└── lifecycle: 14-day delete on PR builds; permanent on tagged releases
-
-s3://smid-bundles/                      # analysis + selection caches
-├── analysis/
-│   └── <ab>/<cdef>/<full-blake3>.bundle
-├── selection/
-│   └── <ab>/<cdef>/<full-blake3>.selection
-└── lifecycle: tag-based retention (90 days unless tagged "release")
-
-s3://smid-binaries/                     # final .smid artifacts
-├── <model_id>/<smid_version>/<target>/<full-blake3>.smid
-└── lifecycle: tag-based retention
-
-s3://smid-calibration/                  # calibration sets (with PII review)
-├── public/                              # default sets shipped with Smid
-└── customer/<customer_id>/             # restricted-access; per-customer creds
-
-s3://smid-bench/                        # benchmark result blobs
-├── <release_tag>/<workload>/<sku>/
-│   ├── summary.md
-│   ├── summary.json
-│   ├── traces/
-│   └── plots/
-└── lifecycle: never delete
+hetzner://<bucket>/
+├── artifacts/<kind>/<hex_prefix>/<full_hex>
+│       kind ∈ {smid-binary, analysis-bundle, kernel-cubin, model-weights}
+│       content-addressed by blake3; two-level fan-out keeps directory
+│       listings sane as the cache grows.
+│
+├── dedup/<job_hash>                       JSON DedupEntry
+│       Pre-flight cache; lookup-hit means "we already ran this exact
+│       (smid_binary, gpu_sku, workload, smid_git_sha) combo".
+│
+├── runs/<run_id>/
+│       telemetry.json    TelemetryRecord — provision/compile/bench
+│                         seconds, GPU util, throughput, mmlu, cost,
+│                         layer label, component tags, outcome.
+│       report.md         Optional human-readable run report.
+│       capture.json      FailureCapture index (present on failure only).
+│       logs/stdout.txt   Captured from the instance.
+│       logs/stderr.txt
+│       kernel-diff.json  KernelDiffReport (first 32 mismatched
+│                         elements per kernel, max abs/rel error).
+│       compile.log       nvcc / clang output.
+│       reproducer.json   Reproducer — replayable offline against the
+│                         CPU reference via `smid replay`.
+│
+├── reports/<YYYY-MM-DD>/<campaign>.md     campaign dashboard
+├── reports/<YYYY-MM-DD>/triage.md         `smid telemetry triage --upload`
+│
+├── heartbeats/<instance_id>.json          InstanceHeartbeat, refreshed
+│       every 30 s by the orchestrator. Orphan detector lists this
+│       prefix at start-up; any record older than `--orphan-after-s`
+│       names an instance to terminate.
+│
+└── inventory/<volume_id>/<unix_ts>.json   VolumeInventory — recursive
+        walk of `/persistent` on the vast.ai volume. Lets us audit that
+        paid storage survived an instance teardown. Written by
+        `smid storage volume-inventory` on the instance.
 ```
 
-## Content addressing
+## Schemas at a glance
 
-Keys under `bundles/`, `binaries/` are `<first-2-of-hex>/<next-4-of-hex>/<full-hex>.<ext>`. The two-level fan-out keeps R2 directory listings reasonable as the cache grows.
+All records below are JSON. The Rust definitions live in `crates/smid-storage/src/`.
 
-The artifact's content hash *is* the key; we never overwrite. New version → new key. Old keys age out via lifecycle policy.
-
-## Presigned URLs
-
-The dispatcher mints presigned R2 URLs with 60-minute TTL and ships them to the rented box via `onstart.sh` env vars:
-
-```bash
-export ARTIFACT_URL="https://<r2-domain>/...sha=...&expires=..."
-curl -fsSL "$ARTIFACT_URL" | zstd -d | tar -xf - -C /workspace
-```
-
-This avoids putting R2 credentials on the rented box. The presigned URL is read-only and time-bounded.
-
-For result uploads (the box → R2 direction), we mint a separate presigned PUT URL.
-
-## Why R2 over S3
-
-Numerical: at our scale, S3 egress would be 5–10× R2's storage cost. Concrete:
-
-- A 70B model artifact is ~140 GB.
-- A benchmark day pulls it onto ~20 test instances.
-- Egress: 2.8 TB at $0.05/GB = $140 per benchmark day on S3.
-- Egress: 2.8 TB at $0/GB = $0 on R2.
-
-R2's storage cost is also competitive with S3 Standard (~$0.015 vs ~$0.023/GB-mo). R2 wins on both axes.
-
-## Why not B2
-
-Backblaze B2 has cheaper storage (~$0.006/GB-mo) but egress is metered (free only up to 3× monthly storage). For a 1 TB cache, that's 3 TB/mo free — which works for normal CI but breaks during benchmark-day spikes. Operationally, the simplicity of R2's $0 egress is worth the small storage premium.
-
-## Concurrency and atomicity
-
-R2 supports the standard S3 atomic-write pattern: PUT to a temp key, COPY to the final key, DELETE the temp. The compiler's CAS layer (sled) records the final key only after the COPY succeeds. The result: no half-uploaded artifacts visible to readers.
-
-For the cache index (sled), the `BlobStore::cas` operation tracks `InFlight` → `Local` / `Remote` transitions so two compilers racing to compute the same artifact deduplicate (one wins, the other reads the cached result).
-
-## Rate limits and quotas
-
-R2 is generous (~$50/mo of class-A ops at our scale). We monitor:
-
-- Class-A op count (PUT, POST, COPY) — ~5,000/day during normal CI.
-- Class-B op count (GET, HEAD) — ~50,000/day.
-- Storage in TB.
-
-If any of these starts to grow non-linearly, we investigate before paying the bill.
-
-## Backup
-
-R2 is the single source of truth, but R2 itself replicates objects across multiple data centres. We don't run a separate backup; the data is reproducible from inputs (recompile the artifact, regenerate the bundle).
-
-The exception is **calibration sets**, which are not always reproducible (they're samples from a moving production distribution). We snapshot calibration sets to S3 Glacier on each `smid calibration build` run, with 90-day retention. This is the only place we use AWS S3.
+| Record | Defined in | Written by | Read by |
+|---|---|---|---|
+| `TelemetryRecord` | `telemetry.rs` | `Orchestrator::run_job` | `smid telemetry summary`, `triage` |
+| `DedupEntry` | `dedup.rs` | `Orchestrator::run_job` on success | `Orchestrator::run_job` pre-flight |
+| `InstanceHeartbeat` | `heartbeat.rs` | 30-s background task | orphan detector at orchestrator start |
+| `FailureCapture` | `failure.rs` | instance-side runner | `smid replay`, triage |
+| `KernelDiffReport` | `failure.rs` | L1 verifier | `smid replay`, triage |
+| `Reproducer` | `failure.rs` | L1 verifier | `smid replay` (and Claude Code reading offline) |
+| `VolumeInventory` | (in `smid-orchestrate`) `inventory.rs` | `smid storage volume-inventory` | `smid storage list inventory/`, future diff tool |
 
 ## Credentials
 
-- Dispatcher creds: full R/W on `smid-artifacts`, `smid-bundles`, `smid-binaries`, `smid-bench`. Stored in a secret manager (1Password / AWS Secrets Manager).
-- Runner box creds (per-job, scoped read-only via presigned URL): no stored creds.
-- Customer-calibration creds: per-customer access keys, stored in customer's namespace, scoped to `smid-calibration/customer/<their_id>/` only.
+The S3 client reads four env vars:
+
+| Variable | Purpose |
+|---|---|
+| `HETZNER_S3_ENDPOINT` | e.g. `https://fsn1.your-objectstorage.com` |
+| `HETZNER_S3_BUCKET`   | bucket name |
+| `AWS_ACCESS_KEY_ID`   | Hetzner access key |
+| `AWS_SECRET_ACCESS_KEY` | Hetzner secret |
+
+`smid_storage::S3ObjectStore::from_hetzner_env()` parses these and errors loudly if the endpoint or bucket is unset. The AWS SDK requires a region string for sigv4 — we hard-code `eu-central` since Hetzner ignores it.
+
+## Content addressing
+
+Artifact keys use `<kind>/<hex_prefix_2>/<full_blake3>` to keep directory listings tractable. The artifact's content hash *is* the key; we never overwrite. New version → new key. Dedup markers point at run ids, not at artifact hashes, so a single artifact can be the "winning" result for many `(gpu_sku, workload)` combinations.
+
+## Concurrency and atomicity
+
+S3 `PUT` is single-object atomic. We use that as the primitive for every write — there is no read-modify-write loop that could race. Heartbeats deliberately overwrite the same key every 30 s (the value is "last_seen", so a stale write is no worse than no write). Telemetry is write-once per run.
+
+## Tests use an in-memory backend
+
+`smid_storage::backend::InMemoryObjectStore` implements the same `ObjectStore` trait; the orchestrator's full state-machine tests run against it in-process. Production swaps in `S3ObjectStore` with one line — the trait keeps the two paths bit-for-bit equivalent at the call sites.
+
+## What this store does NOT do
+
+- **No automatic TTL.** Nothing in the orchestrator deletes objects. Cleanup is an explicit operator action via (forthcoming) `smid storage gc-remote`. Telemetry never expires.
+- **No object-store credential propagation to the instance.** The instance gets a short-lived presigned URL for each artifact it needs, minted by the orchestrator. We never put long-lived Hetzner creds on a vast.ai box.
+- **No backup.** Hetzner replicates objects across the bucket's region; for everything in `artifacts/` the data is reproducible from source. Telemetry is small enough that we'll snapshot it to a separate cold archive once volume warrants.
 
 ## See also
 
-- [vastai-workflow.md](vastai-workflow.md) — uses presigned URLs to feed boxes.
-- [cpu-dev.md](cpu-dev.md) — same.
-- [ci-pipeline.md](ci-pipeline.md) — full pipeline.
+- [vastai-workflow.md](vastai-workflow.md) — the instance side of the flow.
+- [autonomous-loop.md](autonomous-loop.md) — the agent playbook that drives the whole loop.
+- [`crates/smid-storage/src/paths.rs`](../../crates/smid-storage/src/paths.rs) — canonical key layout in code.
 - [../09-storage.md](../09-storage.md) — the in-process side (rkyv + sled).

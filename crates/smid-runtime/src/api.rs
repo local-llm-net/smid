@@ -72,3 +72,30 @@ pub struct DeltaMessage {
     pub role: Option<String>,
     pub content: Option<String>,
 }
+
+/// `POST /smid/validate-fingerprint` request.
+#[derive(Debug, Deserialize)]
+pub struct ValidateFingerprintRequest {
+    /// Expected output hashes: sample_id -> blake3 hex hash.
+    pub expected_hashes: std::collections::HashMap<String, String>,
+    /// Runtime outputs to validate.
+    pub outputs: Vec<SampleOutput>,
+    /// Maximum allowed divergence.
+    pub divergence_threshold: f64,
+}
+
+/// Single output for validation.
+#[derive(Debug, Deserialize)]
+pub struct SampleOutput {
+    pub sample_id: String,
+    pub output_text: String,
+}
+
+/// `POST /smid/validate-fingerprint` response.
+#[derive(Debug, Serialize)]
+pub struct ValidateFingerprintResponse {
+    pub passed: bool,
+    pub max_divergence: f64,
+    pub missing_samples: usize,
+    pub mismatched_samples: usize,
+}

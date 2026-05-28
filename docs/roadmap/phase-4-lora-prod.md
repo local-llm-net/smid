@@ -1,4 +1,12 @@
-# Phase 4 — LoRA + Production (months 13–15, `v0.5`)
+# Phase 4 — LoRA + Production (months 13–15, `v0.5`) — **NOT STARTED**
+
+> **Status:** NOT STARTED (prematurely seeded at ~10% completeness). The roadmap originally declared this "IN PROGRESS" but the actual code is nearly all scaffolding or `todo!()`. Eval suites (MMLU, HellaSwag, GSM8K) were recently implemented but LoRA loading, A100/L40S/B200 backends, and production observability have not been started. **This phase is blocked on Phase 1 runtime completion** — production backends need real inference to validate against.
+>
+> **What actually exists:**
+> - Lane A: Target-bundle layout descriptors (structs) for A100, L40S, B200 exist but no actual per-target weight repacking or capability descriptors are implemented.
+> - Lane B: LoRA-aware sensitivity benchmark not started. Pinned-base algorithm constraints not started.
+> - Lane C: A100/L40S/B200 backends are descriptor-only — no target-specific kernels or selection retuning.
+> - Lane D: MMLU eval suite is implemented (17 tests passing). CLI `lora` and `eval` subcommands are `todo!()`. No production observability (structured logging, Prometheus metrics, OTel tracing). No tenant-deployment docs.
 
 The "tenant deployments live" phase. LoRA support shipped in two of three modes (pinned-base + per-LoRA recompile); the third (LoRA-aware specialization) is gated on a research milestone. Production observability is real. A100 + L40S backends opened. B200 codegen begins.
 

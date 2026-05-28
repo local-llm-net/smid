@@ -10,6 +10,9 @@ members = [
     "crates/smid-codegen-cpu",
     "crates/smid-runtime",
     "crates/smid-dispatcher",
+    "crates/smid-storage",
+    "crates/smid-orchestrate",
+    "crates/smid-component-tests",
     "crates/vastai-client",
     "crates/smid-bench",
     "crates/smid-eval",
@@ -27,7 +30,7 @@ repository = "https://github.com/neul-labs/smid"
 
 [workspace.dependencies]
 # Serialisation & storage
-rkyv = { version = "0.8", features = ["bytecheck"] }
+rkyv = { version = "0.8", features = ["bytecheck", "std"] }
 sled = "0.34"
 memmap2 = "0.9"
 blake3 = "1"
@@ -49,6 +52,12 @@ safetensors = "0.4"
 tokenizers = "0.20"
 hf-hub = "0.3"
 
+# Text processing
+regex = "1"
+ndarray = "0.15"
+fastrand = "2"
+half = "2"
+
 # GPU runtime path
 cudarc = { version = "0.13", features = ["cuda-12060", "cublas", "cublaslt", "nvrtc"] }
 
@@ -65,11 +74,17 @@ thiserror = "1"
 anyhow = "1"
 
 # Async / HTTP
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 async-stream = "0.3"
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Cloud storage (R2 / S3)
+aws-config = "1.6"
+aws-sdk-ec2 = "1"
+aws-sdk-s3 = "1.82"
+aws-smithy-types = "1.3"
 
 # Testing
 criterion = "0.5"
@@ -89,6 +104,9 @@ smid-codegen-cuda = { path = "crates/smid-codegen-cuda" }
 smid-codegen-cpu = { path = "crates/smid-codegen-cpu" }
 smid-runtime = { path = "crates/smid-runtime" }
 smid-dispatcher = { path = "crates/smid-dispatcher" }
+smid-storage = { path = "crates/smid-storage" }
+smid-orchestrate = { path = "crates/smid-orchestrate" }
+smid-component-tests = { path = "crates/smid-component-tests" }
 vastai-client = { path = "crates/vastai-client" }
 smid-bench = { path = "crates/smid-bench" }
 smid-eval = { path = "crates/smid-eval" }

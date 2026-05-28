@@ -105,6 +105,63 @@ pub fn hash_file(path: &Path) -> Result<[u8; 32]> {
     Ok(blake3::hash(&data).into())
 }
 
+/// Load a single tensor by name and convert it to `Vec<f32>`.
+///
+/// Supports F32, F16, and BF16. Other dtypes fall back to an error.
+pub fn load_tensor_f32(checkpoint_path: &Path, name: &str) -> Result<Vec<f32>> {
+    let format = inspect_checkpoint(checkpoint_path)?;
+    if format != CheckpointFormat::Safetensors {
+        anyhow::bail!("load_tensor_f32 only supports safetensors checkpoints");
+    }
+
+    // Find the file containing this tensor.
+    let metas = load_safetensors_meta(checkpoint_path)?;
+    let meta = metas
+        .iter()
+        .find(|m| m.name == name)
+        .with_context(|| format!("tensor '{}' not found in checkpoint", name))?;
+
+    let data = std::fs::read(&meta.file)?;
+    let tensors = SafeTensors::deserialize(&data)?;
+    let view = tensors.tensor(name)?;
+
+    match view.dtype() {
+        safetensors::Dtype::F32 => {
+            let bytes = view.data();
+            let count = bytes.len() / 4;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let b = &bytes[i * 4..i * 4 + 4];
+                out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
+            Ok(out)
+        }
+        safetensors::Dtype::F16 => {
+            let bytes = view.data();
+            let count = bytes.len() / 2;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let b = &bytes[i * 2..i * 2 + 2];
+                let bits = u16::from_le_bytes([b[0], b[1]]);
+                out.push(half::f16::from_bits(bits).to_f32());
+            }
+            Ok(out)
+        }
+        safetensors::Dtype::BF16 => {
+            let bytes = view.data();
+            let count = bytes.len() / 2;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let b = &bytes[i * 2..i * 2 + 2];
+                let bits = u16::from_le_bytes([b[0], b[1]]);
+                out.push(half::bf16::from_bits(bits).to_f32());
+            }
+            Ok(out)
+        }
+        other => anyhow::bail!("unsupported dtype for analysis: {:?}", other),
+    }
+}
+
 /// Group tensor metadata by logical layer.
 pub fn group_by_layer(metas: &[TensorMeta]) -> HashMap<String, Vec<&TensorMeta>> {
     let mut groups: HashMap<String, Vec<&TensorMeta>> = HashMap::new();

@@ -7,27 +7,35 @@
 #![warn(missing_docs)]
 
 pub mod algorithm;
+pub mod approx;
 pub mod catalog;
 pub mod cost_model;
+pub mod cpu;
+pub mod cublaslt;
 pub mod error_model;
 pub mod op_kind;
 pub mod stubs;
 
 pub use algorithm::*;
+pub use approx::*;
 pub use catalog::*;
 pub use cost_model::*;
+pub use cpu::*;
+pub use cublaslt::*;
 pub use error_model::*;
 pub use op_kind::*;
 pub use stubs::*;
 
 use std::sync::Arc;
 
-/// Build a catalog containing only the exact-only Phase 0 stubs.
+/// Build a catalog containing exact stubs + Phase 2 approximate algorithms.
 ///
-/// This is the baseline every selector falls back to when no approximation
-/// passes the quality budget.
+/// Approximate algorithms with `can_apply: false` are registered but
+/// gated behind experimental flags. The selector only considers them
+/// when explicitly enabled.
 pub fn default_catalog() -> Catalog {
     let mut catalog = Catalog::new();
+    // Exact baselines (always available).
     catalog.register(Arc::new(ExactMatMul));
     catalog.register(Arc::new(ExactContract));
     catalog.register(Arc::new(ExactSoftmax));
@@ -38,5 +46,24 @@ pub fn default_catalog() -> Catalog {
     catalog.register(Arc::new(ExactKvRead));
     catalog.register(Arc::new(ExactKvWrite));
     catalog.register(Arc::new(ExactSample));
+    catalog.register(Arc::new(ExactRotaryPositionEmbedding));
+
+    // Phase 2 approximate algorithms (risk-flagged).
+    catalog.register(Arc::new(ApproxMaddnessMatmul));
+    catalog.register(Arc::new(ApproxPqMatmul));
+    catalog.register(Arc::new(ApproxPerformerAttention));
+    catalog.register(Arc::new(ApproxPolynomialAttention));
+    catalog.register(Arc::new(ApproxTopkMisraGries));
+    catalog.register(Arc::new(ApproxInverseSqrt));
+
+    // Phase 2 cuBLASLt profiling wrapper.
+    catalog.register(Arc::new(CuBlasLtMatMul));
+
+    // Phase 3 CPU-specific algorithms.
+    catalog.register(Arc::new(CpuMaddnessMatmul));
+    catalog.register(Arc::new(CpuInt8VnniMatmul));
+    catalog.register(Arc::new(CpuAmxAttention));
+    catalog.register(Arc::new(CpuSve2FlashAttention));
+
     catalog
 }

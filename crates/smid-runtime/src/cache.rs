@@ -23,7 +23,14 @@ impl PagedKvCache {
 
     /// Allocate a free page.
     pub fn alloc(&mut self) -> Option<usize> {
-        self.pages.iter().position(|p| p.is_none())
+        if let Some(idx) = self.pages.iter().position(|p| p.is_none()) {
+            self.pages[idx] = Some(CachePage {
+                tokens: Vec::with_capacity(self.page_size),
+            });
+            Some(idx)
+        } else {
+            None
+        }
     }
 
     /// Free a page.

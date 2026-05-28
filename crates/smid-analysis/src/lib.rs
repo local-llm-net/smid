@@ -8,9 +8,13 @@
 #![warn(missing_docs)]
 
 pub mod bundle;
+pub mod calibration;
+pub mod error_budget;
 pub mod sensitivity;
 pub mod weight_structure;
 
 pub use bundle::*;
+pub use calibration::*;
+pub use error_budget::*;
 pub use sensitivity::*;
 pub use weight_structure::*;

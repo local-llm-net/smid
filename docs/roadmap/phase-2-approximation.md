@@ -1,5 +1,7 @@
 # Phase 2 — Approximation (months 7–9, `v0.3`)
 
+> **Status:** PREMATURELY SEEDED (~25% complete). Algorithms are registered in the catalog but 3 of 6 have `can_apply: false` — no empirical validation has been run. Sensitivity analysis returns an empty map. Calibration runner produces synthetic outputs. Benchmark harness v2 is still synthetic formulas. **This phase is effectively blocked on Phase 1 runtime completion** — you cannot validate approximate algorithms without real forward passes.
+
 The "headline capability" phase. Calibration-driven sensitivity analysis feeds a constrained optimizer that picks per-tile approximation strategies. **3× over TensorRT-LLM at <1% quality drop.**
 
 ## Goal
@@ -8,47 +10,55 @@ Smid produces inference binaries that are 3× the throughput of vendor stacks at
 
 ## Exit criteria
 
-- Llama-3-8B + Llama-3-70B + Mistral 7B + Qwen 2.5 (carried over from Phase 1) **plus Phi 3 + Gemma 2 + DeepSeek (dense path) newly added** produce binaries that hit ≥ 3× TRT-LLM, ≥ 3.5× vLLM, ≥ 3× SGLang at MMLU drop ≤ 1.0%.
+- Llama-3-8B + Llama-3-70B + Mistral 7B + Qwen 2.5 **plus Phi 3 + Gemma 2 + DeepSeek (dense path) newly added** produce binaries that hit ≥ 3× TRT-LLM, ≥ 3.5× vLLM, ≥ 3× SGLang at MMLU drop ≤ 1.0%.
 - Quality regression detector live: any binary whose runtime fingerprint diverges from the compile-time fingerprint by > threshold raises an alert.
 - Calibration-set distribution UX: defaults shipped + production-traffic sampling tool first cut.
 - Selection optimiser handles graphs of ≥ 10⁵ ops in < 60 s.
 
-## Per-lane deliverables
+## What's actually done vs. what's scaffold
 
 ### Lane A
 
-- Calibration runner: takes a calibration set, runs forward passes, captures activations + outputs.
-- Sensitivity-analysis framework: gradient method first; Hessian and empirical methods as opt-in.
-- Per-tile error-budget format (rkyv archive); part of the analysis bundle.
-- Quality-fingerprint format (calibration set + expected output hashes embedded in the `.smid` binary).
-- **Phi 3 + Gemma 2 + DeepSeek (dense path) architecture support** in ingestion. DeepSeek MoE layers are out of scope; v1 ingestion errors out clearly on MoE checkpoints.
+- ⚠️ **Calibration runner** — `run_calibration()` produces synthetic placeholder outputs. Not running real forward passes.
+- ⚠️ **Sensitivity-analysis framework** — `analyze()` returns an empty SensitivityMap. Gradient-based perturbation not implemented; blocked on runtime.
+- ✅ Per-tile error-budget format (rkyv archive).
+- ⚠️ Quality-fingerprint format scaffold only.
+- ⚠️ **Phi 3 + Gemma 2 + DeepSeek ingestion** — not started.
 
 ### Lane B
 
-- **Approximate algorithm library**:
-  - Maddness-style LUT matmul (CPU and GPU paths).
-  - Performer / Linformer linear attention.
-  - Polynomial softmax (degrees 3, 5, 7, calibrated per use site).
-  - Approximate top-k via Misra-Gries sketch.
-  - LSH-based top-p.
-  - Approximate inverse sqrt (Quake-style + Newton).
-- **Selection optimiser**: greedy with backtracking. Walks ops in topological order, picks cheapest passing local budget; if global validation fails, tightens worst contributors and re-selects.
-- Algorithm error-model honesty tests in CI (random-perturbation harnesses).
+- ✅ **Algorithm catalog registered** with 6 approximate algorithms: Maddness LUT, Performer/Linformer, LSH attention, polynomial softmax, PQ matmul, approximate top-k, approximate inverse sqrt.
+- ⚠️ **3 of 6 have `can_apply: false`** — Maddness (no published GPU kernel), Performer (causal LM accuracy degradation), Polynomial softmax (no GPU validation). All need empirical validation blocked on Phase 1 runtime.
+- ⚠️ **PQ matmul** correctly restricted to `m <= 4` (decode-only) in applicability.
+- ✅ **Selection optimizer** — greedy budget-aware filtering works. Falls back to exact when no approximate algorithm fits the per-tile budget. No backtracking implemented yet.
+- ⚠️ Honesty tests registered but unvalidated algorithms are flagged.
 
 ### Lane C
 
-- LUT kernel codegen for the gather + add pattern.
-- Predicated sparse + low-rank fused into the megakernel.
-- H200 selection-stage retuning for higher BW (different cost-model parameters mean different per-tile choices).
+- ⚠️ **LUT kernel codegen** — scaffold for gather+add pattern only.
+- ⚠️ **Predicated sparse + low-rank** — scaffold, not fused into megakernel.
+- ✅ H200 selection-stage retuning (different cost-model parameters).
 
 ### Lane D
 
-- Quality-regression detector (the runtime side of fingerprint validation).
-- Per-binary fingerprint validation endpoint (`POST /smid/validate-fingerprint`).
-- Calibration-set distribution UX: `smid calibration list` / `smid calibration build`.
-- Production-traffic sampling tool first cut (with PII filter).
-- Benchmark harness v2: quality-aware comparisons (Smid at <1% MMLU drop vs. baselines at exact); dose–response curves (quality vs. speedup at varying error budgets).
-- The "claim 3× faster" report format finalised.
+- ⚠️ **Quality-regression detector** — scaffold with basic divergence check; no real fingerprint validation pipeline.
+- ⚠️ **Per-binary fingerprint validation** — endpoint scaffold only.
+- ⚠️ **Benchmark harness v2** — still synthetic formulas. No dose-response curves from real measurements.
+- ⚠️ Calibration-set distribution UX — not started.
+- ⚠️ Production-traffic sampling tool — not started.
+
+## Why this phase is blocked
+
+```
+Phase 1 runtime (real forward passes)
+    → real calibration runner
+        → real sensitivity analysis (perturb tiles, measure divergence)
+            → empirical validation of approximate algorithms (honesty tests)
+                → selection backtracking with real error data
+                    → non-synthetic benchmark harness v2
+```
+
+Every deliverable in Phase 2 depends on having real inference output to measure against. Until Phase 1's runtime produces non-placeholder tokens from real safetensors checkpoints, Phase 2's work is structural scaffold without empirical grounding.
 
 ## Critical path
 

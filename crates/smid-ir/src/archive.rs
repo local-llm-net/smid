@@ -19,7 +19,7 @@ pub const MAGIC: &[u8] = b"SMID\0";
 pub const RKYV_MAJOR: u32 = 0;
 
 /// Current IR schema version.
-pub const SCHEMA_VERSION: u32 = 0;
+pub const SCHEMA_VERSION: u32 = 1;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.
@@ -140,6 +140,7 @@ mod tests {
                         b_dtype: DType::F16,
                         c_dtype: DType::F16,
                         b_is_weight: true,
+                        weight_name: None,
                     }),
                     inputs: vec![TensorId(0)],
                     outputs: vec![TensorId(1)],
@@ -216,14 +217,14 @@ mod tests {
     fn schema_version_mismatch() {
         let mut bytes = vec![0u8; HEADER_SIZE + 10];
         bytes[0..5].copy_from_slice(MAGIC);
-        bytes[9..13].copy_from_slice(&1u32.to_le_bytes());
+        bytes[9..13].copy_from_slice(&2u32.to_le_bytes());
         let result = IrArchive::parse(&bytes);
         assert!(result.is_err());
         assert_eq!(
             result.unwrap_err(),
             ArchiveError::SchemaVersionMismatch {
                 expected: SCHEMA_VERSION,
-                found: 1,
+                found: 2,
             }
         );
     }

@@ -1,0 +1,21 @@
+//! Component-level test runner: L0 smoke and L1 per-kernel verifier.
+//!
+//! These are designed to run on the vast.ai instance. The orchestrator
+//! invokes them as part of the L0/L1 layer; on failure they write a
+//! `FailureCapture` + `KernelDiffReport` + `Reproducer` so the fix can
+//! happen offline.
+//!
+//! When run on a developer machine without a GPU, the verifier still
+//! exercises the CPU reference path — useful for catching obvious bugs
+//! before pushing changes that need GPU time.
+
+#![warn(missing_docs)]
+
+pub mod l0;
+pub mod l1;
+pub mod l2;
+pub mod reference;
+
+pub use l0::run_smoke;
+pub use l1::{KernelCase, run_kernel_verifier};
+pub use l2::{capture as capture_module_fingerprint, module_hash};

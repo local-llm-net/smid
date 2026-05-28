@@ -4,8 +4,10 @@
 
 pub mod harness;
 pub mod report;
+pub mod runner;
 pub mod workload;
 
 pub use harness::*;
 pub use report::*;
+pub use runner::*;
 pub use workload::*;

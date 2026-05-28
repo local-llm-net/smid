@@ -3,7 +3,9 @@
 #![warn(missing_docs)]
 
 pub mod fingerprint;
+pub mod regression;
 pub mod suites;
 
 pub use fingerprint::*;
+pub use regression::*;
 pub use suites::*;

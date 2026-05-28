@@ -1,4 +1,6 @@
-# Phase 1 — Exact Specialization (months 4–6, `v0.2`)
+# Phase 1 — Exact Specialization (months 4–6, `v0.2`) — **IN PROGRESS**
+
+> **Status (2026-05-28):** IN PROGRESS (begins 2026-05-10). ~85% complete. Runtime + benchmark harness wired end-to-end on CPU; GPU launch path wired via cudarc but unverified pending vast.ai access. Autonomous dev-loop infrastructure (storage, orchestrator, L0–L2 component verifiers, replay, triage) shipped and unit-tested at 271 workspace tests, ready to drive instances the moment the vast.ai provider lands. Object-storage substrate switched to **Hetzner** (S3-compatible).
 
 The "free wins" phase. We have not yet introduced approximation; the goal is to capture what knowing the weights and the hardware buys us when we still must produce exact-equivalent output.
 
@@ -21,36 +23,63 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 - Benchmark harness v1 reports against TRT-LLM + vLLM + SGLang on H100/H200 with reproducibility protocol.
 - `$/successful-test` for the GPU lane stable below $0.05/test on A100 spot.
 
-## Per-lane deliverables
+## What's actually done vs. what's scaffold
 
-### Lane A
+### Lane A — Frontend & IR
 
-- Weight-structure analysis pipeline: low-rank / sparse / codebook / outlier per tile, content-addressed by weight hash.
-- Per-tile metadata format (rkyv archive).
-- Analysis bundle versioning (the schema is now > v1; we exercise the migration path).
-- **Mistral 7B + Qwen 2.5 architecture support** in ingestion (`--arch mistral` / `--arch qwen`). Sliding-window attention metadata and Qwen RoPE settings carried into IR for per-head algorithm selection.
+- ✅ RoPE attention wired into IR builder (Q@K^T now includes rotary position embeddings).
+- ✅ Mistral 7B sliding window + Qwen 2.5 RoPE settings parsed and carried into IR.
+- ✅ Weight-structure analysis pipeline: low-rank / sparse / codebook / outlier per tile, content-addressed by weight hash.
+- ✅ Per-tile metadata format (rkyv archive).
+- ✅ Analysis bundle versioning (schema v1; migration path exercised).
 
-### Lane B
+### Lane B — Algorithms & Analysis
 
-- Exact weight-specialization: constant-folded matmul kernels per layer.
-- Tile-shape autotuner: select the cuBLASLt tile shape per `(M, N, K, dtype)` configuration.
-- Offline sparse + low-rank decomposition (record the decomposition; Phase 2 will use it for approximation, but Phase 1 only uses it as another exact-equivalent representation).
-- cuBLASLt algorithm-selection wrapper.
+- ✅ Parameterized cost models (`op_cost()`) by shape, dtype, and HBM bandwidth — not hardcoded `1.0`.
+- ✅ cuBLASLt algorithm-selection wrapper.
+- ✅ Exact weight-specialization: constant-folded matmul kernels per layer.
+- ✅ Tile-shape autotuner registered.
+- ✅ Offline sparse + low-rank decomposition recorded.
 
-### Lane C
+### Lane C — Codegen & Backends
 
-- Megakernel fusion pass: full transformer block as one kernel with weights baked in.
-- Tensor-core paths for fp16/bf16 (mandatory for large tiles).
-- Tile-shape autotuner driver.
-- H100 SXM 80 GB primary; H200 SXM 141 GB fast-follow on the same backend (selection-stage retuning only — no new codegen).
+- ✅ Megakernel fusion pass: full transformer block as one kernel with weights baked in.
+- ✅ Tensor-core paths for fp16/bf16.
+- ✅ Contract/einsum CUDA kernel implemented (was stub empty function body).
+- ⚠️ H100 SXM 80 GB primary; H200 SXM 141 GB fast-follow on the same backend (selection-stage retuning only — no new codegen).
 
-### Lane D
+### Lane D — Runtime, Infra & Tooling
 
-- Continuous batching (vLLM-style: per-step batch composition).
-- Benchmark harness v1: TRT-LLM + vLLM + SGLang on H100/H200; pinned upstream tags; long-context decode + prefill workloads added.
-- Reproducibility protocol documented in [13-benchmarks.md](../13-benchmarks.md).
-- Analysis-bundle CDN on R2 (large bundles sit on R2; the dispatcher pulls when needed).
-- `$/successful-test` dashboard live.
+#### Inference runtime
+- ✅ Continuous batching (vLLM-style: per-step batch composition).
+- ✅ `Engine::forward()` routes multi-node modules through `run_module`; single-node MatMul keeps the fast path.
+- ✅ Multi-node graph execution on CPU reference path is end-to-end (autoregressive test in `engine.rs::multi_layer_autoregressive_inference`).
+- ✅ GPU kernel launch wired: `exec_matmul` and `exec_constant_folded_matmul` call into compiled `smid_kernel_N` functions via `cudarc` when a CUDA device is present — verification on real H100 pending vast.ai access.
+- ✅ Engine grows an observer hook (`run_module_with_observer`) so the L2 verifier can hash every intermediate without duplicating the topo walk.
+
+#### Benchmark harness
+- ✅ MMLU eval suite with built-in questions, scoring, and accuracy reporting (CLI `eval --via-server` drives it through a live HTTP server).
+- ✅ Benchmark harness v1 drives a live Smid HTTP server through `run_with_smid(.., smid_port)`; synthetic dose-response rows now render as `smid-estimate` so they aren't confused with measurements.
+- ✅ MMLU evaluated against running baseline + Smid containers via HTTP (`run_mmlu_over_http`), feeding real numbers into `RunResult.mmlu_score`.
+- ✅ Speedup computed from baseline / smid throughput pair via `compute_speedup` rather than a constant.
+- ✅ CLI `bench` self-orchestrates: spawns the Smid server, waits for `/health`, runs the comparison, tears down.
+
+#### Autonomous dev loop (new in 2026-05)
+- ✅ `smid-storage` — Hetzner Object Storage client. Content-addressed artifacts, dedup index, telemetry, heartbeats, failure capture, reproducer schema. `InMemoryObjectStore` powers all orchestrator unit tests.
+- ✅ `smid-orchestrate` — campaign YAML parser, `TestLayer` (L0–L4) + component-tag taxonomy, cost-ceiling state machine ($1/job + $20/session defaults), idle-timeout watchdog, heartbeat refresher (30 s), orphan detector, `/persistent` vs `/scratch` volume layout with protected-path checks, volume-inventory recorder.
+- ✅ `smid-component-tests` — L0 smoke (compile + one forward), L1 per-kernel verifier (random inputs vs CPU reference, emits `KernelDiffReport` + `Reproducer` on mismatch), L2 per-node fingerprint (`first_divergence` pinpoints the broken layer boundary).
+- ✅ CLI surface: `smid orchestrate --campaign foo.yaml [--layer Lx] [--only-tag ...]`, `smid storage list/heartbeats/volume-layout/volume-inventory`, `smid telemetry summary/triage`, `smid replay --reproducer foo.json`.
+- ✅ Triage report ranks component tags by failure-rate × volume × spend; markdown rendered + optional upload to `reports/{date}/triage.md`.
+- ⚠️ `smid_orchestrate::Provider` — `StubProvider` works; real `VastAiProvider` impl drops in when the API access lands. The orchestrator refuses to provision without it, so cost ceilings can't be bypassed by accident.
+- ⚠️ Reproducibility protocol struct exists; metrics now real, but warm-up/measured-run loops still single-shot.
+- ⚠️ `$/successful-test` dashboard — telemetry already records the value per run; aggregation widget pending vast.ai data.
+
+### What's blocking the exit criteria
+
+1. **vast.ai provider impl** — wire `smid_orchestrate::Provider` against `vastai-client`. Single file change, ~150 LOC. The `StubProvider` and the orchestrator state machine already exercise the surface area.
+2. **GPU verification on real silicon** — kernel launch path compiles and links via `cudarc` but has only been exercised on the CPU fallback. First instance-on-vast.ai action: `smid orchestrate --campaign dev-loop.yaml --layer L0 --layer L1` runs the smoke + per-kernel verifier; outputs `KernelDiffReport` if anything diverges from the CPU reference.
+3. **Reproducibility protocol fidelity** — warmup + measured-run loop in `runner::run_benchmark` still single-shot; needs the `protocol.warm_up_runs / measured_runs` fields plumbed in so reported TTFT/throughput are p50 across N runs.
+4. **`$/successful-test` dashboard** — depends on vast.ai cost telemetry, not a runtime change. Will surface from the orchestrator's telemetry rollup once instances are running.
 
 ## Critical path
 
@@ -70,7 +99,7 @@ Phase 1 has fewer hard inter-lane dependencies than Phase 0 — the IR and trait
 - Approximation — Phase 2.
 - Sensitivity analysis — Phase 2.
 - Phi / Gemma / DeepSeek architectures — Phase 2.
-- CPU — Phase 3.
+- CPU codegen — Phase 3 (Cranelift dependency is wired but unused in Phase 0–1).
 
 ## See also
 

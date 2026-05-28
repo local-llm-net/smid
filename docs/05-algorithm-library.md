@@ -32,6 +32,16 @@ pub trait Algorithm {
     /// Emits target-specific code.
     fn codegen(&self, op: &Op, target: &Target) -> CodegenOutput;
 }
+
+/// What `codegen` returns. Target-specific; the packaging stage links these blobs into the final `.smid` binary.
+pub enum CodegenOutput {
+    /// CUDA C source string, to be compiled by `nvcc` offline.
+    CudaSource(String),
+    /// Cranelift IR module (in-memory), to be compiled by Cranelift's JIT/AOT backend.
+    CraneliftModule(cranelift_module::Module),
+    /// Precompiled object file or cubin blob, ready to link.
+    BinaryBlob(Vec<u8>),
+}
 ```
 
 The library is **extensible**. Adding a new algorithm requires implementing the trait and registering it; the compiler picks it up on the next run. Internal contribution model now; possibly external later, behind a stability-of-interface guarantee.
@@ -47,8 +57,8 @@ Each entry is tagged with target applicability (GPU / CPU / both) and exact-vs-a
 | Exact dense via cuBLASLt / MKL | GPU, CPU | exact | Baseline. Always available. |
 | Exact dense weight-specialized | GPU, CPU | exact | Constant-folded, tile-shape-tuned. The "free" win from knowing the weights. |
 | Sparse + low-rank decomposed | GPU, CPU | exact (within decomposition error budget) | `W ≈ S + UVᵀ`. Two skinny matmuls plus predicated sparse correction. |
-| Maddness-style LUT | CPU-favoured, also GPU | approx | Gather + add. Genuinely competitive with quantized GEMM on CPU; adequate on GPU shared memory. |
-| Product-quantized weights with LUT lookup | GPU, CPU | approx | Codebook learned offline. 8–16× memory compression on most LLM layers, < 1% quality loss when sensitivity-budgeted. |
+| Maddness-style LUT | **CPU primary**; GPU is research spike | approx | Gather + add. Genuinely competitive with quantized GEMM on CPU. ⚠️ **Yellow flag:** No published GPU kernel exists; authors explicitly CPU-only. If GPU tensor-core GEMM outperforms, restrict to CPU-only. |
+| Product-quantized weights with LUT lookup | GPU, CPU | approx | Codebook learned offline. ⚠️ **Primarily a bandwidth win** for decode-phase GEMV. GPU kernel path (gather + LUT) is unvalidated vs tensor-core GEMM for compute-bound prompt processing. Fallback: PQ-compressed storage + dequantize-to-FP16 for compute. |
 | Outer-product low-rank | GPU, CPU | approx (rank-truncation error) | Useful when rank ≪ min(M, N). Common for attention output projections. |
 | 2:4 structured sparse | GPU only | exact in the structured sense | Tensor-core path on Hopper+ supports it directly. |
 | Block-sparse with predicated execution | GPU, CPU | exact in the block-mask sense | For tiles where the analysis finds large near-zero blocks. |
@@ -62,9 +72,9 @@ The big differentiator. **Per-head selection** is a critical capability — most
 | FlashAttention v3 | GPU | exact | The industry baseline on Hopper. Mandatory option. |
 | FlashAttention CPU port | CPU (AVX-512 / AMX) | exact | Roughly the same algorithm; targeted for the CPU AMX backend. |
 | Sliding-window attention | GPU, CPU | exact in the windowed regime | Triggered when calibration shows local-only behaviour for the head. |
-| Linear / Performer | GPU, CPU | approx | Random-feature approximation of softmax kernel. |
-| Linformer | GPU, CPU | approx | Low-rank projection of sequence dimension. |
-| LSH attention (Reformer-style) | GPU, CPU | approx | For very long contexts where softmax is dominated by a few keys. |
+| Linear / Performer | GPU, CPU | approx | Random-feature approximation of softmax kernel. ⚠️ **Risk:** Documented accuracy degradation on causal LM tasks (RACE Attention 2025). Empirical validation on causal LM mandatory before registration. |
+| Linformer | GPU, CPU | approx | Low-rank projection of sequence dimension. ⚠️ **Cannot handle autoregressive/causal decoding.** Restrict to non-causal contexts or exclude. |
+| LSH attention (Reformer-style) | GPU, CPU | approx | For very long contexts where softmax is dominated by a few keys. ⚠️ **Risk:** Non-differentiable hard hashing; lacks formal error guarantees. Empirical validation mandatory before registration. |
 | Grouped / clustered attention | GPU, CPU | approx | When keys cluster per head. |
 
 ### Softmax
@@ -73,7 +83,7 @@ The big differentiator. **Per-head selection** is a critical capability — most
 |---|---|---|---|
 | Exact fp32 | GPU, CPU | exact | Baseline. |
 | Exact fp16 with fp32 accumulator | GPU, CPU | exact | Default for dense paths. |
-| Polynomial approximation | GPU, CPU | approx | Degree 3, 5, 7. Tuned per use-site against calibration. |
+| Polynomial approximation | GPU, CPU | approx | Full polynomial attention kernels (PolySketchFormer-style). ⚠️ **Not** a simple polynomial approximation of softmax inside FlashAttention — that technique is unvalidated in the literature. |
 | LUT-based exp + exact normalization | GPU, CPU | approx | When input range is bounded. |
 | Hierarchical softmax | GPU, CPU | approx | Output-layer only; vocab clustered. |
 
@@ -91,7 +101,7 @@ The big differentiator. **Per-head selection** is a critical capability — most
 | Algorithm | Targets | Exact / Approx | Notes |
 |---|---|---|---|
 | Exact RMSNorm / LayerNorm | GPU, CPU | exact | Baseline. |
-| Approximate inverse sqrt | GPU, CPU | approx | Quake-style trick + Newton refinement. Constant-factor win on the critical path. |
+| Approximate inverse sqrt | **CPU-favoured** | approx | Quake-style trick + Newton refinement. ⚠️ Native `rsqrt` on GPU is likely faster or equivalent; expected GPU speedup < 2%. |
 | Fused-into-prior-matmul norm | GPU, CPU | exact | When the preceding matmul's output is consumed only by norm + nonlinearity. |
 
 ### Element-wise nonlinearities

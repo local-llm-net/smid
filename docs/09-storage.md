@@ -122,7 +122,9 @@ See [development/object-storage.md](development/object-storage.md) for the full 
 | Selection annotation | ~5 MB | ~40 MB | Algorithm choices + fitted parameters |
 | `.smid` binary | ~17 GB | ~150 GB | Code + weights + metadata + fingerprint |
 
-Compile time, cold cache, single H100 box (rough): 8B in ~6 hours, 70B in ~48 hours. Re-compile after a calibration change with cached IR + cached weight-structure analysis: 8B in ~30 min, 70B in ~3 hours.
+Compile time, cold cache, single H100 box (rough): 8B in ~6 hours, 70B in ~48 hours.[^2] Re-compile after a calibration change with cached IR + cached weight-structure analysis: 8B in ~30 min, 70B in ~3 hours.
+
+[^2]: 48 hours for 70B assumes greedy selection converges in ≤ 3 backtracks. If selection requires more iterations or an ILP solver is used, compile time expands proportionally.
 
 ## What this layer guarantees
 

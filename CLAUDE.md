@@ -1,0 +1,89 @@
+# Working on smid as an agent
+
+This file is read automatically by Claude Code at the start of every session in this repo. Treat it as the briefing.
+
+## What smid is
+
+An AOT inference compiler for transformer LLMs. Reads a checkpoint, produces a `.smid` binary that runs faster than vLLM / TRT-LLM / SGLang at exact-equivalent quality, by combining weight specialisation, megakernel fusion, tile-shape autotuning, and (later) approximation.
+
+## Current phase
+
+**Phase 1 — Exact Specialization (v0.2), ~85% complete as of 2026-05-28.**
+Workspace: **271 tests passing.** Runtime drives multi-node CPU inference; GPU launch path is wired via cudarc but unverified pending vast.ai access. The autonomous dev-loop infrastructure (campaign orchestrator, L0–L2 verifiers, replay, triage) is in place and ready to drive instances.
+
+The single remaining piece to unblock GPU iteration: implement `smid_orchestrate::Provider` against `vastai-client`. Everything else routes through that one trait.
+
+## Read these first
+
+In this order:
+
+1. **[`docs/development/autonomous-loop.md`](docs/development/autonomous-loop.md)** — the day-to-day playbook. Test layer cake, component tags, CLI commands, bright lines.
+2. **[`docs/development/vastai-workflow.md`](docs/development/vastai-workflow.md)** — orchestrator flow, persistent-volume layout, heartbeats, cost ceilings.
+3. **[`docs/development/object-storage.md`](docs/development/object-storage.md)** — Hetzner Object Storage key layout for everything we write.
+4. **[`docs/roadmap/phase-1-exact-spec.md`](docs/roadmap/phase-1-exact-spec.md)** — what's done, what's pending, what the exit bar is.
+5. **[`docs/roadmap/README.md`](docs/roadmap/README.md)** — phase × lane grid for the broader plan.
+
+## Bright lines
+
+These are enforced in code, not aspiration. Don't try to work around them:
+
+1. **Never delete a vast.ai persistent volume.** The `Provider` trait has no `delete_volume` method on purpose. `/persistent/{hf_cache,toolkit,smid_cache}` is paid storage; only operator-run `smid storage gc --confirm` may touch it.
+2. **Never bypass cost ceilings.** Per-job $1, per-session $20 are checked in `SpendTracker::check`. If you need more, change the campaign YAML.
+3. **Never call provider APIs directly.** Always go through `smid orchestrate`. It owns the heartbeat + teardown discipline.
+4. **Never run L4 in an iteration loop.** L4 is a release-gate command. Ask before triggering it.
+5. **Never edit telemetry record fields in a breaking way.** Old records must remain parseable.
+6. **Never skip the failure capture.** The reproducer is what makes the next iteration offline.
+
+## Goals (in priority order)
+
+1. **Correctness** — every emitted kernel matches the CPU reference within tolerance; end-to-end logits match exact-fp16 baseline.
+2. **Diagnosis** — every failure captures enough state that the next fix can be made offline, no GPU re-run needed.
+3. **Iteration speed** — cheap tests gate expensive tests. Kernel-fix round-trip target: < $0.25.
+4. **Regression safety** — dedup + component tagging means a fix re-runs only the slice it changed; the post-fix sweep covers the rest.
+5. **Cost discipline** — everything above stays inside the ceilings already in code.
+
+## The loop
+
+```
+code change
+   ↓
+L0/L1 cheap layers run (~$0.30 total)
+   ↓
+fail? → pull reproducer from Hetzner → `smid replay` offline → propose fix → commit → re-run narrow slice
+   ↓
+pass? → L2 → L3 → (release-gate approval) → L4
+```
+
+## When in doubt
+
+- Ask a human before: running L3 or L4, widening cost ceilings, touching the `Provider` impl, taking any action that could delete `/persistent`, or any architectural change to IR / `Algorithm` trait / engine API.
+- Iterate freely on: kernels (L1), engine wiring (gated by L1), bench harness, telemetry, orchestrator internals, docs.
+
+## Useful one-liners
+
+```sh
+# Validate a campaign without spending money
+smid orchestrate --campaign campaigns/dev-loop.yaml --dry-run
+
+# Narrow run after fixing a specific kernel
+smid orchestrate --campaign campaigns/dev-loop.yaml \
+    --layer L0 --layer L1 --only-tag kernel:matmul-tensorcore
+
+# Triage report across recent failures
+smid telemetry triage --last 50
+
+# Offline replay of a failing reproducer
+smid replay --reproducer reproducer.json --weights weights.bin
+
+# Verify a campaign run didn't leak vast.ai instances
+smid storage heartbeats --orphan-after-s 120 --orphans-only
+
+# Confirm /persistent survived a teardown (run on the instance)
+smid storage volume-inventory --volume-id vol-1 --instance-id i-1
+```
+
+## Workspace
+
+- Run `cargo test --workspace --no-fail-fast` to verify (271 tests today).
+- The volume is sometimes tight on disk (~1 GiB free is typical mid-iteration). `cargo clean -p smid-cli` frees ~1.5 GiB without rebuilding the rest of the workspace.
+- Linker warnings about "older macOS version" from `aws_lc_sys` are noise; safe to ignore.

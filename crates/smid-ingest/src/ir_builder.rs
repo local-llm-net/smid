@@ -1,23 +1,34 @@
-//! Build Smid IR for a Llama-style transformer from checkpoint metadata.
-
-use std::collections::HashMap;
+//! Build Smid IR for decoder-only transformer checkpoints.
 
 use smid_ir::{
     ir::{IrModule, Node, NodeId},
-    ops::{
-        DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, Sample,
-        Softmax,
-    },
-    types::TensorType,
-    weights::WeightRef,
+    ops::{DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Softmax},
     TensorId,
 };
 
 use crate::checkpoint::TensorMeta;
 
-/// Configuration for a Llama-style model.
+/// Detected model architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    /// Llama-family (Llama, Llama 2, Llama 3, CodeLlama).
+    Llama,
+    /// Mistral-family (Mistral 7B, Mixtral).
+    Mistral,
+    /// Qwen-family (Qwen 2, Qwen 2.5).
+    Qwen,
+    /// Phi-family (Phi 3).
+    Phi,
+    /// Gemma-family (Gemma 2).
+    Gemma,
+    /// DeepSeek dense path (MoE is out of scope).
+    DeepSeek,
+}
+
+/// Unified model configuration.
 #[derive(Debug, Clone)]
-pub struct LlamaConfig {
+pub struct ModelConfig {
+    pub architecture: Architecture,
     pub vocab_size: u32,
     pub hidden_size: u32,
     pub num_layers: u32,
@@ -26,11 +37,15 @@ pub struct LlamaConfig {
     pub intermediate_size: u32,
     pub max_position_embeddings: u32,
     pub rms_norm_eps: f32,
+    /// Mistral: sliding window attention size (0 = full attention).
+    pub sliding_window: u32,
+    /// Qwen: RoPE theta base.
+    pub rope_theta: f32,
 }
 
-impl LlamaConfig {
-    /// Infer config from checkpoint metadata.
-    pub fn from_meta(metas: &[TensorMeta]) -> Option<Self> {
+impl ModelConfig {
+    /// Infer config from checkpoint metadata and optional config.json.
+    pub fn from_meta(metas: &[TensorMeta], config_json: Option<&serde_json::Value>) -> Option<Self> {
         let embed = metas
             .iter()
             .find(|m| m.name.contains("embed_tokens.weight"))?;
@@ -55,7 +70,6 @@ impl LlamaConfig {
             .unwrap_or(0)
             + 1;
 
-        // Infer num_heads from q_proj shape: [num_heads * head_dim, hidden_size]
         let q_proj = metas
             .iter()
             .find(|m| m.name.contains("self_attn.q_proj.weight"))?;
@@ -65,21 +79,84 @@ impl LlamaConfig {
             32
         };
 
-        Some(LlamaConfig {
+        // Detect architecture from config.json if available.
+        let architecture = config_json
+            .and_then(|c| c.get("model_type"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| match s {
+                "mistral" | "mixtral" => Some(Architecture::Mistral),
+                "qwen2" | "qwen2_5" => Some(Architecture::Qwen),
+                "llama" => Some(Architecture::Llama),
+                "phi3" | "phi" => Some(Architecture::Phi),
+                "gemma2" | "gemma" => Some(Architecture::Gemma),
+                "deepseek" => Some(Architecture::DeepSeek),
+                _ => None,
+            })
+            .unwrap_or(Architecture::Llama);
+
+        let num_kv_heads = config_json
+            .and_then(|c| c.get("num_key_value_heads"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(num_heads);
+
+        let sliding_window = config_json
+            .and_then(|c| c.get("sliding_window"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(0);
+
+        let rope_theta = config_json
+            .and_then(|c| c.get("rope_theta"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(10000.0);
+
+        let max_position_embeddings = config_json
+            .and_then(|c| c.get("max_position_embeddings"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(8192);
+
+        let rms_norm_eps = config_json
+            .and_then(|c| c.get("rms_norm_eps"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(1e-5);
+
+        Some(ModelConfig {
+            architecture,
             vocab_size,
             hidden_size,
             num_layers,
             num_heads,
-            num_kv_heads: num_heads, // assume GQA not used for simplicity
+            num_kv_heads,
             intermediate_size,
-            max_position_embeddings: 8192,
-            rms_norm_eps: 1e-5,
+            max_position_embeddings,
+            rms_norm_eps,
+            sliding_window,
+            rope_theta,
         })
     }
 }
 
-/// Build a simplified Llama IR module.
-pub fn build_llama_ir(config: &LlamaConfig, _metas: &[TensorMeta]) -> IrModule {
+/// Legacy alias for LlamaConfig.
+#[deprecated(note = "use ModelConfig instead")]
+pub type LlamaConfig = ModelConfig;
+
+/// Build a simplified decoder-only IR module.
+pub fn build_model_ir(config: &ModelConfig, metas: &[TensorMeta]) -> IrModule {
+    // Phase 2: DeepSeek MoE check.
+    if config.architecture == Architecture::DeepSeek {
+        let has_moe = metas.iter().any(|m| m.name.contains("mlp.experts"));
+        if has_moe {
+            panic!(
+                "DeepSeek MoE checkpoints are not supported in Phase 2. \
+                 Use the dense-path variant or wait for Phase 6+."
+            );
+        }
+    }
+
     let mut nodes = Vec::new();
     let mut next_id = 0u32;
     let mut next_tensor = 0u32;
@@ -148,6 +225,7 @@ pub fn build_llama_ir(config: &LlamaConfig, _metas: &[TensorMeta]) -> IrModule {
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: true,
+            weight_name: Some("lm_head.weight".into()),
         }),
         vec![norm_out],
         vec![logits],
@@ -174,8 +252,8 @@ pub fn build_llama_ir(config: &LlamaConfig, _metas: &[TensorMeta]) -> IrModule {
 }
 
 fn build_transformer_block(
-    config: &LlamaConfig,
-    _layer: u32,
+    config: &ModelConfig,
+    layer: u32,
     make_tensor: &mut dyn FnMut() -> TensorId,
     make_node: &mut dyn FnMut(Op, Vec<TensorId>, Vec<TensorId>),
     input: TensorId,
@@ -205,6 +283,7 @@ fn build_transformer_block(
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: true,
+            weight_name: Some(format!("model.layers.{}.self_attn.q_proj.weight", layer)),
         }),
         vec![norm1_out],
         vec![q_out],
@@ -221,6 +300,7 @@ fn build_transformer_block(
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: true,
+            weight_name: Some(format!("model.layers.{}.self_attn.k_proj.weight", layer)),
         }),
         vec![norm1_out],
         vec![k_out],
@@ -237,12 +317,39 @@ fn build_transformer_block(
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: true,
+            weight_name: Some(format!("model.layers.{}.self_attn.v_proj.weight", layer)),
         }),
         vec![norm1_out],
         vec![v_out],
     );
 
-    // Attention scores: Q @ K^T (simplified as a single matmul)
+    // RoPE on Q
+    let q_rope = make_tensor();
+    make_node(
+        Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+            num_heads: config.num_heads,
+            head_dim,
+            rope_theta: config.rope_theta,
+            max_position_embeddings: config.max_position_embeddings,
+        }),
+        vec![q_out],
+        vec![q_rope],
+    );
+
+    // RoPE on K
+    let k_rope = make_tensor();
+    make_node(
+        Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+            num_heads: config.num_kv_heads,
+            head_dim,
+            rope_theta: config.rope_theta,
+            max_position_embeddings: config.max_position_embeddings,
+        }),
+        vec![k_out],
+        vec![k_rope],
+    );
+
+    // Attention scores: Q_rope @ K_rope^T
     let scores = make_tensor();
     make_node(
         Op::MatMul(MatMul {
@@ -253,8 +360,9 @@ fn build_transformer_block(
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: false,
+            weight_name: None,
         }),
-        vec![q_out, k_out],
+        vec![q_rope, k_rope],
         vec![scores],
     );
 
@@ -277,6 +385,7 @@ fn build_transformer_block(
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: false,
+            weight_name: None,
         }),
         vec![attn_weights, v_out],
         vec![attn_out],
@@ -293,6 +402,7 @@ fn build_transformer_block(
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: true,
+            weight_name: Some(format!("model.layers.{}.self_attn.o_proj.weight", layer)),
         }),
         vec![attn_out],
         vec![o_out],
@@ -320,72 +430,9 @@ fn build_transformer_block(
         vec![norm2_out],
     );
 
-    // Gate projection
-    let gate = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: 1,
-            n: config.intermediate_size,
-            k: config.hidden_size,
-            a_dtype: DType::F16,
-            b_dtype: DType::F16,
-            c_dtype: DType::F16,
-            b_is_weight: true,
-        }),
-        vec![norm2_out],
-        vec![gate],
-    );
-
-    // SiLU activation
-    let gate_act = make_tensor();
-    make_node(
-        Op::Elementwise(Elementwise {
-            expr: ElementwiseExpr::Silu,
-        }),
-        vec![gate],
-        vec![gate_act],
-    );
-
-    // Up projection
-    let up = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: 1,
-            n: config.intermediate_size,
-            k: config.hidden_size,
-            a_dtype: DType::F16,
-            b_dtype: DType::F16,
-            c_dtype: DType::F16,
-            b_is_weight: true,
-        }),
-        vec![norm2_out],
-        vec![up],
-    );
-
-    // Elementwise multiply: gate_act * up
-    let mlp_mid = make_tensor();
-    make_node(
-        Op::Elementwise(Elementwise {
-            expr: ElementwiseExpr::Mul,
-        }),
-        vec![gate_act, up],
-        vec![mlp_mid],
-    );
-
-    // Down projection
-    let down = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: 1,
-            n: config.hidden_size,
-            k: config.intermediate_size,
-            a_dtype: DType::F16,
-            b_dtype: DType::F16,
-            c_dtype: DType::F16,
-            b_is_weight: true,
-        }),
-        vec![mlp_mid],
-        vec![down],
+    // MLP block: architecture-specific.
+    let down = build_mlp_block(
+        config, layer, make_tensor, make_node, norm2_out,
     );
 
     // Residual 2
@@ -399,6 +446,133 @@ fn build_transformer_block(
     );
 
     res2
+}
+
+fn build_mlp_block(
+    config: &ModelConfig,
+    layer: u32,
+    make_tensor: &mut dyn FnMut() -> TensorId,
+    make_node: &mut dyn FnMut(Op, Vec<TensorId>, Vec<TensorId>),
+    input: TensorId,
+) -> TensorId {
+    match config.architecture {
+        Architecture::Phi => {
+            // Phi uses a simple fc1 / fc2 MLP (no gated activation).
+            let fc1_out = make_tensor();
+            make_node(
+                Op::MatMul(MatMul {
+                    m: 1,
+                    n: config.intermediate_size,
+                    k: config.hidden_size,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: Some(format!("model.layers.{}.mlp.fc1.weight", layer)),
+                }),
+                vec![input],
+                vec![fc1_out],
+            );
+
+            let gelu_out = make_tensor();
+            make_node(
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Gelu,
+                }),
+                vec![fc1_out],
+                vec![gelu_out],
+            );
+
+            let fc2_out = make_tensor();
+            make_node(
+                Op::MatMul(MatMul {
+                    m: 1,
+                    n: config.hidden_size,
+                    k: config.intermediate_size,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: Some(format!("model.layers.{}.mlp.fc2.weight", layer)),
+                }),
+                vec![gelu_out],
+                vec![fc2_out],
+            );
+
+            fc2_out
+        }
+        _ => {
+            // Gated MLP (Llama / Mistral / Qwen / Gemma / DeepSeek dense).
+            // gate_proj expands, up_proj expands, SiLU(gate) * up, down_proj projects back.
+            let gate_out = make_tensor();
+            make_node(
+                Op::MatMul(MatMul {
+                    m: 1,
+                    n: config.intermediate_size,
+                    k: config.hidden_size,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: Some(format!("model.layers.{}.mlp.gate_proj.weight", layer)),
+                }),
+                vec![input],
+                vec![gate_out],
+            );
+
+            let up_out = make_tensor();
+            make_node(
+                Op::MatMul(MatMul {
+                    m: 1,
+                    n: config.intermediate_size,
+                    k: config.hidden_size,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: Some(format!("model.layers.{}.mlp.up_proj.weight", layer)),
+                }),
+                vec![input],
+                vec![up_out],
+            );
+
+            let silu_out = make_tensor();
+            make_node(
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Silu,
+                }),
+                vec![gate_out],
+                vec![silu_out],
+            );
+
+            let mul_out = make_tensor();
+            make_node(
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Mul,
+                }),
+                vec![silu_out, up_out],
+                vec![mul_out],
+            );
+
+            let down_out = make_tensor();
+            make_node(
+                Op::MatMul(MatMul {
+                    m: 1,
+                    n: config.hidden_size,
+                    k: config.intermediate_size,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: Some(format!("model.layers.{}.mlp.down_proj.weight", layer)),
+                }),
+                vec![mul_out],
+                vec![down_out],
+            );
+
+            down_out
+        }
+    }
 }
 
 #[cfg(test)]
@@ -423,7 +597,7 @@ mod tests {
             mock_meta("model.layers.1.self_attn.q_proj.weight", vec![4096, 4096]),
             mock_meta("lm_head.weight", vec![32000, 4096]),
         ];
-        let config = LlamaConfig::from_meta(&metas).unwrap();
+        let config = ModelConfig::from_meta(&metas, None).unwrap();
         assert_eq!(config.vocab_size, 32000);
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 2);
@@ -432,7 +606,8 @@ mod tests {
 
     #[test]
     fn build_llama_ir_validates() {
-        let config = LlamaConfig {
+        let config = ModelConfig {
+            architecture: Architecture::Llama,
             vocab_size: 100,
             hidden_size: 32,
             num_layers: 2,
@@ -441,15 +616,18 @@ mod tests {
             intermediate_size: 64,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
+            sliding_window: 0,
+            rope_theta: 10000.0,
         };
-        let module = build_llama_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]);
         module.validate_ssa().unwrap();
         assert!(!module.nodes.is_empty());
     }
 
     #[test]
     fn layer_count_matches_config() {
-        let config = LlamaConfig {
+        let config = ModelConfig {
+            architecture: Architecture::Llama,
             vocab_size: 100,
             hidden_size: 32,
             num_layers: 3,
@@ -458,8 +636,10 @@ mod tests {
             intermediate_size: 64,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
+            sliding_window: 0,
+            rope_theta: 10000.0,
         };
-        let module = build_llama_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]);
         let matmul_count = module
             .nodes
             .iter()

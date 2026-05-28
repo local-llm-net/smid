@@ -1,0 +1,38 @@
+//! Hetzner Object Storage client for smid.
+//!
+//! Hetzner exposes an S3-compatible API; this crate is a thin layer over
+//! `aws-sdk-s3` with smid-specific key layout and record types.
+//!
+//! # Key layout
+//!
+//! ```text
+//! artifacts/{kind}/{blake3}            — content-addressed blobs
+//!                                        kind ∈ {smid-binary, analysis-bundle,
+//!                                                kernel-cubin, model-weights}
+//! dedup/{job_hash}                     — JSON marker pointing at a run_id whose
+//!                                        result can be reused
+//! runs/{run_id}/telemetry.json         — per-run TelemetryRecord
+//! runs/{run_id}/report.md              — human-readable run report
+//! reports/{date}/{campaign}.md         — aggregated dashboard per campaign
+//! heartbeats/{instance_id}.json        — InstanceHeartbeat written every 30 s
+//! ```
+//!
+//! All deletions go through `delete_object`. There is no automatic TTL —
+//! cleanup is explicit via the CLI (`smid storage gc-remote`).
+
+#![warn(missing_docs)]
+
+pub mod backend;
+pub mod dedup;
+pub mod failure;
+pub mod heartbeat;
+pub mod paths;
+pub mod telemetry;
+
+pub use backend::{ObjectStore, S3ObjectStore, hetzner_endpoint};
+pub use dedup::{DedupEntry, DedupIndex};
+pub use failure::{
+    FailureCapture, FailureStore, KernelDiffReport, KernelMismatch, MismatchSample, Reproducer,
+};
+pub use heartbeat::{HeartbeatStore, InstanceHeartbeat};
+pub use telemetry::{TelemetryRecord, TelemetryStore};

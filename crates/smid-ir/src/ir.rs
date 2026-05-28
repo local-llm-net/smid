@@ -103,6 +103,7 @@ mod tests {
                 b_dtype: DType::F16,
                 c_dtype: DType::F16,
                 b_is_weight: true,
+                weight_name: None,
             }),
             inputs: vec![TensorId(input)],
             outputs: vec![TensorId(output)],

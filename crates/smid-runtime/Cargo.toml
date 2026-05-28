@@ -11,7 +11,11 @@ description = "OpenAI-compatible inference runtime: axum + tokio + paged KV cach
 
 [dependencies]
 smid-ir = { workspace = true }
+smid-codegen-cuda = { workspace = true }
+smid-codegen-cpu = { workspace = true }
+smid-analysis = { workspace = true }
 smid-cache = { workspace = true }
+tempfile = "3"
 axum = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
@@ -23,9 +27,11 @@ metrics-exporter-prometheus = { workspace = true }
 memmap2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+blake3 = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 cudarc = { workspace = true }
+libloading = "0.8"
 async-stream = { workspace = true }
 uuid = { workspace = true }
 

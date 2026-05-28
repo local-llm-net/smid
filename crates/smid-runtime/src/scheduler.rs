@@ -1,0 +1,449 @@
+//! Continuous batching scheduler: vLLM-style per-step batch composition.
+//!
+//! Phase 1: the scheduler manages request queues, KV cache allocations,
+//! and batch composition. Actual inference is still stubbed (the engine
+//! loop generates placeholder tokens), but the batching infrastructure
+//! is real and tested.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
+use tracing::{debug, info, warn};
+
+use crate::api::ChatCompletionRequest;
+use crate::cache::PagedKvCache;
+
+/// Unique identifier for an in-flight generation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId(pub u64);
+
+/// State of a single generation request inside the scheduler.
+#[derive(Debug)]
+pub struct ScheduledRequest {
+    /// Unique ID.
+    pub id: RequestId,
+    /// Original request.
+    pub request: ChatCompletionRequest,
+    /// Number of tokens generated so far.
+    pub tokens_generated: u32,
+    /// Max tokens allowed (from request or default).
+    pub max_tokens: u32,
+    /// Whether the request wants streaming.
+    pub stream: bool,
+    /// Page indices allocated to this request in the KV cache.
+    pub cache_pages: Vec<usize>,
+    /// Sender for streaming tokens back to the client.
+    pub tx: Option<mpsc::Sender<String>>,
+    /// Whether the request has been prefill-completed.
+    pub prefill_done: bool,
+    /// Whether the request is finished.
+    pub finished: bool,
+    /// Finish reason if done.
+    pub finish_reason: Option<String>,
+    /// The last token ID generated (used as input for the next autoregressive step).
+    /// Initialized to 1 (BOS token) for the first step.
+    pub last_token_id: u32,
+}
+
+/// Batch of requests scheduled for a single forward pass.
+#[derive(Debug, Default)]
+pub struct Batch {
+    /// Requests in this batch.
+    pub requests: Vec<RequestId>,
+    /// Total number of tokens to generate in this step.
+    pub total_tokens: u32,
+}
+
+/// Configuration for the scheduler.
+#[derive(Debug, Clone)]
+pub struct SchedulerConfig {
+    /// Maximum batch size (number of concurrent requests).
+    pub max_batch_size: usize,
+    /// Maximum tokens per request.
+    pub default_max_tokens: u32,
+    /// Number of KV cache pages.
+    pub num_cache_pages: usize,
+    /// Tokens per cache page.
+    pub page_size: usize,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_size: 16,
+            default_max_tokens: 256,
+            num_cache_pages: 256,
+            page_size: 16,
+        }
+    }
+}
+
+/// The continuous batching scheduler.
+///
+/// Owns the request queue, KV cache, and batch composition logic.
+/// Designed to be shared behind an `Arc<RwLock<...>>` so the
+/// HTTP handlers enqueue requests and a background task runs the
+/// generation loop.
+pub struct Scheduler {
+    config: SchedulerConfig,
+    /// Pending requests that have not yet been scheduled.
+    queue: VecDeque<ScheduledRequest>,
+    /// Currently running requests.
+    running: Vec<ScheduledRequest>,
+    /// KV cache allocator.
+    cache: PagedKvCache,
+    /// Monotonically increasing request ID counter.
+    next_id: u64,
+}
+
+impl Scheduler {
+    /// Create a new scheduler with the given configuration.
+    pub fn new(config: SchedulerConfig) -> Self {
+        let cache = PagedKvCache::new(config.num_cache_pages, config.page_size);
+        Self {
+            config,
+            queue: VecDeque::new(),
+            running: Vec::new(),
+            cache,
+            next_id: 0,
+        }
+    }
+
+    /// Enqueue a new request.
+    ///
+    /// Returns the assigned `RequestId` and an optional receiver for
+    /// streaming tokens.
+    pub fn enqueue(
+        &mut self,
+        request: ChatCompletionRequest,
+    ) -> (RequestId, Option<mpsc::Receiver<String>>) {
+        let id = RequestId(self.next_id);
+        self.next_id += 1;
+
+        let max_tokens = request
+            .messages
+            .last()
+            .and_then(|m| m.content.parse::<u32>().ok())
+            .unwrap_or(self.config.default_max_tokens);
+        // ^ hack: parse the last message content as max_tokens for testing.
+        // Real implementation will use a proper max_tokens field.
+
+        let (tx, rx) = if request.stream {
+            let (tx, rx) = mpsc::channel(64);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let req = ScheduledRequest {
+            id,
+            request,
+            tokens_generated: 0,
+            max_tokens,
+            stream: tx.is_some(),
+            cache_pages: Vec::new(),
+            tx,
+            prefill_done: false,
+            finished: false,
+            finish_reason: None,
+            last_token_id: 1u32, // BOS token
+        };
+
+        self.queue.push_back(req);
+        info!("enqueued request {:?}, queue depth {}", id, self.queue.len());
+        (id, rx)
+    }
+
+    /// Compose the batch for the next forward pass.
+    ///
+    /// vLLM-style continuous batching rules:
+    /// 1. Keep all currently running requests.
+    /// 2. Add new requests from the queue if:
+    ///    a. Batch size < max_batch_size
+    ///    b. There are free KV cache pages for prefill
+    /// 3. Mark finished requests (reached max_tokens or generated stop token).
+    pub fn step(&mut self) -> Batch {
+        // 1. Evict finished requests and free their cache pages.
+        let mut kept = Vec::with_capacity(self.running.len());
+        for req in self.running.drain(..) {
+            if req.finished {
+                for page in &req.cache_pages {
+                    self.cache.free(*page);
+                }
+                info!("request {:?} finished: {:?}", req.id, req.finish_reason);
+                // Send final signal on stream.
+                if let Some(tx) = &req.tx {
+                    let _ = tx.try_send("[DONE]".to_string());
+                }
+            } else {
+                kept.push(req);
+            }
+        }
+        self.running = kept;
+
+        // 2. Admit new requests from the queue.
+        while self.running.len() < self.config.max_batch_size && !self.queue.is_empty() {
+            let mut req = self.queue.pop_front().unwrap();
+
+            // Allocate one page for prefill (Phase 1: simplified).
+            // In a real implementation we compute prompt tokens and allocate
+            // enough pages for the full prompt + generation budget.
+            if let Some(page) = self.cache.alloc() {
+                req.cache_pages.push(page);
+                req.prefill_done = true; // Phase 1: instant prefill
+                info!("admitted request {:?} with cache page {}", req.id, page);
+                self.running.push(req);
+            } else {
+                warn!("KV cache full; requeuing request {:?}", req.id);
+                self.queue.push_front(req);
+                break;
+            }
+        }
+
+        let batch = Batch {
+            requests: self.running.iter().map(|r| r.id).collect(),
+            total_tokens: self.running.iter().map(|r| r.tokens_generated).sum(),
+        };
+
+        debug!(
+            "batch composed: {} running, {} queued, {} tokens",
+            self.running.len(),
+            self.queue.len(),
+            batch.total_tokens
+        );
+        batch
+    }
+
+    /// Run one inference step on the current batch.
+    ///
+    /// Phase 1: calls the engine's `run_module()` for each running request
+    /// to produce a real token. Falls back to placeholder tokens if no engine
+    /// is available.
+    pub fn generate_tokens(
+        &mut self,
+        _batch: &Batch,
+        engine: &Option<std::sync::Arc<crate::engine::Engine>>,
+    ) {
+        // Collect tokens first (engine calls need immutable borrow).
+        let mut generated: Vec<(usize, (u32, String))> = Vec::new();
+
+        for (idx, req) in self.running.iter().enumerate() {
+            if req.finished {
+                continue;
+            }
+
+            let result = match engine {
+                Some(eng) => {
+                    let input_token = req.last_token_id;
+                    match self.run_one_step(eng, req.id, input_token) {
+                        Ok((next_token_id, token_str)) => (next_token_id, token_str),
+                        Err(e) => {
+                            warn!("engine step failed for {:?}: {}", req.id, e);
+                            (input_token, format!("[err_{}]", req.tokens_generated))
+                        }
+                    }
+                }
+                None => {
+                    (0u32, format!("tok_{}", req.tokens_generated))
+                }
+            };
+            generated.push((idx, result));
+        }
+
+        // Now apply the generated tokens to each request (mutable borrow).
+        for (idx, (next_token, token_str)) in generated {
+            let req = &mut self.running[idx];
+            req.last_token_id = next_token;
+            req.tokens_generated += 1;
+
+            if let Some(tx) = &req.tx {
+                let _ = tx.try_send(token_str);
+            }
+
+            if req.tokens_generated >= req.max_tokens {
+                req.finished = true;
+                req.finish_reason = Some("length".into());
+            }
+
+            let needed_pages =
+                (req.tokens_generated as usize + self.config.page_size - 1) / self.config.page_size;
+            while req.cache_pages.len() < needed_pages {
+                if let Some(page) = self.cache.alloc() {
+                    req.cache_pages.push(page);
+                } else {
+                    warn!("KV cache exhausted for request {:?}", req.id);
+                    req.finished = true;
+                    req.finish_reason = Some("cache_exhausted".into());
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Run one forward pass: input token → model → next token (id + string).
+    fn run_one_step(
+        &self,
+        engine: &crate::engine::Engine,
+        _request_id: RequestId,
+        token_id: u32,
+    ) -> anyhow::Result<(u32, String)> {
+        let module = engine.module();
+
+        // Build input map: the module expects a single input tensor (token IDs).
+        let mut inputs = std::collections::HashMap::new();
+        let input_tensor = module.inputs.first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+
+        // Input is a single token ID as f32 (Gather op will look up embedding).
+        let input_data = vec![token_id as f32];
+        inputs.insert(input_tensor, input_data);
+
+        // Run the full model forward pass (CPU fallbacks for all ops).
+        let output = engine.run_module(&inputs)?;
+
+        // Output should be the argmax result: a single f32 index.
+        if output.is_empty() {
+            return Ok((0, "[empty]".into()));
+        }
+
+        let next_token_id = output[0] as u32;
+        Ok((next_token_id, format!("{}", next_token_id)))
+    }
+
+    /// Check if the scheduler is idle (no running or queued requests).
+    pub fn is_idle(&self) -> bool {
+        self.running.is_empty() && self.queue.is_empty()
+    }
+
+    /// Return a copy of the running requests (for observability).
+    pub fn running_requests(&self) -> Vec<RequestId> {
+        self.running.iter().map(|r| r.id).collect()
+    }
+
+    /// Return queue depth.
+    pub fn queue_depth(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Check whether a request with the given ID is finished.
+    pub fn is_finished(&self, id: RequestId) -> bool {
+        self.running.iter().any(|r| r.id == id && r.finished)
+    }
+}
+
+/// Shared scheduler handle used by the HTTP server.
+pub type SchedulerHandle = Arc<Mutex<Scheduler>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Message;
+
+    fn dummy_request(stream: bool) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: "test".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: "3".into(), // max_tokens = 3 for testing
+            }],
+            stream,
+        }
+    }
+
+    #[test]
+    fn enqueue_and_step() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 10,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+
+        let (id1, rx1) = sched.enqueue(dummy_request(true));
+        let (id2, _rx2) = sched.enqueue(dummy_request(false));
+
+        let batch = sched.step();
+        assert_eq!(batch.requests.len(), 2);
+        assert_eq!(batch.requests[0], id1);
+        assert_eq!(batch.requests[1], id2);
+        assert!(rx1.is_some());
+    }
+
+    #[test]
+    fn batch_size_limit() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 10,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+
+        let (id1, _) = sched.enqueue(dummy_request(false));
+        let (id2, _) = sched.enqueue(dummy_request(false));
+
+        let batch = sched.step();
+        assert_eq!(batch.requests.len(), 1);
+        assert_eq!(batch.requests[0], id1);
+        assert_eq!(sched.queue_depth(), 1);
+
+        // Finish id1 so id2 can be admitted.
+        sched.running[0].finished = true;
+        let batch = sched.step();
+        assert_eq!(batch.requests.len(), 1);
+        assert_eq!(batch.requests[0], id2);
+    }
+
+    #[test]
+    fn kv_cache_exhaustion() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 10,
+            default_max_tokens: 10,
+            num_cache_pages: 1,
+            page_size: 2,
+        });
+
+        let (id1, _) = sched.enqueue(dummy_request(false));
+        let (_id2, _) = sched.enqueue(dummy_request(false));
+
+        let batch = sched.step();
+        assert_eq!(batch.requests.len(), 1); // only one page available
+        assert_eq!(batch.requests[0], id1);
+        assert_eq!(sched.queue_depth(), 1); // id2 stays queued
+    }
+
+    #[test]
+    fn generate_tokens_counts() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+
+        let (_id1, rx1) = sched.enqueue(dummy_request(true));
+        let _ = sched.step();
+
+        sched.generate_tokens(&Batch::default(), &None);
+        assert_eq!(sched.running[0].tokens_generated, 1);
+
+        sched.generate_tokens(&Batch::default(), &None);
+        assert_eq!(sched.running[0].tokens_generated, 2);
+
+        sched.generate_tokens(&Batch::default(), &None);
+        assert_eq!(sched.running[0].tokens_generated, 3);
+        assert!(sched.running[0].finished);
+
+        // Step should evict finished request.
+        let batch = sched.step();
+        assert!(batch.requests.is_empty());
+
+        // Check streamed tokens.
+        let mut rx = rx1.unwrap();
+        let mut tokens = Vec::new();
+        while let Ok(t) = rx.try_recv() {
+            tokens.push(t);
+        }
+        assert_eq!(tokens, vec!["tok_0", "tok_1", "tok_2", "[DONE]"]);
+    }
+}

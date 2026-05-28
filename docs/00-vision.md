@@ -66,12 +66,16 @@ In v1 specifically, we are also not doing:
 
 ## What success looks like
 
-- v0.1 (month 3): Smid binary on H100 matching TensorRT-LLM ±10% on Llama-3-8B at exact quality.
+- v0.1 (month 3): Smid binary on H100 matching TensorRT-LLM ±10% on Llama-3-8B at exact quality.[^1]
 - v0.2 (month 6): 1.5–2× over TensorRT-LLM at exact quality.
 - v0.3 (month 9): 3× over TensorRT-LLM at <1% MMLU regression.
 - v0.4 (month 12): 5× over llama.cpp on Granite Rapids; CPU coverage live across AMX, Zen AVX-512, and SVE2.
 - v0.5 (month 15): Pinned-base LoRA in production; tenant deployments live.
 - v1.0 (month 18): GA. Public docs. Customer onboarding.
+
+[^1]: TRT-LLM comparison is the *aspirational target*. Practical Phase 0 comparison runs against vLLM + SGLang because TRT-LLM's engine-build step is heavyweight; TRT-LLM enters the active baseline set in Phase 1. See [`roadmap/phase-0-foundation.md`](roadmap/phase-0-foundation.md).
+
+**Version/phase offset:** Version numbers start at v0.1 for Phase 0. Phase N corresponds to v0.(N+1).
 
 The lead metric externally is **$/M tokens at production load**. Throughput, latency, quality, and binary size are tracked but secondary.
 

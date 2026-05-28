@@ -5,8 +5,14 @@
 
 #![warn(missing_docs)]
 
+pub mod apple;
 pub mod emitter;
+pub mod kernels;
+pub mod layout;
 pub mod target;
 
+pub use apple::*;
 pub use emitter::*;
+pub use kernels::*;
+pub use layout::*;
 pub use target::*;

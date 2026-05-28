@@ -31,6 +31,8 @@ Merge adjacent ops where the algorithm choices permit it. **Megakernel fusion is
 
 Fusion is profitable only after selection has shrunk per-tile work enough that bandwidth dominates compute. For exact paths (early-phase Smid), fusion compose with weight specialization to capture the "free" wins. For approximate paths (Phase 2+), fusion compose with LUT/lowrank/sparse to capture the "structural" wins.
 
+**Megakernel throughput caveat:** Megakernel fusion is validated for batch=1 latency. For throughput-oriented serving (batch ≥ 8), fusion is bounded by cuBLAS GEMM efficiency and grid-sync overhead; the scheduler should reject megakernel plans that lose to multi-kernel cuBLAS paths at the target batch size.
+
 ### Fusion rules
 
 - Element-wise → element-wise: always fusable.

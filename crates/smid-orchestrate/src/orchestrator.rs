@@ -1,0 +1,591 @@
+//! The orchestrator state machine.
+//!
+//! Owns dedup-lookup, provisioning, heartbeat-refresh, ceiling checks,
+//! and clean teardown. Bench execution itself is delegated through the
+//! `JobRunner` trait so this crate doesn't pull in the runtime/bench
+//! crates (and so tests can plug in a fake runner).
+
+use anyhow::Result;
+use chrono::Utc;
+use std::sync::Arc;
+
+use smid_storage::backend::ObjectStore;
+use smid_storage::dedup::{DedupEntry, DedupIndex};
+use smid_storage::heartbeat::{HeartbeatStore, InstanceHeartbeat};
+use smid_storage::telemetry::{RunOutcome, TelemetryRecord, TelemetryStore};
+
+use crate::campaign::CampaignJob;
+use crate::ceiling::{CeilingDecision, CostCeilings, SpendTracker};
+use crate::job::{JobOutcome, JobReport};
+use crate::provider::{Provider, ProvisionRequest, ProvisionedInstance};
+
+/// Inputs required to dedup a job: identity hashes for binary, workload,
+/// plus the smid git sha. The orchestrator combines these via
+/// `smid_storage::dedup::job_hash` and looks up the result.
+#[derive(Debug, Clone)]
+pub struct JobIdentity {
+    /// blake3 of the compiled `.smid` binary.
+    pub smid_binary_hash: blake3::Hash,
+    /// blake3 of the workload spec (deterministic over its serialised form).
+    pub workload_hash: blake3::Hash,
+    /// Current smid commit sha.
+    pub smid_git_sha: String,
+}
+
+impl JobIdentity {
+    /// Compute the canonical dedup hash for `(job, identity)`.
+    pub fn job_hash(&self, job: &CampaignJob) -> blake3::Hash {
+        smid_storage::dedup::job_hash(
+            &self.smid_binary_hash,
+            &job.gpu_sku,
+            &self.workload_hash,
+            &self.smid_git_sha,
+        )
+    }
+}
+
+/// Bench-execution abstraction.
+///
+/// Implementations live in `smid-cli` / `smid-bench` and call the real
+/// benchmark harness; the orchestrator stays free of those deps.
+pub trait JobRunner: Send + Sync {
+    /// Run the job on the provisioned instance. Should call
+    /// `progress.tick()` periodically so the watchdog stays happy.
+    fn run(
+        &self,
+        job: &CampaignJob,
+        instance: &ProvisionedInstance,
+        progress: &mut dyn Progress,
+    ) -> impl std::future::Future<Output = Result<RunOutput>> + Send;
+}
+
+/// Progress reporter handed to the runner.
+pub trait Progress: Send {
+    /// Reset the idle watchdog and refresh the heartbeat in object storage.
+    fn tick(&mut self);
+}
+
+/// Headline numbers returned by a bench run.
+#[derive(Debug, Clone)]
+pub struct RunOutput {
+    /// Throughput in tokens/sec.
+    pub throughput_tok_s: f64,
+    /// p50 TTFT, milliseconds.
+    pub ttft_p50_ms: f64,
+    /// MMLU accuracy (0–100).
+    pub mmlu: f64,
+    /// MMLU drop versus exact-fp16 reference.
+    pub mmlu_drop_from_exact: f64,
+    /// Speedup versus the primary baseline.
+    pub speedup_vs_baseline: f64,
+    /// p50 GPU SM utilisation observed during measurement.
+    pub gpu_util_p50: f32,
+    /// p99 GPU SM utilisation.
+    pub gpu_util_p99: f32,
+    /// p50 HBM bandwidth utilisation.
+    pub hbm_util_p50: f32,
+    /// p99 HBM bandwidth utilisation.
+    pub hbm_util_p99: f32,
+}
+
+/// Configuration for one orchestrator invocation.
+#[derive(Debug, Clone)]
+pub struct OrchestratorConfig {
+    /// Ceilings applied across this session.
+    pub ceilings: CostCeilings,
+    /// Container image used by the provider.
+    pub container_image: String,
+    /// Maximum bid for spot offers, USD/hour. Per-job spend ceiling still applies.
+    pub max_dollars_per_hour: f64,
+    /// vast.ai volume id to attach (the user's paid persistent storage).
+    pub volume_id: Option<String>,
+}
+
+/// The orchestrator. Construct one per session.
+pub struct Orchestrator<S, P>
+where
+    S: ObjectStore + Clone,
+    P: Provider,
+{
+    storage: S,
+    provider: Arc<P>,
+    config: OrchestratorConfig,
+    tracker: SpendTracker,
+    host: String,
+}
+
+impl<S, P> Orchestrator<S, P>
+where
+    S: ObjectStore + Clone + 'static,
+    P: Provider + 'static,
+{
+    /// Build an orchestrator from its dependencies.
+    pub fn new(storage: S, provider: Arc<P>, config: OrchestratorConfig) -> Self {
+        Self {
+            tracker: SpendTracker::new(config.ceilings),
+            storage,
+            provider,
+            config,
+            host: hostname(),
+        }
+    }
+
+    /// Borrow the spend tracker (mostly for tests).
+    pub fn tracker(&self) -> &SpendTracker {
+        &self.tracker
+    }
+
+    /// Run one job to completion.
+    ///
+    /// Order of operations is critical for cost-safety:
+    /// 1. **Dedup lookup** — if a matching result already exists,
+    ///    return a `DedupHit` immediately with no instance provisioned.
+    /// 2. **Session-ceiling check** — abort the whole session early.
+    /// 3. **Provision** — request an instance from the provider.
+    /// 4. **Heartbeat** — write our first heartbeat; subsequent ticks
+    ///    are driven through the `Progress` handle.
+    /// 5. **Run** the benchmark via the supplied `JobRunner`.
+    /// 6. **Terminate** the instance (always, even on failure). Volume
+    ///    is preserved — we only call `terminate_instance`.
+    /// 7. **Clear** the heartbeat and record telemetry + dedup marker.
+    pub async fn run_job<R: JobRunner>(
+        &mut self,
+        job: &CampaignJob,
+        identity: &JobIdentity,
+        runner: &R,
+    ) -> Result<JobReport> {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let started = Utc::now();
+        let dedup = DedupIndex::new(self.storage.clone());
+        let job_hash = identity.job_hash(job);
+
+        // 1. dedup
+        if let Some(cached) = dedup.lookup(&job_hash).await? {
+            tracing::info!(
+                "dedup hit for job: cached run {} (smid_git_sha={})",
+                cached.run_id,
+                cached.smid_git_sha
+            );
+            return Ok(JobReport {
+                run_id,
+                campaign: job.campaign.clone(),
+                gpu_sku: job.gpu_sku.clone(),
+                model: job.model.clone(),
+                workload: job.workload.clone(),
+                layer: job.layer,
+                tags: job.tags.clone(),
+                outcome: JobOutcome::DedupHit,
+                spend_usd: 0.0,
+                started_at: started,
+                finished_at: Utc::now(),
+                instance_id: None,
+                failure_reason: None,
+            });
+        }
+
+        // 2. session ceiling
+        if matches!(
+            self.tracker.check(Utc::now()),
+            CeilingDecision::AbortSession
+        ) {
+            return Ok(self.aborted_report(&run_id, job, started, JobOutcome::CostCeilingTripped));
+        }
+
+        // 3. provision
+        let req = ProvisionRequest {
+            gpu_sku: job.gpu_sku.clone(),
+            image: self.config.container_image.clone(),
+            max_dollars_per_hour: self.config.max_dollars_per_hour,
+            allow_on_demand: job.allow_on_demand,
+            volume_id: self.config.volume_id.clone(),
+        };
+        let instance = self.provider.provision(req).await?;
+        self.tracker.start_job(instance.dollars_per_hour, Utc::now());
+
+        // 4. heartbeat — refreshed every 30 s by a background task while
+        // the runner executes. The runner only resets the idle watchdog
+        // via `Progress::tick`; storage I/O is decoupled.
+        let hb_store = HeartbeatStore::new(self.storage.clone());
+        let mut heartbeat = InstanceHeartbeat {
+            instance_id: instance.instance_id.clone(),
+            run_id: run_id.clone(),
+            campaign: job.campaign.clone(),
+            gpu_sku: job.gpu_sku.clone(),
+            dollars_per_hour: instance.dollars_per_hour,
+            started_at: instance.started_at,
+            last_seen: Utc::now(),
+            orchestrator_host: self.host.clone(),
+        };
+        hb_store.refresh(heartbeat.clone()).await?;
+
+        let refresh_storage = self.storage.clone();
+        let refresh_heartbeat = heartbeat.clone();
+        let refresh_handle = tokio::spawn(async move {
+            let store = HeartbeatStore::new(refresh_storage);
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            tick.tick().await; // immediate first tick
+            loop {
+                tick.tick().await;
+                if store.refresh(refresh_heartbeat.clone()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // 5. run
+        let mut progress = TickProgress::default();
+        let outcome_for_telemetry: RunOutcome;
+        let output = runner.run(job, &instance, &mut progress).await;
+        refresh_handle.abort();
+
+        let (job_outcome, failure_reason, headline) = match output {
+            Ok(out) => {
+                outcome_for_telemetry = RunOutcome::Success;
+                (JobOutcome::Success, None, Some(out))
+            }
+            Err(e) => {
+                let preempted = self
+                    .provider
+                    .check_preempted(&instance.instance_id)
+                    .await
+                    .unwrap_or(false);
+                if preempted {
+                    outcome_for_telemetry = RunOutcome::Preempted;
+                    (JobOutcome::Preempted, Some(format!("{e}")), None)
+                } else {
+                    outcome_for_telemetry = RunOutcome::Failed;
+                    (JobOutcome::Failed, Some(format!("{e}")), None)
+                }
+            }
+        };
+
+        // 6. terminate + 7. clear heartbeat
+        let _ = self.provider.terminate_instance(&instance.instance_id).await;
+        let _ = hb_store.clear(&instance.instance_id).await;
+        let _ = heartbeat; // captured already in the refresher task
+
+        let now = Utc::now();
+        let spent = self.tracker.complete_job(None, now);
+
+        // 7b. persist telemetry & dedup
+        let throughput = headline.as_ref().map(|h| h.throughput_tok_s).unwrap_or(0.0);
+        let record = build_record(
+            &run_id,
+            job,
+            &instance,
+            identity,
+            &job_hash,
+            started,
+            now,
+            spent,
+            outcome_for_telemetry,
+            failure_reason.clone(),
+            headline.as_ref(),
+        );
+        let _ = TelemetryStore::new(self.storage.clone()).put(&record).await;
+
+        if matches!(job_outcome, JobOutcome::Success) {
+            let _ = dedup
+                .record(
+                    &job_hash,
+                    &DedupEntry {
+                        run_id: run_id.clone(),
+                        completed_at: now,
+                        smid_git_sha: identity.smid_git_sha.clone(),
+                        throughput_tok_s: throughput,
+                    },
+                )
+                .await;
+        }
+
+        Ok(JobReport {
+            run_id,
+            campaign: job.campaign.clone(),
+            gpu_sku: job.gpu_sku.clone(),
+            model: job.model.clone(),
+            workload: job.workload.clone(),
+            layer: job.layer,
+            tags: job.tags.clone(),
+            outcome: job_outcome,
+            spend_usd: spent,
+            started_at: started,
+            finished_at: now,
+            instance_id: Some(instance.instance_id),
+            failure_reason,
+        })
+    }
+
+    fn aborted_report(
+        &self,
+        run_id: &str,
+        job: &CampaignJob,
+        started: chrono::DateTime<Utc>,
+        outcome: JobOutcome,
+    ) -> JobReport {
+        JobReport {
+            run_id: run_id.to_string(),
+            campaign: job.campaign.clone(),
+            gpu_sku: job.gpu_sku.clone(),
+            model: job.model.clone(),
+            workload: job.workload.clone(),
+            layer: job.layer,
+            tags: job.tags.clone(),
+            outcome,
+            spend_usd: 0.0,
+            started_at: started,
+            finished_at: Utc::now(),
+            instance_id: None,
+            failure_reason: Some(format!("orchestrator aborted at {outcome:?}")),
+        }
+    }
+}
+
+fn build_record(
+    run_id: &str,
+    job: &CampaignJob,
+    instance: &ProvisionedInstance,
+    identity: &JobIdentity,
+    job_hash: &blake3::Hash,
+    started: chrono::DateTime<Utc>,
+    finished: chrono::DateTime<Utc>,
+    spent: f64,
+    outcome: RunOutcome,
+    failure_reason: Option<String>,
+    headline: Option<&RunOutput>,
+) -> TelemetryRecord {
+    let alive_s = (finished - started).num_milliseconds() as f64 / 1000.0;
+    TelemetryRecord {
+        run_id: run_id.to_string(),
+        campaign: job.campaign.clone(),
+        instance_id: instance.instance_id.clone(),
+        gpu_sku: job.gpu_sku.clone(),
+        model: job.model.clone(),
+        workload: job.workload.clone(),
+        layer: serde_json::to_string(&job.layer)
+            .map(|s| s.trim_matches('"').to_string())
+            .unwrap_or_else(|_| "L4".into()),
+        tags: job.tags.clone(),
+        job_hash: job_hash.to_hex().to_string(),
+        smid_git_sha: identity.smid_git_sha.clone(),
+        started_at: started,
+        finished_at: Some(finished),
+        provision_wait_s: 0.0,
+        image_pull_s: 0.0,
+        hf_download_s: 0.0,
+        compile_s: 0.0,
+        warmup_s: 0.0,
+        bench_s: alive_s,
+        idle_s: 0.0,
+        gpu_util_p50: headline.map(|h| h.gpu_util_p50).unwrap_or(0.0),
+        gpu_util_p99: headline.map(|h| h.gpu_util_p99).unwrap_or(0.0),
+        hbm_util_p50: headline.map(|h| h.hbm_util_p50).unwrap_or(0.0),
+        hbm_util_p99: headline.map(|h| h.hbm_util_p99).unwrap_or(0.0),
+        throughput_tok_s: headline.map(|h| h.throughput_tok_s).unwrap_or(0.0),
+        ttft_p50_ms: headline.map(|h| h.ttft_p50_ms).unwrap_or(0.0),
+        mmlu: headline.map(|h| h.mmlu).unwrap_or(0.0),
+        mmlu_drop_from_exact: headline.map(|h| h.mmlu_drop_from_exact).unwrap_or(0.0),
+        speedup_vs_baseline: headline.map(|h| h.speedup_vs_baseline).unwrap_or(0.0),
+        total_cost_usd: spent,
+        cost_per_successful_test_usd: if matches!(outcome, RunOutcome::Success) {
+            spent
+        } else {
+            0.0
+        },
+        preempted: matches!(outcome, RunOutcome::Preempted),
+        outcome,
+        failure_reason,
+    }
+}
+
+/// In-memory `Progress` impl: just counts ticks and tracks last-tick instant
+/// for the idle watchdog. Heartbeat I/O is owned by a background task in
+/// `Orchestrator::run_job`, not this struct.
+#[derive(Debug, Default)]
+struct TickProgress {
+    last_tick: Option<std::time::Instant>,
+    count: usize,
+}
+
+impl Progress for TickProgress {
+    fn tick(&mut self) {
+        self.last_tick = Some(std::time::Instant::now());
+        self.count += 1;
+    }
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "orchestrator".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::stub::StubProvider;
+    use smid_storage::backend::InMemoryObjectStore;
+
+    #[derive(Default)]
+    struct OkRunner {
+        ticks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl JobRunner for OkRunner {
+        async fn run(
+            &self,
+            _job: &CampaignJob,
+            _instance: &ProvisionedInstance,
+            progress: &mut dyn Progress,
+        ) -> Result<RunOutput> {
+            progress.tick();
+            self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(RunOutput {
+                throughput_tok_s: 1000.0,
+                ttft_p50_ms: 20.0,
+                mmlu: 68.0,
+                mmlu_drop_from_exact: 0.05,
+                speedup_vs_baseline: 1.7,
+                gpu_util_p50: 0.6,
+                gpu_util_p99: 0.9,
+                hbm_util_p50: 0.7,
+                hbm_util_p99: 0.95,
+            })
+        }
+    }
+
+    struct FailingRunner;
+    impl JobRunner for FailingRunner {
+        async fn run(
+            &self,
+            _job: &CampaignJob,
+            _instance: &ProvisionedInstance,
+            _progress: &mut dyn Progress,
+        ) -> Result<RunOutput> {
+            anyhow::bail!("smid binary crashed");
+        }
+    }
+
+    fn sample_job() -> CampaignJob {
+        CampaignJob {
+            campaign: "test".into(),
+            model: "llama-3.1-8b".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            workload: "chat-mixed".into(),
+            layer: crate::TestLayer::L1,
+            tags: vec!["bench:harness".into()],
+            max_cost_usd: 1.0,
+            max_wall_s: 600,
+            idle_timeout_s: 60,
+            allow_on_demand: false,
+        }
+    }
+
+    fn sample_identity() -> JobIdentity {
+        JobIdentity {
+            smid_binary_hash: blake3::hash(b"bin"),
+            workload_hash: blake3::hash(b"chat-mixed-v1"),
+            smid_git_sha: "deadbeef".into(),
+        }
+    }
+
+    fn sample_config() -> OrchestratorConfig {
+        OrchestratorConfig {
+            ceilings: CostCeilings::default(),
+            container_image: "smid:test".into(),
+            max_dollars_per_hour: 3.0,
+            volume_id: Some("vol-1".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn happy_path_succeeds_and_writes_telemetry() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
+
+        let report = orch
+            .run_job(&sample_job(), &sample_identity(), &OkRunner::default())
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(report.instance_id.is_some());
+
+        // telemetry & dedup persisted
+        let tel = TelemetryStore::new(storage.clone());
+        let stored = tel.get(&report.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.outcome, RunOutcome::Success);
+
+        let dedup = DedupIndex::new(storage.clone());
+        let job_hash = sample_identity().job_hash(&sample_job());
+        let entry = dedup.lookup(&job_hash).await.unwrap().unwrap();
+        assert_eq!(entry.run_id, report.run_id);
+
+        // instance was terminated
+        assert!(!provider.terminated().is_empty());
+        // heartbeat cleared
+        let hb = HeartbeatStore::new(storage);
+        assert!(hb.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dedup_hit_skips_provision() {
+        let storage = InMemoryObjectStore::new();
+        let dedup = DedupIndex::new(storage.clone());
+        let identity = sample_identity();
+        let job = sample_job();
+        dedup
+            .record(
+                &identity.job_hash(&job),
+                &DedupEntry {
+                    run_id: "prev".into(),
+                    completed_at: Utc::now(),
+                    smid_git_sha: "deadbeef".into(),
+                    throughput_tok_s: 1700.0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = Arc::new(StubProvider::new());
+        let mut orch = Orchestrator::new(storage, provider.clone(), sample_config());
+        let report = orch
+            .run_job(&job, &identity, &OkRunner::default())
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::DedupHit);
+        assert!(report.instance_id.is_none());
+        assert_eq!(report.spend_usd, 0.0);
+        assert!(provider.terminated().is_empty(), "no instance to terminate");
+    }
+
+    #[tokio::test]
+    async fn failing_runner_still_terminates_and_clears_heartbeat() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
+
+        let report = orch
+            .run_job(&sample_job(), &sample_identity(), &FailingRunner)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, JobOutcome::Failed);
+
+        assert_eq!(provider.terminated().len(), 1, "instance must be terminated even on failure");
+        let hb = HeartbeatStore::new(storage);
+        assert!(hb.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preempted_runner_reports_preemption() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        // Mark every future stub instance preempted.
+        provider.mark_preempted("stub-1");
+        let mut orch = Orchestrator::new(storage, provider.clone(), sample_config());
+
+        let report = orch
+            .run_job(&sample_job(), &sample_identity(), &FailingRunner)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, JobOutcome::Preempted);
+    }
+}

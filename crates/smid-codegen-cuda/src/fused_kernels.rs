@@ -1,0 +1,727 @@
+//! Fused CUDA kernel emission for megakernel groups.
+//!
+//! Phase 1 supports three fusion patterns:
+//! - Elementwise chains (1D thread topology).
+//! - MatMul → Elementwise (2D thread topology, unary epilogue).
+//! - Multiple MatMul with shared input (QKV, 2D thread topology).
+
+use std::collections::HashMap;
+
+use smid_ir::{
+    ir::{Node, NodeId, TensorId},
+    ops::{ElementwiseExpr, MatMul, Op},
+};
+
+use crate::{emitter::WeightMap, fusion::FusionGroup};
+
+/// Emit a single fused CUDA kernel for a fusion group.
+pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMap) -> String {
+    let mut out = String::new();
+
+    // Emit __constant__ arrays for constant-folded weights.
+    for &node_id in &group.nodes {
+        if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
+            if let Op::MatMul(m) = &node.op {
+                if m.b_is_weight {
+                    if let Some(data) = weights.get(&node_id.0) {
+                        let name = format!("smid_kernel_{}_b_weight", node_id.0);
+                        let mut init = String::new();
+                        for (i, v) in data.iter().enumerate() {
+                            if i > 0 {
+                                init.push_str(", ");
+                            }
+                            if i % 8 == 0 {
+                                init.push('\n');
+                            }
+                            init.push_str(&format!("{:.6e}f", v));
+                        }
+                        out.push_str(&format!(
+                            "__constant__ float {}[{}] = {{{}}};
+",
+                            name,
+                            data.len(),
+                            init
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Determine topology and bounds strategy.
+    let matmul_nodes: Vec<&Node> = group
+        .nodes
+        .iter()
+        .filter_map(|&nid| {
+            nodes
+                .iter()
+                .find(|n| n.id == nid)
+                .filter(|n| matches!(n.op, Op::MatMul(_)))
+        })
+        .collect();
+    let matmul_count = matmul_nodes.len();
+    let has_elementwise = group.nodes.iter().any(|&nid| {
+        nodes
+            .iter()
+            .any(|n| n.id == nid && matches!(n.op, Op::Elementwise(_)))
+    });
+    let wrap_whole_body = matmul_count == 0 || (matmul_count == 1 && has_elementwise);
+
+    // Build argument lists and variable maps.
+    let mut args: Vec<String> = Vec::new();
+    let mut input_map: HashMap<TensorId, String> = HashMap::new();
+    let mut output_map: HashMap<TensorId, String> = HashMap::new();
+    let mut weight_ptrs: HashMap<NodeId, String> = HashMap::new();
+
+    for (i, inp) in group.inputs.iter().enumerate() {
+        let name = format!("input_{}", i);
+        args.push(format!("const float* {}", name));
+        input_map.insert(*inp, name);
+    }
+
+    for (i, out) in group.outputs.iter().enumerate() {
+        let name = format!("output_{}", i);
+        args.push(format!("float* {}", name));
+        output_map.insert(*out, name);
+    }
+
+    for &node_id in &group.nodes {
+        if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
+            if let Op::MatMul(m) = &node.op {
+                if m.b_is_weight && !weights.contains_key(&node_id.0) {
+                    let name = format!("weight_{}", node_id.0);
+                    args.push(format!("const float* {}", name));
+                    weight_ptrs.insert(node_id, name);
+                }
+            }
+        }
+    }
+
+    let mut n_names: HashMap<NodeId, String> = HashMap::new();
+    if matmul_count > 0 {
+        args.push("uint32_t m".to_string());
+        args.push("uint32_t k".to_string());
+        for node in &matmul_nodes {
+            let n_name = if matmul_count == 1 {
+                "n".to_string()
+            } else {
+                format!("n_{}", node.id.0)
+            };
+            args.push(format!("uint32_t {}", n_name));
+            n_names.insert(node.id, n_name);
+        }
+    } else {
+        args.push("uint32_t n".to_string());
+    }
+
+    let kernel_name = format!("smid_fused_{}", group.nodes[0].0);
+    out.push_str(&format!(
+        "__global__ void {}({}) {{\n",
+        kernel_name,
+        args.join(", ")
+    ));
+
+    // Thread indexing.
+    if matmul_count > 0 {
+        out.push_str("    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;\n");
+        out.push_str("    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;\n");
+    } else {
+        out.push_str("    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n");
+    }
+
+    if wrap_whole_body {
+        if matmul_count > 0 {
+            out.push_str("    if (row < m && col < n) {\n");
+        } else {
+            out.push_str("    if (i < n) {\n");
+        }
+    }
+
+    let mut intermediate_vars: HashMap<TensorId, String> = HashMap::new();
+
+    for &node_id in &group.nodes {
+        let node = nodes.iter().find(|n| n.id == node_id).unwrap();
+        let index_expr = if matmul_count > 0 {
+            "row * n + col"
+        } else {
+            "i"
+        };
+        let inline = emit_fused_op_inline(
+            node,
+            &input_map,
+            &output_map,
+            &intermediate_vars,
+            &weight_ptrs,
+            &n_names,
+            !wrap_whole_body,
+            index_expr,
+        );
+        out.push_str(&inline);
+        out.push('\n');
+
+        for &out_tensor in &node.outputs {
+            intermediate_vars.insert(out_tensor, format!("reg_{}", out_tensor.0));
+        }
+    }
+
+    if wrap_whole_body {
+        out.push_str("    }\n");
+    }
+
+    out.push_str("}\n");
+    out
+}
+
+fn emit_fused_op_inline(
+    node: &Node,
+    input_map: &HashMap<TensorId, String>,
+    output_map: &HashMap<TensorId, String>,
+    intermediates: &HashMap<TensorId, String>,
+    weight_ptrs: &HashMap<NodeId, String>,
+    n_names: &HashMap<NodeId, String>,
+    self_bounds: bool,
+    index_expr: &str,
+) -> String {
+    let input_bases: Vec<String> = node
+        .inputs
+        .iter()
+        .map(|&inp| {
+            input_map
+                .get(&inp)
+                .cloned()
+                .or_else(|| intermediates.get(&inp).cloned())
+                .unwrap_or_else(|| format!("UNKNOWN_{}", inp.0))
+        })
+        .collect();
+
+    match &node.op {
+        Op::Elementwise(e) => {
+            let input_accesses: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&inp| {
+                    if intermediates.contains_key(&inp) {
+                        intermediates[&inp].clone()
+                    } else if let Some(name) = input_map.get(&inp) {
+                        format!("{}[{}]", name, index_expr)
+                    } else {
+                        format!("UNKNOWN_{}", inp.0)
+                    }
+                })
+                .collect();
+            emit_fused_elementwise_inline(
+                &e.expr,
+                &input_accesses,
+                node.outputs[0],
+                output_map,
+                index_expr,
+            )
+        }
+        Op::MatMul(m) => {
+            let b_ptr = if m.b_is_weight {
+                weight_ptrs.get(&node.id).cloned()
+            } else {
+                input_bases.get(1).cloned()
+            };
+            let n_name = n_names
+                .get(&node.id)
+                .cloned()
+                .unwrap_or_else(|| "n".to_string());
+            emit_fused_matmul_inline(
+                m,
+                &input_bases[0],
+                b_ptr.as_deref(),
+                node.outputs[0],
+                node.id.0,
+                output_map,
+                &n_name,
+                self_bounds,
+            )
+        }
+        _ => format!("    // Unsupported fused op: {:?}\n", node.op),
+    }
+}
+
+fn emit_fused_elementwise_inline(
+    expr: &ElementwiseExpr,
+    inputs: &[String],
+    output_tensor: TensorId,
+    output_map: &HashMap<TensorId, String>,
+    index_expr: &str,
+) -> String {
+    let a = &inputs[0];
+    let reg = format!("reg_{}", output_tensor.0);
+
+    let body = match expr {
+        ElementwiseExpr::Silu => {
+            format!("float v = {}; {} = v / (1.0f + expf(-v));", a, reg)
+        }
+        ElementwiseExpr::Gelu => format!(
+            "float v = {}; float cdf = 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); {} = v * cdf;",
+            a, reg
+        ),
+        ElementwiseExpr::Relu => {
+            format!("float v = {}; {} = v > 0.0f ? v : 0.0f;", a, reg)
+        }
+        ElementwiseExpr::Add => format!("{} = {} + {};", reg, a, inputs[1]),
+        ElementwiseExpr::Mul => format!("{} = {} * {};", reg, a, inputs[1]),
+        ElementwiseExpr::Rsqrt => format!("{} = rsqrtf({});", reg, a),
+    };
+
+    let mut out = format!("    float {};\n    {};\n", reg, body);
+
+    if let Some(name) = output_map.get(&output_tensor) {
+        out.push_str(&format!(
+            "    {}[{}] = {};\n",
+            name, index_expr, reg
+        ));
+    }
+
+    out
+}
+
+fn emit_fused_matmul_inline(
+    m: &MatMul,
+    a_var: &str,
+    b_var: Option<&str>,
+    output_tensor: TensorId,
+    node_id: u32,
+    output_map: &HashMap<TensorId, String>,
+    n_name: &str,
+    self_bounds: bool,
+) -> String {
+    let k = m.k;
+    let reg = format!("reg_{}", output_tensor.0);
+    let b_ref = b_var
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("smid_kernel_{}_b_weight", node_id));
+
+    let outer_indent = if self_bounds { "        " } else { "    " };
+    let inner_indent = if self_bounds { "            " } else { "        " };
+
+    let mut body = String::new();
+    body.push_str(&format!("{}float {};\n", outer_indent, reg));
+    body.push_str(&format!("{}float acc_{} = 0.0f;\n", outer_indent, node_id));
+    body.push_str(&format!(
+        "{}for (uint32_t kk = 0; kk < {}; ++kk) {{\n",
+        outer_indent, k
+    ));
+    body.push_str(&format!(
+        "{}acc_{} += (float){}[row * {} + kk] * (float){}[kk * {} + col];\n",
+        inner_indent, node_id, a_var, k, b_ref, n_name
+    ));
+    body.push_str(&format!("{}}};\n", outer_indent));
+    body.push_str(&format!("{}{} = acc_{};\n", outer_indent, reg, node_id));
+
+    if let Some(name) = output_map.get(&output_tensor) {
+        body.push_str(&format!(
+            "{}{}[row * {} + col] = {};\n",
+            outer_indent, name, n_name, reg
+        ));
+    }
+
+    if self_bounds {
+        format!(
+            "    if (row < m && col < {}) {{\n{}}};\n",
+            n_name, body
+        )
+    } else {
+        body
+    }
+}
+
+/// Emit a fused sparse matmul with block-level predication.
+///
+/// `block_mask` is a `uint32_t` array where each bit indicates whether
+/// a tile of `block_k * block_n` elements is non-zero.  The kernel
+/// skips zero blocks, saving memory bandwidth and compute.
+fn emit_fused_sparse_matmul_inline(
+    m: &MatMul,
+    a_var: &str,
+    b_var: Option<&str>,
+    output_tensor: TensorId,
+    node_id: u32,
+    output_map: &HashMap<TensorId, String>,
+    n_name: &str,
+    self_bounds: bool,
+    block_k: u32,
+    block_n: u32,
+) -> String {
+    let k = m.k;
+    let reg = format!("reg_{}", output_tensor.0);
+    let b_ref = b_var
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("smid_kernel_{}_b_weight", node_id));
+    let mask_name = format!("smid_sparse_mask_{}", node_id);
+
+    let outer_indent = if self_bounds { "        " } else { "    " };
+    let inner_indent = if self_bounds { "            " } else { "        " };
+
+    let num_block_k = (k + block_k - 1) / block_k;
+    let num_block_n = (m.n + block_n - 1) / block_n;
+
+    let mut body = String::new();
+    body.push_str(&format!("{}float {};\n", outer_indent, reg));
+    body.push_str(&format!("{}float acc_{} = 0.0f;\n", outer_indent, node_id));
+    body.push_str(&format!(
+        "{}for (uint32_t bk = 0; bk < {}; ++bk) {{\n",
+        outer_indent, num_block_k
+    ));
+    body.push_str(&format!(
+        "{}uint32_t block_idx = bk * {} + (col / {});\n",
+        inner_indent, num_block_n, block_n
+    ));
+    body.push_str(&format!(
+        "{}uint32_t word = block_idx / 32;\n",
+        inner_indent
+    ));
+    body.push_str(&format!(
+        "{}uint32_t bit  = block_idx % 32;\n",
+        inner_indent
+    ));
+    body.push_str(&format!(
+        "{}if (({}[word] >> bit) & 1u) {{\n",
+        inner_indent, mask_name
+    ));
+    body.push_str(&format!(
+        "{}    for (uint32_t kk = bk * {}; kk < (bk + 1) * {} && kk < {}; ++kk) {{\n",
+        inner_indent, block_k, block_k, k
+    ));
+    body.push_str(&format!(
+        "{}        acc_{} += (float){}[row * {} + kk] * (float){}[kk * {} + col];\n",
+        inner_indent, node_id, a_var, k, b_ref, n_name
+    ));
+    body.push_str(&format!("{}    }}\n", inner_indent));
+    body.push_str(&format!("{}}}\n", inner_indent));
+    body.push_str(&format!("{}}};\n", outer_indent));
+    body.push_str(&format!("{}{} = acc_{};\n", outer_indent, reg, node_id));
+
+    if let Some(name) = output_map.get(&output_tensor) {
+        body.push_str(&format!(
+            "{}{}[row * {} + col] = {};\n",
+            outer_indent, name, n_name, reg
+        ));
+    }
+
+    if self_bounds {
+        format!(
+            "    if (row < m && col < {}) {{\n{}}};\n",
+            n_name, body
+        )
+    } else {
+        body
+    }
+}
+
+/// Emit a fused low-rank matmul decomposed into two smaller matmuls.
+///
+/// The original weight W (k x n) is approximated as U (k x rank) * V (rank x n).
+/// The kernel performs: tmp = A * U, then output = tmp * V, all in registers.
+fn emit_fused_lowrank_matmul_inline(
+    m: &MatMul,
+    a_var: &str,
+    u_var: &str,
+    v_var: &str,
+    rank: u32,
+    output_tensor: TensorId,
+    node_id: u32,
+    output_map: &HashMap<TensorId, String>,
+    n_name: &str,
+    self_bounds: bool,
+) -> String {
+    let k = m.k;
+    let reg = format!("reg_{}", output_tensor.0);
+    let tmp_reg = format!("tmp_{}", node_id);
+
+    let outer_indent = if self_bounds { "        " } else { "    " };
+    let inner_indent = if self_bounds { "            " } else { "        " };
+
+    let mut body = String::new();
+    body.push_str(&format!("{}float {};\n", outer_indent, reg));
+
+    // tmp = A @ U  (m x rank)
+    body.push_str(&format!("{}float {}[{}];\n", outer_indent, tmp_reg, rank));
+    body.push_str(&format!("{}for (uint32_t r = 0; r < {}; ++r) {{\n", outer_indent, rank));
+    body.push_str(&format!("{}    float acc = 0.0f;\n", outer_indent));
+    body.push_str(&format!(
+        "{}    for (uint32_t kk = 0; kk < {}; ++kk) {{\n",
+        outer_indent, k
+    ));
+    body.push_str(&format!(
+        "{}        acc += (float){}[row * {} + kk] * (float){}[kk * {} + r];\n",
+        outer_indent, a_var, k, u_var, rank
+    ));
+    body.push_str(&format!("{}    }}\n", outer_indent));
+    body.push_str(&format!("{}    {}[r] = acc;\n", outer_indent, tmp_reg));
+    body.push_str(&format!("{}}};\n", outer_indent));
+
+    // output = tmp @ V  (rank x n)
+    body.push_str(&format!("{}float acc_{} = 0.0f;\n", outer_indent, node_id));
+    body.push_str(&format!(
+        "{}for (uint32_t r = 0; r < {}; ++r) {{\n",
+        outer_indent, rank
+    ));
+    body.push_str(&format!(
+        "{}    acc_{} += {}[r] * (float){}[r * {} + col];\n",
+        outer_indent, node_id, tmp_reg, v_var, n_name
+    ));
+    body.push_str(&format!("{}}};\n", outer_indent));
+    body.push_str(&format!("{}{} = acc_{};\n", outer_indent, reg, node_id));
+
+    if let Some(name) = output_map.get(&output_tensor) {
+        body.push_str(&format!(
+            "{}{}[row * {} + col] = {};\n",
+            outer_indent, name, n_name, reg
+        ));
+    }
+
+    if self_bounds {
+        format!(
+            "    if (row < m && col < {}) {{\n{}}};\n",
+            n_name, body
+        )
+    } else {
+        body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smid_ir::{
+        ir::{IrModule, Node, NodeId, TensorId},
+        ops::{DType, Elementwise, ElementwiseExpr, MatMul, Op},
+    };
+    use crate::fusion::fuse_module;
+
+    fn matmul_node(id: u32, input: u32, output: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 32,
+                n: 64,
+                k: 128,
+                a_dtype: DType::F16,
+                b_dtype: DType::F16,
+                c_dtype: DType::F16,
+                b_is_weight: true,
+                weight_name: None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
+    fn silu_node(id: u32, input: u32, output: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::Silu,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
+    #[test]
+    fn emit_elementwise_chain_fused_kernel() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                silu_node(0, 0, 1),
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Gelu,
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                silu_node(2, 2, 3),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+
+        // Should be a single kernel, not three separate ones.
+        assert!(kernel.contains("__global__ void smid_fused_0"));
+        assert!(kernel.contains("reg_1"));
+        assert!(kernel.contains("reg_2"));
+        assert!(kernel.contains("reg_3"));
+        // Should read from input and write to output.
+        assert!(kernel.contains("input_0[i]"));
+        assert!(kernel.contains("output_0[i] = reg_3"));
+        // Should contain Silu and Gelu bodies.
+        assert!(kernel.contains("expf(-v)"));
+        assert!(kernel.contains("tanhf"));
+    }
+
+    #[test]
+    fn emit_matmul_elementwise_fused_kernel() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![matmul_node(0, 0, 1), silu_node(1, 1, 2)],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+
+        // Should be a single 2D kernel.
+        assert!(kernel.contains("__global__ void smid_fused_0"));
+        assert!(kernel.contains("uint32_t row = blockIdx.y"));
+        assert!(kernel.contains("uint32_t col = blockIdx.x"));
+        assert!(kernel.contains("if (row < m && col < n)"));
+        // Matmul body.
+        assert!(kernel.contains("acc_0"));
+        assert!(kernel.contains("row * 128 + kk"));
+        // Silu epilogue.
+        assert!(kernel.contains("reg_2 = v / (1.0f + expf(-v))"));
+        // Output write.
+        assert!(kernel.contains("output_0[row * n + col] = reg_2"));
+    }
+
+    #[test]
+    fn emit_qkv_fused_kernel() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1), TensorId(2), TensorId(3)],
+            nodes: vec![
+                matmul_node(0, 0, 1),
+                matmul_node(1, 0, 2),
+                matmul_node(2, 0, 3),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+
+        // Single kernel with three matmul bodies.
+        assert!(kernel.contains("__global__ void smid_fused_0"));
+        // Each matmul has its own bounds check.
+        assert!(kernel.contains("if (row < m && col < n_0)"));
+        assert!(kernel.contains("if (row < m && col < n_1)"));
+        assert!(kernel.contains("if (row < m && col < n_2)"));
+        // Three output writes.
+        assert!(kernel.contains("output_0[row * n_0 + col]"));
+        assert!(kernel.contains("output_1[row * n_1 + col]"));
+        assert!(kernel.contains("output_2[row * n_2 + col]"));
+    }
+
+    #[test]
+    fn emit_constant_folded_fused_matmul() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 4,
+                        k: 4,
+                        a_dtype: DType::F16,
+                        b_dtype: DType::F16,
+                        c_dtype: DType::F16,
+                        b_is_weight: true,
+                        weight_name: Some("test.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                silu_node(1, 1, 2),
+            ],
+        };
+        let mut weights = WeightMap::new();
+        weights.insert(
+            0,
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+                15.0, 16.0,
+            ],
+        );
+
+        let groups = fuse_module(&module);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &weights);
+
+        // Should embed constant weight array.
+        assert!(kernel.contains("__constant__ float smid_kernel_0_b_weight"));
+        // Should NOT take B as an argument.
+        assert!(!kernel.contains("const float* weight_0"));
+        // Should reference the constant in the matmul body.
+        assert!(kernel.contains("smid_kernel_0_b_weight[kk * n + col]"));
+    }
+
+    #[test]
+    fn emit_sparse_matmul_inline_kernel() {
+        let m = MatMul {
+            m: 32,
+            n: 64,
+            k: 128,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: true,
+            weight_name: None,
+        };
+        let mut out_map = HashMap::new();
+        out_map.insert(TensorId(1), "output_0".into());
+        let kernel = emit_fused_sparse_matmul_inline(
+            &m,
+            "input_0",
+            None,
+            TensorId(1),
+            0,
+            &out_map,
+            "n",
+            true,
+            16,
+            16,
+        );
+        assert!(kernel.contains("if (row < m && col < n)"));
+        assert!(kernel.contains("smid_sparse_mask_0"));
+        assert!(kernel.contains("uint32_t word = block_idx / 32;"));
+        assert!(kernel.contains("uint32_t bit  = block_idx % 32;"));
+        assert!(kernel.contains("if ((smid_sparse_mask_0[word] >> bit) & 1u)"));
+        assert!(kernel.contains("output_0[row * n + col]"));
+    }
+
+    #[test]
+    fn emit_lowrank_matmul_inline_kernel() {
+        let m = MatMul {
+            m: 32,
+            n: 64,
+            k: 128,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: true,
+            weight_name: None,
+        };
+        let mut out_map = HashMap::new();
+        out_map.insert(TensorId(1), "output_0".into());
+        let kernel = emit_fused_lowrank_matmul_inline(
+            &m,
+            "input_0",
+            "u_weight",
+            "v_weight",
+            8,
+            TensorId(1),
+            0,
+            &out_map,
+            "n",
+            true,
+        );
+        assert!(kernel.contains("if (row < m && col < n)"));
+        // Two matmuls fused: A @ U then tmp @ V
+        assert!(kernel.contains("u_weight"));
+        assert!(kernel.contains("v_weight"));
+        assert!(kernel.contains("tmp_0[8]"));
+        assert!(kernel.contains("output_0[row * n + col]"));
+    }
+}

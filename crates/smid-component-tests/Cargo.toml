@@ -1,0 +1,28 @@
+[package]
+name = "smid-component-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "L0/L1 component verifiers — smoke + per-kernel correctness against the CPU reference."
+
+[dependencies]
+smid-ir = { workspace = true }
+smid-runtime = { workspace = true }
+smid-storage = { workspace = true }
+smid-orchestrate = { workspace = true }
+smid-eval = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+fastrand = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+
+[lib]
+name = "smid_component_tests"

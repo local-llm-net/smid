@@ -12,14 +12,15 @@ use std::sync::Arc;
 use smid_algorithms::{default_catalog, op_kind_of};
 use smid_codegen_cpu::emitter::emit as emit_cpu;
 use smid_codegen_cuda::emitter::emit_and_compile as emit_gpu;
-use smid_ingest::ir_builder::{build_llama_ir, LlamaConfig};
+use smid_ingest::ir_builder::{build_model_ir, ModelConfig, Architecture};
 use smid_ir::archive::{serialize, IrArchive};
 use smid_selection::optimizer::select;
 
 #[test]
 fn e2e_pipeline_smoke() {
     // 1. Build a simplified Llama IR module.
-    let config = LlamaConfig {
+    let config = ModelConfig {
+        architecture: Architecture::Llama,
         vocab_size: 128,
         hidden_size: 32,
         num_layers: 2,
@@ -28,14 +29,19 @@ fn e2e_pipeline_smoke() {
         intermediate_size: 64,
         max_position_embeddings: 128,
         rms_norm_eps: 1e-5,
+        sliding_window: 0,
+        rope_theta: 10000.0,
     };
-    let module = build_llama_ir(&config, &[]);
+    let module = build_model_ir(&config, &[]);
     module.validate_ssa().expect("IR must be valid SSA");
 
     // 2. Select exact-only algorithms.
     let catalog = default_catalog();
-    let bundle = smid_analysis::bundle::AnalysisBundle {};
-    let target = smid_algorithms::algorithm::Target { id: "test".into() };
+    let bundle = smid_analysis::bundle::AnalysisBundle::new(module.nodes.len() as u32);
+    let target = smid_algorithms::algorithm::Target {
+        id: "test".into(),
+        hbm_bandwidth_gb_s: 3350,
+    };
     let selection = select(&module, &bundle, &catalog, &target).expect("selection must succeed");
     assert!(!selection.choices.is_empty());
     assert_eq!(selection.choices.len(), module.nodes.len());

@@ -1,0 +1,759 @@
+//! CUDA kernel templates for exact operations.
+//!
+//! Phase 1 emits real but simple kernels — correctness first, optimization later.
+//! These are naive reference implementations, not CUTLASS-tuned. They prove the
+//! codegen → nvcc → cubin → runtime pipeline end-to-end.
+
+use smid_ir::ops::{
+    DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, MatMul, Norm, Op, Reduce,
+    ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
+};
+
+/// Map a `DType` to its CUDA C type name.
+fn cuda_type(dt: DType) -> &'static str {
+    match dt {
+        DType::F32 => "float",
+        DType::F16 => "__half",
+        DType::Bf16 => "__nv_bfloat16",
+        DType::F8e4m3 => "__nv_fp8_e4m3",
+        DType::F8e5m2 => "__nv_fp8_e5m2",
+        DType::I32 => "int32_t",
+        DType::I8 => "int8_t",
+        DType::U8 => "uint8_t",
+    }
+}
+
+/// Emit the body of a CUDA kernel for an operation.
+pub fn emit_kernel_body(op: &Op, name: &str) -> String {
+    emit_kernel_body_with_weights(op, name, None)
+}
+
+/// Emit the body of a CUDA kernel, optionally with constant-folded weights.
+///
+/// `weight_data` is the B matrix for `MatMul` when `b_is_weight` is true.
+/// If provided, the kernel embeds the weight as a `__constant__` array
+/// and only takes A and C as arguments.
+pub fn emit_kernel_body_with_weights(
+    op: &Op,
+    name: &str,
+    weight_data: Option<&[f32]>,
+) -> String {
+    match op {
+        Op::MatMul(m) if m.b_is_weight && weight_data.is_some() => {
+            let data = weight_data.unwrap();
+            let rows = m.k as usize;
+            let cols = m.n as usize;
+            emit_constant_folded_matmul_kernel(data, rows, cols, m.a_dtype, m.c_dtype, name)
+        }
+        Op::MatMul(m) => emit_matmul_kernel(m, name),
+        Op::Softmax(s) => emit_softmax_kernel(s, name),
+        Op::Norm(n) => emit_norm_kernel(n, name),
+        Op::Elementwise(e) => emit_elementwise_kernel(e, name),
+        Op::Gather(g) => emit_gather_kernel(g, name),
+        Op::Reduce(r) => emit_reduce_kernel(r, name),
+        Op::KvRead(k) => emit_kv_read_kernel(k, name),
+        Op::KvWrite(k) => emit_kv_write_kernel(k, name),
+        Op::Sample(s) => emit_sample_kernel(s, name),
+        Op::Contract(c) => emit_contract_kernel(c, name),
+        Op::RotaryPositionEmbedding(r) => emit_rope_kernel(r, name),
+    }
+}
+
+/// Minimum dimension for WMMA tensor cores.
+const WMMA_TILE: u32 = 16;
+
+/// Check whether a matmul should use the WMMA tensor-core path.
+fn use_tensor_cores(m: u32, n: u32, k: u32, dtype: DType) -> bool {
+    matches!(dtype, DType::F16 | DType::Bf16)
+        && m >= WMMA_TILE
+        && n >= WMMA_TILE
+        && k >= WMMA_TILE
+        && m % WMMA_TILE == 0
+        && n % WMMA_TILE == 0
+        && k % WMMA_TILE == 0
+}
+
+fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
+    let ta = cuda_type(m.a_dtype);
+    let tb = cuda_type(m.b_dtype);
+    let tc = cuda_type(m.c_dtype);
+    let use_f16 = matches!(m.a_dtype, DType::F16)
+        && matches!(m.b_dtype, DType::F16)
+        && matches!(m.c_dtype, DType::F16);
+
+    // Phase 1: use tensor cores for large, tile-aligned fp16/bf16 shapes.
+    if use_tensor_cores(m.m, m.n, m.k, m.a_dtype) {
+        return emit_matmul_tensorcore_kernel(m, name);
+    }
+
+    if use_f16 {
+        // Naive FP16 matmul with float accumulator.
+        format!(
+            "__global__ void {name}(const {ta}* a, const {tb}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < k; ++i) {{
+            float av = __half2float(a[row * k + i]);
+            float bv = __half2float(b[i * n + col]);
+            acc = fmaf(av, bv, acc);
+        }}
+        c[row * n + col] = __float2half(acc);
+    }}
+}}\n",
+            name = name,
+            ta = ta,
+            tb = tb,
+            tc = tc
+        )
+    } else {
+        // Generic float accumulator version.
+        format!(
+            "__global__ void {name}(const {ta}* a, const {tb}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < k; ++i) {{
+            acc += (float)a[row * k + i] * (float)b[i * n + col];
+        }}
+        c[row * n + col] = ({tc})acc;
+    }}
+}}\n",
+            name = name,
+            ta = ta,
+            tb = tb,
+            tc = tc
+        )
+    }
+}
+
+/// Emit a WMMA tensor-core GEMM kernel for tile-aligned fp16/bf16 shapes.
+///
+/// Phase 1: one warp (32 threads) per 16x16 output tile.
+/// Each block has 32 threads and computes one tile.
+fn emit_matmul_tensorcore_kernel(m: &MatMul, name: &str) -> String {
+    let tc = cuda_type(m.c_dtype);
+    let elem_type = match m.a_dtype {
+        DType::F16 => "__half",
+        DType::Bf16 => "__nv_bfloat16",
+        _ => unreachable!(),
+    };
+    let wmma_elem = match m.a_dtype {
+        DType::F16 => "__half",
+        DType::Bf16 => "__nv_bfloat16",
+        _ => unreachable!(),
+    };
+
+    format!(
+        "#include <mma.h>\n\
+__global__ void {name}(const {elem_type}* a, const {elem_type}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
+    using namespace nvcuda::wmma;
+
+    int tile_m = blockIdx.y;
+    int tile_n = blockIdx.x;
+
+    if (tile_m * 16 >= m || tile_n * 16 >= n) return;
+
+    fragment<accumulator, 16, 16, 16, {wmma_elem}> acc;
+    fill_fragment(acc, ({wmma_elem})0.0f);
+
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
+        fragment<matrix_a, 16, 16, 16, {wmma_elem}, row_major> a_frag;
+        fragment<matrix_b, 16, 16, 16, {wmma_elem}, col_major> b_frag;
+
+        load_matrix_sync(a_frag, a + tile_m * 16 * k + tile_k, k);
+        load_matrix_sync(b_frag, b + tile_k * n + tile_n * 16, n);
+        mma_sync(acc, a_frag, b_frag, acc);
+    }}
+
+    store_matrix_sync(c + tile_m * 16 * n + tile_n * 16, acc, n, mem_row_major);
+}}
+",
+        name = name,
+        elem_type = elem_type,
+        tc = tc,
+        wmma_elem = wmma_elem
+    )
+}
+
+fn emit_softmax_kernel(_s: &Softmax, name: &str) -> String {
+    format!(
+        "__global__ void {name}(const float* in, float* out, uint32_t dim) {{
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    if (row >= dim) return;
+
+    __shared__ float s_max;
+    __shared__ float s_sum;
+
+    // Step 1: find max
+    float local_max = -INFINITY;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {{
+        float v = in[row * dim + i];
+        if (v > local_max) local_max = v;
+    }}
+    // simple warp-level reduction would go here; for Phase 1 we use atomic
+    if (tid == 0) s_max = -INFINITY;
+    __syncthreads();
+    atomicMax((int*)&s_max, __float_as_int(local_max));
+    __syncthreads();
+
+    // Step 2: compute exp(x - max) and sum
+    float local_sum = 0.0f;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {{
+        float ev = expf(in[row * dim + i] - s_max);
+        out[row * dim + i] = ev;
+        local_sum += ev;
+    }}
+    if (tid == 0) s_sum = 0.0f;
+    __syncthreads();
+    atomicAdd(&s_sum, local_sum);
+    __syncthreads();
+
+    // Step 3: normalize
+    float inv_sum = 1.0f / s_sum;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {{
+        out[row * dim + i] *= inv_sum;
+    }}
+}}\n",
+        name = name
+    )
+}
+
+fn emit_norm_kernel(n: &Norm, name: &str) -> String {
+    let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
+    let has_gamma = n.has_gamma;
+    let has_beta = n.has_beta;
+
+    let gamma_arg = if has_gamma { "const float* gamma," } else { "" };
+    let beta_arg = if has_beta { "const float* beta," } else { "" };
+    let gamma_load = if has_gamma { "float g = gamma[i];" } else { "float g = 1.0f;" };
+    let beta_load = if has_beta { "float b = beta[i];" } else { "float b = 0.0f;" };
+
+    format!(
+        "__global__ void {name}(const float* in, {gamma_arg} {beta_arg} float* out, uint32_t size) {{
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t stride = blockDim.x;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (uint32_t i = tid; i < {norm_size}; i += stride) {{
+        float v = in[row * {norm_size} + i];
+        sum += v;
+        sum_sq += v * v;
+    }}
+    // Phase 1: single-thread reduction (slow but correct)
+    if (tid == 0) {{
+        float mean = sum / {norm_size};
+        float var = sum_sq / {norm_size} - mean * mean;
+        float inv_rms = rsqrtf(var + 1e-5f);
+        for (uint32_t i = 0; i < {norm_size}; ++i) {{
+            float v = in[row * {norm_size} + i];
+            {gamma_load}
+            {beta_load}
+            out[row * {norm_size} + i] = (v - mean) * inv_rms * g + b;
+        }}
+    }}
+}}\n",
+        name = name,
+        norm_size = norm_size,
+        gamma_arg = gamma_arg,
+        beta_arg = beta_arg,
+        gamma_load = gamma_load,
+        beta_load = beta_load
+    )
+}
+
+fn emit_elementwise_kernel(e: &Elementwise, name: &str) -> String {
+    let body = match e.expr {
+        ElementwiseExpr::Silu => "float v = a[i]; out[i] = v / (1.0f + expf(-v));",
+        ElementwiseExpr::Gelu => "float v = a[i]; float cdf = 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); out[i] = v * cdf;",
+        ElementwiseExpr::Relu => "float v = a[i]; out[i] = v > 0.0f ? v : 0.0f;",
+        ElementwiseExpr::Add => "out[i] = a[i] + b[i];",
+        ElementwiseExpr::Mul => "out[i] = a[i] * b[i];",
+        ElementwiseExpr::Rsqrt => "out[i] = rsqrtf(a[i]);",
+    };
+
+    let sig = match e.expr {
+        ElementwiseExpr::Add | ElementwiseExpr::Mul => {
+            format!(
+                "__global__ void {name}(const float* a, const float* b, float* out, uint32_t n)"
+            )
+        }
+        _ => format!("__global__ void {name}(const float* a, float* out, uint32_t n)"),
+    };
+
+    format!(
+        "{sig} {{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        {body}
+    }}
+}}\n",
+        sig = sig,
+        body = body
+    )
+}
+
+fn emit_gather_kernel(g: &Gather, name: &str) -> String {
+    format!(
+        "__global__ void {name}(const uint32_t* indices, const float* table, float* out, uint32_t n) {{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        uint32_t idx = indices[i];
+        if (idx < {vocab_size}) {{
+            for (uint32_t j = 0; j < {embedding_dim}; ++j) {{
+                out[i * {embedding_dim} + j] = table[idx * {embedding_dim} + j];
+            }}
+        }}
+    }}
+}}\n",
+        name = name,
+        vocab_size = g.vocab_size,
+        embedding_dim = g.embedding_dim
+    )
+}
+
+fn emit_reduce_kernel(r: &Reduce, name: &str) -> String {
+    match r.op {
+        ReduceOp::Argmax => format!(
+            "__global__ void {name}(const float* in, uint32_t* out, uint32_t dim) {{
+    uint32_t row = blockIdx.x;
+    if (row >= dim) return;
+    float best = -INFINITY;
+    uint32_t best_idx = 0;
+    for (uint32_t i = 0; i < dim; ++i) {{
+        float v = in[row * dim + i];
+        if (v > best) {{ best = v; best_idx = i; }}
+    }}
+    out[row] = best_idx;
+}}\n",
+            name = name
+        ),
+        ReduceOp::Sum => format!(
+            "__global__ void {name}(const float* in, float* out, uint32_t dim) {{
+    uint32_t row = blockIdx.x;
+    if (row >= dim) return;
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < dim; ++i) {{
+        sum += in[row * dim + i];
+    }}
+    out[row] = sum;
+}}\n",
+            name = name
+        ),
+        ReduceOp::Max => format!(
+            "__global__ void {name}(const float* in, float* out, uint32_t dim) {{
+    uint32_t row = blockIdx.x;
+    if (row >= dim) return;
+    float best = -INFINITY;
+    for (uint32_t i = 0; i < dim; ++i) {{
+        float v = in[row * dim + i];
+        if (v > best) best = v;
+    }}
+    out[row] = best;
+}}\n",
+            name = name
+        ),
+    }
+}
+
+fn emit_kv_read_kernel(_k: &KvRead, name: &str) -> String {
+    format!(
+        "__global__ void {name}(const float* cache, uint32_t pos, float* out, uint32_t size) {{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {{
+        out[i] = cache[pos * size + i];
+    }}
+}}\n",
+        name = name
+    )
+}
+
+fn emit_kv_write_kernel(_k: &KvWrite, name: &str) -> String {
+    format!(
+        "__global__ void {name}(float* cache, uint32_t pos, const float* in, uint32_t size) {{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {{
+        cache[pos * size + i] = in[i];
+    }}
+}}\n",
+        name = name
+    )
+}
+
+fn emit_sample_kernel(_s: &Sample, name: &str) -> String {
+    // Greedy argmax sample.
+    format!(
+        "__global__ void {name}(const float* logits, uint32_t* out, uint32_t vocab_size) {{
+    // Single-thread greedy argmax for Phase 1
+    float best = -INFINITY;
+    uint32_t best_idx = 0;
+    for (uint32_t i = 0; i < vocab_size; ++i) {{
+        float v = logits[i];
+        if (v > best) {{ best = v; best_idx = i; }}
+    }}
+    *out = best_idx;
+}}\n",
+        name = name
+    )
+}
+
+/// Emit a matmul kernel with the B matrix baked in as a `__constant__` array.
+///
+/// Phase 1: uses float32 constants regardless of original dtype.
+/// The weight tensor is stored in column-major order (B[i * cols + j]).
+fn emit_constant_folded_matmul_kernel(
+    data: &[f32],
+    rows: usize,
+    cols: usize,
+    a_dtype: DType,
+    c_dtype: DType,
+    name: &str,
+) -> String {
+    let ta = cuda_type(a_dtype);
+    let tc = cuda_type(c_dtype);
+    let total_elems = rows * cols;
+
+    // Build the constant array initializer.
+    let mut init = String::with_capacity(data.len() * 12);
+    for (i, v) in data.iter().enumerate() {
+        if i > 0 {
+            init.push_str(", ");
+        }
+        if i % 8 == 0 {
+            init.push('\n');
+        }
+        init.push_str(&format!("{:.6e}f", v));
+    }
+
+    format!(
+        "__constant__ float {name}_b_weight[{total_elems}] = {{{init}
+}};
+
+__global__ void {name}(const {ta}* a, {tc}* c, uint32_t m) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t k = {rows};
+    uint32_t n = {cols};
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < k; ++i) {{
+            float av = (float)a[row * k + i];
+            float bv = {name}_b_weight[i * n + col];
+            acc = fmaf(av, bv, acc);
+        }}
+        c[row * n + col] = ({tc})acc;
+    }}
+}}
+",
+        name = name,
+        ta = ta,
+        tc = tc,
+        total_elems = total_elems,
+        rows = rows,
+        cols = cols,
+        init = init
+    )
+}
+
+fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
+    let half_dim = r.head_dim / 2;
+    let num_elements = r.num_heads * r.head_dim;
+    format!(
+        "#include <math.h>\n\
+__constant__ float {name}_cos[{max_pos}][{half_dim}];\n\
+__constant__ float {name}_sin[{max_pos}][{half_dim}];\n\
+\n\
+__global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem) {{\n\
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
+    if (i >= nelem) return;\n\
+    uint32_t head = i / {head_dim};\n\
+    uint32_t d = i % {head_dim};\n\
+    uint32_t pair = d / 2;\n\
+    float x0 = x[i];\n\
+    float x1 = (d % 2 == 0) ? x[i + 1] : x[i - 1];\n\
+    float cs = {name}_cos[pos][pair];\n\
+    float sn = {name}_sin[pos][pair];\n\
+    if (d % 2 == 0) {{\n\
+        out[i] = x0 * cs - x1 * sn;\n\
+    }} else {{\n\
+        out[i] = x1 * cs + x0 * sn;\n\
+    }}\n\
+}}\n",
+        name = name,
+        max_pos = r.max_position_embeddings,
+        half_dim = half_dim,
+        head_dim = r.head_dim
+    )
+}
+
+/// Emit a Contract CUDA kernel for tensor contraction.
+///
+/// Phase 1: handles single-dimension contraction (generalized matmul).
+/// Multi-dimension contractions fall back to the stub.
+fn emit_contract_kernel(contract: &smid_ir::ops::Contract, name: &str) -> String {
+    if contract.contract_dims.len() != 1 {
+        return emit_contract_stub(name);
+    }
+
+    let (da, db) = contract.contract_dims[0];
+    let k = contract.a_shape[da] as usize;
+    let a_nelem: usize = contract.a_shape.iter().map(|&s| s as usize).product();
+    let b_nelem: usize = contract.b_shape.iter().map(|&s| s as usize).product();
+    let rank_a = contract.a_shape.len();
+    let rank_b = contract.b_shape.len();
+
+    // Compute strides for A and B to map from flat index.
+    let a_strides: Vec<usize> = contract.a_shape.iter()
+        .rev()
+        .scan(1usize, |s, &dim| { let cur = *s; *s *= dim as usize; Some(cur) })
+        .collect::<Vec<_>>().into_iter().rev().collect();
+    let b_strides: Vec<usize> = contract.b_shape.iter()
+        .rev()
+        .scan(1usize, |s, &dim| { let cur = *s; *s *= dim as usize; Some(cur) })
+        .collect::<Vec<_>>().into_iter().rev().collect();
+
+    // Output size = product of uncontracted dims of A * uncontracted dims of B
+    let a_free_nelem: usize = contract.a_shape.iter().enumerate()
+        .filter(|&(d, _)| d != da).map(|(_, &s)| s as usize).product();
+    let b_free_nelem: usize = contract.b_shape.iter().enumerate()
+        .filter(|&(d, _)| d != db).map(|(_, &s)| s as usize).product();
+    let out_nelem = a_free_nelem * b_free_nelem;
+
+    // Build index-decoding logic.
+    // a_free_dims: list of (size, stride) for A's uncontracted dims (in order)
+    let a_free_dims: Vec<(usize, usize)> = contract.a_shape.iter().enumerate()
+        .filter(|&(d, _)| d != da)
+        .map(|(d, &sz)| (sz as usize, a_strides[d]))
+        .collect();
+    let b_free_dims: Vec<(usize, usize)> = contract.b_shape.iter().enumerate()
+        .filter(|&(d, _)| d != db)
+        .map(|(d, &sz)| (sz as usize, b_strides[d]))
+        .collect();
+
+    let a_cont_stride = a_strides[da];
+    let b_cont_stride = b_strides[db];
+
+    let a_free_count = a_free_dims.len();
+    let b_free_count = b_free_dims.len();
+
+    // Build C string for decoding A flat index from tid.
+    let mut a_decode = String::new();
+    if a_free_count > 0 {
+        a_decode.push_str(&format!("uint32_t a_free = tid % {}u;\n", a_free_nelem));
+        a_decode.push_str("uint32_t a_flat = 0;\n");
+        a_decode.push_str("uint32_t tmp = a_free;\n");
+        for (i, (sz, stride)) in a_free_dims.iter().enumerate().rev() {
+            if i == 0 {
+                a_decode.push_str(&format!("a_flat += tmp * {}u;\n", stride));
+            } else {
+                let divisor: usize = a_free_dims[..i].iter().map(|(s, _)| s).product();
+                a_decode.push_str(&format!("a_flat += (tmp / {}u) * {}u;\n", divisor, stride));
+                a_decode.push_str(&format!("tmp %= {}u;\n", divisor));
+            }
+        }
+    } else {
+        a_decode.push_str("uint32_t a_flat = 0;\n");
+    }
+
+    let mut b_decode = String::new();
+    if b_free_count > 0 {
+        b_decode.push_str(&format!("uint32_t b_free = (tid / {}u) % {}u;\n", a_free_nelem, b_free_nelem));
+        b_decode.push_str("uint32_t b_flat = 0;\n");
+        b_decode.push_str("uint32_t tmp = b_free;\n");
+        for (i, (sz, stride)) in b_free_dims.iter().enumerate().rev() {
+            if i == 0 {
+                b_decode.push_str(&format!("b_flat += tmp * {}u;\n", stride));
+            } else {
+                let divisor: usize = b_free_dims[..i].iter().map(|(s, _)| s).product();
+                b_decode.push_str(&format!("b_flat += (tmp / {}u) * {}u;\n", divisor, stride));
+                b_decode.push_str(&format!("tmp %= {}u;\n", divisor));
+            }
+        }
+    } else {
+        b_decode.push_str("uint32_t b_flat = 0;\n");
+    }
+
+    format!(
+        "#include <stdint.h>\n\
+__global__ void {name}(const float* a, const float* b, float* c) {{
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= {out_nelem}u) return;
+
+    {a_decode}
+    {b_decode}
+
+    float acc = 0.0f;
+    for (uint32_t ci = 0; ci < {k}u; ++ci) {{
+        uint32_t a_lin = a_flat + ci * {a_cont_stride}u;
+        uint32_t b_lin = b_flat + ci * {b_cont_stride}u;
+        acc += a[a_lin] * b[b_lin];
+    }}
+    c[tid] = acc;
+}}\n",
+        name = name,
+        k = k,
+        out_nelem = out_nelem,
+        a_cont_stride = a_cont_stride,
+        b_cont_stride = b_cont_stride,
+        a_decode = a_decode,
+        b_decode = b_decode,
+    )
+}
+
+fn emit_contract_stub(name: &str) -> String {
+    format!(
+        "__global__ void {name}(const void* a, const void* b, void* c) {{
+    // Contract stub — Phase 1: not yet implemented
+}}\n",
+        name = name
+    )
+}
+
+/// Emit a Maddness-style LUT matmul kernel (gather + add pattern).
+///
+/// Phase 2: simplified scaffold.  The weight matrix is product-quantized
+/// into `num_subspaces` subspaces, each with `num_centroids` centroids.
+/// `codes` holds the per-row centroid index for each subspace.
+/// `lut` holds precomputed partial products: lut[subspace][centroid][col].
+/// The kernel gathers the appropriate LUT entry per subspace and accumulates.
+pub fn emit_lut_matmul_kernel(
+    m: u32,
+    n: u32,
+    num_subspaces: u32,
+    num_centroids: u32,
+    name: &str,
+) -> String {
+    format!(
+        "__global__ void {name}(const float* a, const uint8_t* codes, const float* lut, float* c, uint32_t m, uint32_t n, uint32_t k) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        uint32_t subspace_size = k / {num_subspaces};
+        for (uint32_t s = 0; s < {num_subspaces}; ++s) {{
+            uint32_t code = codes[row * {num_subspaces} + s];
+            float lut_val = lut[(s * {num_centroids} + code) * n + col];
+            acc += lut_val;
+        }}
+        c[row * n + col] = acc;
+    }}
+}}
+",
+        name = name,
+        num_subspaces = num_subspaces,
+        num_centroids = num_centroids,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smid_ir::ops::{DType, MatMul};
+
+    #[test]
+    fn tensorcore_kernel_emitted_for_aligned_fp16() {
+        let m = MatMul {
+            m: 128,
+            n: 128,
+            k: 128,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: false,
+            weight_name: None,
+        };
+        let kernel = emit_matmul_kernel(&m, "test_tc");
+        assert!(kernel.contains("#include <mma.h>"));
+        assert!(kernel.contains("nvcuda::wmma"));
+        assert!(kernel.contains("load_matrix_sync"));
+        assert!(kernel.contains("mma_sync"));
+        assert!(kernel.contains("store_matrix_sync"));
+        assert!(kernel.contains("fragment<accumulator"));
+        // Should use __half for fp16.
+        assert!(kernel.contains("const __half* a"));
+    }
+
+    #[test]
+    fn tensorcore_kernel_emitted_for_aligned_bf16() {
+        let m = MatMul {
+            m: 64,
+            n: 64,
+            k: 64,
+            a_dtype: DType::Bf16,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::Bf16,
+            b_is_weight: false,
+            weight_name: None,
+        };
+        let kernel = emit_matmul_kernel(&m, "test_tc_bf16");
+        assert!(kernel.contains("#include <mma.h>"));
+        assert!(kernel.contains("__nv_bfloat16"));
+    }
+
+    #[test]
+    fn naive_kernel_for_small_shapes() {
+        let m = MatMul {
+            m: 7,
+            n: 13,
+            k: 29,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: false,
+            weight_name: None,
+        };
+        let kernel = emit_matmul_kernel(&m, "test_small");
+        assert!(!kernel.contains("wmma"));
+        assert!(kernel.contains("__half2float"));
+    }
+
+    #[test]
+    fn naive_kernel_for_unaligned_shapes() {
+        let m = MatMul {
+            m: 32,
+            n: 33,
+            k: 64,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: false,
+            weight_name: None,
+        };
+        let kernel = emit_matmul_kernel(&m, "test_unaligned");
+        assert!(!kernel.contains("wmma"));
+        assert!(kernel.contains("__half2float"));
+    }
+
+    #[test]
+    fn naive_kernel_for_f32() {
+        let m = MatMul {
+            m: 128,
+            n: 128,
+            k: 128,
+            a_dtype: DType::F32,
+            b_dtype: DType::F32,
+            c_dtype: DType::F32,
+            b_is_weight: false,
+            weight_name: None,
+        };
+        let kernel = emit_matmul_kernel(&m, "test_f32");
+        assert!(!kernel.contains("wmma"));
+        assert!(kernel.contains("float* a"));
+    }
+
+    #[test]
+    fn lut_matmul_kernel_emitted() {
+        let kernel = emit_lut_matmul_kernel(32, 64, 16, 256, "test_lut");
+        assert!(kernel.contains("__global__ void test_lut"));
+        assert!(kernel.contains("const uint8_t* codes"));
+        assert!(kernel.contains("const float* lut"));
+        // Gather + add pattern.
+        assert!(kernel.contains("float lut_val = lut["));
+        assert!(kernel.contains("acc += lut_val;"));
+    }
+}

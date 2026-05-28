@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod archive;
+pub mod binary;
 pub mod ir;
 pub mod ops;
 pub mod types;

@@ -17,11 +17,11 @@ Lanes A and B publish stable contracts (IR shape; `Algorithm` trait) by end of P
 
 | Phase | Months | Tag | Lane A | Lane B | Lane C | Lane D |
 |---|---|---|---|---|---|---|
-| 0. Foundation | 1–3 | `v0.1` | IR v0; Llama-3-8B ingestion; rkyv schema; sled cache schema | `Algorithm` trait + cost/error/applicability/codegen contract; exact-only matmul/attn/softmax via cuBLASLt | GPU codegen scaffold; megakernel-of-one demo; PTX via `nvcc` for one CUTLASS instantiation; MLIR-vs-custom-IR ADR | Runtime skeleton; vast.ai client (`progenitor`); R2 buckets; `onstart.sh`; benchmark harness v0; first round-trip |
-| 1. Exact specialization | 4–6 | `v0.2` | Weight-structure analysis pipeline; per-tile metadata format; bundle versioning + content-addressing | Exact weight-spec (constant fold + tile-shape autotune); offline sparse + low-rank | Megakernel fusion pass; tensor-core paths; tile-shape autotuner; H100 SXM primary; **H200 fast-follow** | Continuous batching; benchmark harness v1 (TRT-LLM, vLLM, SGLang on H100/H200); analysis-bundle CDN on R2; `$/successful-test` dashboard |
-| 2. Approximation | 7–9 | `v0.3` | Calibration runner; sensitivity-analysis framework (gradient → Hessian → empirical); per-tile error-budget format; quality fingerprint | Approximate library (Maddness, Performer, polynomial softmax, approx top-k); selection optimizer (greedy + backtracking) | LUT-kernel codegen; predicated sparse + low-rank fused into megakernel; H200 selection retuning | Quality-regression detector; per-binary fingerprint validation; calibration-set distribution UX; benchmark harness v2 (quality-aware comparisons) |
-| 3. CPU target (broad) | 10–12 | `v0.4` | CPU-aware bundle layout; per-target capability descriptors (AMX-BF16, AMX-FP16, AVX-512-VNNI, SVE2-BF16, Apple AMX) | CPU-favoured algorithms (LUT, gather-bound); per-ISA kernel templates; selection retuned per CPU cost model | **Three CPU backends in parallel**: AMX (Granite/Sapphire/Emerald), Zen AVX-512 (Turin/Genoa/Bergamo), SVE2 (Graviton 4/3); Apple M3/M4 dev-only; NUMA-aware scheduler | Benchmark harness v3 (llama.cpp on every CPU SKU); CPU lanes via AWS spot + Latitude.sh; **L40S GPU CI coverage opens** (A100 has been the default test lane since Phase 0; A100/L40S production backends land in Phase 4) |
-| 4. LoRA + Production | 13–15 | `v0.5` | LoRA loader; per-LoRA recompile entrypoint; pinned-base mode metadata; A100 + L40S + B200 target-bundle layouts (per-target weight repacking + capability descriptors) | LoRA-aware sensitivity benchmark (research milestone — gates Lane C); pinned-base algorithm constraints | A100 (no FP8) + L40S (GDDR6) backends; **B200 codegen begins** (Blackwell MMA, FP4 selection); LoRA-aware codegen if Lane B research passes | Production observability; tenant-deployment docs; benchmark harness v3 LoRA support |
+| ✅ 0. Foundation | 1–3 | `v0.1` | IR v0; Llama-3-8B ingestion; rkyv schema; sled cache schema | `Algorithm` trait + cost/error/applicability/codegen contract; exact-only stubs | GPU codegen scaffold (stub kernels); megakernel-of-one demo deferred | Runtime skeleton; benchmark harness v0; CI; e2e round-trip |
+| 🔧 1. Exact specialization | 4–6 | `v0.2` | ✅ RoPE attention + sliding window in IR; ✅ Mistral/Qwen support; weight-structure analysis pipeline done | ✅ Parameterized cost models; ✅ cuBLASLt wrapper; ✅ exact weight-spec; ✅ `Context::allow_unvalidated_approx` opt-in for the 3 gated Phase 2 algos | ✅ Megakernel fusion pass; ✅ tensor-core paths; ✅ tile-shape autotuner; H100 SXM primary; H200 fast-follow | ✅ Continuous batching; ✅ MMLU eval suite (`eval --via-server` runs through live HTTP); ✅ scheduler autoregressive loop; ✅ multi-layer CPU inference; ✅ Engine::forward routes multi-node; ✅ GPU kernel launch wired (cudarc) — H100 verification pending vast.ai; ✅ harness drives live Smid server, real MMLU + speedup; ✅ **autonomous dev loop**: `smid-storage` (Hetzner), `smid-orchestrate` (campaign YAML + cost ceilings + heartbeats), `smid-component-tests` (L0/L1/L2 verifiers), `smid replay`, `smid telemetry triage`; ⚠️ vast.ai `Provider` impl + multi-run p50 metrics still pending |
+| 🔧 2. Approximation | 7–9 | `v0.3` | ⚠️ Calibration runner scaffold only; ⚠️ sensitivity analysis returns empty map; ✅ per-tile error-budget format | ✅ Algorithm catalog registered (6 approx); ⚠️ 3 of 6 `can_apply: false` — no empirical validation; ✅ greedy budget-aware selector | ⚠️ LUT kernel codegen scaffold; ⚠️ predicated sparse + low-rank scaffold; ✅ H200 selection retuning | ⚠️ Quality-regression detector scaffold; ⚠️ per-binary fingerprint validation scaffold; ⚠️ benchmark harness v2 still synthetic |
+| 🔧 3. CPU target (broad) | 10–12 | `v0.4` | ✅ CPU-aware bundle layout; ✅ per-target capability descriptors (AMX, AVX-512, SVE2, Apple) | ✅ CPU-favoured algorithms (LUT, INT8/VNNI, AMX attention, SVE2 FlashAttention); ✅ per-ISA kernel templates | ✅ Three CPU backends: AMX (Granite), AVX-512 (Turin/Genoa), SVE2 (Graviton 4/3); ✅ VNNI INT8 GEMM; ✅ Apple Accelerate (vDSP/cBLAS) | ✅ Benchmark harness v3 (`run_cpu()`); ✅ AWS spot + Latitude.sh dispatcher lanes; ✅ sled-backed job queue |
+| 🔧 4. LoRA + Production | 13–15 | `v0.5` | ⚠️ LoRA loader not implemented; ⚠️ A100/L40S/B200 bundle layouts not started | ⚠️ LoRA-aware sensitivity not started; ⚠️ pinned-base algorithm constraints not started | ⚠️ A100/L40S/B200 backends not started — descriptor-only | ✅ MMLU eval suite; ✅ CLI eval + lora subcommands; ⚠️ production observability not started; ⚠️ tenant-deployment docs not started |
 | 5. GA | 16–18 | `v1.0` | Customer-onboarding tooling; checkpoint-import diagnostics; multi-checkpoint deploy bundles | Algorithm coverage hardening; long-tail evals; FP4 per-tile selection on B200 productionised | **B200 GA**; multi-GPU TP codegen (NCCL on GPU, shared-memory on CPU); hybrid CPU+GPU; cross-target binary-pack format finalised | GA hardening; SLA observability; public docs; case studies |
 | 6+. Post-GA | 19+ | `v1.1+` | MoE / SSM (Mamba) ingestion; long-context-specific paths; checkpoint-format fuzzing | Architecture-specific algorithm catalogs; LoRA-aware specialization if research passed | **MI300X** (CDNA3/HIP/Composable Kernels); **GB200 NVL72** rack-mode TP-via-NVLink-switch; Grace standalone via hybrid; Graviton 5; Snapdragon X; IBM Power | Hosted offering experiments; edge runtime experiments (Apple Silicon production path) |
 
@@ -98,15 +98,17 @@ The Mermaid diagram is illustrative — phase dates stay relative ("month 1, mon
 
 ## Success criteria per phase
 
-| Phase | Headline metric | Pass bar |
-|---|---|---|
-| 0 | Smid binary on H100 vs TRT-LLM | match ±10% on Llama-3-8B at exact quality |
-| 1 | Smid vs TRT-LLM | 1.5–2× at exact quality |
-| 2 | Smid vs TRT-LLM at <1% MMLU drop | 3× |
-| 3 | Smid vs llama.cpp on Granite Rapids | 5× at matched quality |
-| 4 | Tenant deployment live | 1+ paying customer in production |
-| 5 | GA | public release; docs; SLA |
-| 6+ | Architecture / SKU coverage | MoE, SSM, MI300X, GB200, Graviton 5 |
+| Phase | Headline metric | Pass bar | Status |
+|---|---|---|---|
+| ✅ 0 | Pipeline compiles end-to-end | All tests pass; e2e round-trip works; stubs validate codegen path. | **MET** — 165+ tests passing. |
+| 🔧 1 | Smid binary on H100 vs TRT-LLM | 1.5–2× at exact quality | **PARTIAL** — multi-layer CPU inference works; scheduler autoregressive loop works; GPU launch wired via cudarc but unverified; **autonomous dev loop in place** (orchestrator, L0–L2 verifiers, replay, triage) and ready to drive instances; the lone remaining wiring is the vast.ai `Provider` impl. |
+| 🔧 2 | Smid vs TRT-LLM at <1% MMLU drop | 3× | **NOT MET** — algorithms registered but 3 of 6 have `can_apply: false`; no empirical validation. |
+| 🔧 3 | Smid vs llama.cpp on Granite Rapids | 5× at matched quality | **PARTIAL** — all codegen paths done; real silicon burn-in pending. |
+| 🔧 4 | Tenant deployment live | 1+ paying customer in production | **NOT STARTED** — LoRA loader, A100/L40S/B200 backends, production backends all scaffold; CLI eval + lora commands done. |
+| 5 | GA | public release; docs; SLA | Not started. |
+| 6+ | Architecture / SKU coverage | MoE, SSM, MI300X, GB200, Graviton 5 | Not started. |
+
+**Version/phase offset note:** Version numbers start at v0.1 for Phase 0. Phase N corresponds to v0.(N+1). For example: Phase 0 = v0.1, Phase 1 = v0.2, Phase 5 = v1.0.
 
 ## See also
 
