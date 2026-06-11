@@ -64,6 +64,10 @@ fn emit_amx_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::KvWrite(k) => emit_amx_kv_write_kernel(k, name),
         Op::Sample(s) => emit_amx_sample_kernel(s, name),
         Op::Contract(c) => emit_amx_contract_kernel(c, name),
+        Op::Attention(_) => format!(
+            "void {name}(void) {{ /* Attention stub — runtime engine handles it */ }}\n",
+            name = name
+        ),
     }
 }
 
@@ -403,6 +407,10 @@ fn emit_avx512_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::KvWrite(k) => emit_amx_kv_write_kernel(k, name),
         Op::Sample(s) => emit_amx_sample_kernel(s, name),
         Op::Contract(c) => emit_amx_contract_kernel(c, name),
+        Op::Attention(_) => format!(
+            "void {name}(void) {{ /* Attention stub — runtime engine handles it */ }}\n",
+            name = name
+        ),
     }
 }
 
@@ -546,6 +554,10 @@ fn emit_sve2_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::KvWrite(k) => emit_sve2_kv_write_kernel(k, name),
         Op::Sample(s) => emit_sve2_sample_kernel(s, name),
         Op::Contract(c) => emit_sve2_contract_kernel(c, name),
+        Op::Attention(_) => format!(
+            "void {name}(void) {{ /* Attention stub — runtime engine handles it */ }}\n",
+            name = name
+        ),
     }
 }
 

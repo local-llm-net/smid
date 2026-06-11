@@ -18,10 +18,13 @@ pub const MAGIC: &[u8] = b"SMID\0";
 /// Current rkyv major version stored in header.
 pub const RKYV_MAJOR: u32 = 0;
 
-/// Current IR schema version. Bumped to 2 when `Op::Norm` grew an
-/// optional `gamma_name` field so the engine can apply per-feature
-/// RMSNorm gamma. Old `.smid` binaries (v1) won't parse; recompile.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Current IR schema version. Bumps so far:
+/// - v2: `Op::Norm.gamma_name` (RMSNorm per-feature gamma).
+/// - v3: `Op::Attention` (replaces the per-layer attention triple
+///   with a single op that owns the per-request KV cache).
+/// Old `.smid` binaries below the current version won't parse;
+/// recompile from the checkpoint.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.

@@ -34,6 +34,19 @@ pub enum Op {
     KvWrite(KvWrite),
     Sample(Sample),
     RotaryPositionEmbedding(RotaryPositionEmbedding),
+    /// Multi-head attention with an external KV cache. Inputs are
+    /// `(Q, K, V)` projections of the current step's token; the op
+    /// appends K and V to the layer's cache (keyed by `cache_id`) and
+    /// computes `softmax(Q · K_history^T / sqrt(head_dim)) · V_history`,
+    /// outputting a flat `(num_heads * head_dim)` tensor that feeds
+    /// the o_proj MatMul.
+    ///
+    /// Replaces the previous `(MatMul scores, Softmax, MatMul attn)`
+    /// triple in the IR builder — that triple was actually computing
+    /// head-to-head similarity, not real attention, and worked only
+    /// because the model still produced *some* logits for argmax to
+    /// pick.
+    Attention(Attention),
 }
 
 /// Matrix multiplication: `C = A @ B`.
@@ -124,6 +137,23 @@ pub enum ReduceOp {
     Sum,
     Max,
     Argmax,
+}
+
+/// Multi-head attention parameters.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct Attention {
+    /// Number of Q heads.
+    pub num_heads: u32,
+    /// Number of K/V heads (≤ num_heads under GQA). Each K/V head is
+    /// shared across `num_heads / num_kv_heads` Q heads.
+    pub num_kv_heads: u32,
+    /// Dimension of each head.
+    pub head_dim: u32,
+    /// Identifier the runtime uses to look up the per-request KV
+    /// cache buffer. Unique per (layer, request); the IR builder
+    /// numbers them sequentially across layers.
+    pub cache_id: u32,
 }
 
 /// KV cache read.

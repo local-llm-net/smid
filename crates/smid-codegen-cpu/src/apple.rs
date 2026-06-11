@@ -16,7 +16,7 @@ pub fn emit_apple_kernel(op: &Op, name: &str, _target: &CpuTarget) -> String {
         Op::Elementwise(e) => emit_apple_elementwise_kernel(&e.expr, name),
         Op::Gather(g) => emit_apple_gather_kernel(g, name),
         Op::Reduce(r) => emit_apple_reduce_kernel(&r.op, name),
-        Op::RotaryPositionEmbedding(_) | Op::KvRead(_) | Op::KvWrite(_) | Op::Sample(_) | Op::Contract(_) => {
+        Op::RotaryPositionEmbedding(_) | Op::KvRead(_) | Op::KvWrite(_) | Op::Sample(_) | Op::Contract(_) | Op::Attention(_) => {
             format!(
                 "void {name}(void) {{ /* Apple Accelerate stub — Phase 3 */ }}\n",
                 name = name

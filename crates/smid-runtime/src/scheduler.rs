@@ -85,6 +85,11 @@ pub struct ScheduledRequest {
     /// the HTTP handler can stitch the response body. Distinct from `tx`,
     /// which is used only for streaming responses.
     pub generated: Vec<(u32, String)>,
+    /// Per-request KV cache. Owned here so the request's history
+    /// survives across the many tokio ticks that the scheduler takes
+    /// to generate one response. Grows by one step's K/V each forward
+    /// pass; dropped along with the request after teardown.
+    pub kv_cache: crate::engine::RequestKvCache,
 }
 
 /// Batch of requests scheduled for a single forward pass.
@@ -214,6 +219,7 @@ impl Scheduler {
             last_token_id: seed,
             prompt_tokens,
             generated: Vec::new(),
+            kv_cache: crate::engine::RequestKvCache::new(),
         };
 
         self.queue.push_back(req);
@@ -303,18 +309,22 @@ impl Scheduler {
         _batch: &Batch,
         engine: &Option<std::sync::Arc<crate::engine::Engine>>,
     ) {
-        // Collect tokens first (engine calls need immutable borrow).
+        // Collect tokens via direct indexed access so each iteration
+        // owns a `&mut req` to thread the per-request KV cache into
+        // the engine. The previous immutable-iter + delegated
+        // `self.run_one_step` shape didn't compose with a mutable
+        // cache borrow.
         let mut generated: Vec<(usize, (u32, String))> = Vec::new();
-
-        for (idx, req) in self.running.iter().enumerate() {
-            if req.finished {
+        for idx in 0..self.running.len() {
+            if self.running[idx].finished {
                 continue;
             }
-
             let result = match engine {
                 Some(eng) => {
+                    let req = &mut self.running[idx];
                     let input_token = req.last_token_id;
-                    match self.run_one_step(eng, req.id, input_token) {
+                    let position = req.prompt_tokens.len() as u32 + req.tokens_generated;
+                    match run_one_step(eng, input_token, position, &mut req.kv_cache) {
                         Ok((next_token_id, token_str)) => (next_token_id, token_str),
                         Err(e) => {
                             warn!("engine step failed for {:?}: {}", req.id, e);
@@ -323,6 +333,7 @@ impl Scheduler {
                     }
                 }
                 None => {
+                    let req = &self.running[idx];
                     (0u32, format!("tok_{}", req.tokens_generated))
                 }
             };
@@ -374,53 +385,6 @@ impl Scheduler {
         }
     }
 
-    /// Run one forward pass: input token → model → next token (id + string).
-    fn run_one_step(
-        &self,
-        engine: &crate::engine::Engine,
-        request_id: RequestId,
-        token_id: u32,
-    ) -> anyhow::Result<(u32, String)> {
-        let module = engine.module();
-
-        // Build input map: the module expects a single input tensor (token IDs).
-        let mut inputs = std::collections::HashMap::new();
-        let input_tensor = module.inputs.first()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
-
-        // Input is a single token ID as f32 (Gather op will look up embedding).
-        let input_data = vec![token_id as f32];
-        inputs.insert(input_tensor, input_data);
-
-        // Run the full model forward pass at the current autoregressive
-        // step. The position threads into RoPE so per-token rotations
-        // differ; without it, RoPE collapses to identity and the LM
-        // head returns the same logits forever.
-        //
-        // The model thinks of itself as predicting token N+1 of the
-        // sequence where N = prompt length + tokens already generated.
-        // Step 0 must therefore use `position = prompt_tokens.len()`,
-        // not 0 — otherwise RoPE rotates as if we were still at the
-        // start of the sequence, which is what produced the
-        // " spill Transit hard…" stream that ignored the prompt content.
-        let (prompt_len, gen_step) = self
-            .running
-            .iter()
-            .find(|r| r.id == request_id)
-            .map(|r| (r.prompt_tokens.len() as u32, r.tokens_generated))
-            .unwrap_or((0, 0));
-        let position = prompt_len + gen_step;
-        let output = engine.run_module_at_position(&inputs, position)?;
-
-        // Output should be the argmax result: a single f32 index.
-        if output.is_empty() {
-            return Ok((0, "[empty]".into()));
-        }
-
-        let next_token_id = output[0] as u32;
-        Ok((next_token_id, format!("{}", next_token_id)))
-    }
 
     /// Check if the scheduler is idle (no running or queued requests).
     pub fn is_idle(&self) -> bool {
@@ -473,6 +437,34 @@ impl Scheduler {
 
 /// Shared scheduler handle used by the HTTP server.
 pub type SchedulerHandle = Arc<Mutex<Scheduler>>;
+
+/// Run one forward pass for a request at `position` with its own KV
+/// cache. Free function (not an `impl Scheduler` method) so the
+/// caller can hold a `&mut req.kv_cache` while still calling into the
+/// engine — borrowing both `&mut self.running[idx]` and `&self` to
+/// look up the cache wouldn't compose.
+fn run_one_step(
+    engine: &crate::engine::Engine,
+    token_id: u32,
+    position: u32,
+    kv_cache: &mut crate::engine::RequestKvCache,
+) -> anyhow::Result<(u32, String)> {
+    let module = engine.module();
+    let mut inputs = std::collections::HashMap::new();
+    let input_tensor = module
+        .inputs
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+    let input_data = vec![token_id as f32];
+    inputs.insert(input_tensor, input_data);
+    let output = engine.run_module_with_kv_cache(&inputs, position, kv_cache)?;
+    if output.is_empty() {
+        return Ok((0, "[empty]".into()));
+    }
+    let next_token_id = output[0] as u32;
+    Ok((next_token_id, format!("{}", next_token_id)))
+}
 
 #[cfg(test)]
 mod tests {

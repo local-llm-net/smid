@@ -56,6 +56,11 @@ pub fn emit_kernel_body_with_weights(
         Op::Sample(s) => emit_sample_kernel(s, name),
         Op::Contract(c) => emit_contract_kernel(c, name),
         Op::RotaryPositionEmbedding(r) => emit_rope_kernel(r, name),
+        Op::Attention(_) => format!(
+            "// Attention is handled by the runtime engine, not the codegen kernel\n\
+             extern \"C\" __global__ void {name}() {{}}\n",
+            name = name
+        ),
     }
 }
 

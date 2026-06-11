@@ -2,7 +2,7 @@
 
 use smid_ir::{
     ir::{IrModule, Node, NodeId},
-    ops::{DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Softmax},
+    ops::{Attention, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Softmax},
     TensorId,
 };
 
@@ -402,45 +402,24 @@ fn build_transformer_block(
         vec![k_rope],
     );
 
-    // Attention scores: Q_rope @ K_rope^T
-    let scores = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: config.num_heads,
-            n: config.num_kv_heads,
-            k: head_dim,
-            a_dtype: DType::F16,
-            b_dtype: DType::F16,
-            c_dtype: DType::F16,
-            b_is_weight: false,
-            weight_name: None,
-        }),
-        vec![q_rope, k_rope],
-        vec![scores],
-    );
-
-    // Softmax
-    let attn_weights = make_tensor();
-    make_node(
-        Op::Softmax(Softmax { dim: 1 }),
-        vec![scores],
-        vec![attn_weights],
-    );
-
-    // Attention output: weights @ V
+    // Multi-head attention with the per-request KV cache. This single
+    // op replaces the previous (MatMul scores, Softmax, MatMul attn)
+    // triple — that triple was computing head-to-head similarity, not
+    // real attention, because it treated Q as `(num_heads, head_dim)`
+    // and K as `(num_kv_heads, head_dim)` and produced a
+    // `(num_heads, num_kv_heads)` score matrix. The runtime now handles
+    // attention internally: appends the current step's K,V to the
+    // layer cache, computes per-head Q · K_history^T / sqrt(head_dim),
+    // softmaxes over the sequence axis, and multiplies by V_history.
     let attn_out = make_tensor();
     make_node(
-        Op::MatMul(MatMul {
-            m: config.num_heads,
-            n: head_dim,
-            k: config.num_kv_heads,
-            a_dtype: DType::F16,
-            b_dtype: DType::F16,
-            c_dtype: DType::F16,
-            b_is_weight: false,
-            weight_name: None,
+        Op::Attention(Attention {
+            num_heads: config.num_heads,
+            num_kv_heads: config.num_kv_heads,
+            head_dim,
+            cache_id: layer,
         }),
-        vec![attn_weights, v_out],
+        vec![q_rope, k_rope, v_out],
         vec![attn_out],
     );
 
@@ -701,10 +680,18 @@ mod tests {
             .iter()
             .filter(|n| matches!(n.op, Op::MatMul(_)))
             .count();
-        // Each layer: Q, K, V, scores, attn_out, O, gate, up, down = 9 matmuls
-        // Plus: lm_head = 1
-        // Total = 3 * 9 + 1 = 28
-        assert_eq!(matmul_count, 28);
+        // Each layer: Q, K, V, O, gate, up, down = 7 matmuls (the
+        // scores/attn_out triple collapsed into a single
+        // `Op::Attention` op when the KV cache landed).
+        // Plus: lm_head = 1.
+        // Total = 3 * 7 + 1 = 22.
+        assert_eq!(matmul_count, 22);
+        let attn_count = module
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, Op::Attention(_)))
+            .count();
+        assert_eq!(attn_count, 3);
     }
 
     fn minimal_metas() -> Vec<TensorMeta> {

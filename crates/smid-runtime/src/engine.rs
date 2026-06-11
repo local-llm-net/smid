@@ -428,7 +428,24 @@ impl Engine {
         inputs: &HashMap<TensorId, Vec<f32>>,
         position: u32,
     ) -> Result<Vec<f32>> {
-        self.run_module_inner(inputs, &self.weights, position, |_, _, _| {})
+        self.run_module_inner(inputs, &self.weights, position, None, |_, _, _| {})
+    }
+
+    /// Run one forward pass with a per-request KV cache.
+    ///
+    /// The cache is mutated in-place: every `Op::Attention` node
+    /// appends the current step's K and V to its layer's history,
+    /// then computes the standard `softmax(Q · K_hist^T / sqrt(d)) ·
+    /// V_hist`. This is what gives the model context — without it,
+    /// the model sees each step as a one-token "prompt" and saturates
+    /// on whatever the lm_head locks onto.
+    pub fn run_module_with_kv_cache(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        position: u32,
+        cache: &mut RequestKvCache,
+    ) -> Result<Vec<f32>> {
+        self.run_module_inner(inputs, &self.weights, position, Some(cache), |_, _, _| {})
     }
 
     /// Execute a multi-node module, calling `observer(node_id, op_label, &output)`
@@ -444,17 +461,19 @@ impl Engine {
     where
         F: FnMut(smid_ir::ir::NodeId, &'static str, &[f32]),
     {
-        self.run_module_inner(inputs, weights, 0, observer)
+        self.run_module_inner(inputs, weights, 0, None, observer)
     }
 
     /// All the actual work. The public methods are thin wrappers that
-    /// thread a position (defaulting to 0) and an observer (defaulting
-    /// to no-op) so callers don't have to know about either.
+    /// thread a position (defaulting to 0), an optional KV cache, and
+    /// an observer (defaulting to no-op) so callers don't have to know
+    /// about any of those.
     fn run_module_inner<F>(
         &self,
         inputs: &HashMap<TensorId, Vec<f32>>,
         weights: &HashMap<String, Vec<f32>>,
         position: u32,
+        mut kv_cache: Option<&mut RequestKvCache>,
         mut observer: F,
     ) -> Result<Vec<f32>>
     where
@@ -594,6 +613,39 @@ impl Engine {
                     // run_module_at_position entry point.
                     run_rope_cpu(in0, rope.head_dim as usize, position, rope.rope_theta)
                 }
+                Op::Attention(attn) => {
+                    // Multi-head attention with the per-request KV
+                    // cache. Inputs are Q (already RoPE-rotated), K
+                    // (already RoPE-rotated), V. We append the new K
+                    // and V to this layer's cache, then compute the
+                    // canonical `softmax(Q · K_hist^T / sqrt(d)) ·
+                    // V_hist`, head by head, with GQA broadcasting.
+                    let in1 = tensors
+                        .get(&node.inputs[1])
+                        .ok_or_else(|| anyhow::anyhow!("attn: missing K (input[1]) on node {:?}", node.id))?;
+                    let in2 = tensors
+                        .get(&node.inputs[2])
+                        .ok_or_else(|| anyhow::anyhow!("attn: missing V (input[2]) on node {:?}", node.id))?;
+                    let q_now = in0.as_slice();
+                    let k_now = in1.as_slice();
+                    let v_now = in2.as_slice();
+
+                    if let Some(cache) = kv_cache.as_deref_mut() {
+                        run_attention_with_cache(
+                            attn,
+                            q_now,
+                            k_now,
+                            v_now,
+                            cache,
+                        )
+                    } else {
+                        // Fallback for unit-test callers that don't
+                        // pass a cache: degenerate single-token
+                        // attention. Produces *something* but not the
+                        // sequence-aware logits a real chat needs.
+                        run_attention_single_token(attn, q_now, k_now, v_now)
+                    }
+                }
                 _ => {
                     // Pass-through for unsupported ops in Phase 1.
                     in0.clone()
@@ -612,6 +664,7 @@ impl Engine {
                 Op::KvWrite(_) => "KvWrite",
                 Op::Sample(_) => "Sample",
                 Op::Contract(_) => "Contract",
+                Op::Attention(_) => "Attention",
             };
             if tracing::enabled!(tracing::Level::DEBUG) {
                 // Per-node summary: lets `RUST_LOG=smid_runtime::engine=debug`
@@ -913,6 +966,145 @@ fn run_rope_cpu(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f3
             let x1 = out[idx + 1];
             out[idx] = x0 * cos - x1 * sin;
             out[idx + 1] = x1 * cos + x0 * sin;
+        }
+    }
+    out
+}
+
+/// Per-request KV cache. One `LayerCache` per `Op::Attention.cache_id`
+/// (which is the layer index by convention). Each `LayerCache` stores
+/// the K and V tensors produced at every past step, concatenated by
+/// time. New attention calls append the current step's K and V to
+/// the back of the buffer; the attention math reads the full history.
+#[derive(Debug, Default, Clone)]
+pub struct RequestKvCache {
+    /// `layer_idx -> LayerCache`. Lazily populated.
+    pub layers: std::collections::HashMap<u32, LayerCache>,
+}
+
+/// One layer's K and V history. Stored as flat `Vec<f32>` of length
+/// `step_count * num_kv_heads * head_dim` so attention can slice into
+/// it without copying.
+#[derive(Debug, Default, Clone)]
+pub struct LayerCache {
+    /// Concatenated K tensors. Length increases by
+    /// `num_kv_heads * head_dim` each step.
+    pub k: Vec<f32>,
+    /// Concatenated V tensors. Same shape as `k`.
+    pub v: Vec<f32>,
+    /// Number of steps already stored.
+    pub step_count: u32,
+}
+
+impl RequestKvCache {
+    /// Fresh empty cache for a new request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Multi-head attention with the per-request KV cache.
+///
+/// Inputs (current step only):
+/// - `q_now`: `(num_heads, head_dim)` flat, already RoPE-rotated.
+/// - `k_now`: `(num_kv_heads, head_dim)` flat, already RoPE-rotated.
+/// - `v_now`: `(num_kv_heads, head_dim)` flat.
+///
+/// Side effect: appends `k_now` and `v_now` to the layer cache.
+///
+/// Math: for each Q-head `h` (groups of `num_heads / num_kv_heads`
+/// share a KV head):
+///   scores_h = Q_h · K_hist^T / sqrt(head_dim)        // (seq_len,)
+///   weights_h = softmax(scores_h)
+///   out_h = sum_t weights_h[t] · V_hist[t]            // (head_dim,)
+///
+/// Output: `(num_heads * head_dim)` flat → feeds the o_proj MatMul.
+fn run_attention_with_cache(
+    attn: &smid_ir::ops::Attention,
+    q_now: &[f32],
+    k_now: &[f32],
+    v_now: &[f32],
+    cache: &mut RequestKvCache,
+) -> Vec<f32> {
+    let num_heads = attn.num_heads as usize;
+    let num_kv_heads = attn.num_kv_heads as usize;
+    let head_dim = attn.head_dim as usize;
+    let layer = cache.layers.entry(attn.cache_id).or_default();
+    // Append the current step's K and V.
+    layer.k.extend_from_slice(k_now);
+    layer.v.extend_from_slice(v_now);
+    layer.step_count += 1;
+    let seq_len = layer.step_count as usize;
+    let kv_per_step = num_kv_heads * head_dim;
+    let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
+    let group = num_heads / num_kv_heads.max(1);
+    let mut out = vec![0.0f32; num_heads * head_dim];
+    for h in 0..num_heads {
+        let kv_h = h / group.max(1);
+        let q_off = h * head_dim;
+        // 1. scores over the cached sequence.
+        let mut scores = Vec::with_capacity(seq_len);
+        for t in 0..seq_len {
+            let k_off = t * kv_per_step + kv_h * head_dim;
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q_now[q_off + d] * layer.k[k_off + d];
+            }
+            scores.push(dot * inv_sqrt_d);
+        }
+        // 2. softmax.
+        let mut max_s = f32::NEG_INFINITY;
+        for &s in &scores {
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut sum = 0.0f32;
+        for s in &mut scores {
+            *s = (*s - max_s).exp();
+            sum += *s;
+        }
+        let inv_sum = 1.0 / sum;
+        for s in &mut scores {
+            *s *= inv_sum;
+        }
+        // 3. weighted sum of V_hist.
+        let out_off = h * head_dim;
+        for t in 0..seq_len {
+            let v_off = t * kv_per_step + kv_h * head_dim;
+            let w = scores[t];
+            for d in 0..head_dim {
+                out[out_off + d] += w * layer.v[v_off + d];
+            }
+        }
+    }
+    out
+}
+
+/// Cacheless fallback used by tests / synthetic IR. Equivalent to
+/// `run_attention_with_cache` with `seq_len = 1`. Produces output of
+/// shape `(num_heads * head_dim)` flat.
+fn run_attention_single_token(
+    attn: &smid_ir::ops::Attention,
+    q_now: &[f32],
+    _k_now: &[f32],
+    v_now: &[f32],
+) -> Vec<f32> {
+    // With a single-step sequence, `softmax([s]) = [1]` for any s,
+    // so attention output reduces to V (per head, with GQA
+    // broadcasting). We don't even need the dot product.
+    let num_heads = attn.num_heads as usize;
+    let num_kv_heads = attn.num_kv_heads as usize;
+    let head_dim = attn.head_dim as usize;
+    let group = num_heads / num_kv_heads.max(1);
+    let mut out = vec![0.0f32; num_heads * head_dim];
+    let _ = q_now; // not used in the degenerate case
+    for h in 0..num_heads {
+        let kv_h = h / group.max(1);
+        let v_off = kv_h * head_dim;
+        let out_off = h * head_dim;
+        for d in 0..head_dim {
+            out[out_off + d] = v_now[v_off + d];
         }
     }
     out

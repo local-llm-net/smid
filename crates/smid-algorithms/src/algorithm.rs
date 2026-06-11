@@ -18,6 +18,7 @@ pub enum OpKind {
     KvWrite,
     Sample,
     RotaryPositionEmbedding,
+    Attention,
 }
 
 /// Hard constraints for algorithm applicability.

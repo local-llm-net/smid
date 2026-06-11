@@ -62,6 +62,15 @@ pub fn op_cost(op: &Op, target: &Target) -> f64 {
         }
         Op::KvRead(_) | Op::KvWrite(_) => 0.01,
         Op::Sample(_) => 0.005,
+        Op::Attention(a) => {
+            // Conservative bound: O(seq_len * num_heads * head_dim)
+            // dot products; cost model can't see seq_len so we
+            // budget for a typical 1k-token context.
+            let nelem =
+                (a.num_heads as f64) * (a.head_dim as f64) * 1024.0;
+            let gflop = 4.0 * nelem / 1e9;
+            (gflop / REF_GFLOP * 0.1).max(0.05)
+        }
         Op::RotaryPositionEmbedding(r) => {
             let nelem = (r.num_heads * r.head_dim) as f64;
             let gflop = 2.0 * nelem / 1e9; // sin/cos + rotation

@@ -47,6 +47,7 @@ pub fn default_catalog() -> Catalog {
     catalog.register(Arc::new(ExactKvWrite));
     catalog.register(Arc::new(ExactSample));
     catalog.register(Arc::new(ExactRotaryPositionEmbedding));
+    catalog.register(Arc::new(ExactAttention));
 
     // Phase 2 approximate algorithms (risk-flagged).
     catalog.register(Arc::new(ApproxMaddnessMatmul));

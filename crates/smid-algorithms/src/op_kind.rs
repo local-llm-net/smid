@@ -18,5 +18,6 @@ pub fn op_kind_of(op: &Op) -> OpKind {
         Op::KvWrite(_) => OpKind::KvWrite,
         Op::Sample(_) => OpKind::Sample,
         Op::RotaryPositionEmbedding(_) => OpKind::RotaryPositionEmbedding,
+        Op::Attention(_) => OpKind::Attention,
     }
 }
