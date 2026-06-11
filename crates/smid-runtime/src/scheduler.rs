@@ -397,12 +397,20 @@ impl Scheduler {
         // step. The position threads into RoPE so per-token rotations
         // differ; without it, RoPE collapses to identity and the LM
         // head returns the same logits forever.
-        let position = self
+        //
+        // The model thinks of itself as predicting token N+1 of the
+        // sequence where N = prompt length + tokens already generated.
+        // Step 0 must therefore use `position = prompt_tokens.len()`,
+        // not 0 — otherwise RoPE rotates as if we were still at the
+        // start of the sequence, which is what produced the
+        // " spill Transit hard…" stream that ignored the prompt content.
+        let (prompt_len, gen_step) = self
             .running
             .iter()
             .find(|r| r.id == request_id)
-            .map(|r| r.tokens_generated)
-            .unwrap_or(0);
+            .map(|r| (r.prompt_tokens.len() as u32, r.tokens_generated))
+            .unwrap_or((0, 0));
+        let position = prompt_len + gen_step;
         let output = engine.run_module_at_position(&inputs, position)?;
 
         // Output should be the argmax result: a single f32 index.
