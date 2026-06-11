@@ -1953,36 +1953,93 @@ async fn cmd_compile(
     use smid_ir::ops::Op;
     let weight_data_offset = raw_data.len() as u64;
     let mut weight_offset = weight_data_offset;
+    // Track which checkpoint weights have already been packed so the
+    // same `model.embed_tokens.weight` (referenced from both Gather and
+    // the tied LM head) isn't stored twice.
+    let mut packed_names = std::collections::HashSet::<String>::new();
+    let mut pack_named = |name: &str,
+                         expected_len: usize,
+                         shape: Vec<u32>,
+                         weight_offset: &mut u64,
+                         raw_data: &mut Vec<u8>,
+                         smid_binary: &mut smid_ir::binary::SmidBinary,
+                         packed_names: &mut std::collections::HashSet<String>| {
+        if packed_names.contains(name) {
+            return;
+        }
+        let data: Vec<f32> = smid_ingest::checkpoint::load_tensor_f32(&checkpoint, name)
+            .unwrap_or_else(|e| {
+                tracing::warn!("failed to load weight {}: {}. using synthetic.", name, e);
+                (0..expected_len)
+                    .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+                    .collect()
+            });
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in &data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let size = bytes.len() as u64;
+        smid_binary.weight_entries.push(smid_ir::binary::WeightEntry {
+            name: name.to_string(),
+            hash: [0u8; 32],
+            shape,
+            dtype: smid_ir::ops::DType::F32,
+            offset: *weight_offset,
+            size,
+        });
+        raw_data.extend_from_slice(&bytes);
+        *weight_offset += size;
+        packed_names.insert(name.to_string());
+    };
+
     for node in &module.nodes {
-        if let Op::MatMul(m) = &node.op {
-            if m.b_is_weight {
+        match &node.op {
+            Op::MatMul(m) if m.b_is_weight => {
                 if let Some(wn) = m.weight_name.as_ref() {
-                    let rows = m.k as usize;
-                    let cols = m.n as usize;
-                    let data: Vec<f32> = smid_ingest::checkpoint::load_tensor_f32(&checkpoint, wn)
-                        .unwrap_or_else(|_| {
-                            (0..rows * cols)
-                                .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-                                .collect()
-                        });
-                    // Pack f32 → bytes.
-                    let mut bytes = Vec::with_capacity(data.len() * 4);
-                    for v in &data {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                    let size = bytes.len() as u64;
-                    smid_binary.weight_entries.push(smid_ir::binary::WeightEntry {
-                        name: wn.to_string(),
-                        hash: [0u8; 32],
-                        shape: vec![rows as u32, cols as u32],
-                        dtype: smid_ir::ops::DType::F32,
-                        offset: weight_offset,
-                        size,
-                    });
-                    raw_data.extend_from_slice(&bytes);
-                    weight_offset += size;
+                    pack_named(
+                        wn,
+                        (m.k as usize) * (m.n as usize),
+                        vec![m.k, m.n],
+                        &mut weight_offset,
+                        &mut raw_data,
+                        &mut smid_binary,
+                        &mut packed_names,
+                    );
                 }
             }
+            Op::Norm(n) => {
+                if let Some(gn) = n.gamma_name.as_ref() {
+                    let dim = *n.normalized_shape.last().unwrap_or(&1) as usize;
+                    pack_named(
+                        gn,
+                        dim,
+                        vec![dim as u32],
+                        &mut weight_offset,
+                        &mut raw_data,
+                        &mut smid_binary,
+                        &mut packed_names,
+                    );
+                }
+            }
+            Op::Gather(g) => {
+                // Embedding table. Convention name; might already be
+                // packed via the tied LM-head MatMul above (SmolLM2 /
+                // Phi3 / Gemma path). pack_named dedups so a second
+                // push here is a no-op; for untied models (Llama-3)
+                // this is where the embedding gets stored.
+                let vocab = g.vocab_size as usize;
+                let dim = g.embedding_dim as usize;
+                pack_named(
+                    "model.embed_tokens.weight",
+                    vocab * dim,
+                    vec![g.vocab_size, g.embedding_dim],
+                    &mut weight_offset,
+                    &mut raw_data,
+                    &mut smid_binary,
+                    &mut packed_names,
+                );
+            }
+            _ => {}
         }
     }
     smid_binary.weight_data_offset = weight_data_offset;

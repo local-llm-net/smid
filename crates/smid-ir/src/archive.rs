@@ -18,8 +18,10 @@ pub const MAGIC: &[u8] = b"SMID\0";
 /// Current rkyv major version stored in header.
 pub const RKYV_MAJOR: u32 = 0;
 
-/// Current IR schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current IR schema version. Bumped to 2 when `Op::Norm` grew an
+/// optional `gamma_name` field so the engine can apply per-feature
+/// RMSNorm gamma. Old `.smid` binaries (v1) won't parse; recompile.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.
@@ -217,14 +219,18 @@ mod tests {
     fn schema_version_mismatch() {
         let mut bytes = vec![0u8; HEADER_SIZE + 10];
         bytes[0..5].copy_from_slice(MAGIC);
-        bytes[9..13].copy_from_slice(&2u32.to_le_bytes());
+        // Use a sentinel that's guaranteed not to match whatever
+        // `SCHEMA_VERSION` is — bumping the const breaks this test
+        // otherwise (saw that on the v1 → v2 bump for Op::Norm.gamma_name).
+        let other = SCHEMA_VERSION.wrapping_add(99);
+        bytes[9..13].copy_from_slice(&other.to_le_bytes());
         let result = IrArchive::parse(&bytes);
         assert!(result.is_err());
         assert_eq!(
             result.unwrap_err(),
             ArchiveError::SchemaVersionMismatch {
                 expected: SCHEMA_VERSION,
-                found: 2,
+                found: other,
             }
         );
     }

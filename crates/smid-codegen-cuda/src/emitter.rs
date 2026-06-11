@@ -447,6 +447,7 @@ mod tests {
                         normalized_shape: vec![64],
                         has_gamma: true,
                         has_beta: false,
+                    gamma_name: None,
                     }),
                     inputs: vec![TensorId(2)],
                     outputs: vec![TensorId(3)],

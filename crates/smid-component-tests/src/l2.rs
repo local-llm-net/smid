@@ -104,6 +104,7 @@ impl ModuleCase {
                     normalized_shape: vec![n as u32],
                     has_gamma: false,
                     has_beta: false,
+                    gamma_name: None,
                 }),
                 inputs: vec![TensorId(0)],
                 outputs: vec![TensorId(1)],

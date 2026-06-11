@@ -74,6 +74,12 @@ pub struct Norm {
     pub normalized_shape: Vec<u32>,
     pub has_gamma: bool,
     pub has_beta: bool,
+    /// Checkpoint name of the per-feature gamma scale (e.g.
+    /// `model.layers.3.input_layernorm.weight`). Set by the IR builder
+    /// so the engine can multiply the post-RMS output by gamma. `None`
+    /// for synthetic IR built without a checkpoint, in which case the
+    /// engine treats gamma as 1 (the historical behaviour).
+    pub gamma_name: Option<String>,
 }
 
 /// Elementwise operation parameterized by a small DSL.

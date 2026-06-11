@@ -513,7 +513,12 @@ impl Engine {
                 }
                 Op::Norm(norm) => {
                     let norm_size = *norm.normalized_shape.last().unwrap_or(&1) as usize;
-                    run_rms_norm_cpu(in0, norm_size, norm.has_gamma, norm.has_beta)
+                    let gamma = norm
+                        .gamma_name
+                        .as_deref()
+                        .and_then(|name| weights.get(name))
+                        .map(|v| v.as_slice());
+                    run_rms_norm_cpu(in0, norm_size, gamma, norm.has_beta)
                 }
                 Op::Elementwise(ew) => {
                     if matches!(ew.expr, smid_ir::ops::ElementwiseExpr::Add | smid_ir::ops::ElementwiseExpr::Mul) && node.inputs.len() >= 2 {
@@ -557,9 +562,22 @@ impl Engine {
                     }
                 }
                 Op::Reduce(r) => {
-                    let dim = r.dim as usize;
+                    // The IR builder uses `dim` as the *axis index* to
+                    // reduce over (numpy/torch semantics: 0 = batch,
+                    // 1 = vocab in the LM head). The
+                    // `run_argmax_cpu` helper interprets `dim` as the
+                    // *row length*. For our flat-vec representation
+                    // the only sensible interpretation is "argmax over
+                    // the entire input", which collapses `(1, V)` to
+                    // one element. A 1D input with `dim == 1` would
+                    // otherwise become 49152 single-element rows and
+                    // every argmax would trivially pick 0 — which is
+                    // exactly the bug that masked the eos saturation
+                    // in the SmolLM2 paid-L3 runs.
                     match r.op {
-                        smid_ir::ops::ReduceOp::Argmax => run_argmax_cpu(in0, dim),
+                        smid_ir::ops::ReduceOp::Argmax => {
+                            run_argmax_cpu(in0, in0.len())
+                        }
                         _ => in0.clone(),
                     }
                 }
@@ -595,6 +613,36 @@ impl Engine {
                 Op::Sample(_) => "Sample",
                 Op::Contract(_) => "Contract",
             };
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                // Per-node summary: lets `RUST_LOG=smid_runtime::engine=debug`
+                // localise where the signal dies during a real-model
+                // forward pass. NaN-aware so silent garbage doesn't get
+                // swept under a Mean-Of-NaN. Hot path otherwise.
+                let len = out.len();
+                let mut sum = 0.0f64;
+                let mut max_abs = 0.0f32;
+                let mut nan_count = 0usize;
+                for &v in &out {
+                    if v.is_nan() {
+                        nan_count += 1;
+                    } else {
+                        sum += v as f64;
+                        let av = v.abs();
+                        if av > max_abs {
+                            max_abs = av;
+                        }
+                    }
+                }
+                let mean = if len > nan_count {
+                    sum / (len - nan_count) as f64
+                } else {
+                    f64::NAN
+                };
+                tracing::debug!(
+                    "node {:?} {} len={} mean={:.4e} max_abs={:.4e} nan={}",
+                    node.id, label, len, mean, max_abs, nan_count,
+                );
+            }
             observer(node.id, label, &out);
 
             for &tid in &node.outputs {
@@ -764,8 +812,15 @@ fn run_softmax_cpu(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
     out
 }
 
-/// CPU reference: RMSNorm (no learnable params — gamma=1, beta=0 fallback).
-fn run_rms_norm_cpu(x: &[f32], norm_size: usize, _gamma: bool, _beta: bool) -> Vec<f32> {
+/// CPU reference: RMSNorm. When `gamma` is `Some`, each row's
+/// post-RMS output is multiplied element-wise by gamma — this is what
+/// every Llama-family `model.layers.<i>.{input,post_attention}_layernorm.weight`
+/// + `model.norm.weight` does. Without gamma the layer outputs are
+/// renormalised but flat, which (combined with the missing prompt
+/// prefill) was a contributor to the eos-token saturation we saw on
+/// the L3 box. Beta is unused on RMSNorm; it's a hook for future
+/// LayerNorm support.
+fn run_rms_norm_cpu(x: &[f32], norm_size: usize, gamma: Option<&[f32]>, _beta: bool) -> Vec<f32> {
     let rows = x.len() / norm_size;
     let mut out = x.to_vec();
     for row in 0..rows {
@@ -778,6 +833,14 @@ fn run_rms_norm_cpu(x: &[f32], norm_size: usize, _gamma: bool, _beta: bool) -> V
         let inv_rms = 1.0 / rms;
         for i in offset..offset + norm_size {
             out[i] *= inv_rms;
+        }
+        if let Some(g) = gamma {
+            // gamma length should match norm_size; clamp defensively in
+            // case the IR / weight pair was constructed inconsistently.
+            let lim = norm_size.min(g.len());
+            for j in 0..lim {
+                out[offset + j] *= g[j];
+            }
         }
     }
     out
@@ -1300,7 +1363,7 @@ mod tests {
         let t_normed = next_tensor();
         nodes.push(Node {
             id: NodeId(2),
-            op: Op::Norm(Norm { normalized_shape: vec![hidden], has_gamma: false, has_beta: false }),
+            op: Op::Norm(Norm { normalized_shape: vec![hidden], has_gamma: false, has_beta: false, gamma_name: None }),
             inputs: vec![t_up],
             outputs: vec![t_normed],
         });

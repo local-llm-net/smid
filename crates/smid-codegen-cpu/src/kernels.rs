@@ -945,6 +945,7 @@ mod tests {
             normalized_shape: vec![64],
             has_gamma: true,
             has_beta: false,
+                    gamma_name: None,
         });
         let kernel = emit_cpu_kernel(&op, "test_norm", &target);
         assert!(kernel.contains("inv_rms"));
