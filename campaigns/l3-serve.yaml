@@ -4,7 +4,7 @@ name: l3-serve
 # the OK marker. Proves the full deployment loop end-to-end on a
 # CUDA-capable spot box.
 
-models:    ["tiny-llama-synth"]
+models:    ["SmolLM2-135M-Instruct"]
 gpus:      ["any-cuda-spot"]
 workloads: ["serve-probe"]
 layers:    ["L3"]
@@ -16,5 +16,5 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/70/708c51283513c15fce246cc2f796ea0e358a6fef1dac35f1317e8af5dd2848bd"
-smid_model_key:  "artifacts/model-weights/0b/0b8656ba822128cb999ce121981ca4f2ff398912196a74acd7c2ccb7e4fbb8c2"
+smid_binary_key: "artifacts/smid-binary/d9/d993d1382240af855a1bd9126e0e97f4d0db126078fdd4f9a3f010f98494d4fc"
+smid_model_key:  "artifacts/model-weights/a0/a05cfabfdeed5900dd297c031438a783a0e175d6718e88a4497ef0f6ca8037ff"

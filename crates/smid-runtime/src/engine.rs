@@ -416,6 +416,21 @@ impl Engine {
         self.run_module_with_observer(inputs, weights, |_, _, _| {})
     }
 
+    /// Run one forward pass at a given autoregressive position.
+    ///
+    /// Position threading is what makes RoPE behave: every token in a
+    /// generation needs a distinct positional rotation, and the
+    /// scheduler is the only thing that knows where in the sequence
+    /// each request is. `position = 0` matches the historical
+    /// behaviour the other entry points fix in.
+    pub fn run_module_at_position(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        position: u32,
+    ) -> Result<Vec<f32>> {
+        self.run_module_inner(inputs, &self.weights, position, |_, _, _| {})
+    }
+
     /// Execute a multi-node module, calling `observer(node_id, op_label, &output)`
     /// after each node completes. The L2 per-op fingerprint uses this to
     /// hash every intermediate boundary; the existing `run_module` paths
@@ -424,6 +439,22 @@ impl Engine {
         &self,
         inputs: &HashMap<TensorId, Vec<f32>>,
         weights: &HashMap<String, Vec<f32>>,
+        observer: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(smid_ir::ir::NodeId, &'static str, &[f32]),
+    {
+        self.run_module_inner(inputs, weights, 0, observer)
+    }
+
+    /// All the actual work. The public methods are thin wrappers that
+    /// thread a position (defaulting to 0) and an observer (defaulting
+    /// to no-op) so callers don't have to know about either.
+    fn run_module_inner<F>(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        weights: &HashMap<String, Vec<f32>>,
+        position: u32,
         mut observer: F,
     ) -> Result<Vec<f32>>
     where
@@ -495,10 +526,35 @@ impl Engine {
                     }
                 }
                 Op::Gather(g) => {
-                    // Embedding lookup: in0 contains int32 indices.
-                    // Table would be weight data. Fallback for now.
-                    let embs: Vec<f32> = vec![0.0f32; in0.len() * g.embedding_dim as usize];
-                    embs
+                    // Embedding lookup. The IR builder doesn't tag the
+                    // Gather node with a weight name (Gather only has
+                    // shape info), so the engine convention-loads
+                    // `model.embed_tokens.weight` — the universal HF
+                    // name for the input embedding table. Falls back
+                    // to zeros only if no embedding table was bundled,
+                    // so the synthetic plumbing tests still produce
+                    // *something* non-error.
+                    let embed_dim = g.embedding_dim as usize;
+                    match weights.get("model.embed_tokens.weight") {
+                        Some(table) => {
+                            let vocab = g.vocab_size as usize;
+                            let mut out = Vec::with_capacity(in0.len() * embed_dim);
+                            for &idx_f in in0 {
+                                // Indices arrive as f32 because the IR's
+                                // single-input convention packs everything
+                                // through a Vec<f32>. Round and bounds-check.
+                                let idx = idx_f.round() as i64;
+                                if idx >= 0 && (idx as usize) < vocab {
+                                    let start = (idx as usize) * embed_dim;
+                                    out.extend_from_slice(&table[start..start + embed_dim]);
+                                } else {
+                                    out.extend(std::iter::repeat(0.0f32).take(embed_dim));
+                                }
+                            }
+                            out
+                        }
+                        None => vec![0.0f32; in0.len() * embed_dim],
+                    }
                 }
                 Op::Reduce(r) => {
                     let dim = r.dim as usize;
@@ -508,10 +564,17 @@ impl Engine {
                     }
                 }
                 Op::RotaryPositionEmbedding(rope) => {
-                    // RoPE: apply rotary position embedding.
-                    // pos = 0 for the first token; in production this varies per token position.
-                    let pos = 0u32;
-                    run_rope_cpu(in0, rope.head_dim as usize, pos, rope.rope_theta)
+                    // RoPE rotates the (head_dim/2, 2) pairs by an
+                    // angle that depends on the absolute token
+                    // position in the sequence. Without the per-step
+                    // position threaded in here, every autoregressive
+                    // step rotates by the same angle = identity across
+                    // tokens, and the LM head saturates toward eos
+                    // because nothing in the hidden state ever differs
+                    // step to step. The scheduler passes
+                    // `tokens_generated` as `position` via the
+                    // run_module_at_position entry point.
+                    run_rope_cpu(in0, rope.head_dim as usize, position, rope.rope_theta)
                 }
                 _ => {
                     // Pass-through for unsupported ops in Phase 1.

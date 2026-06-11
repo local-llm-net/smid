@@ -76,3 +76,4 @@ dist/
 
 # Editor backup files.
 *.bak
+.scratch/

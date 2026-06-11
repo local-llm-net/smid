@@ -332,6 +332,15 @@ impl Scheduler {
         // Now apply the generated tokens to each request (mutable borrow).
         for (idx, (next_token, token_str)) in generated {
             let req = &mut self.running[idx];
+            // Per-token id trace: lets the on-box serve.log answer "is
+            // the engine actually picking different tokens, or stuck on
+            // one id?" without requiring an extra round-trip to disable
+            // skip_special_tokens. The line is small; spam is bounded
+            // by the request's `max_tokens`.
+            info!(
+                "request {:?} step {} → token_id={} (input_token={})",
+                req.id, req.tokens_generated, next_token, req.last_token_id,
+            );
             req.last_token_id = next_token;
             req.tokens_generated += 1;
             // Accumulate for the blocking response path. Stream tx (if
@@ -369,7 +378,7 @@ impl Scheduler {
     fn run_one_step(
         &self,
         engine: &crate::engine::Engine,
-        _request_id: RequestId,
+        request_id: RequestId,
         token_id: u32,
     ) -> anyhow::Result<(u32, String)> {
         let module = engine.module();
@@ -384,8 +393,17 @@ impl Scheduler {
         let input_data = vec![token_id as f32];
         inputs.insert(input_tensor, input_data);
 
-        // Run the full model forward pass (CPU fallbacks for all ops).
-        let output = engine.run_module(&inputs)?;
+        // Run the full model forward pass at the current autoregressive
+        // step. The position threads into RoPE so per-token rotations
+        // differ; without it, RoPE collapses to identity and the LM
+        // head returns the same logits forever.
+        let position = self
+            .running
+            .iter()
+            .find(|r| r.id == request_id)
+            .map(|r| r.tokens_generated)
+            .unwrap_or(0);
+        let output = engine.run_module_at_position(&inputs, position)?;
 
         // Output should be the argmax result: a single f32 index.
         if output.is_empty() {

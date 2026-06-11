@@ -951,10 +951,15 @@ fn orchestrate_onstart_script(
              curl -fsS --max-time 5 http://127.0.0.1:18080/health \
                || { echo 'L3: health probe failed after 120s, dumping serve log'; tail -50 /var/log/smid-serve.log; exit 2; }; \
              echo \"L3: posting chat completion\"; \
-             RESP=$(curl -sS --max-time 60 -X POST http://127.0.0.1:18080/v1/chat/completions \
+             RESP=$(curl -sS --max-time 120 -X POST http://127.0.0.1:18080/v1/chat/completions \
                -H 'Content-Type: application/json' \
-               -d '{\"model\":\"smid\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}'); \
+               -d '{\"model\":\"smid\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello, who are you?\"}],\"max_tokens\":32}'); \
              echo \"L3 chat response: $RESP\"; \
+             echo \"L3: uploading serve log to s3://$S3_BUCKET/runs/$SMID_RUN_ID/logs/serve.log\"; \
+             aws --endpoint-url \"$S3_ENDPOINT\" s3 cp /var/log/smid-serve.log \
+               \"s3://$S3_BUCKET/runs/$SMID_RUN_ID/logs/serve.log\" || true; \
+             echo \"L3: serve log tail (last 60 lines):\"; \
+             tail -60 /var/log/smid-serve.log || true; \
              kill -TERM $SERVE_PID 2>/dev/null || true; \
              true"
         }
