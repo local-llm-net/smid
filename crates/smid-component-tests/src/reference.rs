@@ -4,7 +4,11 @@
 //! "truth" against which the runtime is checked, so a regression in the
 //! runtime's CPU reference doesn't silently invalidate the verifier.
 
-/// Row-major matmul: `c[m,n] = sum_k a[m,k] * b[k,n]`.
+/// Row-major matmul: `c[m,n] = sum_k a[m,k] * b[k,n]`. Used by the
+/// synthetic L1 cases whose weights are laid out in legacy `(k, n)`
+/// order. Real model weights — HuggingFace projection matrices —
+/// have `(out_dim, in_dim) = (n, k)` layout; use
+/// [`matmul_xwt_f32`] for those.
 pub fn matmul_f32(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for i in 0..m {
@@ -12,6 +16,24 @@ pub fn matmul_f32(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32
             let mut acc = 0.0f32;
             for kk in 0..k {
                 acc += a[i * k + kk] * b[kk * n + j];
+            }
+            c[i * n + j] = acc;
+        }
+    }
+    c
+}
+
+/// `c = a @ w^T`, where `w` has the HuggingFace `(out_dim=n,
+/// in_dim=k)` row-major layout. Mirrors `Engine`'s
+/// `run_matmul_xwt_cpu` so the L1 verifier compares apples to apples
+/// when the IR's MatMul has `b_is_weight=true`.
+pub fn matmul_xwt_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc += a[i * k + kk] * w[j * k + kk];
             }
             c[i * n + j] = acc;
         }

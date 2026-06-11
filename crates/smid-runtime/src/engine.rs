@@ -502,8 +502,18 @@ impl Engine {
                             .and_then(|wn| weights.get(wn));
                         match weight_data {
                             Some(w) => {
-                                // Compute: in0 @ weight, where weight is (k × n) stored row-major.
-                                run_matmul_cpu(in0, w, m, n, k)
+                                // HF safetensors store Llama-family
+                                // weights as `(out_dim=n, in_dim=k)`
+                                // row-major, i.e. PyTorch's `nn.Linear`
+                                // does `x @ W^T`. The legacy
+                                // `run_matmul_cpu` reads them as
+                                // `(k, n)` — i.e. transposed — which
+                                // sent every q/k/v/o/gate/up/down/
+                                // lm_head MatMul reading wrong-element
+                                // weights and made paid L3 runs return
+                                // gibberish. Use the dedicated helper
+                                // that matches HF's shape convention.
+                                run_matmul_xwt_cpu(in0, w, m, n, k)
                             }
                             None => {
                                 // Try kernel execution, fall back to zeros.
@@ -818,7 +828,10 @@ fn launch_dims_for(op: &smid_ir::ops::Op) -> ((u32, u32, u32), (u32, u32, u32)) 
 // CPU reference implementations (Phase 1 fallback when no GPU is available).
 // ---------------------------------------------------------------------------
 
-/// CPU reference: C = A @ B.
+/// CPU reference: `C = A @ B`. Assumes `B` is `(k, n)` row-major.
+/// Use this for in-graph matmuls between two activations (e.g. the
+/// L1 verifier's synthetic suite). For HuggingFace-stored projection
+/// weights, prefer `run_matmul_xwt_cpu` instead.
 fn run_matmul_cpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for mi in 0..m {
@@ -826,6 +839,27 @@ fn run_matmul_cpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32
             let mut acc = 0.0f32;
             for ki in 0..k {
                 acc += a[mi * k + ki] * b[ki * n + ni];
+            }
+            c[mi * n + ni] = acc;
+        }
+    }
+    c
+}
+
+/// CPU reference: `C = A @ W^T`, where `W` has the HuggingFace
+/// `(out_dim=n, in_dim=k)` row-major layout. Equivalent to PyTorch's
+/// `nn.Linear` forward (`x @ W.T + b`, here without bias). Reading
+/// the same buffer with the `(k, n)` interpretation that
+/// `run_matmul_cpu` uses would silently transpose every projection;
+/// that was the dominant cause of the SmolLM2 gibberish output
+/// before this commit.
+fn run_matmul_xwt_cpu(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += a[mi * k + ki] * w[ni * k + ki];
             }
             c[mi * n + ni] = acc;
         }
@@ -948,24 +982,33 @@ fn run_argmax_cpu(x: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
-/// CPU reference: RoPE.
+/// CPU reference: RoPE with HuggingFace Llama's split-half
+/// convention. For each head's `(head_dim,)` slice, rotate
+/// `(x[j], x[j + head_dim/2])` for `j in 0..head_dim/2`. This is
+/// what `apply_rotary_pos_emb(rotate_half(q), …)` does in
+/// `transformers/models/llama/modeling_llama.py`; SmolLM2's
+/// `rope_interleaved: false` selects this path.
+///
+/// The previous implementation used adjacent-pair rotation
+/// `(x[2j], x[2j+1])`, which is the GPT-NeoX / OPT convention —
+/// wrong for Llama-family. Every paid L3 run before this commit
+/// rotated Q and K incorrectly across all 30 layers.
 fn run_rope_cpu(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f32> {
     let mut out = x.to_vec();
     let half = head_dim / 2;
     let num_elements = out.len();
-    for i in (0..num_elements).step_by(head_dim) {
-        for pair in 0..half {
-            let idx = i + pair * 2;
-            if idx + 1 >= num_elements {
-                break;
-            }
-            let freq = 1.0 / rope_theta.powf((2 * pair) as f32 / head_dim as f32);
+    for head_start in (0..num_elements).step_by(head_dim) {
+        if head_start + head_dim > num_elements {
+            break;
+        }
+        for j in 0..half {
+            let freq = 1.0 / rope_theta.powf((2 * j) as f32 / head_dim as f32);
             let cos = (pos as f32 * freq).cos();
             let sin = (pos as f32 * freq).sin();
-            let x0 = out[idx];
-            let x1 = out[idx + 1];
-            out[idx] = x0 * cos - x1 * sin;
-            out[idx + 1] = x1 * cos + x0 * sin;
+            let x0 = out[head_start + j];
+            let x1 = out[head_start + half + j];
+            out[head_start + j] = x0 * cos - x1 * sin;
+            out[head_start + half + j] = x1 * cos + x0 * sin;
         }
     }
     out

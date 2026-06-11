@@ -253,7 +253,12 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 Some(b) => bytes_to_f32_vec(b),
                 None => weights.clone(),
             };
-            reference::matmul_f32(&a, &ref_w, m, n, k)
+            // The engine now applies `x @ W^T` for `b_is_weight`
+            // MatMuls — matches HF projection layout. Mirror that
+            // in the reference; otherwise the synthetic L1 case
+            // disagrees with the engine purely on a transpose
+            // convention, hiding any real kernel divergence.
+            reference::matmul_xwt_f32(&a, &ref_w, m, n, k)
         }
         other => anyhow::bail!("L1 verifier: unknown op kind {other}"),
     };
