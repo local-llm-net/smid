@@ -121,38 +121,60 @@ Implement those three methods against `vastai-client` and the orchestrator is do
 
 ## The instance bootstrap (`onstart.sh`)
 
-The vast.ai bootstrap script is the only thing the orchestrator can't model in Rust — vast.ai requires a shell script for the create-instance call. The orchestrator generates it dynamically with these jobs:
+The vast.ai bootstrap script is the only thing the orchestrator can't model in Rust — vast.ai requires a shell string in the create-instance call. The orchestrator generates it per-job from a `JobContext` populated in the `RunCoordinator` before each `Orchestrator::run_job`. Source of truth: [`crates/smid-cli/src/main.rs::orchestrate_onstart_script`](../../crates/smid-cli/src/main.rs).
+
+The live shape is:
 
 ```bash
 #!/bin/bash
-set -euo pipefail
+mkdir -p /var/log
+exec > >(tee -a /var/log/smid-onstart.log) 2>&1
+set -uo pipefail
 
-# 1. ensure /persistent exists; the orchestrator never touches what's there
-mkdir -p /workspace/persistent/hf_cache /workspace/persistent/toolkit \
-         /workspace/persistent/smid_cache /workspace/scratch
+# Env the smid binary needs for its --upload-on-failure path.
+export AWS_ACCESS_KEY_ID="…"  AWS_SECRET_ACCESS_KEY="…"  AWS_DEFAULT_REGION="…"
+export S3_ENDPOINT="…"  S3_BUCKET="…"  S3_REGION="…"
+export SMID_RUN_ID="$RUN_ID"  SMID_CAMPAIGN="…"  SMID_LAYER="L0|L1"
 
-# 2. presigned URLs (60-min TTL) for the artefacts this job needs
-curl -fsSL "$SMID_BINARY_URL" -o /workspace/scratch/$RUN_ID/model.smid
+# fail_capture: on any non-zero exit, upload onstart.log to
+# runs/<run_id>/logs/ and write the FAIL marker. The host runner
+# polls both OK and FAIL keys and surfaces the log tail in
+# JobReport::failure_reason.
+fail_capture() {
+  local rc=$?
+  aws ... s3 cp /var/log/smid-onstart.log s3://$S3_BUCKET/runs/$SMID_RUN_ID/logs/onstart.log || true
+  echo "rc=$rc" | aws ... s3 cp - s3://$S3_BUCKET/$FAIL_KEY || true
+  exit "$rc"
+}
+trap fail_capture ERR
 
-# 3. run the layered tests; the smid CLI handles failure capture and upload
+# Tooling: awscli (for log uploads) + curl (for binary fetch).
+apt-get update -qq && apt-get install -y -qq --no-install-recommends curl python3-pip
+pip install --quiet --no-cache-dir awscli
+
+# Fetch the smid binary from a presigned URL (~30min TTL) — no
+# long-lived creds touch the box for the artifact pull itself.
+curl -fsSL "$SMID_BINARY_URL" -o /usr/local/bin/smid
+chmod +x /usr/local/bin/smid
+
+# Per-layer command. L1 uses --upload-on-failure so a kernel
+# divergence drops a FailureCapture + KernelDiffReport + Reproducer
+# into runs/<run_id>/ before the trap fires.
 case "$SMID_LAYER" in
-  L0) smid component-tests smoke ;;
-  L1) smid component-tests kernels --upload-on-failure ;;
-  L2) smid component-tests fingerprint --reference-key "$FINGERPRINT_KEY" ;;
-  L3) smid bench --binary /workspace/scratch/$RUN_ID/model.smid \
-        --workload $SMID_WORKLOAD --baselines vllm ;;
-  L4) smid bench --binary ... --baselines vllm,sglang,trt-llm ;;
+  L0) /usr/local/bin/smid component-tests smoke ;;
+  L1) /usr/local/bin/smid component-tests kernels --upload-on-failure --run-id "$SMID_RUN_ID" ;;
 esac
 
-# 4. record what survived in /persistent so we can audit later
-smid storage volume-inventory --root /workspace \
-  --volume-id "$VOLUME_ID" --instance-id "$INSTANCE_ID"
-
-# 5. backstop: kill the box after the layer's wall-clock cap
-( sleep $SMID_MAX_WALL && shutdown -h now ) &
+# Success → OK marker. Host runner detects this and ends the poll loop.
+echo "ok $(date -u +%FT%TZ)" | aws ... s3 cp - s3://$S3_BUCKET/$OK_KEY
 ```
 
-The orchestrator on the host side handles the cost accounting and termination; this script only handles "what to run on the box once it boots".
+A few things deliberately *not* in the live script today:
+- No `/workspace/persistent/...` mkdir — the wire-up phase uses `volume_id: None`. Persistent-volume caching for hf_cache / smid_cache lands when image-pull cost becomes the iteration-loop bottleneck.
+- No `smid bench` invocation — that's L3/L4 (vLLM/SGLang/TRT-LLM baselines) and lives in a later chunk.
+- No backstop `sleep && shutdown -h now` — vast.ai's contract terminates on exit; the host-side `idle_timeout_s` and `max_wall_s` ceilings catch the bad cases.
+
+The orchestrator on the host side handles cost accounting, heartbeat, and termination; this script only handles "what to run on the box once it boots".
 
 ## Pricing and bid strategy
 

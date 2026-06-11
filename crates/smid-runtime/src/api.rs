@@ -23,6 +23,10 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub stream: bool,
+    /// Max tokens to generate. Defers to the scheduler's
+    /// `default_max_tokens` when absent.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 }
 
 /// Chat message.

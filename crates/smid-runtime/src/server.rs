@@ -19,8 +19,9 @@ use crate::api::{
     DeltaMessage, Message, ModelInfo, ModelsResponse, ValidateFingerprintRequest,
     ValidateFingerprintResponse,
 };
+use crate::chat_template::ChatFormat;
 use crate::engine::Engine;
-use crate::scheduler::{RequestId, Scheduler, SchedulerConfig, SchedulerHandle};
+use crate::scheduler::{RequestId, Scheduler, SchedulerConfig, SchedulerHandle, StreamEvent};
 
 /// Shared application state.
 pub struct AppState {
@@ -32,6 +33,15 @@ pub struct AppState {
     pub engine: Option<Arc<Engine>>,
     /// Continuous batching scheduler.
     pub scheduler: SchedulerHandle,
+    /// Tokenizer loaded from the binary's embedded `tokenizer.json`.
+    /// `None` means the binary was built without one — in that case the
+    /// server falls back to stringifying raw token IDs, useful only for
+    /// plumbing tests.
+    pub tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    /// Chat template extracted from the binary's
+    /// `tokenizer_config.json`. Falls back to a flat join when no
+    /// template was bundled.
+    pub chat_format: Arc<ChatFormat>,
 }
 
 /// Start the Smid runtime server.
@@ -60,6 +70,38 @@ pub async fn serve(
         "loaded .smid binary: model={}, kernels={}, weights={}",
         model_id, kernel_count, weight_count
     );
+
+    // Load tokenizer from the binary's embedded blob, if any.
+    let tokenizer: Option<Arc<tokenizers::Tokenizer>> = binary
+        .as_ref()
+        .map(|b| b.metadata().tokenizer.as_slice())
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(|bytes| match tokenizers::Tokenizer::from_bytes(bytes) {
+            Ok(t) => {
+                info!("loaded tokenizer from binary ({} bytes)", bytes.len());
+                Some(Arc::new(t))
+            }
+            Err(e) => {
+                warn!("binary has tokenizer bytes but failed to parse: {}", e);
+                None
+            }
+        });
+    if tokenizer.is_none() {
+        warn!("no tokenizer available; falling back to raw token-id stringification");
+    }
+
+    let chat_format = Arc::new(
+        binary
+            .as_ref()
+            .map(|b| b.metadata().tokenizer_config.as_slice())
+            .and_then(ChatFormat::parse)
+            .unwrap_or_default(),
+    );
+    if chat_format.has_template() {
+        info!("chat template loaded ({} chars)", chat_format.template.len());
+    } else {
+        warn!("no chat_template; messages will be joined with newlines");
+    }
 
     // Build an Engine from the binary (cpu fallback if no GPU).
     let engine: Option<Arc<Engine>> = match archive.as_ref().and_then(|id| binary.as_ref().map(|b| (id, b))) {
@@ -100,6 +142,8 @@ pub async fn serve(
         binary,
         engine,
         scheduler,
+        tokenizer,
+        chat_format,
     }));
 
     let app = Router::new()
@@ -134,38 +178,97 @@ async fn chat_completions(
     State(state): State<Arc<Mutex<AppState>>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    let sched_handle = {
+    let (sched_handle, tokenizer, chat_format) = {
         let state = state.lock().await;
-        state.scheduler.clone()
+        (
+            state.scheduler.clone(),
+            state.tokenizer.clone(),
+            state.chat_format.clone(),
+        )
     };
+
+    // Render the model's bundled chat template over the request
+    // messages. When the binary was built without a tokenizer_config the
+    // ChatFormat default just joins on newlines.
+    let prompt: String = chat_format.render(&req.messages);
+
+    let prompt_tokens: Vec<u32> = match tokenizer.as_ref() {
+        Some(tk) => match tk.encode(prompt.as_str(), true) {
+            Ok(enc) => enc.get_ids().to_vec(),
+            Err(e) => {
+                warn!("tokenizer.encode failed: {}. seeding from BOS.", e);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    tracing::info!(
+        "chat_completions: prompt {} chars → {} tokens",
+        prompt.len(),
+        prompt_tokens.len()
+    );
 
     let (id, rx) = {
         let mut sched = sched_handle.lock().await;
-        sched.enqueue(req)
+        sched.enqueue_with_prompt(req, prompt_tokens)
     };
 
     if rx.is_some() {
-        stream_response(id.0, rx.unwrap()).await
+        stream_response(id.0, rx.unwrap(), tokenizer).await
     } else {
-        blocking_response(id.0, sched_handle).await
+        blocking_response(id.0, sched_handle, tokenizer).await
     }
 }
 
-async fn blocking_response(id: u64, sched_handle: SchedulerHandle) -> Response {
-    let tokens: Vec<String> = Vec::new();
+async fn blocking_response(
+    id: u64,
+    sched_handle: SchedulerHandle,
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+) -> Response {
     loop {
         let done = {
             let sched = sched_handle.lock().await;
             sched.is_finished(RequestId(id))
         };
-
         if done {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let content = format!("Generated {} tokens for request {}", tokens.len(), id);
+    let (tokens, finish_reason) = {
+        let mut sched = sched_handle.lock().await;
+        sched
+            .take_finished(RequestId(id))
+            .unwrap_or_else(|| (Vec::new(), Some("stop".into())))
+    };
+
+    // Stitch the generated tokens into a response body. With a real
+    // tokenizer, batch-decode the IDs — that handles BPE merges across
+    // token boundaries correctly. Without one, fall back to the raw
+    // token-id strings so plumbing tests still produce *something*.
+    let content: String = match tokenizer.as_ref() {
+        Some(tk) => {
+            let ids: Vec<u32> = tokens.iter().map(|(id, _)| *id).collect();
+            match tk.decode(&ids, true) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("tokenizer.decode failed: {}. falling back to per-token strs.", e);
+                    tokens.iter().map(|(_, s)| s.as_str()).collect()
+                }
+            }
+        }
+        None => tokens.iter().map(|(_, s)| s.as_str()).collect(),
+    };
+    let token_count = tokens.len();
+    let finish = finish_reason.unwrap_or_else(|| "stop".into());
+
+    tracing::info!(
+        "blocking_response id={} tokens={} finish={}",
+        id,
+        token_count,
+        finish
+    );
 
     let response = ChatCompletionResponse {
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
@@ -177,39 +280,128 @@ async fn blocking_response(id: u64, sched_handle: SchedulerHandle) -> Response {
                 role: "assistant".into(),
                 content,
             },
-            finish_reason: Some("stop".into()),
+            finish_reason: Some(finish),
         }],
     };
 
     Json(response).into_response()
 }
 
-async fn stream_response(_id: u64, mut rx: tokio::sync::mpsc::Receiver<String>) -> Response {
+/// Running buffer + last-decoded-length pair used to emit stable
+/// suffix-only deltas from a token-id stream. Centralised here so the
+/// SSE generator below stays small and so the decode rule can be unit
+/// tested without spinning up the HTTP machinery.
+pub struct IncrementalDecoder {
+    /// Generated token ids in arrival order.
+    buffer: Vec<u32>,
+    /// Char-length of the last full decode. Used to slice the suffix.
+    last_decoded_len: usize,
+}
+
+impl IncrementalDecoder {
+    /// Empty buffer, no prior decode.
+    pub fn new() -> Self {
+        Self { buffer: Vec::new(), last_decoded_len: 0 }
+    }
+
+    /// Feed a token id + the scheduler's fallback rendering. Returns
+    /// the text delta the client should observe this tick. Returns an
+    /// empty string when this tick's decode shrank the running text
+    /// (rare, but legal under BPE collapse) — the next tick catches up.
+    pub fn push(
+        &mut self,
+        id: u32,
+        fallback_str: String,
+        tokenizer: Option<&tokenizers::Tokenizer>,
+    ) -> String {
+        match tokenizer {
+            Some(tk) => {
+                self.buffer.push(id);
+                match tk.decode(&self.buffer, true) {
+                    Ok(full) => {
+                        if full.len() > self.last_decoded_len {
+                            let delta = full[self.last_decoded_len..].to_string();
+                            self.last_decoded_len = full.len();
+                            delta
+                        } else {
+                            self.last_decoded_len = full.len();
+                            String::new()
+                        }
+                    }
+                    Err(_) => fallback_str,
+                }
+            }
+            None => fallback_str,
+        }
+    }
+}
+
+impl Default for IncrementalDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn stream_response(
+    _id: u64,
+    mut rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+) -> Response {
     let model_id = "smid-model".to_string();
     let stream = async_stream::stream! {
+        // See IncrementalDecoder: maintains a running buffer + the
+        // last decode's char length so each tick emits the suffix
+        // that changed. Standard HF text-generation-inference pattern.
+        let mut decoder = IncrementalDecoder::new();
         let mut i = 0u32;
-        while let Some(token) = rx.recv().await {
-            if token == "[DONE]" {
-                yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
-                break;
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::Done { finish_reason } => {
+                    let chunk = ChatCompletionChunk {
+                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        object: "chat.completion.chunk".into(),
+                        model: model_id.clone(),
+                        choices: vec![ChunkChoice {
+                            index: 0,
+                            delta: DeltaMessage { role: None, content: None },
+                            finish_reason: Some(finish_reason),
+                        }],
+                    };
+                    if let Ok(json) = serde_json::to_string(&chunk) {
+                        yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
+                    }
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
+                    break;
+                }
+                StreamEvent::Token { id, fallback_str } => {
+                    let delta_text = decoder.push(
+                        id,
+                        fallback_str,
+                        tokenizer.as_deref(),
+                    );
+                    if delta_text.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    let chunk = ChatCompletionChunk {
+                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        object: "chat.completion.chunk".into(),
+                        model: model_id.clone(),
+                        choices: vec![ChunkChoice {
+                            index: 0,
+                            delta: DeltaMessage {
+                                role: if i == 0 { Some("assistant".into()) } else { None },
+                                content: Some(delta_text),
+                            },
+                            finish_reason: None,
+                        }],
+                    };
+                    if let Ok(json) = serde_json::to_string(&chunk) {
+                        yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
+                    }
+                    i += 1;
+                }
             }
-            let chunk = ChatCompletionChunk {
-                id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-                object: "chat.completion.chunk".into(),
-                model: model_id.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: DeltaMessage {
-                        role: if i == 0 { Some("assistant".into()) } else { None },
-                        content: Some(token),
-                    },
-                    finish_reason: None,
-                }],
-            };
-            if let Ok(json) = serde_json::to_string(&chunk) {
-                yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
-            }
-            i += 1;
         }
     };
 
@@ -256,5 +448,59 @@ mod tests {
     #[tokio::test]
     async fn health_ok() {
         let _ = health().await;
+    }
+
+    /// Build a minimal ByteLevel BPE tokenizer that maps each byte 33..=126
+    /// ("!".."~") to a single token id. Enough to round-trip ASCII text
+    /// through the incremental decoder so we can verify the
+    /// suffix-emission rule without depending on a downloaded model.
+    fn make_byte_level_tokenizer() -> tokenizers::Tokenizer {
+        use tokenizers::models::bpe::BPE;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        let mut vocab: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        // Same ordering as the synthetic gen script: sorted alphabet.
+        let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+        alphabet.sort();
+        for (i, c) in alphabet.iter().enumerate() {
+            vocab.insert(c.to_string(), i as u32);
+        }
+        let bpe = BPE::builder().vocab_and_merges(vocab, Vec::new()).build().unwrap();
+        let mut tk = tokenizers::Tokenizer::new(bpe);
+        tk.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
+        tk.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tk
+    }
+
+    /// Concatenating all per-tick deltas from the incremental decoder
+    /// must equal the full-buffer decode at the end. This is the
+    /// load-bearing invariant — if it ever breaks we'd be emitting
+    /// non-suffix mid-stream which corrupts client UIs.
+    #[test]
+    fn incremental_decoder_deltas_concat_to_full() {
+        let tk = make_byte_level_tokenizer();
+        let encoded = tk.encode("Hello, world!", false).unwrap();
+        let ids = encoded.get_ids().to_vec();
+        assert!(ids.len() >= 5, "expected several tokens, got {ids:?}");
+
+        let mut dec = IncrementalDecoder::new();
+        let mut accumulated = String::new();
+        for id in &ids {
+            let delta = dec.push(*id, format!("[{id}]"), Some(&tk));
+            accumulated.push_str(&delta);
+        }
+        let full = tk.decode(&ids, true).unwrap();
+        assert_eq!(accumulated, full);
+    }
+
+    /// Without a tokenizer, the decoder must fall back to the
+    /// scheduler's per-token string. Lets plumbing tests still produce
+    /// visible content even on a binary built without tokenizer.json.
+    #[test]
+    fn incremental_decoder_falls_back_when_no_tokenizer() {
+        let mut dec = IncrementalDecoder::new();
+        let d1 = dec.push(7, "alpha".into(), None);
+        let d2 = dec.push(9, "beta".into(), None);
+        assert_eq!(d1, "alpha");
+        assert_eq!(d2, "beta");
     }
 }

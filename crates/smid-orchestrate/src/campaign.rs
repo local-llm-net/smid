@@ -54,6 +54,20 @@ pub struct Campaign {
     /// `--only-tags`.
     #[serde(default)]
     pub component_tags: Vec<String>,
+    /// Object-store key for the smid binary the onstart should curl.
+    /// Produced by `smid storage upload-binary`. `None` is allowed only
+    /// for the legacy B2-roundtrip onstart used during wire-up.
+    #[serde(default)]
+    pub smid_binary_key: Option<String>,
+    /// Optional object-store key for a compiled `.smid` model binary.
+    /// L3+ campaigns (serve / bench) need it; L0–L2 ignore it.
+    #[serde(default)]
+    pub smid_model_key: Option<String>,
+    /// Docker image the onstart runs inside. Defaults to
+    /// `python:3.11-slim` (fine for L0); L1+ campaigns set it to
+    /// `nvidia/cuda:12.6.0-devel-ubuntu22.04` (or similar).
+    #[serde(default)]
+    pub container_image: Option<String>,
 }
 
 fn default_layers() -> Vec<TestLayer> {

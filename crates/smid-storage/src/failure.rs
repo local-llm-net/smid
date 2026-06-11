@@ -48,6 +48,16 @@ pub struct FailureCapture {
     pub compile_log_key: Option<String>,
     /// Storage key for the reproducer, if any.
     pub reproducer_key: Option<String>,
+    /// Storage key for the emitted `.cu` source captured at failure
+    /// time. `None` for failures that didn't go through the codegen
+    /// path (e.g. an L2 fingerprint mismatch in a non-kernel layer).
+    #[serde(default)]
+    pub cu_source_key: Option<String>,
+    /// Storage key for the PTX text nvcc produced. `None` when nvcc
+    /// was unavailable or rejected the source — `compile_log_key`
+    /// then carries the diagnostic.
+    #[serde(default)]
+    pub ptx_key: Option<String>,
     /// smid commit sha.
     pub smid_git_sha: String,
 }
@@ -71,6 +81,16 @@ impl FailureCapture {
     /// Recommended key for the compile log.
     pub fn compile_log_key_for(run_id: &str) -> String {
         format!("runs/{run_id}/compile.log")
+    }
+
+    /// Recommended key for the emitted `.cu` source.
+    pub fn cu_source_key_for(run_id: &str) -> String {
+        format!("runs/{run_id}/kernel_emit.cu")
+    }
+
+    /// Recommended key for the emitted `.ptx` text.
+    pub fn ptx_key_for(run_id: &str) -> String {
+        format!("runs/{run_id}/kernel_emit.ptx")
     }
 
     /// Recommended key for the reproducer.
@@ -205,6 +225,20 @@ impl<S: ObjectStore> FailureStore<S> {
         Ok(key)
     }
 
+    /// Upload the emitted `.cu` source.
+    pub async fn put_cu_source(&self, run_id: &str, contents: Vec<u8>) -> Result<String> {
+        let key = FailureCapture::cu_source_key_for(run_id);
+        self.store.put(&key, contents).await?;
+        Ok(key)
+    }
+
+    /// Upload the PTX text.
+    pub async fn put_ptx(&self, run_id: &str, contents: Vec<u8>) -> Result<String> {
+        let key = FailureCapture::ptx_key_for(run_id);
+        self.store.put(&key, contents).await?;
+        Ok(key)
+    }
+
     /// Upload the reproducer.
     pub async fn put_reproducer(&self, run_id: &str, repro: &Reproducer) -> Result<String> {
         let key = Reproducer::key_for(run_id);
@@ -257,6 +291,8 @@ mod tests {
             kernel_diff_key: Some("runs/r1/kernel-diff.json".into()),
             compile_log_key: Some("runs/r1/compile.log".into()),
             reproducer_key: Some("runs/r1/reproducer.json".into()),
+            cu_source_key: None,
+            ptx_key: None,
             smid_git_sha: "abc".into(),
         }
     }
@@ -330,5 +366,63 @@ mod tests {
             "runs/r1/logs/stderr.txt"
         );
         assert_eq!(Reproducer::key_for("r1"), "runs/r1/reproducer.json");
+        assert_eq!(
+            FailureCapture::cu_source_key_for("r1"),
+            "runs/r1/kernel_emit.cu"
+        );
+        assert_eq!(
+            FailureCapture::ptx_key_for("r1"),
+            "runs/r1/kernel_emit.ptx"
+        );
+    }
+
+    /// `.cu` / `.ptx` / `compile.log` round-trip through the store and
+    /// the capture index records the keys when the L1 path opts in.
+    #[tokio::test]
+    async fn cu_ptx_log_roundtrip_and_capture_keys() {
+        let store = FailureStore::new(InMemoryObjectStore::new());
+        let cu_key = store
+            .put_cu_source("r1", b"// .cu\n".to_vec())
+            .await
+            .unwrap();
+        let ptx_key = store.put_ptx("r1", b".ptx body\n".to_vec()).await.unwrap();
+        let log_key = store
+            .put_compile_log("r1", b"nvcc ok\n".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(cu_key, "runs/r1/kernel_emit.cu");
+        assert_eq!(ptx_key, "runs/r1/kernel_emit.ptx");
+        assert_eq!(log_key, "runs/r1/compile.log");
+
+        let mut c = capture();
+        c.cu_source_key = Some(cu_key.clone());
+        c.ptx_key = Some(ptx_key.clone());
+        c.compile_log_key = Some(log_key.clone());
+        store.put_capture(&c).await.unwrap();
+
+        let back = store.get_capture("r1").await.unwrap().unwrap();
+        assert_eq!(back.cu_source_key.as_deref(), Some(cu_key.as_str()));
+        assert_eq!(back.ptx_key.as_deref(), Some(ptx_key.as_str()));
+        assert_eq!(back.compile_log_key.as_deref(), Some(log_key.as_str()));
+    }
+
+    /// Captures written before the `cu_source_key` / `ptx_key` fields
+    /// existed must still parse — they're declared `#[serde(default)]`.
+    /// Belt-and-braces for the on-disk archive format.
+    #[test]
+    fn legacy_capture_json_parses() {
+        let legacy = serde_json::json!({
+            "run_id": "old",
+            "campaign": "n/a",
+            "layer": "L1",
+            "summary": "legacy",
+            "captured_at": "2025-01-01T00:00:00Z",
+            "log_keys": [],
+            "smid_git_sha": "abc",
+        });
+        let parsed: FailureCapture = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.run_id, "old");
+        assert!(parsed.cu_source_key.is_none());
+        assert!(parsed.ptx_key.is_none());
     }
 }

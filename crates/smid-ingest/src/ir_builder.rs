@@ -41,6 +41,12 @@ pub struct ModelConfig {
     pub sliding_window: u32,
     /// Qwen: RoPE theta base.
     pub rope_theta: f32,
+    /// When true, the LM head shares weights with the token embedding
+    /// table (Llama-3 doesn't, SmolLM2/Phi/Gemma do). At weight-load
+    /// time the IR builder rewrites the LM-head MatMul to point at
+    /// `model.embed_tokens.weight` rather than the absent
+    /// `lm_head.weight`.
+    pub tie_word_embeddings: bool,
 }
 
 impl ModelConfig {
@@ -52,8 +58,25 @@ impl ModelConfig {
         let hidden_size = embed.shape.last().copied()?;
         let vocab_size = embed.shape.first().copied()?;
 
-        let lm_head = metas.iter().find(|m| m.name.contains("lm_head.weight"))?;
-        let intermediate_size = lm_head.shape.first().copied().unwrap_or(hidden_size);
+        // `intermediate_size` is the MLP expansion dim — not anything you
+        // can read off `lm_head` (whose shape is `(vocab_size,
+        // hidden_size)`). Prefer config.json's `intermediate_size`; if
+        // absent, infer from any `mlp.gate_proj.weight` (rows). Final
+        // fallback is `hidden_size`, which keeps backward compat for the
+        // most degenerate cases.
+        let intermediate_size = if let Some(n) = config_json
+            .and_then(|c| c.get("intermediate_size"))
+            .and_then(|v| v.as_u64())
+        {
+            n as u32
+        } else if let Some(gate) = metas
+            .iter()
+            .find(|m| m.name.contains("mlp.gate_proj.weight"))
+        {
+            gate.shape.first().copied().unwrap_or(hidden_size)
+        } else {
+            hidden_size
+        };
 
         let num_layers = metas
             .iter()
@@ -73,7 +96,15 @@ impl ModelConfig {
         let q_proj = metas
             .iter()
             .find(|m| m.name.contains("self_attn.q_proj.weight"))?;
-        let num_heads = if q_proj.shape.len() >= 2 {
+        // Prefer config.json's num_attention_heads when present — it's
+        // authoritative. Falls back to shape-division for legacy
+        // checkpoints that ship without a config.json.
+        let num_heads = if let Some(n) = config_json
+            .and_then(|c| c.get("num_attention_heads"))
+            .and_then(|v| v.as_u64())
+        {
+            n as u32
+        } else if q_proj.shape.len() >= 2 {
             q_proj.shape[0] / hidden_size
         } else {
             32
@@ -124,6 +155,18 @@ impl ModelConfig {
             .map(|v| v as f32)
             .unwrap_or(1e-5);
 
+        // If config.json doesn't declare `tie_word_embeddings`, fall back
+        // to "does `lm_head.weight` exist as a distinct tensor in the
+        // checkpoint?". Models that ship without a config.json but with
+        // an explicit lm_head tensor (older Llama checkpoints) take the
+        // untied path.
+        let tie_word_embeddings = config_json
+            .and_then(|c| c.get("tie_word_embeddings"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                !metas.iter().any(|m| m.name.contains("lm_head.weight"))
+            });
+
         Some(ModelConfig {
             architecture,
             vocab_size,
@@ -136,6 +179,7 @@ impl ModelConfig {
             rms_norm_eps,
             sliding_window,
             rope_theta,
+            tie_word_embeddings,
         })
     }
 }
@@ -214,7 +258,14 @@ pub fn build_model_ir(config: &ModelConfig, metas: &[TensorMeta]) -> IrModule {
         vec![norm_out],
     );
 
-    // LM head
+    // LM head. When the checkpoint ties input/output embeddings, the
+    // lm_head matmul reads `model.embed_tokens.weight` — there is no
+    // distinct `lm_head.weight` tensor to load.
+    let lm_head_weight = if config.tie_word_embeddings {
+        "model.embed_tokens.weight"
+    } else {
+        "lm_head.weight"
+    };
     let logits = make_tensor();
     make_node(
         Op::MatMul(MatMul {
@@ -225,7 +276,7 @@ pub fn build_model_ir(config: &ModelConfig, metas: &[TensorMeta]) -> IrModule {
             b_dtype: DType::F16,
             c_dtype: DType::F16,
             b_is_weight: true,
-            weight_name: Some("lm_head.weight".into()),
+            weight_name: Some(lm_head_weight.into()),
         }),
         vec![norm_out],
         vec![logits],
@@ -618,6 +669,7 @@ mod tests {
             rms_norm_eps: 1e-5,
             sliding_window: 0,
             rope_theta: 10000.0,
+            tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]);
         module.validate_ssa().unwrap();
@@ -638,6 +690,7 @@ mod tests {
             rms_norm_eps: 1e-5,
             sliding_window: 0,
             rope_theta: 10000.0,
+            tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]);
         let matmul_count = module
@@ -649,5 +702,290 @@ mod tests {
         // Plus: lm_head = 1
         // Total = 3 * 9 + 1 = 28
         assert_eq!(matmul_count, 28);
+    }
+
+    fn minimal_metas() -> Vec<TensorMeta> {
+        vec![
+            mock_meta("model.embed_tokens.weight", vec![1000, 64]),
+            mock_meta("model.layers.0.self_attn.q_proj.weight", vec![64, 64]),
+            mock_meta("model.layers.0.mlp.gate_proj.weight", vec![128, 64]),
+            mock_meta("lm_head.weight", vec![1000, 64]),
+        ]
+    }
+
+    /// `model_type` strings in config.json must route to the right
+    /// `Architecture` enum variant. Smoke-tests every supported family so
+    /// a future rename can't silently drop one.
+    #[test]
+    fn architecture_routes_from_model_type() {
+        let metas = minimal_metas();
+        for (model_type, want) in [
+            ("llama", Architecture::Llama),
+            ("mistral", Architecture::Mistral),
+            ("mixtral", Architecture::Mistral),
+            ("qwen2", Architecture::Qwen),
+            ("qwen2_5", Architecture::Qwen),
+            ("phi", Architecture::Phi),
+            ("phi3", Architecture::Phi),
+            ("gemma", Architecture::Gemma),
+            ("gemma2", Architecture::Gemma),
+            ("deepseek", Architecture::DeepSeek),
+        ] {
+            let cfg_json = serde_json::json!({
+                "model_type": model_type,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+            });
+            let config = ModelConfig::from_meta(&metas, Some(&cfg_json))
+                .unwrap_or_else(|| panic!("from_meta failed for {model_type}"));
+            assert_eq!(
+                config.architecture, want,
+                "model_type={model_type} got {:?}",
+                config.architecture
+            );
+        }
+    }
+
+    /// Unknown `model_type` (or no config.json) falls back to Llama.
+    #[test]
+    fn architecture_falls_back_to_llama() {
+        let metas = minimal_metas();
+        let config = ModelConfig::from_meta(&metas, None).unwrap();
+        assert_eq!(config.architecture, Architecture::Llama);
+
+        let cfg_json = serde_json::json!({"model_type": "nonsense"});
+        let config = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap();
+        assert_eq!(config.architecture, Architecture::Llama);
+    }
+
+    /// `intermediate_size` must come from config.json when present, not
+    /// from `lm_head.shape[0]` (which is actually `vocab_size`). Regression
+    /// for the bug where vocab_size=256 and intermediate_size=128 produced
+    /// a "data length 8192 does not match shape 64×256" at compile time.
+    #[test]
+    fn intermediate_size_prefers_config_over_lm_head() {
+        let metas = minimal_metas();
+        let cfg_json = serde_json::json!({
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+        });
+        let config = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap();
+        assert_eq!(config.intermediate_size, 128);
+        assert_eq!(config.vocab_size, 1000);
+    }
+
+    /// When config.json is silent, fall back to the `gate_proj` weight
+    /// shape (rows = intermediate_size). Covers checkpoints that ship
+    /// without a config.json.
+    #[test]
+    fn intermediate_size_infers_from_gate_proj() {
+        let metas = minimal_metas();
+        let config = ModelConfig::from_meta(&metas, None).unwrap();
+        assert_eq!(config.intermediate_size, 128);
+    }
+
+    /// Phi's MLP block diverges (fc1/fc2 instead of gate/up/down). Make
+    /// sure `build_model_ir` actually emits the Phi variant when the
+    /// architecture says so.
+    #[test]
+    fn phi_emits_fc1_fc2_mlp() {
+        let config = ModelConfig {
+            architecture: Architecture::Phi,
+            vocab_size: 100,
+            hidden_size: 32,
+            num_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 4,
+            intermediate_size: 64,
+            max_position_embeddings: 128,
+            rms_norm_eps: 1e-5,
+            sliding_window: 0,
+            rope_theta: 10000.0,
+            tie_word_embeddings: false,
+        };
+        let module = build_model_ir(&config, &[]);
+        module.validate_ssa().unwrap();
+        let names: Vec<String> = module
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.op {
+                Op::MatMul(m) => m.weight_name.clone(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names.iter().any(|n| n.ends_with("mlp.fc1.weight")),
+            "expected fc1 in phi IR, got {:?}",
+            names
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("mlp.fc2.weight")),
+            "expected fc2 in phi IR, got {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.ends_with("mlp.gate_proj.weight")),
+            "phi IR must not emit gate_proj, got {:?}",
+            names
+        );
+    }
+
+    /// Llama / Mistral / Qwen / Gemma share the gated MLP path. Verify
+    /// each emits gate_proj + up_proj + down_proj.
+    #[test]
+    fn gated_archs_emit_gate_up_down() {
+        for arch in [
+            Architecture::Llama,
+            Architecture::Mistral,
+            Architecture::Qwen,
+            Architecture::Gemma,
+        ] {
+            let config = ModelConfig {
+                architecture: arch,
+                vocab_size: 100,
+                hidden_size: 32,
+                num_layers: 1,
+                num_heads: 4,
+                num_kv_heads: 4,
+                intermediate_size: 64,
+                max_position_embeddings: 128,
+                rms_norm_eps: 1e-5,
+                sliding_window: 0,
+                rope_theta: 10000.0,
+            tie_word_embeddings: false,
+            };
+            let module = build_model_ir(&config, &[]);
+            module.validate_ssa().unwrap();
+            let names: Vec<String> = module
+                .nodes
+                .iter()
+                .filter_map(|n| match &n.op {
+                    Op::MatMul(m) => m.weight_name.clone(),
+                    _ => None,
+                })
+                .collect();
+            for needle in ["mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"] {
+                assert!(
+                    names.iter().any(|n| n.ends_with(needle)),
+                    "{:?}: expected {} in IR, got {:?}",
+                    arch,
+                    needle,
+                    names
+                );
+            }
+        }
+    }
+
+    /// SmolLM2/Phi/Gemma checkpoints tie the LM head to the embedding
+    /// table — there is no `lm_head.weight` tensor. The IR's LM-head
+    /// matmul must then read `model.embed_tokens.weight`.
+    #[test]
+    fn tied_lm_head_reads_embed_tokens() {
+        let cfg_tied = ModelConfig {
+            architecture: Architecture::Llama,
+            vocab_size: 100,
+            hidden_size: 32,
+            num_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 4,
+            intermediate_size: 64,
+            max_position_embeddings: 128,
+            rms_norm_eps: 1e-5,
+            sliding_window: 0,
+            rope_theta: 10000.0,
+            tie_word_embeddings: true,
+        };
+        let module = build_model_ir(&cfg_tied, &[]);
+        let lm_head_weight = module
+            .nodes
+            .iter()
+            .rev()
+            .find_map(|n| match &n.op {
+                Op::MatMul(m) if m.n == cfg_tied.vocab_size => m.weight_name.clone(),
+                _ => None,
+            })
+            .expect("expected an LM-head MatMul");
+        assert_eq!(lm_head_weight, "model.embed_tokens.weight");
+
+        let mut cfg_untied = cfg_tied.clone();
+        cfg_untied.tie_word_embeddings = false;
+        let module = build_model_ir(&cfg_untied, &[]);
+        let lm_head_weight = module
+            .nodes
+            .iter()
+            .rev()
+            .find_map(|n| match &n.op {
+                Op::MatMul(m) if m.n == cfg_untied.vocab_size => m.weight_name.clone(),
+                _ => None,
+            })
+            .expect("expected an LM-head MatMul");
+        assert_eq!(lm_head_weight, "lm_head.weight");
+    }
+
+    /// `tie_word_embeddings` defaults to "missing lm_head.weight" when
+    /// config.json doesn't say. Belt-and-braces for older checkpoints.
+    #[test]
+    fn tie_default_inferred_from_metas() {
+        let metas_untied = vec![
+            mock_meta("model.embed_tokens.weight", vec![100, 32]),
+            mock_meta("model.layers.0.self_attn.q_proj.weight", vec![32, 32]),
+            mock_meta("model.layers.0.mlp.gate_proj.weight", vec![64, 32]),
+            mock_meta("lm_head.weight", vec![100, 32]),
+        ];
+        let cfg = ModelConfig::from_meta(&metas_untied, None).unwrap();
+        assert!(!cfg.tie_word_embeddings);
+
+        let metas_tied = vec![
+            mock_meta("model.embed_tokens.weight", vec![100, 32]),
+            mock_meta("model.layers.0.self_attn.q_proj.weight", vec![32, 32]),
+            mock_meta("model.layers.0.mlp.gate_proj.weight", vec![64, 32]),
+        ];
+        let cfg = ModelConfig::from_meta(&metas_tied, None).unwrap();
+        assert!(cfg.tie_word_embeddings);
+    }
+
+    /// GQA (`num_kv_heads < num_heads`, as in Mistral / Llama-3 / Qwen2)
+    /// should produce K/V projections sized to `num_kv_heads * head_dim`,
+    /// not `num_heads * head_dim`. The compile path relies on this for
+    /// the K/V weight shape match.
+    #[test]
+    fn gqa_kv_projection_uses_kv_heads() {
+        let config = ModelConfig {
+            architecture: Architecture::Mistral,
+            vocab_size: 100,
+            hidden_size: 64,
+            num_layers: 1,
+            num_heads: 8,
+            num_kv_heads: 2,
+            intermediate_size: 128,
+            max_position_embeddings: 128,
+            rms_norm_eps: 1e-5,
+            sliding_window: 4096,
+            rope_theta: 10000.0,
+            tie_word_embeddings: false,
+        };
+        let head_dim = config.hidden_size / config.num_heads;
+        let kv_dim = config.num_kv_heads * head_dim;
+        let module = build_model_ir(&config, &[]);
+        let kv: Vec<&MatMul> = module
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.op {
+                Op::MatMul(m) => m
+                    .weight_name
+                    .as_deref()
+                    .filter(|s| s.contains("k_proj.weight") || s.contains("v_proj.weight"))
+                    .map(|_| m),
+                _ => None,
+            })
+            .collect();
+        assert!(!kv.is_empty(), "no K/V projections found");
+        for m in &kv {
+            assert_eq!(
+                m.n, kv_dim,
+                "K/V projection should be sized to kv_dim={}, got {}",
+                kv_dim, m.n
+            );
+        }
     }
 }

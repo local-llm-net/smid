@@ -221,7 +221,18 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
 
 /// Run a single case through the engine, return `(smid_output, reference_output, compare)`.
 fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::CompareResult)> {
-    let mut engine = Engine::compile_cpu_fallback(&case.module)?;
+    // CUDA-first auto-detect: on a vast.ai GPU box this links cudarc +
+    // nvcc-compiled PTX; on a dev/CPU box the engine returns stub
+    // kernels and the runtime uses the pure-Rust reference. The signal
+    // value of L1 is the GPU path — but the CPU path must still pass
+    // so dev-machine iteration isn't blocked.
+    let mut engine = Engine::compile(&case.module)?;
+    tracing::info!(
+        "L1 case {}: engine target={:?} kernels_loaded={}",
+        case.name,
+        engine.target(),
+        engine.kernel_count()
+    );
     let weights = bytes_to_f32_vec(&case.weight_bytes);
     engine.weights.insert("W".to_string(), weights.clone());
 
@@ -254,6 +265,24 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "diagnostic: print emitted .cu for the L1 suite — run with `--ignored --nocapture`"]
+    fn dump_l1_suite_cu_source() {
+        for case in [
+            KernelCase::matmul_f32(1, 4, 4, 0),
+            KernelCase::matmul_f32(8, 8, 8, 1),
+            KernelCase::matmul_f32(16, 32, 16, 2),
+            KernelCase::matmul_f32(64, 64, 64, 3),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = smid_codegen_cuda::emit_and_compile(&case.module, tmp.path()).unwrap();
+            for p in &paths {
+                println!("======== {} (case: {}) ========", p.display(), case.name);
+                println!("{}", std::fs::read_to_string(p).unwrap());
+            }
+        }
+    }
 
     #[test]
     fn matmul_case_runs_and_passes_on_cpu_path() {

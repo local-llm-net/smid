@@ -1,0 +1,26 @@
+name: l0-real
+# Paid L0 run: smid binary on the box, runs `smid component-tests smoke`
+# (compile a tiny 2-MatMul module, one forward pass, exit 0). CPU-only.
+# Image: python:3.11-slim. Onstart pulls the smid binary via the
+# presigned URL minted from `smid_binary_key` and then invokes the
+# layer command.
+#
+# Operator workflow:
+#   bash scripts/build-linux-docker.sh
+#   smid storage upload-binary --binary dist/smid
+#   # paste the printed `artifacts/smid-binary/...` key below
+#   smid orchestrate --campaign campaigns/l0-real.yaml --confirm-spend
+
+models:    ["n/a"]
+gpus:      ["smoke-any-spot"]
+workloads: ["component-tests-smoke"]
+layers:    ["L0"]
+max_cost_per_job_usd:     0.10
+max_cost_per_session_usd: 0.15
+idle_timeout_s: 180
+max_wall_s:     600
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: python:3.11-slim
+smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"

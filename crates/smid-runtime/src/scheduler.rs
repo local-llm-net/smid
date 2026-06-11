@@ -17,6 +17,34 @@ use crate::cache::PagedKvCache;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 
+/// One event on the per-request streaming channel.
+///
+/// Previously this was a plain `String` carrying either a decoded
+/// token fragment or the literal `"[DONE]"` sentinel. That worked for
+/// the synthetic plumbing tests, but real BPE tokenizers fold token
+/// boundaries together — emitting one decoded fragment per token
+/// produces visible artefacts ("Hel", "lo", " wor", "ld" instead of
+/// "Hello world"). The HTTP layer needs the raw IDs so it can do an
+/// incremental decode over the running prefix.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// One generated token.
+    Token {
+        /// Vocabulary id from the engine.
+        id: u32,
+        /// Scheduler's own rendering of the token — used by the
+        /// server when no tokenizer was bundled with the binary
+        /// (plumbing / synthetic mode).
+        fallback_str: String,
+    },
+    /// Stream is over. `finish_reason` mirrors the OpenAI vocabulary
+    /// (`"stop"`, `"length"`, `"cache_exhausted"`).
+    Done {
+        /// Reason mirrored from the request's final `finish_reason`.
+        finish_reason: String,
+    },
+}
+
 /// State of a single generation request inside the scheduler.
 #[derive(Debug)]
 pub struct ScheduledRequest {
@@ -32,8 +60,11 @@ pub struct ScheduledRequest {
     pub stream: bool,
     /// Page indices allocated to this request in the KV cache.
     pub cache_pages: Vec<usize>,
-    /// Sender for streaming tokens back to the client.
-    pub tx: Option<mpsc::Sender<String>>,
+    /// Sender for streaming events back to the client. Carries both
+    /// the integer token id (for incremental BPE-aware decode at the
+    /// HTTP layer) and the scheduler's own per-token rendering (used
+    /// when no tokenizer was bundled).
+    pub tx: Option<mpsc::Sender<StreamEvent>>,
     /// Whether the request has been prefill-completed.
     pub prefill_done: bool,
     /// Whether the request is finished.
@@ -41,8 +72,19 @@ pub struct ScheduledRequest {
     /// Finish reason if done.
     pub finish_reason: Option<String>,
     /// The last token ID generated (used as input for the next autoregressive step).
-    /// Initialized to 1 (BOS token) for the first step.
+    /// Seeded from the encoded prompt (last token), or 1 (BOS) when no
+    /// tokenizer is wired in.
     pub last_token_id: u32,
+    /// Prompt token IDs (encoded from the chat messages). Empty when the
+    /// server has no tokenizer — in that case the scheduler runs from a
+    /// bare BOS seed, which is sufficient for plumbing tests but not for
+    /// real generation.
+    pub prompt_tokens: Vec<u32>,
+    /// Accumulated (token_id, token_str) pairs across the autoregressive
+    /// loop. Drained by `take_finished` once `finished` flips to true so
+    /// the HTTP handler can stitch the response body. Distinct from `tx`,
+    /// which is used only for streaming responses.
+    pub generated: Vec<(u32, String)>,
 }
 
 /// Batch of requests scheduled for a single forward pass.
@@ -90,6 +132,12 @@ pub struct Scheduler {
     queue: VecDeque<ScheduledRequest>,
     /// Currently running requests.
     running: Vec<ScheduledRequest>,
+    /// Requests that have finished generating but whose tokens have not
+    /// yet been claimed by `take_finished`. Without this, the next
+    /// `step()` would evict the finished request from `running` *before*
+    /// the HTTP handler's polling loop observed `is_finished == true`,
+    /// and the response would never come back.
+    finished: std::collections::HashMap<RequestId, ScheduledRequest>,
     /// KV cache allocator.
     cache: PagedKvCache,
     /// Monotonically increasing request ID counter.
@@ -104,6 +152,7 @@ impl Scheduler {
             config,
             queue: VecDeque::new(),
             running: Vec::new(),
+            finished: std::collections::HashMap::new(),
             cache,
             next_id: 0,
         }
@@ -116,17 +165,28 @@ impl Scheduler {
     pub fn enqueue(
         &mut self,
         request: ChatCompletionRequest,
-    ) -> (RequestId, Option<mpsc::Receiver<String>>) {
+    ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
+        self.enqueue_with_prompt(request, Vec::new())
+    }
+
+    /// Enqueue with a pre-encoded prompt. `prompt_tokens` may be empty if
+    /// the server has no tokenizer; in that case the scheduler seeds from
+    /// BOS.
+    pub fn enqueue_with_prompt(
+        &mut self,
+        request: ChatCompletionRequest,
+        prompt_tokens: Vec<u32>,
+    ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
         let id = RequestId(self.next_id);
         self.next_id += 1;
 
+        // Honour the request's `max_tokens` if present; otherwise the
+        // scheduler default. The earlier "parse last message content as
+        // u32" hack was useful for unit tests but produced 256-token
+        // walls in production whenever the prompt wasn't numeric.
         let max_tokens = request
-            .messages
-            .last()
-            .and_then(|m| m.content.parse::<u32>().ok())
+            .max_tokens
             .unwrap_or(self.config.default_max_tokens);
-        // ^ hack: parse the last message content as max_tokens for testing.
-        // Real implementation will use a proper max_tokens field.
 
         let (tx, rx) = if request.stream {
             let (tx, rx) = mpsc::channel(64);
@@ -134,6 +194,11 @@ impl Scheduler {
         } else {
             (None, None)
         };
+
+        // Seed last_token_id from the encoded prompt's tail when available
+        // — that's the conventional autoregressive starting point. Fall
+        // back to a BOS-style 1 when the prompt is empty.
+        let seed = prompt_tokens.last().copied().unwrap_or(1u32);
 
         let req = ScheduledRequest {
             id,
@@ -146,7 +211,9 @@ impl Scheduler {
             prefill_done: false,
             finished: false,
             finish_reason: None,
-            last_token_id: 1u32, // BOS token
+            last_token_id: seed,
+            prompt_tokens,
+            generated: Vec::new(),
         };
 
         self.queue.push_back(req);
@@ -163,18 +230,30 @@ impl Scheduler {
     ///    b. There are free KV cache pages for prefill
     /// 3. Mark finished requests (reached max_tokens or generated stop token).
     pub fn step(&mut self) -> Batch {
-        // 1. Evict finished requests and free their cache pages.
+        // 1. Evict finished requests and free their cache pages, but
+        //    park them in `self.finished` so `is_finished` /
+        //    `take_finished` can still observe them. Streaming requests
+        //    have already received their tokens via `tx` and need only
+        //    the `[DONE]` sentinel before being dropped — keep parking
+        //    them anyway so the (rare) case of a stream consumer that
+        //    polls `is_finished` works the same as blocking.
         let mut kept = Vec::with_capacity(self.running.len());
-        for req in self.running.drain(..) {
+        for mut req in self.running.drain(..) {
             if req.finished {
                 for page in &req.cache_pages {
                     self.cache.free(*page);
                 }
+                req.cache_pages.clear();
                 info!("request {:?} finished: {:?}", req.id, req.finish_reason);
-                // Send final signal on stream.
                 if let Some(tx) = &req.tx {
-                    let _ = tx.try_send("[DONE]".to_string());
+                    let _ = tx.try_send(StreamEvent::Done {
+                        finish_reason: req
+                            .finish_reason
+                            .clone()
+                            .unwrap_or_else(|| "stop".into()),
+                    });
                 }
+                self.finished.insert(req.id, req);
             } else {
                 kept.push(req);
             }
@@ -255,9 +334,15 @@ impl Scheduler {
             let req = &mut self.running[idx];
             req.last_token_id = next_token;
             req.tokens_generated += 1;
+            // Accumulate for the blocking response path. Stream tx (if
+            // any) gets a clone via try_send below.
+            req.generated.push((next_token, token_str.clone()));
 
             if let Some(tx) = &req.tx {
-                let _ = tx.try_send(token_str);
+                let _ = tx.try_send(StreamEvent::Token {
+                    id: next_token,
+                    fallback_str: token_str,
+                });
             }
 
             if req.tokens_generated >= req.max_tokens {
@@ -327,8 +412,36 @@ impl Scheduler {
     }
 
     /// Check whether a request with the given ID is finished.
+    /// Looks in both the running set (in-flight requests with the
+    /// `finished` flag set on the most recent step) and the parked
+    /// `finished` map (evicted requests awaiting `take_finished`).
     pub fn is_finished(&self, id: RequestId) -> bool {
-        self.running.iter().any(|r| r.id == id && r.finished)
+        self.finished.contains_key(&id)
+            || self.running.iter().any(|r| r.id == id && r.finished)
+    }
+
+    /// Drain the generated tokens + finish reason for a completed
+    /// request. Returns `None` if the request is unknown or not yet
+    /// finished. Used by `blocking_response` in the HTTP server.
+    /// Consumes the request entry (removes it from the parked
+    /// `finished` map). If the request was caught before `step()`
+    /// parked it, the tokens are drained from the running entry — that
+    /// entry will be picked up and dropped on the next step.
+    pub fn take_finished(
+        &mut self,
+        id: RequestId,
+    ) -> Option<(Vec<(u32, String)>, Option<String>)> {
+        if let Some(mut req) = self.finished.remove(&id) {
+            let toks = std::mem::take(&mut req.generated);
+            return Some((toks, req.finish_reason));
+        }
+        let req = self
+            .running
+            .iter_mut()
+            .find(|r| r.id == id && r.finished)?;
+        let toks = std::mem::take(&mut req.generated);
+        let reason = req.finish_reason.clone();
+        Some((toks, reason))
     }
 }
 
@@ -345,9 +458,10 @@ mod tests {
             model: "test".into(),
             messages: vec![Message {
                 role: "user".into(),
-                content: "3".into(), // max_tokens = 3 for testing
+                content: "hello".into(),
             }],
             stream,
+            max_tokens: Some(3),
         }
     }
 
@@ -438,12 +552,31 @@ mod tests {
         let batch = sched.step();
         assert!(batch.requests.is_empty());
 
-        // Check streamed tokens.
+        // Check streamed events: three Token frames seeded with the
+        // engine's fallback rendering, then one Done frame carrying
+        // the scheduler's finish_reason. Tokens are emitted as
+        // (id=0, "tok_N") because the synthetic CPU path returns
+        // argmax 0 with a "tok_N" placeholder.
         let mut rx = rx1.unwrap();
-        let mut tokens = Vec::new();
+        let mut events = Vec::new();
         while let Ok(t) = rx.try_recv() {
-            tokens.push(t);
+            events.push(t);
         }
-        assert_eq!(tokens, vec!["tok_0", "tok_1", "tok_2", "[DONE]"]);
+        assert_eq!(events.len(), 4);
+        for (i, e) in events.iter().take(3).enumerate() {
+            match e {
+                StreamEvent::Token { id, fallback_str } => {
+                    assert_eq!(*id, 0u32);
+                    assert_eq!(fallback_str, &format!("tok_{i}"));
+                }
+                other => panic!("expected Token at index {i}, got {other:?}"),
+            }
+        }
+        match &events[3] {
+            StreamEvent::Done { finish_reason } => {
+                assert_eq!(finish_reason, "length");
+            }
+            other => panic!("expected Done last, got {other:?}"),
+        }
     }
 }

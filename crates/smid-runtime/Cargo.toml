@@ -34,6 +34,8 @@ cudarc = { workspace = true }
 libloading = "0.8"
 async-stream = { workspace = true }
 uuid = { workspace = true }
+tokenizers = { workspace = true }
+minijinja = { workspace = true }
 
 [dev-dependencies]
 tokio-test = "0.4"

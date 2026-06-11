@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod cache;
+pub mod chat_template;
 pub mod engine;
 pub mod scheduler;
 pub mod server;

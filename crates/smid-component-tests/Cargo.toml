@@ -23,6 +23,10 @@ blake3 = { workspace = true }
 fastrand = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
+smid-codegen-cuda = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lib]
 name = "smid_component_tests"

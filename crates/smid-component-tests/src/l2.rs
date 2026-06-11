@@ -13,8 +13,15 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use smid_eval::fingerprint::{ModuleFingerprint, NodeFingerprint};
-use smid_ir::{IrModule, TensorId};
-use smid_runtime::engine::Engine;
+use smid_ir::{
+    ir::{Node, NodeId},
+    ops::{
+        DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
+        RotaryPositionEmbedding, Softmax,
+    },
+    IrModule, TensorId,
+};
+use smid_runtime::engine::{Engine, ExecutionTarget};
 
 /// Run the engine and produce a per-node fingerprint.
 ///
@@ -39,6 +46,430 @@ pub fn module_hash(module: &IrModule) -> String {
         Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
         Err(_) => "unknown".into(),
     }
+}
+
+/// One L2 case: a small module + its weights + the inputs to feed it.
+/// The verifier captures fingerprints under the CPU reference engine
+/// and the real (auto-detected) engine, then asks for `first_divergence`.
+#[derive(Debug, Clone)]
+pub struct ModuleCase {
+    /// Logical case name for tracing.
+    pub name: String,
+    /// IR module to execute.
+    pub module: IrModule,
+    /// Weight tensors keyed by `weight_name`.
+    pub weights: HashMap<String, Vec<f32>>,
+    /// Input tensors keyed by `TensorId`.
+    pub inputs: HashMap<TensorId, Vec<f32>>,
+}
+
+impl ModuleCase {
+    /// Deterministic Softmax case: input → Softmax(dim=0) → output.
+    /// Vector shape `n`. Common in attention scoring; exercises the
+    /// softmax emitter (`emit_softmax_kernel`).
+    pub fn softmax_f32(n: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 4.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Softmax(Softmax { dim: 0 }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("softmax-f32-{n}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs,
+        }
+    }
+
+    /// Deterministic RMSNorm-style case: input → Norm([n], no gamma, no
+    /// beta) → output. Vector shape `n`. Exercises `emit_norm_kernel`.
+    pub fn rms_norm_f32(n: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Norm(Norm {
+                    normalized_shape: vec![n as u32],
+                    has_gamma: false,
+                    has_beta: false,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("rmsnorm-f32-{n}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs,
+        }
+    }
+
+    /// Deterministic Elementwise case: input → Silu → output. Vector
+    /// shape `n`. Exercises `emit_elementwise_kernel`.
+    pub fn silu_f32(n: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 4.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Silu,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("silu-f32-{n}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs,
+        }
+    }
+
+    /// Deterministic Reduce case: input vector → Reduce(Sum, dim=0) → output.
+    /// Exercises `emit_reduce_kernel`.
+    pub fn reduce_sum_f32(n: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Reduce(Reduce {
+                    dim: 0,
+                    op: ReduceOp::Sum,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("reduce-sum-f32-{n}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs,
+        }
+    }
+
+    /// Deterministic Gather case: indices into a tiny embedding table.
+    /// Exercises `emit_gather_kernel`. Vocab=32, embedding_dim=8.
+    pub fn gather_f32(n_lookup: usize, seed: u64) -> Self {
+        let vocab_size = 32u32;
+        let embedding_dim = 8u32;
+        let mut rng = fastrand::Rng::with_seed(seed);
+        // Inputs: vocab_size × embedding_dim "table" (TensorId 0) and
+        // n_lookup indices (TensorId 1). The gather op signature in
+        // smid_ir takes inputs[0]=indices, inputs[1]=table.
+        let table: Vec<f32> = (0..(vocab_size as usize * embedding_dim as usize))
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect();
+        let indices: Vec<f32> = (0..n_lookup)
+            .map(|_| (rng.u32(0..vocab_size)) as f32)
+            .collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Gather(Gather {
+                    vocab_size,
+                    embedding_dim,
+                }),
+                inputs: vec![TensorId(0), TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), indices);
+        inputs.insert(TensorId(1), table);
+        Self {
+            name: format!("gather-f32-{n_lookup}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs,
+        }
+    }
+
+    /// Deterministic RoPE case: one head, head_dim=8, applied to a
+    /// length-`seq_len` input. Exercises `emit_rope_kernel`.
+    pub fn rope_f32(seq_len: usize, seed: u64) -> Self {
+        let num_heads = 1u32;
+        let head_dim = 8u32;
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..seq_len * head_dim as usize)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                    num_heads,
+                    head_dim,
+                    rope_theta: 10000.0,
+                    max_position_embeddings: 4096,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("rope-f32-{seq_len}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs,
+        }
+    }
+
+    /// Deterministic MatMul → Silu epilogue case: tests the
+    /// `(MatMul, Elementwise) => true` fusion rule. Two nodes; fusion
+    /// emits ONE `smid_fused_<first>` kernel — so the engine's
+    /// per-node `smid_kernel_<id>` lookup would silently fall back
+    /// unless either fusion-naming is fixed engine-side or this rule
+    /// is also disabled.
+    pub fn matmul_silu_f32(n: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let w: Vec<f32> = (0..n * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: n as u32,
+                        k: n as u32,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("W".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+            ],
+        };
+        let mut weights = HashMap::new();
+        weights.insert("W".to_string(), w);
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("matmul-silu-f32-1x{n}x{n}-seed{seed}"),
+            module,
+            weights,
+            inputs,
+        }
+    }
+
+    /// Deterministic 2-layer MatMul case: A → MatMul(W0) → MatMul(W1) → C.
+    /// All shapes `1 × n × n`. Weights and inputs are seeded for repro.
+    pub fn two_layer_matmul_f32(n: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let w0: Vec<f32> = (0..n * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let w1: Vec<f32> = (0..n * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let mk_matmul = |id: u32, in_id: u32, out_id: u32, wname: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n: n as u32,
+                k: n as u32,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(wname.into()),
+            }),
+            inputs: vec![TensorId(in_id)],
+            outputs: vec![TensorId(out_id)],
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                mk_matmul(0, 0, 1, "W0"),
+                mk_matmul(1, 1, 2, "W1"),
+            ],
+        };
+        let mut weights = HashMap::new();
+        weights.insert("W0".to_string(), w0);
+        weights.insert("W1".to_string(), w1);
+        let mut inputs = HashMap::new();
+        inputs.insert(TensorId(0), a);
+        Self {
+            name: format!("matmul2-f32-1x{n}x{n}-seed{seed}"),
+            module,
+            weights,
+            inputs,
+        }
+    }
+}
+
+/// One per-case L2 outcome.
+#[derive(Debug, Clone)]
+pub struct ModuleDivergence {
+    /// Case name (`matmul2-f32-1x4x4-seed0` etc.).
+    pub case_name: String,
+    /// Topological index of the first diverging node, if any.
+    pub node_index: usize,
+    /// Why it diverged (`OutputHashMismatch`, `NodeCountMismatch`, …).
+    pub reason: String,
+    /// JSON of the CPU reference fingerprint at this case.
+    pub reference_fp_json: Vec<u8>,
+    /// JSON of the real-engine fingerprint at this case.
+    pub real_fp_json: Vec<u8>,
+}
+
+/// Aggregate L2 result.
+#[derive(Debug, Clone)]
+pub struct ModuleVerifierReport {
+    /// Stable run id (matches storage keys).
+    pub run_id: String,
+    /// Total cases.
+    pub total: usize,
+    /// Cases whose CPU reference and real-engine fingerprints matched.
+    pub passed: usize,
+    /// Cases that diverged or errored.
+    pub failed: usize,
+    /// Per-failure detail (one entry per failing case).
+    pub divergences: Vec<ModuleDivergence>,
+}
+
+/// Run a list of module cases through both the CPU reference engine and
+/// the auto-detected real engine (CUDA on a vast.ai GPU box, CPU stub
+/// elsewhere). Returns a report; on a real GPU box any non-`None`
+/// `first_divergence` is the smoking gun.
+pub fn run_self_consistency_suite(
+    run_id: &str,
+    cases: Vec<ModuleCase>,
+) -> Result<ModuleVerifierReport> {
+    let mut divergences = Vec::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let total = cases.len();
+
+    for case in cases {
+        match run_one_module_case(&case) {
+            Ok((ref_fp, real_fp)) => match ref_fp.first_divergence(&real_fp) {
+                None => passed += 1,
+                Some(div) => {
+                    failed += 1;
+                    divergences.push(ModuleDivergence {
+                        case_name: case.name.clone(),
+                        node_index: div.node_index,
+                        reason: format!("{:?}", div.reason),
+                        reference_fp_json: ref_fp.to_json().unwrap_or_default(),
+                        real_fp_json: real_fp.to_json().unwrap_or_default(),
+                    });
+                }
+            },
+            Err(e) => {
+                failed += 1;
+                divergences.push(ModuleDivergence {
+                    case_name: case.name.clone(),
+                    node_index: 0,
+                    reason: format!("engine error: {e}"),
+                    reference_fp_json: vec![],
+                    real_fp_json: vec![],
+                });
+            }
+        }
+    }
+
+    Ok(ModuleVerifierReport {
+        run_id: run_id.to_string(),
+        total,
+        passed,
+        failed,
+        divergences,
+    })
+}
+
+fn run_one_module_case(
+    case: &ModuleCase,
+) -> Result<(ModuleFingerprint, ModuleFingerprint)> {
+    let h = module_hash(&case.module);
+    let mut ref_engine = Engine::compile_cpu_fallback(&case.module)?;
+    ref_engine.weights = case.weights.clone();
+    let ref_fp = capture(&ref_engine, &case.inputs, h.clone())?;
+
+    let mut real_engine = Engine::compile(&case.module)?;
+    real_engine.weights = case.weights.clone();
+
+    // Strictness check: on a box where real_target=Cuda we expect every
+    // IR node to have a loaded CUDA kernel. If `kernel_count` is less
+    // than `nodes.len()` we're silently falling back to the CPU
+    // reference — the fingerprint comparison would then trivially
+    // pass against the CPU reference engine, hiding any real codegen
+    // bug. Treat this as an explicit infrastructure failure when we're
+    // on a GPU host that's *supposed* to be testing CUDA.
+    //
+    // We only enforce this when `SMID_STRICT_KERNELS=1` is set so dev
+    // boxes without nvcc keep working locally (`compile()` there
+    // returns a stub engine and that's fine; we just don't get GPU
+    // signal). The orchestrator's onstart will export the env var.
+    let expected_kernels = case.module.nodes.len();
+    if std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1")
+        && real_engine.target() == ExecutionTarget::Cuda
+        && real_engine.kernel_count() < expected_kernels
+    {
+        anyhow::bail!(
+            "L2 strict mode: real engine target={:?} loaded {} of {} expected kernels — silent CPU fallback would hide a codegen bug",
+            real_engine.target(),
+            real_engine.kernel_count(),
+            expected_kernels,
+        );
+    }
+
+    let real_fp = capture(&real_engine, &case.inputs, h)?;
+
+    tracing::info!(
+        "L2 case {}: ref_nodes={} real_nodes={} real_target={:?} real_kernels={} expected_kernels={}",
+        case.name,
+        ref_fp.nodes.len(),
+        real_fp.nodes.len(),
+        real_engine.target(),
+        real_engine.kernel_count(),
+        expected_kernels,
+    );
+    Ok((ref_fp, real_fp))
 }
 
 #[cfg(test)]

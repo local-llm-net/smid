@@ -1,7 +1,10 @@
-//! Hetzner Object Storage client for smid.
+//! S3-compatible object-storage client for smid.
 //!
-//! Hetzner exposes an S3-compatible API; this crate is a thin layer over
-//! `aws-sdk-s3` with smid-specific key layout and record types.
+//! The default deployment uses Backblaze B2 (region `us-west-004`,
+//! bucket `smid-test` for the smoke phase). The crate is provider-
+//! agnostic — any S3-compatible endpoint works via
+//! `S3ObjectStore::from_env(endpoint, bucket, region)`. Hetzner is
+//! still supported via `from_hetzner_env()` for backward compatibility.
 //!
 //! # Key layout
 //!
@@ -29,7 +32,7 @@ pub mod heartbeat;
 pub mod paths;
 pub mod telemetry;
 
-pub use backend::{ObjectStore, S3ObjectStore, hetzner_endpoint};
+pub use backend::{ObjectStore, S3ObjectStore, b2_endpoint, hetzner_endpoint};
 pub use dedup::{DedupEntry, DedupIndex};
 pub use failure::{
     FailureCapture, FailureStore, KernelDiffReport, KernelMismatch, MismatchSample, Reproducer,

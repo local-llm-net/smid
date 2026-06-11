@@ -1,0 +1,20 @@
+name: l3-serve
+# L3: download the smid Linux binary + a compiled .smid model artifact,
+# start `smid serve`, probe /health, hit /v1/chat/completions, write
+# the OK marker. Proves the full deployment loop end-to-end on a
+# CUDA-capable spot box.
+
+models:    ["tiny-llama-synth"]
+gpus:      ["any-cuda-spot"]
+workloads: ["serve-probe"]
+layers:    ["L3"]
+max_cost_per_job_usd:     0.50
+max_cost_per_session_usd: 0.60
+idle_timeout_s: 600
+max_wall_s:     1500
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+smid_binary_key: "artifacts/smid-binary/70/708c51283513c15fce246cc2f796ea0e358a6fef1dac35f1317e8af5dd2848bd"
+smid_model_key:  "artifacts/model-weights/0b/0b8656ba822128cb999ce121981ca4f2ff398912196a74acd7c2ccb7e4fbb8c2"

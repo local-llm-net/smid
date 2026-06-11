@@ -5,6 +5,7 @@
 //! This is the critical path for the Phase 1 headliner metric:
 //! "Smid binary on H100 vs TRT-LLM: 1.5-2x at exact quality".
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -89,29 +90,28 @@ impl Provider for VastAiProvider {
             max_price
         );
 
+        let mut env = BTreeMap::new();
+        env.insert("MODEL_NAME".into(), "smid-bench".into());
         let create = CreateParams {
             image: params.image.clone(),
             onstart: params.onstart.clone(),
             disk_gb: params.disk_gb,
             price_bid: max_price,
-            env: vec![
-                ("MODEL_NAME".into(), "smid-bench".into()),
-            ],
+            env,
             label: Some("smid-ci".into()),
             runtype: Some("on-demand".into()),
-            gpu_count: 1,
         };
 
-        let instance = self.client.create_instance(offer_id, &create).await?;
-        tracing::info!(
-            "vast.ai instance created: id={}, state={}",
-            instance.id,
-            instance.cur_state
-        );
+        let new_id = self.client.create_instance(offer_id, &create).await?;
+        tracing::info!("vast.ai instance created: id={}", new_id);
 
-        // Poll until running or timeout.
+        // Fetch full status row for the poll loop.
         let deadline = std::time::Instant::now() + PROVISION_TIMEOUT;
-        let mut current = instance;
+        let mut current = self
+            .client
+            .get_instance(new_id)
+            .await?
+            .with_context(|| format!("vast.ai instance {new_id} not visible right after create"))?;
         loop {
             if current.is_running() {
                 tracing::info!(
@@ -141,7 +141,11 @@ impl Provider for VastAiProvider {
             }
             sleep(POLL_INTERVAL).await;
             let id = current.id;
-            current = self.client.get_instance(id).await?;
+            current = self
+                .client
+                .get_instance(id)
+                .await?
+                .with_context(|| format!("vast.ai instance {id} disappeared while polling"))?;
             tracing::debug!("vast.ai instance {} state: {}", id, current.cur_state);
         }
     }

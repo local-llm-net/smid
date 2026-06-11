@@ -1,13 +1,23 @@
-//! Object-store backend trait + S3-compatible implementation for Hetzner.
+//! Object-store backend trait + generic S3-compatible implementation.
 //!
-//! A trait-based design lets the orchestrator tests use an `InMemory`
-//! backend so dedup, heartbeat, and ceiling logic can be exercised
-//! without any network or credentials.
+//! Works against any S3-compatible endpoint (Backblaze B2, Hetzner,
+//! Cloudflare R2, MinIO, real AWS). A trait-based design lets the
+//! orchestrator tests use an `InMemory` backend so dedup, heartbeat,
+//! and ceiling logic can be exercised without any network or credentials.
+//!
+//! `presigned_url(key, ttl)` lets the orchestrator hand a short-lived
+//! download URL to a vast.ai instance without ever propagating a
+//! long-lived bucket credential to a paid box.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::operation::head_object::HeadObjectError;
+use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::{Client, primitives::ByteStream};
 
 /// Object-store operations smid needs. Async-trait via `impl Future`.
@@ -42,27 +52,44 @@ pub trait ObjectStore: Send + Sync {
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Mint a short-lived presigned GET URL for `key`. `ttl` is the
+    /// validity window; the AWS SDK caps presigned-URL lifetimes at
+    /// 7 days regardless of what you pass. Callers should choose a
+    /// minimum that survives image-pull latency on the consumer side
+    /// (15–60 minutes is typical for the vast.ai onstart flow).
+    fn presigned_url(
+        &self,
+        key: &str,
+        ttl: Duration,
+    ) -> impl std::future::Future<Output = Result<String>> + Send;
 }
 
-/// S3-compatible backend. Used for Hetzner Object Storage, but works
-/// against any S3-compatible endpoint (R2, MinIO, real AWS).
+/// S3-compatible backend. Works against any S3-compatible endpoint
+/// (Backblaze B2, Hetzner, Cloudflare R2, MinIO, real AWS).
 #[derive(Debug, Clone)]
 pub struct S3ObjectStore {
     client: Client,
     bucket: String,
+    endpoint: String,
 }
 
 impl S3ObjectStore {
-    /// Build a client from explicit endpoint + bucket.
+    /// Build a client from explicit endpoint + bucket + region.
     ///
-    /// The AWS SDK will pick up `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
-    /// from the environment. Region must be set to a non-empty string for
-    /// the SDK to be happy — Hetzner does not actually use it, but it is
-    /// part of the signature.
-    pub async fn from_env(endpoint: &str, bucket: impl Into<String>) -> Result<Self> {
+    /// The AWS SDK picks up `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
+    /// from the environment. `region` must be non-empty because it's part
+    /// of the sigv4 signature — pass the provider's actual region
+    /// (e.g. `us-west-004` for B2 Sacramento, `fsn1` for Hetzner
+    /// Falkenstein).
+    pub async fn from_env(
+        endpoint: &str,
+        bucket: impl Into<String>,
+        region: &str,
+    ) -> Result<Self> {
         let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .endpoint_url(endpoint)
-            .region(aws_config::Region::new("eu-central"))
+            .region(aws_config::Region::new(region.to_string()))
             .load()
             .await;
         let s3_conf = aws_sdk_s3::config::Builder::from(&sdk_config)
@@ -71,23 +98,45 @@ impl S3ObjectStore {
         Ok(Self {
             client: Client::from_conf(s3_conf),
             bucket: bucket.into(),
+            endpoint: endpoint.to_string(),
         })
     }
 
-    /// Read all four env vars and construct the client:
-    /// `HETZNER_S3_ENDPOINT`, `HETZNER_S3_BUCKET`, `AWS_ACCESS_KEY_ID`,
-    /// `AWS_SECRET_ACCESS_KEY`. Errors if endpoint or bucket are missing.
+    /// Construct from generic S3 env vars: `S3_ENDPOINT`, `S3_BUCKET`,
+    /// `S3_REGION` (region defaults to `us-east-1` if unset — fine for
+    /// most providers that ignore region but require it in the signature).
+    /// The AWS SDK reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` on
+    /// its own.
+    pub async fn from_s3_env() -> Result<Self> {
+        let endpoint = std::env::var("S3_ENDPOINT")
+            .map_err(|_| anyhow::anyhow!("S3_ENDPOINT not set"))?;
+        let bucket = std::env::var("S3_BUCKET")
+            .map_err(|_| anyhow::anyhow!("S3_BUCKET not set"))?;
+        let region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+        Self::from_env(&endpoint, bucket, &region).await
+    }
+
+    /// Hetzner-specific env var shim, kept for backward compatibility
+    /// with older operator setups. Reads `HETZNER_S3_ENDPOINT` and
+    /// `HETZNER_S3_BUCKET`; region is hard-coded to `eu-central` for
+    /// Hetzner (which ignores region content but checks the signature).
     pub async fn from_hetzner_env() -> Result<Self> {
         let endpoint = std::env::var("HETZNER_S3_ENDPOINT")
             .map_err(|_| anyhow::anyhow!("HETZNER_S3_ENDPOINT not set"))?;
         let bucket = std::env::var("HETZNER_S3_BUCKET")
             .map_err(|_| anyhow::anyhow!("HETZNER_S3_BUCKET not set"))?;
-        Self::from_env(&endpoint, bucket).await
+        Self::from_env(&endpoint, bucket, "eu-central").await
     }
 
     /// Underlying bucket name (mostly for tracing).
     pub fn bucket(&self) -> &str {
         &self.bucket
+    }
+
+    /// Endpoint URL the client is configured against (for tracing /
+    /// `smid storage ping`).
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 }
 
@@ -100,7 +149,7 @@ impl ObjectStore for S3ObjectStore {
             .body(ByteStream::from(data))
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("s3 put {key}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("s3 put {key}: {e:#}"))?;
         Ok(())
     }
 
@@ -123,14 +172,17 @@ impl ObjectStore for S3ObjectStore {
                     .to_vec();
                 Ok(Some(bytes))
             }
-            Err(e) => {
-                let msg = format!("{e}");
-                // The SDK wraps NoSuchKey in a service error.
-                if msg.contains("NoSuchKey") || msg.contains("NotFound") || msg.contains("404") {
-                    return Ok(None);
+            Err(SdkError::ServiceError(svc)) => match svc.err() {
+                GetObjectError::NoSuchKey(_) => Ok(None),
+                other => {
+                    if let Some(raw) = svc.raw().status().as_u16().eq(&404).then_some(()) {
+                        let _ = raw;
+                        return Ok(None);
+                    }
+                    Err(anyhow::anyhow!("s3 get {key}: {other:?}"))
                 }
-                Err(anyhow::anyhow!("s3 get {key}: {e}"))
-            }
+            },
+            Err(other) => Err(anyhow::anyhow!("s3 get {key}: {other:#}")),
         }
     }
 
@@ -144,13 +196,16 @@ impl ObjectStore for S3ObjectStore {
             .await
         {
             Ok(_) => Ok(true),
-            Err(e) => {
-                let msg = format!("{e}");
-                if msg.contains("NotFound") || msg.contains("404") {
-                    return Ok(false);
+            Err(SdkError::ServiceError(svc)) => match svc.err() {
+                HeadObjectError::NotFound(_) => Ok(false),
+                other => {
+                    if svc.raw().status().as_u16() == 404 {
+                        return Ok(false);
+                    }
+                    Err(anyhow::anyhow!("s3 head {key}: {other:?}"))
                 }
-                Err(anyhow::anyhow!("s3 head {key}: {e}"))
-            }
+            },
+            Err(other) => Err(anyhow::anyhow!("s3 head {key}: {other:#}")),
         }
     }
 
@@ -169,7 +224,7 @@ impl ObjectStore for S3ObjectStore {
             let page = req
                 .send()
                 .await
-                .map_err(|e| anyhow::anyhow!("s3 list {prefix}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("s3 list {prefix}: {e:#}"))?;
             if let Some(contents) = page.contents {
                 for obj in contents {
                     if let Some(k) = obj.key {
@@ -192,8 +247,22 @@ impl ObjectStore for S3ObjectStore {
             .key(key)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("s3 delete {key}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("s3 delete {key}: {e:#}"))?;
         Ok(())
+    }
+
+    async fn presigned_url(&self, key: &str, ttl: Duration) -> Result<String> {
+        let config = PresigningConfig::expires_in(ttl)
+            .map_err(|e| anyhow::anyhow!("invalid presigning ttl {ttl:?}: {e}"))?;
+        let req = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .presigned(config)
+            .await
+            .map_err(|e| anyhow::anyhow!("s3 presign {key}: {e:#}"))?;
+        Ok(req.uri().to_string())
     }
 }
 
@@ -203,6 +272,15 @@ impl ObjectStore for S3ObjectStore {
 /// `hel1` = Helsinki, `nbg1` = Nuremberg).
 pub fn hetzner_endpoint(region: &str) -> String {
     format!("https://{region}.your-objectstorage.com")
+}
+
+/// Default Backblaze B2 S3-compatible endpoint for a given region code.
+///
+/// Region codes follow B2's format, e.g. `us-west-004`, `eu-central-003`.
+/// Pair with `S3ObjectStore::from_env` using the same region string so
+/// the sigv4 signature matches.
+pub fn b2_endpoint(region: &str) -> String {
+    format!("https://s3.{region}.backblazeb2.com")
 }
 
 /// In-memory backend for tests. Clones share the same backing map (the
@@ -248,6 +326,15 @@ impl ObjectStore for InMemoryObjectStore {
         self.inner.lock().unwrap().remove(key);
         Ok(())
     }
+
+    async fn presigned_url(&self, key: &str, ttl: Duration) -> Result<String> {
+        // Tests intercept this; we return a deterministic shape so
+        // assertions can match. No actual signing happens.
+        Ok(format!(
+            "in-memory://{key}?ttl={}",
+            ttl.as_secs()
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -267,11 +354,33 @@ mod tests {
         assert_eq!(s.get("a/1").await.unwrap(), None);
     }
 
+    #[tokio::test]
+    async fn in_memory_presign_encodes_ttl() {
+        let s = InMemoryObjectStore::new();
+        let url = s
+            .presigned_url("artifacts/x", Duration::from_secs(900))
+            .await
+            .unwrap();
+        assert_eq!(url, "in-memory://artifacts/x?ttl=900");
+    }
+
     #[test]
     fn hetzner_endpoint_format() {
         assert_eq!(
             hetzner_endpoint("fsn1"),
             "https://fsn1.your-objectstorage.com"
+        );
+    }
+
+    #[test]
+    fn b2_endpoint_format() {
+        assert_eq!(
+            b2_endpoint("us-west-004"),
+            "https://s3.us-west-004.backblazeb2.com"
+        );
+        assert_eq!(
+            b2_endpoint("eu-central-003"),
+            "https://s3.eu-central-003.backblazeb2.com"
         );
     }
 }

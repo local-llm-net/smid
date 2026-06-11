@@ -19,9 +19,9 @@ tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 cc = { workspace = true }
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 
 [lib]
 name = "smid_codegen_cuda"

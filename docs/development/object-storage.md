@@ -1,13 +1,13 @@
 # Object Storage
 
-**Hetzner Object Storage** (S3-compatible) is the source-of-truth store for everything smid writes during a campaign: build artefacts, analysis bundles, `.smid` binaries, per-run telemetry, failure captures, reproducers, instance heartbeats, and volume inventories. We use it because:
+An **S3-compatible bucket** is the source-of-truth store for everything smid writes during a campaign: build artefacts, analysis bundles, `.smid` binaries, per-run telemetry, failure captures, reproducers, instance heartbeats, and volume inventories. The current default is **Backblaze B2** (`smid-test` in `us-west-004`); Hetzner Object Storage is also supported via the `HETZNER_S3_*` env-var shim. We use S3-compatible storage because:
 
 - S3-compatible API → `aws-sdk-s3` plus an endpoint override works unchanged.
-- Storage cost is competitive (~€0.005/GB-month).
-- Egress is metered but cheap; the volumes the orchestrator writes are small (telemetry is tiny JSON, artefacts are gated by dedup).
-- Hetzner accepts the same per-bucket scoped credentials we already use.
+- Storage cost is competitive (B2 ~$0.006/GB-month with 3× free egress relative to stored volume; Hetzner ~€0.005/GB-month flat).
+- Egress is cheap on both; the volumes the orchestrator writes are small (telemetry is tiny JSON, artefacts are gated by dedup).
+- Per-bucket scoped credentials work the same way on every supported backend.
 
-Earlier drafts of this doc named Cloudflare R2 as the target; the workspace shipped against Hetzner from 2026-05 onward. The code in `crates/smid-storage` is provider-agnostic — any S3-compatible endpoint works via `S3ObjectStore::from_env(endpoint, bucket)` — but the default endpoint helper is `hetzner_endpoint("fsn1")` (or `hel1`, `nbg1`).
+The code in `crates/smid-storage` is provider-agnostic — any S3-compatible endpoint works via `S3ObjectStore::from_env(endpoint, bucket, region)`. Helpers exist for the two backends we test: `b2_endpoint("us-west-004")` and `hetzner_endpoint("fsn1")` / `hel1` / `nbg1`.
 
 ## Where it lives in code
 
@@ -78,16 +78,32 @@ All records below are JSON. The Rust definitions live in `crates/smid-storage/sr
 
 ## Credentials
 
-The S3 client reads four env vars:
+The S3 client reads five env vars. `smid_storage::S3ObjectStore::from_s3_env()` parses them and errors loudly if endpoint or bucket is unset. The CLI's `open_storage()` prefers these, falling back to the older `HETZNER_S3_*` names when `S3_ENDPOINT` is missing — so existing Hetzner setups keep working without a rename.
 
 | Variable | Purpose |
 |---|---|
-| `HETZNER_S3_ENDPOINT` | e.g. `https://fsn1.your-objectstorage.com` |
-| `HETZNER_S3_BUCKET`   | bucket name |
-| `AWS_ACCESS_KEY_ID`   | Hetzner access key |
-| `AWS_SECRET_ACCESS_KEY` | Hetzner secret |
+| `S3_ENDPOINT` | e.g. `https://s3.us-west-004.backblazeb2.com` (B2) or `https://fsn1.your-objectstorage.com` (Hetzner) |
+| `S3_BUCKET`   | bucket name, e.g. `smid-test` |
+| `S3_REGION`   | provider region code, e.g. `us-west-004` (B2 Sacramento) or `eu-central` (Hetzner). Defaults to `us-east-1` if unset. |
+| `AWS_ACCESS_KEY_ID` | provider access key |
+| `AWS_SECRET_ACCESS_KEY` | provider secret |
 
-`smid_storage::S3ObjectStore::from_hetzner_env()` parses these and errors loudly if the endpoint or bucket is unset. The AWS SDK requires a region string for sigv4 — we hard-code `eu-central` since Hetzner ignores it.
+The AWS SDK requires the region string for sigv4. For B2 the region in the endpoint URL must match the `S3_REGION` value or signatures fail; for Hetzner the value is signed but ignored by the server.
+
+### Default: Backblaze B2 `smid-test` (`us-west-000`)
+
+The smoke phase uses a single B2 bucket named `smid-test` in region `us-west-000` (B2 regions are pinned per account — the operator's account happens to be in `us-west-000`, not `us-west-004`). Helpers:
+
+- `smid_storage::b2_endpoint("us-west-000")` → `https://s3.us-west-000.backblazeb2.com`
+- `smid_storage::hetzner_endpoint("fsn1")` → `https://fsn1.your-objectstorage.com`
+
+Validate the live connection round-trip end-to-end with:
+
+```sh
+smid storage ping              # put/get/delete under _ping/<unix_ms>
+```
+
+The bucket is created out-of-band via the B2 console — smid never calls `CreateBucket`. Application keys should be scoped to a single bucket (`listBuckets, listFiles, readFiles, writeFiles, deleteFiles`) so a leaked key can't enumerate or touch other tenants.
 
 ## Content addressing
 

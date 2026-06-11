@@ -1,0 +1,466 @@
+//! `smid_orchestrate::Provider` implementation backed by `vastai-client`,
+//! generic over the onstart-script factory the caller provides.
+//!
+//! Used by both `smid smoke` (with a B2 round-trip onstart) and
+//! `smid orchestrate` (with a campaign-driven onstart). The provider
+//! itself is workload-agnostic; the factory closure shapes the
+//! per-job script.
+//!
+//! Cleanup contract: any error after `create_instance` succeeds calls
+//! `destroy_instance` before returning — the upstream `Orchestrator`
+//! only invokes `terminate_instance` after a *successful* provision.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use smid_orchestrate::{Provider, ProvisionRequest, ProvisionedInstance, TestLayer};
+use vastai_client::{CreateParams, SearchQuery, VastAiClient};
+
+/// Per-job coordination between the provider and the runner: the
+/// caller (cmd_orchestrate / smoke driver) populates a `JobContext`
+/// *before* invoking `orchestrator.run_job(...)`. The provider's
+/// `provision` reads it to build the onstart; the runner's `run`
+/// reads it to know which B2 key to poll and which logs to pull on
+/// failure.
+#[derive(Debug, Default)]
+pub struct RunCoordinator {
+    current: Mutex<Option<JobContext>>,
+}
+
+/// Everything the onstart factory and the host-side runner need to
+/// know about one job. Built once per cell, then handed to the
+/// orchestrator.
+#[derive(Debug, Clone)]
+pub struct JobContext {
+    /// Stable run id (matches `runs/<run_id>/...` keys + telemetry).
+    pub run_id: String,
+    /// Test layer (drives the onstart's per-layer command).
+    pub layer: TestLayer,
+    /// Workload tag — currently only echoed; future use for selecting
+    /// L3/L4 input shapes.
+    pub workload: String,
+    /// Presigned GET URL for the smid binary artifact. Empty for the
+    /// pure-B2 smoke (which doesn't curl any binary).
+    pub binary_url: String,
+    /// Presigned GET URL for an optional .smid model artifact. Empty
+    /// when the layer doesn't need a compiled model (L0/L1/L2 just run
+    /// component-tests synthesised in-binary). L3 uses this to fetch
+    /// the model the box will serve.
+    pub model_url: String,
+    /// B2 key the onstart writes when the run succeeds.
+    pub ok_key: String,
+    /// B2 key the onstart writes when the run fails (after fail_capture
+    /// uploads logs to `runs/<run_id>/logs/...`).
+    pub fail_key: String,
+    /// vast.ai instance id (set by the provider after create_instance).
+    pub instance_id: Option<i64>,
+}
+
+impl RunCoordinator {
+    /// New, empty coordinator.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Set the current job context. Caller invokes this once per job,
+    /// before `orchestrator.run_job(...)`.
+    pub fn begin(&self, ctx: JobContext) {
+        *self.current.lock().unwrap() = Some(ctx);
+    }
+
+    fn record_instance(&self, id: i64) {
+        if let Some(ctx) = self.current.lock().unwrap().as_mut() {
+            ctx.instance_id = Some(id);
+        }
+    }
+
+    /// Read the current context. Provider/runner call this after the
+    /// caller has populated it.
+    pub fn current(&self) -> Option<JobContext> {
+        self.current.lock().unwrap().clone()
+    }
+}
+
+/// `OnstartFactory` produces the container-side bash script. Reads
+/// from `JobContext` (already populated in the `RunCoordinator` by
+/// the caller); the factory itself is free of per-job state.
+pub trait OnstartFactory: Send + Sync + 'static {
+    /// Build the onstart bash content for one job.
+    fn build(&self, ctx: &JobContext) -> String;
+}
+
+impl<F> OnstartFactory for F
+where
+    F: Fn(&JobContext) -> String + Send + Sync + 'static,
+{
+    fn build(&self, ctx: &JobContext) -> String {
+        (self)(ctx)
+    }
+}
+
+/// vast.ai `Provider` impl. Cheap-spot search, paid teardown, never
+/// touches a persistent volume.
+pub struct VastAiProvider {
+    client: VastAiClient,
+    bid_ceiling_dph: f64,
+    onstart_factory: Arc<dyn OnstartFactory>,
+    coordinator: Arc<RunCoordinator>,
+}
+
+impl VastAiProvider {
+    /// Build a provider with the given onstart factory.
+    ///
+    /// `bid_ceiling_dph` filters the offer search; the orchestrator
+    /// also enforces a hard per-job ceiling via `SpendTracker`, so
+    /// this is the soft marketplace filter rather than the spend
+    /// boundary.
+    pub fn new(
+        client: VastAiClient,
+        bid_ceiling_dph: f64,
+        onstart_factory: Arc<dyn OnstartFactory>,
+        coordinator: Arc<RunCoordinator>,
+    ) -> Self {
+        Self {
+            client,
+            bid_ceiling_dph,
+            onstart_factory,
+            coordinator,
+        }
+    }
+
+    async fn wait_for_running(
+        &self,
+        instance_id: i64,
+        fallback_dph: f64,
+    ) -> Result<ProvisionedInstance> {
+        let inner_deadline = Instant::now() + Duration::from_secs(300);
+        let mut current = loop {
+            if let Some(inst) = self.client.get_instance(instance_id).await? {
+                break inst;
+            }
+            if Instant::now() >= inner_deadline {
+                bail!("vast.ai instance {} never materialised", instance_id);
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        loop {
+            if current.is_running() {
+                return Ok(ProvisionedInstance {
+                    instance_id: instance_id.to_string(),
+                    dollars_per_hour: if current.dph_total > 0.0 {
+                        current.dph_total
+                    } else {
+                        fallback_dph
+                    },
+                    ssh_host: current.ssh_host.clone(),
+                    ssh_port: current.ssh_port,
+                    started_at: Utc::now(),
+                    is_spot: true,
+                    volume_id: None,
+                });
+            }
+            if matches!(current.cur_state.as_str(), "offline" | "exited") {
+                bail!(
+                    "vast.ai instance {} entered terminal state {}",
+                    instance_id,
+                    current.cur_state
+                );
+            }
+            if Instant::now() >= inner_deadline {
+                bail!(
+                    "vast.ai instance {} did not become running within 5 min (state={})",
+                    instance_id,
+                    current.cur_state
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            current = match self.client.get_instance(instance_id).await? {
+                Some(inst) => inst,
+                None => continue,
+            };
+        }
+    }
+}
+
+/// Mapping from an internal SKU label to vast.ai's marketplace shape.
+/// `bid_ceiling_dph = None` means "fall back to the provider's
+/// constructor-supplied default" — useful for the smoke / catch-all
+/// SKUs where we want the operator's bid rather than a SKU-specific one.
+#[derive(Debug, Clone, Copy)]
+pub struct SkuMapping {
+    /// Pattern fed to `SearchQuery::gpu_name`. `None` = no GPU filter
+    /// (i.e. "any spot offer", used by the smoke).
+    pub gpu_name: Option<&'static str>,
+    /// Recommended bid ceiling for this SKU, in $/hr. ~1.3× typical
+    /// spot floor so we win the auction without overpaying.
+    pub bid_ceiling_dph: Option<f64>,
+    /// Minimum host CUDA driver. Used to favour hosts with the
+    /// matching nvidia/cuda image already in their Docker cache.
+    pub min_cuda: Option<f64>,
+    /// Minimum inbound bandwidth (Mbps). Helps when the image isn't
+    /// pre-cached — pulls 3GB faster than a slow link.
+    pub min_inet_down: Option<f64>,
+}
+
+/// Look up the vast.ai marketplace shape for an internal SKU label.
+///
+/// Unknown SKUs are passed through verbatim as the gpu_name filter
+/// (no bid override). Add entries as the campaign matrix grows; the
+/// table is intentionally small and explicit rather than scraped.
+pub fn sku_to_vastai(sku: &str) -> SkuMapping {
+    // Defaults used by all GPU SKUs unless overridden — CUDA 12.6+ host
+    // driver and ≥500 Mbps inbound. Both are about minimising image-
+    // pull latency on the spot box (per the plan's image-pull
+    // mitigation section).
+    let cuda_min = Some(12.6_f64);
+    let inet_min = Some(500.0_f64);
+
+    match sku {
+        // Smoke / no-filter sentinels. No GPU filter, no driver/bandwidth
+        // gating — the smoke runs on python:3.11-slim which doesn't
+        // need a CUDA host.
+        "smoke-any-spot" | "any" | "" => SkuMapping {
+            gpu_name: None,
+            bid_ceiling_dph: None,
+            min_cuda: None,
+            min_inet_down: None,
+        },
+        // "Any CUDA-capable spot box" — used for L1 + light CUDA work
+        // where we don't care which model GPU we get, only that the
+        // host has a recent driver + reasonable bandwidth so the
+        // nvidia/cuda:12.6.0-devel image pulls fast.
+        "any-cuda-spot" => SkuMapping {
+            gpu_name: None,
+            bid_ceiling_dph: Some(0.30),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        // Phase 1 headliner SKUs. Ceilings are 1.3× the typical spot
+        // floor as of 2026-06; revisit if the marketplace shifts.
+        "h100-sxm-80gb" => SkuMapping {
+            gpu_name: Some("H100 SXM"),
+            bid_ceiling_dph: Some(2.50),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        "h100-pcie-80gb" => SkuMapping {
+            gpu_name: Some("H100 PCIE"),
+            bid_ceiling_dph: Some(2.00),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        "h200-sxm-141gb" => SkuMapping {
+            gpu_name: Some("H200 SXM"),
+            bid_ceiling_dph: Some(4.00),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        "a100-sxm-80gb" => SkuMapping {
+            gpu_name: Some("A100 SXM4"),
+            bid_ceiling_dph: Some(1.50),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        "a100-pcie-80gb" => SkuMapping {
+            gpu_name: Some("A100 PCIE"),
+            bid_ceiling_dph: Some(1.30),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        "a100-sxm-40gb" => SkuMapping {
+            gpu_name: Some("A100 SXM4"),
+            bid_ceiling_dph: Some(0.90),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
+        // Unknown SKU: pass through as a raw vast.ai gpu_name filter.
+        other => {
+            let leaked: &'static str = Box::leak(other.to_string().into_boxed_str());
+            SkuMapping {
+                gpu_name: Some(leaked),
+                bid_ceiling_dph: None,
+                min_cuda: cuda_min,
+                min_inet_down: inet_min,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sku_tests {
+    use super::*;
+
+    #[test]
+    fn smoke_sentinel_yields_no_filter() {
+        let m = sku_to_vastai("smoke-any-spot");
+        assert!(m.gpu_name.is_none());
+        assert!(m.bid_ceiling_dph.is_none());
+    }
+
+    #[test]
+    fn h100_sxm_maps_to_marketplace_name() {
+        let m = sku_to_vastai("h100-sxm-80gb");
+        assert_eq!(m.gpu_name, Some("H100 SXM"));
+        assert!(m.bid_ceiling_dph.unwrap() > 1.5);
+    }
+
+    #[test]
+    fn a100_variants_map_to_distinct_ceilings() {
+        let sxm80 = sku_to_vastai("a100-sxm-80gb").bid_ceiling_dph.unwrap();
+        let sxm40 = sku_to_vastai("a100-sxm-40gb").bid_ceiling_dph.unwrap();
+        assert!(sxm80 > sxm40, "80GB should cost more than 40GB");
+    }
+
+    #[test]
+    fn unknown_sku_passes_through_as_filter() {
+        let m = sku_to_vastai("RTX 4090");
+        assert_eq!(m.gpu_name, Some("RTX 4090"));
+        assert!(m.bid_ceiling_dph.is_none());
+    }
+}
+
+impl Provider for VastAiProvider {
+    async fn provision(&self, request: ProvisionRequest) -> Result<ProvisionedInstance> {
+        // Translate gpu_sku → vast.ai gpu_name filter and effective
+        // bid ceiling. Campaign YAML uses our internal SKU labels
+        // (e.g. "h100-sxm-80gb"); vast.ai's marketplace uses display
+        // names like "H100 SXM". The bid ceilings are 1.3× the
+        // typical spot floor for each SKU (room to win the auction
+        // without overpaying); SpendTracker still enforces the hard
+        // per-job dollar ceiling regardless of bid.
+        let mapping = sku_to_vastai(&request.gpu_sku);
+        let gpu_filter = mapping.gpu_name.map(str::to_string);
+        let effective_bid = mapping.bid_ceiling_dph.unwrap_or(self.bid_ceiling_dph);
+        let min_cuda = mapping.min_cuda;
+        let min_inet_down = mapping.min_inet_down;
+
+        let query = SearchQuery {
+            gpu_name: gpu_filter,
+            verified: Some(true),
+            max_dph: Some(effective_bid),
+            min_gpu_count: Some(1),
+            min_cuda,
+            min_inet_down,
+            offer_type: Some(if request.allow_on_demand {
+                "on-demand".into()
+            } else {
+                "bid".into()
+            }),
+            limit: Some(5),
+            order: Some("dph_total".into()),
+            ..Default::default()
+        };
+        let resp = self.client.search_offers(&query).await?;
+        let offer = resp
+            .offers
+            .into_iter()
+            .next()
+            .context("vast.ai: no offer matched the search filters")?;
+
+        tracing::info!(
+            "vastai provider: selected offer {} ({}, ${:.4}/hr) for sku={}",
+            offer.id,
+            offer.gpu_name,
+            offer.dph_total,
+            request.gpu_sku,
+        );
+
+        // Caller (cmd_orchestrate / smoke driver) populated the
+        // JobContext in the coordinator before calling run_job → us.
+        // We read it for run_id (label suffix) and to build the onstart.
+        let ctx = self
+            .coordinator
+            .current()
+            .context("vastai provider: RunCoordinator empty — caller must begin() before run_job")?;
+        let onstart = self.onstart_factory.build(&ctx);
+
+        let params = CreateParams {
+            image: request.image.clone(),
+            onstart,
+            disk_gb: 16,
+            price_bid: effective_bid,
+            env: BTreeMap::new(),
+            label: Some(format!("smid-{}", ctx.run_id)),
+            runtype: Some("ssh".into()),
+        };
+
+        let instance_id = self.client.create_instance(offer.id, &params).await?;
+        self.coordinator.record_instance(instance_id);
+        tracing::info!("vastai provider: instance {} provisioned", instance_id);
+
+        // Any error past this point must destroy the instance — the
+        // orchestrator only calls `terminate_instance` after a
+        // *successful* provision returns.
+        match self.wait_for_running(instance_id, offer.dph_total).await {
+            Ok(ready) => Ok(ready),
+            Err(e) => {
+                tracing::warn!(
+                    "vastai provider: wait_for_running failed for {instance_id}: {e}; tearing down"
+                );
+                if let Err(te) = self.client.destroy_instance(instance_id).await {
+                    tracing::error!(
+                        "vastai provider: destroy after failed provision also failed: {te}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn terminate_instance(&self, instance_id: &str) -> Result<()> {
+        let id: i64 = instance_id
+            .parse()
+            .context("vastai provider: instance id must parse as i64")?;
+        // First destroy. Vast.ai's API returns success=true for
+        // failed-boot contracts but leaves the row in cur_state=stopped
+        // (storage stays allocated). Briefly poll the state; if it's
+        // still "stopped" (or otherwise non-terminal), issue a second
+        // DELETE. Capped at 2 attempts total to bound API latency.
+        self.client.destroy_instance(id).await?;
+        for attempt in 1..=4 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            match self.client.get_instance(id).await {
+                Ok(None) => return Ok(()),
+                Ok(Some(inst)) => {
+                    tracing::debug!(
+                        "vastai provider: post-destroy state for {id} attempt={attempt}: {}",
+                        inst.cur_state
+                    );
+                    if matches!(inst.cur_state.as_str(), "stopped" | "exited" | "offline") {
+                        tracing::warn!(
+                            "vastai provider: instance {id} still {} after destroy; re-issuing DELETE",
+                            inst.cur_state
+                        );
+                        // Best-effort second destroy; do not error if it fails.
+                        if let Err(e) = self.client.destroy_instance(id).await {
+                            tracing::warn!(
+                                "vastai provider: second destroy for {id} failed: {e}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "vastai provider: get_instance after destroy ({id}) failed (probably gone): {e}"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_preempted(&self, instance_id: &str) -> Result<bool> {
+        let id: i64 = instance_id
+            .parse()
+            .context("vastai provider: instance id must parse as i64")?;
+        let inst = self.client.get_instance(id).await?;
+        Ok(matches!(
+            inst.map(|i| i.cur_state).as_deref(),
+            Some("offline" | "exited")
+        ))
+    }
+}

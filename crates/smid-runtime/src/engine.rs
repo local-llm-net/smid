@@ -56,6 +56,21 @@ pub enum ExecutionTarget {
 }
 
 impl Engine {
+    /// Compiled execution target (CUDA vs CPU).
+    pub fn target(&self) -> ExecutionTarget {
+        self.target
+    }
+
+    /// Number of compiled kernels loaded. Zero means the runtime will
+    /// use its pure-Rust reference path (stub engine) — useful signal
+    /// when the L1 verifier wants to log whether nvcc actually built
+    /// PTX on the box.
+    pub fn kernel_count(&self) -> usize {
+        self.kernels.len()
+    }
+}
+
+impl Engine {
     /// Build an Engine from a parsed `.smid` binary archive.
     ///
     /// Extracts the IR module and weight tensors, then compiles for CPU fallback
@@ -185,7 +200,14 @@ impl Engine {
         let cu_path = &paths[0];
 
         // Try to compile to PTX.
-        let ptx_path = match smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), "sm_80") {
+        // Emit PTX targeting sm_50 (Maxwell). PTX is forward-compatible:
+        // sm_50 PTX JIT-upgrades cleanly on any sm_50+ GPU (Pascal, Volta,
+        // Turing, Ampere, Hopper). Going the other way doesn't work — sm_80
+        // PTX cannot JIT down to a Pascal host, which is what bit us on
+        // cheap `any-cuda-spot` boxes (GTX 1080 Ti @ sm_61). For L1
+        // correctness verification any modern arch works; for L3/L4 perf
+        // we'll want per-SKU arch selection in a follow-up.
+        let ptx_path = match smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), "sm_50") {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("PTX compilation failed: {}. Engine will use stub kernels.", e);
@@ -612,9 +634,17 @@ fn launch_dims_for(op: &smid_ir::ops::Op) -> ((u32, u32, u32), (u32, u32, u32)) 
     use smid_ir::ops::Op;
     match op {
         Op::MatMul(m) => {
-            let grid = (1, 1, 1);
-            let block = (m.n, m.m, 1);
-            (grid, block)
+            // 16×16 tile per block (256 threads, well under the 1024
+            // per-block cap), grid covers the full output (m × n). The
+            // naive MatMul kernel already handles tiled launches via
+            // `blockIdx.y * blockDim.y + threadIdx.y`. The previous
+            // single-block (n, m, 1) configuration overflowed the
+            // per-block thread limit on anything past ~32×32.
+            let block_x = 16u32.min(m.n.max(1));
+            let block_y = 16u32.min(m.m.max(1));
+            let grid_x = m.n.div_ceil(block_x);
+            let grid_y = m.m.div_ceil(block_y);
+            ((grid_x, grid_y, 1), (block_x, block_y, 1))
         }
         _ => ((1, 1, 1), (32, 1, 1)),
     }

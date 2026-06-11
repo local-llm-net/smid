@@ -8,10 +8,16 @@ An AOT inference compiler for transformer LLMs. Reads a checkpoint, produces a `
 
 ## Current phase
 
-**Phase 1 — Exact Specialization (v0.2), ~85% complete as of 2026-05-28.**
-Workspace: **271 tests passing.** Runtime drives multi-node CPU inference; GPU launch path is wired via cudarc but unverified pending vast.ai access. The autonomous dev-loop infrastructure (campaign orchestrator, L0–L2 verifiers, replay, triage) is in place and ready to drive instances.
+**Phase 1 — Exact Specialization (v0.2), ~92% complete as of 2026-06-10.**
+Workspace: **282 tests passing.** Runtime drives multi-node CPU inference; GPU launch path is wired via cudarc and the harness can now drive real L0/L1 component-tests on a vast.ai box. The autonomous dev-loop infrastructure (campaign orchestrator, L0–L2 verifiers, replay, triage) is **live** end-to-end against vast.ai + Backblaze B2.
 
-The single remaining piece to unblock GPU iteration: implement `smid_orchestrate::Provider` against `vastai-client`. Everything else routes through that one trait.
+Object store: **Backblaze B2** (bucket `smid-test`, region `us-west-000`) is the live default. Hetzner still works via `from_hetzner_env()`. `smid storage ping` / `presign` / `upload-binary` / `vastai-orphans` all validated against the live bucket.
+
+vast.ai harness: `cmd_orchestrate` provisions through a generic `VastAiProvider`. Cross-compile pipeline (`Dockerfile.build` + `scripts/build-linux-docker.sh`) produces a Linux smid binary on macOS via OrbStack/Docker; `smid storage upload-binary` publishes it content-addressed; the campaign YAML's `smid_binary_key` references it; the onstart curls a presigned URL, runs `smid component-tests <layer>`, and the host runner pulls failure capture on FAIL / timeout.
+
+Layer support today: **L0** (`smid component-tests smoke`, CPU-only, `python:3.11-slim` image) and **L1** (`smid component-tests kernels --upload-on-failure`, CUDA-capable spot via `any-cuda-spot` SKU + `nvidia/cuda:12.6.0-devel-ubuntu22.04`). L2 fingerprint, L3/L4 bench against vLLM/SGLang/TRT-LLM remain.
+
+Spend guard rails: `--confirm-spend` is required for live provisioning; `--dry-run` parses + prints the matrix and exits. `SpendTracker` enforces per-job + per-session caps; provider's `provision` has try/destroy-on-error; `terminate_instance` double-DELETEs failed-boot stopped contracts; `smid storage vastai-orphans [--destroy]` is the label-gated leak-detector.
 
 ## Read these first
 

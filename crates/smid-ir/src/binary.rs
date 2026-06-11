@@ -40,6 +40,21 @@ pub struct SmidBinary {
     pub weight_data_offset: u64,
     /// Byte length of the packed weight data blob.
     pub weight_data_size: u64,
+    /// Embedded `tokenizer.json` bytes (HuggingFace `tokenizers` crate
+    /// format). Empty when no tokenizer was bundled at compile time —
+    /// in that case the server uses raw token-id stringification, which
+    /// is fine for L2/L3 plumbing tests but useless for real models.
+    /// Loaded via `tokenizers::Tokenizer::from_bytes(...)`.
+    #[rkyv()]
+    pub tokenizer: Vec<u8>,
+    /// Embedded `tokenizer_config.json` bytes. Contains the Jinja2
+    /// `chat_template`, `bos_token`, `eos_token`, and the special-token
+    /// table. Without it, the server falls back to concatenating
+    /// messages with newlines — fine for plumbing, but every real
+    /// instruct model expects its template rendered (ChatML, Llama-3,
+    /// Mistral, etc.).
+    #[rkyv()]
+    pub tokenizer_config: Vec<u8>,
 }
 
 /// One compiled kernel in the binary.
@@ -87,6 +102,8 @@ impl SmidBinary {
             ir_size: 0,
             weight_data_offset: 0,
             weight_data_size: 0,
+            tokenizer: Vec::new(),
+            tokenizer_config: Vec::new(),
         }
     }
 

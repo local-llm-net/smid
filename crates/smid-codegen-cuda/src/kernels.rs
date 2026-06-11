@@ -461,33 +461,44 @@ __global__ void {name}(const {ta}* a, {tc}* c, uint32_t m) {{
 }
 
 fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
-    let half_dim = r.head_dim / 2;
-    let num_elements = r.num_heads * r.head_dim;
+    // Previously the codegen declared two `__constant__` lookup tables
+    // (`{name}_cos[max_pos][half_dim]`, `{name}_sin[...]`). Two problems:
+    // (1) at `max_position_embeddings >= 4096`, head_dim=8, those
+    //     overflow the 64 KB per-kernel `__constant__` budget (ptxas:
+    //     "File uses too much global constant data"), caught by L2
+    //     on the `rope-f32-16-seed60` case;
+    // (2) the kernel never had host-side code to populate those tables
+    //     anyway — the values would have been zero, silently producing
+    //     wrong output even when it did compile.
+    //
+    // The fix below computes cos/sin inline per element. Slightly more
+    // FLOPs per thread but no memory limit, deterministic, and
+    // correct. Phase-2 perf work can revisit if this shows up as a
+    // bottleneck.
     format!(
         "#include <math.h>\n\
-__constant__ float {name}_cos[{max_pos}][{half_dim}];\n\
-__constant__ float {name}_sin[{max_pos}][{half_dim}];\n\
 \n\
 __global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem) {{\n\
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
     if (i >= nelem) return;\n\
-    uint32_t head = i / {head_dim};\n\
-    uint32_t d = i % {head_dim};\n\
-    uint32_t pair = d / 2;\n\
+    uint32_t d = i % {head_dim}u;\n\
+    uint32_t pair = d / 2u;\n\
     float x0 = x[i];\n\
-    float x1 = (d % 2 == 0) ? x[i + 1] : x[i - 1];\n\
-    float cs = {name}_cos[pos][pair];\n\
-    float sn = {name}_sin[pos][pair];\n\
-    if (d % 2 == 0) {{\n\
+    float x1 = (d % 2u == 0u) ? x[i + 1u] : x[i - 1u];\n\
+    // theta_i = pos / (rope_theta ** (2*pair / head_dim))
+    float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float){head_dim}u);\n\
+    float angle = (float)pos * freq;\n\
+    float cs = cosf(angle);\n\
+    float sn = sinf(angle);\n\
+    if (d % 2u == 0u) {{\n\
         out[i] = x0 * cs - x1 * sn;\n\
     }} else {{\n\
         out[i] = x1 * cs + x0 * sn;\n\
     }}\n\
 }}\n",
         name = name,
-        max_pos = r.max_position_embeddings,
-        half_dim = half_dim,
-        head_dim = r.head_dim
+        head_dim = r.head_dim,
+        rope_theta = r.rope_theta,
     )
 }
 

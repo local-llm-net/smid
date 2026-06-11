@@ -1,0 +1,19 @@
+# Keep the build context tiny — only source + manifests.
+target/
+dist/
+.env*
+.git/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local secrets & smoke artefacts
+.aws-credentials.local
+.r2-credentials.local
+.vastai/
+
+# Build outputs that aren't needed for the cross-compile
+*.smid
+*.cubin
+*.ptx

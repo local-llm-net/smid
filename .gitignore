@@ -65,3 +65,14 @@ perf.data*
 # Documentation render output
 _site/
 .lychee.cache
+
+# Cross-compile output: the linux smid binary produced by
+# scripts/build-linux-{docker,zig}.sh — content-addressed in B2, no
+# need in git.
+dist/
+
+# Local agent state (Claude Code).
+.claude/
+
+# Editor backup files.
+*.bak

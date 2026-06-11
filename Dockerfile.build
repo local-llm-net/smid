@@ -1,0 +1,35 @@
+# Cross-compile the smid Linux binary for vast.ai boxes.
+#
+# Output is a single ELF x86_64-linux-gnu binary at `/smid` in the
+# `export` stage. Use with `scripts/build-linux-docker.sh` which runs
+# `docker buildx build --target export --output type=local,dest=./dist`
+# to extract the binary into `./dist/smid`.
+#
+# Why this exists: smid-cli depends on the full runtime/codegen graph
+# (aws-lc-sys, ring, tokenizers, etc.). Building inside a Linux image
+# with apt-installed system deps is the most reliable cross-compile
+# path from a macOS dev box. See docs/development/cross-compilation.md
+# for the wider design.
+
+FROM rust:1.85-bookworm AS build
+
+# pkg-config + libssl-dev cover ring/openssl; cmake is needed by
+# aws-lc-sys's build script.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config libssl-dev cmake \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+COPY . .
+
+# Release build of just the CLI; the workspace's other crates compile
+# as deps. `--locked` ensures Cargo.lock is honoured (no surprise
+# upgrades).
+RUN cargo build --release --locked -p smid-cli
+
+# Strip debug symbols to keep the binary curl-friendly on the box.
+RUN strip target/release/smid
+
+# Final stage: just the binary, exportable via `--output type=local`.
+FROM scratch AS export
+COPY --from=build /work/target/release/smid /smid

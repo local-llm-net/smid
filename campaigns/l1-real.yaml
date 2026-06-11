@@ -1,0 +1,26 @@
+name: l1-real
+# Paid L1 run: smid binary on a CUDA-capable spot box, runs
+# `smid component-tests kernels --upload-on-failure`. The verifier
+# compares engine output against the pure-Rust reference for a fixed
+# (MatMul, shape, dtype) suite. On a real GPU box, a divergence
+# uploads FailureCapture + KernelDiffReport + Reproducer to B2 under
+# `runs/<run_id>/`.
+#
+# Image: nvidia/cuda:12.6.0-devel-ubuntu22.04 — includes nvcc which
+# the engine shells out to. SKU `any-cuda-spot` filters for hosts
+# with CUDA driver >= 12.6 (likely to have the image cached) and
+# >= 500 Mbps inbound (fast pull on cache miss).
+
+models:    ["n/a"]
+gpus:      ["any-cuda-spot"]
+workloads: ["component-tests-kernels"]
+layers:    ["L1"]
+max_cost_per_job_usd:     0.30
+max_cost_per_session_usd: 0.35
+idle_timeout_s: 600
+max_wall_s:     1500
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"

@@ -28,7 +28,11 @@ pub struct TensorMeta {
 
 /// Inspect a checkpoint directory and determine its format.
 pub fn inspect_checkpoint(path: &Path) -> Result<CheckpointFormat> {
+    // safetensors detection: sharded (index.json) or single-file
+    // (`model.safetensors` directly in the dir, or a *.safetensors
+    // file path passed in).
     if path.join("model.safetensors.index.json").exists()
+        || path.join("model.safetensors").exists()
         || path.extension().and_then(|s| s.to_str()) == Some("safetensors")
     {
         Ok(CheckpointFormat::Safetensors)

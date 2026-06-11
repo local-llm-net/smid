@@ -3,9 +3,12 @@
 //! Implements the four endpoints Smid needs for GPU provisioning:
 //! search offers, create instance, get instance status, destroy instance.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 /// vast.ai API v0 client.
 pub struct VastAiClient {
@@ -38,17 +41,18 @@ impl VastAiClient {
     // ----------------------------------------------------------------
 
     /// Search for available GPU instances matching the given query.
+    ///
+    /// Endpoint: `POST /bundles/` with a JSON body. The body uses the
+    /// nested DSL `{field: {op: value}}` (e.g. `{"verified": {"eq": true}}`),
+    /// matching the official vast-cli's search_offers implementation.
     pub async fn search_offers(&self, query: &SearchQuery) -> Result<SearchResponse> {
         let url = format!("{}/bundles/", self.base_url);
-        let params = query.to_query_params();
-        let mut req = self
+        let body = query.to_search_body();
+        let resp = self
             .client
-            .get(&url)
-            .query(&[("api_key", &self.api_key)]);
-        for (k, v) in &params {
-            req = req.query(&[(k.as_str(), v.as_str())]);
-        }
-        let resp = req
+            .post(&url)
+            .query(&[("api_key", &self.api_key)])
+            .json(&body)
             .send()
             .await
             .context("vast.ai search_offers request failed")?;
@@ -71,27 +75,23 @@ impl VastAiClient {
 
     /// Provision an instance from the given offer.
     ///
-    /// `offer_id` is the bundle ID from search results.
-    /// `params` configures the image, on-start script, disk, and price bid.
-    pub async fn create_instance(&self, offer_id: i64, params: &CreateParams) -> Result<Instance> {
-        let url = format!("{}/asks/", self.base_url);
+    /// Endpoint: `PUT /asks/{offer_id}/` — the offer id is in the URL,
+    /// not in the body. The response is the small wrapper
+    /// `{success, new_contract: <instance_id>}`; this method extracts
+    /// the new instance id and returns it. Use `get_instance` to fetch
+    /// the full status row once the box is up.
+    pub async fn create_instance(
+        &self,
+        offer_id: i64,
+        params: &CreateParams,
+    ) -> Result<i64> {
+        let url = format!("{}/asks/{}/", self.base_url, offer_id);
+        let body = params.to_create_body();
         let resp = self
             .client
-            .post(&url)
+            .put(&url)
             .query(&[("api_key", &self.api_key)])
-            .json(&CreateBody {
-                client_id: "smid-ci".into(),
-                image: params.image.clone(),
-                onstart: params.onstart.clone(),
-                disk: params.disk_gb,
-                price: params.price_bid,
-                env: params.env.clone(),
-                label: params.label.clone().unwrap_or_else(|| "smid-bench".into()),
-                runtype: params.runtype.clone().unwrap_or_else(|| "on-demand".into()),
-                gpu_count: params.gpu_count,
-                disk_gb: params.disk_gb,
-                ask_bid_id: offer_id,
-            })
+            .json(&body)
             .send()
             .await
             .context("vast.ai create_instance request failed")?;
@@ -103,9 +103,17 @@ impl VastAiClient {
             anyhow::bail!("vast.ai create_instance returned {status}: {body}");
         }
 
-        let instance: Instance =
+        let parsed: CreateInstanceResponse =
             serde_json::from_str(&body).context("failed to parse create response")?;
-        Ok(instance)
+        if !parsed.success {
+            anyhow::bail!(
+                "vast.ai create_instance returned success=false: {}",
+                parsed.msg.unwrap_or_default()
+            );
+        }
+        parsed
+            .new_contract
+            .context("vast.ai create_instance: response missing new_contract")
     }
 
     // ----------------------------------------------------------------
@@ -113,12 +121,22 @@ impl VastAiClient {
     // ----------------------------------------------------------------
 
     /// Get the current status of an instance.
-    pub async fn get_instance(&self, instance_id: i64) -> Result<Instance> {
-        let url = format!("{}/asks/{}/", self.base_url, instance_id);
+    ///
+    /// Endpoint: `GET /instances/{id}/?owner=me`. The response wraps the
+    /// row in `{"instances": {...}}`. Returns `None` when:
+    ///   - server replies 404 (instance gone), OR
+    ///   - the wrapped object is `null` (row not yet propagated, OR
+    ///     instance destroyed but the contract record is being torn down).
+    ///
+    /// vast.ai returns scaffolded nulls for ~5-15s right after
+    /// `create_instance` while it lazily materialises the row; the
+    /// caller (e.g. the provider's poll loop) should retry on `None`.
+    pub async fn get_instance(&self, instance_id: i64) -> Result<Option<Instance>> {
+        let url = format!("{}/instances/{}/", self.base_url, instance_id);
         let resp = self
             .client
             .get(&url)
-            .query(&[("api_key", &self.api_key)])
+            .query(&[("api_key", self.api_key.as_str()), ("owner", "me")])
             .send()
             .await
             .context("vast.ai get_instance request failed")?;
@@ -126,13 +144,48 @@ impl VastAiClient {
         let status = resp.status();
         let body = resp.text().await.context("failed to read response body")?;
 
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
         if !status.is_success() {
             anyhow::bail!("vast.ai get_instance returned {status}: {body}");
         }
 
-        let instance: Instance =
-            serde_json::from_str(&body).context("failed to parse instance response")?;
-        Ok(instance)
+        // vast.ai returns scaffolded nulls during the gap between
+        // create and row materialisation. The typed `Instance`
+        // deserialiser rejects null on non-Option fields even with
+        // `#[serde(default)]`, so we extract manually and treat null
+        // as the field's default. id must be non-null for the row to
+        // be considered "ready" — anything else is fair game to default.
+        let raw: serde_json::Value =
+            serde_json::from_str(&body).context("failed to parse instance response (raw)")?;
+        let inner = &raw["instances"];
+        if inner.is_null() {
+            return Ok(None);
+        }
+        let id = match inner["id"].as_i64() {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let ports = serde_json::from_value::<
+            std::collections::HashMap<String, Vec<PortMapping>>,
+        >(inner["ports"].clone())
+        .unwrap_or_default();
+        Ok(Some(Instance {
+            id,
+            cur_state: inner["cur_state"].as_str().unwrap_or_default().to_string(),
+            gpu_name: inner["gpu_name"].as_str().unwrap_or_default().to_string(),
+            ssh_host: inner["ssh_host"].as_str().unwrap_or_default().to_string(),
+            ssh_port: inner["ssh_port"].as_u64().unwrap_or(0) as u16,
+            public_ipaddr: inner["public_ipaddr"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            ports,
+            bundle_id: inner["bundle_id"].as_i64().unwrap_or(0),
+            is_bid: inner["is_bid"].as_bool().unwrap_or(false),
+            dph_total: inner["dph_total"].as_f64().unwrap_or(0.0),
+        }))
     }
 
     // ----------------------------------------------------------------
@@ -140,12 +193,17 @@ impl VastAiClient {
     // ----------------------------------------------------------------
 
     /// Destroy/terminate an instance.
+    ///
+    /// Endpoint: `DELETE /instances/{id}/` with an empty JSON body. The
+    /// server expects a JSON content-type even though the payload is `{}`
+    /// (the official vast-cli sends `json={}`).
     pub async fn destroy_instance(&self, instance_id: i64) -> Result<()> {
-        let url = format!("{}/asks/{}/", self.base_url, instance_id);
+        let url = format!("{}/instances/{}/", self.base_url, instance_id);
         let resp = self
             .client
             .delete(&url)
             .query(&[("api_key", &self.api_key)])
+            .json(&json!({}))
             .send()
             .await
             .context("vast.ai destroy_instance request failed")?;
@@ -181,6 +239,13 @@ pub struct SearchQuery {
     pub min_gpu_count: Option<u32>,
     /// Min CPU RAM in MB.
     pub min_cpu_ram_mb: Option<u32>,
+    /// Min host CUDA driver version (e.g. 12.6 = `cuda_max_good.gte`).
+    /// Used to favour hosts that already have the matching nvidia/cuda
+    /// image layers cached — substantial pull-time savings on L1 runs.
+    pub min_cuda: Option<f64>,
+    /// Min internet download speed in Mbps (`inet_down.gt`). Useful
+    /// fallback when image layers DO miss the host cache.
+    pub min_inet_down: Option<f64>,
     /// Offer type: "on-demand" or "bid" (interruptible).
     pub offer_type: Option<String>,
     /// Max GPU count.
@@ -194,40 +259,77 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    /// Convert self to query parameter key-value pairs for the vast.ai API.
-    pub fn to_query_params(&self) -> Vec<(String, String)> {
-        let mut params: Vec<(String, String)> = Vec::new();
+    /// Build the JSON body for `POST /bundles/`.
+    ///
+    /// The vast.ai search DSL is `{field: {op: value}, ...}` with `type`,
+    /// `order`, `limit` as siblings. We mirror the defaults the vast-cli
+    /// uses when `--no-default` is not set: rentable, not-rented,
+    /// not-external. `type` defaults to `"bid"` (interruptible / spot)
+    /// because that's the cheap lane we want for smoke runs.
+    pub fn to_search_body(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("rentable".into(), json!({"eq": true}));
+        obj.insert("rented".into(), json!({"eq": false}));
+        obj.insert("external".into(), json!({"eq": false}));
         if let Some(ref v) = self.gpu_name {
-            params.push(("gpu_name.eq".into(), v.clone()));
+            obj.insert("gpu_name".into(), json!({"eq": v}));
         }
         if let Some(v) = self.verified {
-            params.push(("verified.eq".into(), v.to_string()));
+            obj.insert("verified".into(), json!({"eq": v}));
         }
         if let Some(v) = self.max_dph {
-            params.push(("dph_total.lt".into(), v.to_string()));
+            obj.insert("dph_total".into(), json!({"lt": v}));
         }
         if let Some(v) = self.min_gpu_count {
-            params.push(("gpu_count.gte".into(), v.to_string()));
-        }
-        if let Some(v) = self.min_cpu_ram_mb {
-            params.push(("cpu_ram.gte".into(), v.to_string()));
-        }
-        if let Some(ref v) = self.offer_type {
-            params.push(("type.eq".into(), v.clone()));
+            obj.insert("num_gpus".into(), json!({"gte": v}));
         }
         if let Some(v) = self.max_gpu_count {
-            params.push(("gpu_count.lte".into(), v.to_string()));
+            obj.entry("num_gpus")
+                .or_insert(json!({}))
+                .as_object_mut()
+                .unwrap()
+                .insert("lte".into(), json!(v));
         }
+        if let Some(v) = self.min_cpu_ram_mb {
+            obj.insert("cpu_ram".into(), json!({"gte": v}));
+        }
+        if let Some(v) = self.min_cuda {
+            obj.insert("cuda_max_good".into(), json!({"gte": v}));
+        }
+        if let Some(v) = self.min_inet_down {
+            obj.insert("inet_down".into(), json!({"gt": v}));
+        }
+        // `order` is a list of [field, direction] pairs in the DSL; we
+        // accept a comma-separated string for ergonomics, default
+        // ascending by dph_total so the cheapest offer comes first.
+        let order_pairs: Vec<Value> = self
+            .order
+            .as_deref()
+            .unwrap_or("dph_total")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let (field, dir) = if let Some(rest) = s.strip_prefix('-') {
+                    (rest, "desc")
+                } else {
+                    (s, "asc")
+                };
+                json!([field, dir])
+            })
+            .collect();
+        obj.insert("order".into(), Value::Array(order_pairs));
+        obj.insert(
+            "type".into(),
+            Value::String(self.offer_type.clone().unwrap_or_else(|| "bid".into())),
+        );
         if let Some(v) = self.limit {
-            params.push(("limit".into(), v.to_string()));
+            obj.insert("limit".into(), json!(v));
         }
         if let Some(v) = self.page {
-            params.push(("page".into(), v.to_string()));
+            obj.insert("page".into(), json!(v));
         }
-        if let Some(ref v) = self.order {
-            params.push(("order".into(), v.clone()));
-        }
-        params
+        Value::Object(obj)
     }
 }
 
@@ -241,24 +343,33 @@ pub struct SearchResponse {
     pub total: u64,
 }
 
-/// A single bundle/offer from vast.ai.
+/// A single bundle/offer from vast.ai. Most fields default to `0`/`""`
+/// when omitted from the response — the marketplace API returns a varying
+/// subset depending on the offer type and shouldn't break parsing here.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BundleOffer {
     /// Bundle ID (use this to provision).
     pub id: i64,
     /// GPU name (e.g. "RTX 4090", "A100 SXM4", "H100 PCIE").
+    #[serde(default)]
     pub gpu_name: String,
     /// Dollars per hour total.
+    #[serde(default)]
     pub dph_total: f64,
-    /// GPU count in this offer.
+    /// GPU count in this offer. Wire name is `num_gpus`.
+    #[serde(default, rename = "num_gpus")]
     pub gpu_count: u32,
     /// CPU RAM in MB.
+    #[serde(default)]
     pub cpu_ram: u32,
     /// GPU RAM in MB.
+    #[serde(default)]
     pub gpu_ram: u32,
     /// Number of vCPUs.
+    #[serde(default)]
     pub cpu_cores: u32,
     /// Whether the host is verified.
+    #[serde(default)]
     pub verified: bool,
     /// Geographic region / datacenter.
     #[serde(default)]
@@ -288,14 +399,17 @@ pub struct CreateParams {
     /// at or below this price. Bid high enough to guarantee allocation
     /// without overpaying (vast.ai only charges what the host actually costs).
     pub price_bid: f64,
-    /// Environment variables to pass into the container.
-    pub env: Vec<(String, String)>,
+    /// Environment variables to pass into the container, as a map.
+    pub env: BTreeMap<String, String>,
     /// Label for the instance.
     pub label: Option<String>,
-    /// Run type: "on-demand" or "bid" (interruptible).
+    /// vast.ai container launch mode: `"ssh"`, `"ssh_proxy"`, `"jupyter"`,
+    /// `"args"`. This is *how* the container is spawned (ssh wraps the
+    /// onstart script as a separate process; `args` runs onstart as the
+    /// container entrypoint). Note: this is distinct from the offer
+    /// marketplace type (`bid` vs `on-demand`) which lives in
+    /// `SearchQuery::offer_type`.
     pub runtype: Option<String>,
-    /// Number of GPUs.
-    pub gpu_count: u32,
 }
 
 impl Default for CreateParams {
@@ -305,30 +419,60 @@ impl Default for CreateParams {
             onstart: "sleep infinity".into(),
             disk_gb: 64,
             price_bid: 3.0,
-            env: Vec::new(),
+            env: BTreeMap::new(),
             label: Some("smid-bench".into()),
-            runtype: Some("on-demand".into()),
-            gpu_count: 1,
+            runtype: Some("ssh".into()),
         }
     }
 }
 
-/// Body sent to POST /asks/.
-#[derive(Debug, Serialize)]
-struct CreateBody {
-    client_id: String,
-    image: String,
-    onstart: String,
-    disk: u32,
-    price: f64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    env: Vec<(String, String)>,
-    label: String,
-    runtype: String,
-    gpu_count: u32,
-    disk_gb: u32,
-    /// The bundle/offer ID to provision from.
-    ask_bid_id: i64,
+impl CreateParams {
+    /// Build the JSON body for `PUT /asks/{offer_id}/`. Matches the shape
+    /// the official vast-cli sends (extras default to null/false so the
+    /// server's defaults take effect).
+    pub fn to_create_body(&self) -> Value {
+        json!({
+            "client_id": "me",
+            "image": self.image,
+            "env": self.env,
+            "price": self.price_bid,
+            "disk": self.disk_gb,
+            "label": self.label.clone().unwrap_or_else(|| "smid-bench".into()),
+            "onstart": self.onstart,
+            "runtype": self.runtype.clone().unwrap_or_else(|| "ssh".into()),
+            "extra": Value::Null,
+            "image_login": Value::Null,
+            "python_utf8": false,
+            "lang_utf8": false,
+            "use_jupyter_lab": false,
+            "jupyter_dir": "",
+            "force": false,
+            "cancel_unavail": false,
+            "template_hash_id": Value::Null,
+            "user": Value::Null,
+        })
+    }
+}
+
+/// Response shape for `PUT /asks/{offer_id}/`. The server returns a
+/// thin wrapper with the freshly-allocated instance id under
+/// `new_contract`; the full `Instance` row is fetched separately.
+#[derive(Debug, Clone, Deserialize)]
+struct CreateInstanceResponse {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    new_contract: Option<i64>,
+    #[serde(default)]
+    msg: Option<String>,
+}
+
+/// Wrapper for `GET /instances/{id}/` — vast.ai returns the row under
+/// the `instances` key (singular row, not a list, despite the name).
+#[derive(Debug, Clone, Deserialize)]
+struct GetInstanceResponse {
+    #[serde(default)]
+    instances: Option<Instance>,
 }
 
 /// A provisioned instance.
@@ -394,31 +538,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_query_to_params() {
+    fn search_body_uses_nested_dsl() {
         let q = SearchQuery {
             gpu_name: Some("H100".into()),
             verified: Some(true),
             max_dph: Some(2.0),
+            offer_type: Some("bid".into()),
             ..Default::default()
         };
-        let params = q.to_query_params();
-        assert!(params.contains(&("gpu_name.eq".into(), "H100".into())));
-        assert!(params.contains(&("verified.eq".into(), "true".into())));
-        assert!(params.contains(&("dph_total.lt".into(), "2".into())));
+        let body = q.to_search_body();
+        assert_eq!(body["gpu_name"], json!({"eq": "H100"}));
+        assert_eq!(body["verified"], json!({"eq": true}));
+        assert_eq!(body["dph_total"], json!({"lt": 2.0}));
+        assert_eq!(body["type"], json!("bid"));
+        // Defaults the vast-cli always sends.
+        assert_eq!(body["rentable"], json!({"eq": true}));
+        assert_eq!(body["rented"], json!({"eq": false}));
+        assert_eq!(body["external"], json!({"eq": false}));
     }
 
     #[test]
-    fn search_query_empty_produces_empty_vec() {
-        let q = SearchQuery::default();
-        assert!(q.to_query_params().is_empty());
+    fn search_body_defaults_to_bid_and_dph_order() {
+        let body = SearchQuery::default().to_search_body();
+        assert_eq!(body["type"], json!("bid"));
+        assert_eq!(body["order"], json!([["dph_total", "asc"]]));
     }
 
     #[test]
     fn create_params_default() {
         let p = CreateParams::default();
-        assert_eq!(p.gpu_count, 1);
         assert_eq!(p.disk_gb, 64);
         assert!(p.onstart.contains("sleep"));
+        assert_eq!(p.runtype.as_deref(), Some("ssh"));
+    }
+
+    #[test]
+    fn create_body_omits_offer_id_from_payload() {
+        // offer_id goes in the URL, not the body, per the vast-cli pattern.
+        let body = CreateParams::default().to_create_body();
+        assert!(body.get("ask_bid_id").is_none());
+        assert!(body.get("offer_id").is_none());
+        assert_eq!(body["client_id"], json!("me"));
+    }
+
+    #[test]
+    fn create_response_extracts_new_contract() {
+        let raw = r#"{"success": true, "new_contract": 99887766}"#;
+        let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
+        assert!(parsed.success);
+        assert_eq!(parsed.new_contract, Some(99887766));
+    }
+
+    #[test]
+    fn create_response_carries_failure_message() {
+        let raw = r#"{"success": false, "msg": "no capacity"}"#;
+        let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
+        assert!(!parsed.success);
+        assert_eq!(parsed.msg.as_deref(), Some("no capacity"));
     }
 
     #[test]
@@ -467,5 +643,21 @@ mod tests {
         let (host, port) = inst.http_endpoint(8000).unwrap();
         assert_eq!(host, "h100-host.vast.ai");
         assert_eq!(port, 35421);
+    }
+
+    #[test]
+    fn get_instance_response_unwraps_singular_row() {
+        let raw = r#"{"instances": {"id": 7, "cur_state": "running"}}"#;
+        let parsed: GetInstanceResponse = serde_json::from_str(raw).unwrap();
+        let inst = parsed.instances.unwrap();
+        assert_eq!(inst.id, 7);
+        assert!(inst.is_running());
+    }
+
+    #[test]
+    fn get_instance_response_handles_missing_row() {
+        let raw = r#"{"instances": null}"#;
+        let parsed: GetInstanceResponse = serde_json::from_str(raw).unwrap();
+        assert!(parsed.instances.is_none());
     }
 }

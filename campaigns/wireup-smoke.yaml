@@ -1,0 +1,16 @@
+name: wireup-smoke
+# Minimal one-cell campaign to verify the cmd_orchestrate wire-up.
+# Each job runs the same B2 round-trip onstart as `smid smoke`; the
+# difference is that the matrix-expansion + ceiling-aware sequencing
+# goes through `cmd_orchestrate`. Tightest budgets we have.
+models:    ["n/a"]
+gpus:      ["smoke-any-spot"]
+workloads: ["b2-roundtrip"]
+layers:    ["L0"]
+max_cost_per_job_usd:     0.50
+max_cost_per_session_usd: 1.00
+idle_timeout_s: 120
+max_wall_s:     900
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test

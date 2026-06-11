@@ -23,7 +23,42 @@ $ cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
 
 This produces a binary that runs on any Linux x86_64 with glibc ≥ 2.28 (Debian 10, Ubuntu 18.04+, Amazon Linux 2). No "your laptop has glibc 2.40 and your prod box has 2.31" surprises.
 
-## Docker builder
+## Operator workflow
+
+Two interchangeable paths to produce the Linux smid binary the orchestrator uploads to B2 and an onstart curls onto a vast.ai spot box. Both produce an x86_64-linux-gnu ELF in `dist/smid`.
+
+### Preferred: `scripts/build-linux-zig.sh` (cargo-zigbuild)
+
+```
+$ brew install zig
+$ cargo install --locked cargo-zigbuild
+$ rustup target add x86_64-unknown-linux-gnu
+$ bash scripts/build-linux-zig.sh
+>>> built:  ~50M  dist/smid  ELF 64-bit LSB executable, x86-64, ...
+```
+
+Native macOS build, no VM. First build ~8–12 min; incremental ~1–2 min. Works on Apple Silicon and Intel. The workspace uses `rustls-tls` everywhere (no OpenSSL system dep) so the cross-compile is clean — verified 2026-06-10 against the full crate graph (aws-sdk-s3, tokenizers, cranelift, smid runtime).
+
+### Fallback: `scripts/build-linux-docker.sh` (Docker)
+
+```
+$ bash scripts/build-linux-docker.sh
+```
+
+Builds inside `rust:1.85-bookworm` with an explicit `--platform linux/amd64`. Reproducible across machines, no host-side toolchain needed. ~15–25 min cold via Rosetta emulation on Apple Silicon. **Known caveat**: OrbStack's docker daemon has shown intermittent image-pull hangs on first use — if `docker pull rust:1.85-bookworm` hangs, prefer the zigbuild path.
+
+### After either build
+
+```
+$ smid storage upload-binary --binary dist/smid
+key: artifacts/smid-binary/ab/cdef...
+bytes: 52428800
+upload_ms: 4318
+```
+
+Paste the printed key into `campaigns/*.yaml` as `smid_binary_key:`. Re-uploads of the same bytes are no-ops (the key is the blake3 of the file).
+
+## Docker builder (CUDA-linked alternative)
 
 For CUDA-linked binaries, build inside Docker:
 

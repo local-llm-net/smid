@@ -560,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "(MatMul, Elementwise) fusion disabled — see fusion::can_fuse_edge"]
     fn emit_matmul_elementwise_fused_kernel() {
         let module = IrModule {
             inputs: vec![TensorId(0)],

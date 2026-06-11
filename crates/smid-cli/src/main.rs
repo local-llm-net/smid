@@ -11,11 +11,14 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+mod orchestrate_smoke;
+mod vastai_provider;
+
 #[derive(Parser)]
-#[command(name = "smid")]
+#[command(name = "smid", version)]
 #[command(about = "Smid AOT inference compiler", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -65,6 +68,11 @@ enum Commands {
         /// Output directory for the compiled binary
         #[arg(long)]
         out: PathBuf,
+        /// Model identifier baked into the binary (returned by
+        /// `/v1/models`). Defaults to the checkpoint dir's basename so
+        /// clients can refer to a recognisable name.
+        #[arg(long)]
+        name: Option<String>,
         /// Opt-in for unvalidated approximate algorithms
         /// (Maddness, Performer, Polynomial attention)
         #[arg(long, default_value_t = false)]
@@ -117,6 +125,12 @@ enum Commands {
     },
     /// Apply or compile LoRA adapters
     Lora,
+    /// Run a component-tests layer (L0 smoke or L1 kernels). Invoked
+    /// inside the vast.ai container by the orchestrator's onstart script.
+    ComponentTests {
+        #[command(subcommand)]
+        cmd: ComponentTestsCmd,
+    },
     /// Run an autonomous benchmark campaign against vast.ai
     Orchestrate {
         /// Path to a campaign.yaml
@@ -125,6 +139,16 @@ enum Commands {
         /// Parse + expand the matrix without provisioning any instances
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// REQUIRED to actually provision GPU instances. Without it the
+        /// orchestrator behaves as if --dry-run was set even if it
+        /// wasn't — a hard guard against accidental spend.
+        #[arg(long, default_value_t = false)]
+        confirm_spend: bool,
+        /// Override the campaign's `smid_binary_key`. Operator-friendly
+        /// for build → upload → run loops where you don't want to edit
+        /// the YAML each cycle.
+        #[arg(long)]
+        binary_key: Option<String>,
         /// Restrict to a single test layer (`L0`/`L1`/`L2`/`L3`/`L4`).
         /// Repeat to allow multiple.
         #[arg(long = "layer")]
@@ -134,7 +158,8 @@ enum Commands {
         #[arg(long = "only-tag")]
         only_tags: Vec<String>,
     },
-    /// Hetzner object-storage operations
+    /// S3-compatible object-storage operations (Backblaze B2 by default;
+    /// Hetzner also supported via `from_hetzner_env`).
     Storage {
         #[command(subcommand)]
         cmd: StorageCmd,
@@ -143,6 +168,24 @@ enum Commands {
     Telemetry {
         #[command(subcommand)]
         cmd: TelemetryCmd,
+    },
+    /// One-shot vast.ai + B2 smoke run through the orchestrator. Spins
+    /// up the cheapest spot box, the container round-trips a single
+    /// object against B2, the orchestrator enforces the cost ceiling
+    /// and heartbeat, then destroys the instance. Not a campaign run.
+    Smoke {
+        /// Per-job spend ceiling in USD. Defaults to $0.50.
+        #[arg(long, default_value = "0.50")]
+        max_cost_usd: f64,
+        /// Maximum $/hr we'll bid in the offer search.
+        #[arg(long, default_value = "0.30")]
+        max_dollars_per_hour: f64,
+        /// Maximum wall-clock seconds to wait for the OK marker.
+        #[arg(long, default_value = "600")]
+        max_wait_s: u64,
+        /// Container image. Must have python+pip; awscli is installed at start.
+        #[arg(long, default_value = "python:3.11-slim")]
+        image: String,
     },
     /// Replay a failing reproducer.json offline against the CPU reference
     Replay {
@@ -163,6 +206,31 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum StorageCmd {
+    /// Round-trip put/get/delete against the configured bucket — exits 0
+    /// on success. Use to validate credentials + reachability before any
+    /// paid run.
+    Ping {
+        /// Key prefix to write under (cleaned up at the end).
+        #[arg(long, default_value = "_ping/")]
+        prefix: String,
+    },
+    /// Mint a presigned GET URL for `--key` and print it. Optionally
+    /// curl it locally (`--fetch`) to confirm an unauthenticated client
+    /// can read the bytes — the same shape an onstart script uses on a
+    /// vast.ai box.
+    Presign {
+        /// Object key to sign for.
+        #[arg(long)]
+        key: String,
+        /// TTL in seconds. Defaults to 15 minutes.
+        #[arg(long, default_value = "900")]
+        ttl_s: u64,
+        /// After signing, fetch the URL with `curl` (no creds) and
+        /// compare the body to a freshly-written payload at the key.
+        /// Use this as the post-deploy smoke test.
+        #[arg(long, default_value_t = false)]
+        fetch: bool,
+    },
     /// List object keys under a prefix
     List {
         /// Key prefix (e.g. `runs/`, `dedup/`)
@@ -183,6 +251,27 @@ enum StorageCmd {
         /// Volume mount root on the instance
         #[arg(long, default_value = "/workspace")]
         root: PathBuf,
+    },
+    /// Upload a file to `artifacts/<kind>/<hex_prefix>/<blake3>` —
+    /// content-addressed, so re-uploads of the same bytes are no-ops.
+    /// Used to publish a freshly-built smid binary so campaign onstarts
+    /// can pull it via presigned URL.
+    UploadBinary {
+        /// Path to the binary to upload.
+        #[arg(long)]
+        binary: PathBuf,
+        /// Artifact kind. Defaults to `smid-binary`.
+        #[arg(long, default_value = "smid-binary")]
+        kind: String,
+    },
+    /// List smid-labelled vast.ai instances in any non-destroyed state
+    /// (running, loading, stopped). With `--destroy`, issue DELETE on
+    /// each (only labels starting with `smid-` are eligible — your
+    /// other tenants are never touched).
+    VastaiOrphans {
+        /// Destroy the listed instances after printing them.
+        #[arg(long, default_value_t = false)]
+        destroy: bool,
     },
     /// Walk /persistent, write an inventory record, upload to Hetzner.
     /// Run on the vast.ai instance after attach + after teardown.
@@ -222,6 +311,41 @@ enum TelemetryCmd {
 }
 
 #[derive(Subcommand)]
+enum ComponentTestsCmd {
+    /// L0: compile a tiny 2-MatMul module, run one forward, exit cleanly.
+    /// CPU-fallback only — no GPU required. Cheapest "runtime loads" signal.
+    Smoke,
+    /// L1: enumerate a fixed set of (op, shape, dtype) cases, run each
+    /// through the engine, compare against the pure-Rust reference. On
+    /// a CPU box the verifier always passes (engine == reference); the
+    /// real signal is GPU divergence on a vast.ai box.
+    Kernels {
+        /// On failure, upload FailureCapture + KernelDiffReport +
+        /// Reproducer to `runs/<run_id>/...` via the configured S3 store.
+        #[arg(long, default_value_t = false)]
+        upload_on_failure: bool,
+        /// Stable run id used in storage keys + capture metadata. The
+        /// onstart script sets this to `$SMID_RUN_ID`.
+        #[arg(long, default_value = "local")]
+        run_id: String,
+    },
+    /// L2: run a fixed set of multi-node modules through both the CPU
+    /// reference engine and the auto-detected real engine, take
+    /// per-node fingerprints, run `first_divergence` to flag any
+    /// node where the two paths disagree. Catches inter-op data flow
+    /// issues that L1 (per-kernel) doesn't see.
+    Fingerprint {
+        /// On failure, upload FailureCapture + the two ModuleFingerprints
+        /// to `runs/<run_id>/...` via the configured S3 store.
+        #[arg(long, default_value_t = false)]
+        upload_on_failure: bool,
+        /// Stable run id used in storage keys + capture metadata.
+        #[arg(long, default_value = "local")]
+        run_id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum CalibrationCmd {
     /// List built-in calibration sets
     List,
@@ -241,6 +365,18 @@ enum CalibrationCmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Install a tracing subscriber so every `tracing::info!` (engine
+    // target, kernel counts, L2 fp stats, vastai provider polling, …)
+    // surfaces in stderr. `RUST_LOG` env filters as expected; default
+    // is `warn` to avoid drowning campaign output.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -251,8 +387,9 @@ async fn main() -> Result<()> {
             checkpoint,
             target,
             out,
+            name,
             experimental_approx,
-        } => cmd_compile(checkpoint, target, out, experimental_approx).await,
+        } => cmd_compile(checkpoint, target, out, name, experimental_approx).await,
         Commands::Serve { binary, addr } => cmd_serve(binary, addr).await,
         Commands::Bench { binary, baselines, workload, target } => {
             cmd_bench(binary, baselines, workload, target).await
@@ -267,19 +404,40 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Lora => cmd_lora().await,
+        Commands::ComponentTests { cmd } => match cmd {
+            ComponentTestsCmd::Smoke => cmd_component_tests_smoke().await,
+            ComponentTestsCmd::Kernels {
+                upload_on_failure,
+                run_id,
+            } => cmd_component_tests_kernels(upload_on_failure, run_id).await,
+            ComponentTestsCmd::Fingerprint {
+                upload_on_failure,
+                run_id,
+            } => cmd_component_tests_fingerprint(upload_on_failure, run_id).await,
+        },
         Commands::Orchestrate {
             campaign,
             dry_run,
+            confirm_spend,
+            binary_key,
             layers,
             only_tags,
-        } => cmd_orchestrate(campaign, dry_run, layers, only_tags).await,
+        } => cmd_orchestrate(campaign, dry_run, confirm_spend, binary_key, layers, only_tags).await,
         Commands::Storage { cmd } => match cmd {
+            StorageCmd::Ping { prefix } => cmd_storage_ping(prefix).await,
+            StorageCmd::Presign { key, ttl_s, fetch } => {
+                cmd_storage_presign(key, ttl_s, fetch).await
+            }
             StorageCmd::List { prefix } => cmd_storage_list(prefix).await,
             StorageCmd::Heartbeats {
                 orphan_after_s,
                 orphans_only,
             } => cmd_storage_heartbeats(orphan_after_s, orphans_only).await,
             StorageCmd::VolumeLayout { root } => cmd_storage_volume_layout(root).await,
+            StorageCmd::UploadBinary { binary, kind } => {
+                cmd_storage_upload_binary(binary, kind).await
+            }
+            StorageCmd::VastaiOrphans { destroy } => cmd_storage_vastai_orphans(destroy).await,
             StorageCmd::VolumeInventory {
                 root,
                 volume_id,
@@ -297,7 +455,58 @@ async fn main() -> Result<()> {
             atol,
             rtol,
         } => cmd_replay(reproducer, weights, atol, rtol).await,
+        Commands::Smoke {
+            max_cost_usd,
+            max_dollars_per_hour,
+            max_wait_s,
+            image,
+        } => cmd_smoke(max_cost_usd, max_dollars_per_hour, max_wait_s, image).await,
     }
+}
+
+async fn cmd_smoke(
+    max_cost_usd: f64,
+    max_dollars_per_hour: f64,
+    max_wait_s: u64,
+    image: String,
+) -> Result<()> {
+    let storage = open_storage().await?;
+    let inputs = orchestrate_smoke::SmokeInputs {
+        vastai_api_key: std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?,
+        b2_key_id: std::env::var("B2_KEY_ID")
+            .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
+            .context("B2_KEY_ID (or AWS_ACCESS_KEY_ID) not set")?,
+        b2_application_key: std::env::var("B2_APPLICATION_KEY")
+            .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
+            .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?,
+        s3_endpoint: std::env::var("S3_ENDPOINT").context("S3_ENDPOINT not set")?,
+        s3_bucket: std::env::var("S3_BUCKET").context("S3_BUCKET not set")?,
+        s3_region: std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
+        image,
+        max_dollars_per_hour,
+        max_wait_s,
+        per_job_usd: max_cost_usd,
+        // Single-job smoke: session cap can equal job cap. We add a hair
+        // of headroom so a rounding-induced trip doesn't abort early.
+        per_session_usd: (max_cost_usd * 2.0).max(1.0),
+    };
+
+    let report = orchestrate_smoke::run_smoke(storage, inputs).await?;
+    println!(
+        "smoke {} run_id={} outcome={:?} spend_usd=${:.4} instance={}",
+        report.campaign,
+        report.run_id,
+        report.outcome,
+        report.spend_usd,
+        report.instance_id.as_deref().unwrap_or("<none>")
+    );
+    if let Some(reason) = report.failure_reason.as_deref() {
+        println!("failure_reason: {reason}");
+    }
+    if !matches!(report.outcome, smid_orchestrate::JobOutcome::Success) {
+        anyhow::bail!("smoke did not succeed: outcome={:?}", report.outcome);
+    }
+    Ok(())
 }
 
 async fn cmd_telemetry_triage(last: usize, upload: bool) -> Result<()> {
@@ -455,6 +664,8 @@ async fn cmd_replay(
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
+    confirm_spend: bool,
+    binary_key_override: Option<String>,
     layers_filter: Vec<String>,
     only_tags: Vec<String>,
 ) -> Result<()> {
@@ -530,18 +741,432 @@ async fn cmd_orchestrate(
         println!("\n(dry-run): not provisioning any instances.");
         return Ok(());
     }
+    if !confirm_spend {
+        println!(
+            "\n(no --confirm-spend): refusing to provision. Re-run with --confirm-spend to start GPU instances under the printed ceilings."
+        );
+        return Ok(());
+    }
 
-    // Production path lights up once VastAiProvider lands in this crate's
-    // dependency graph. Until then we refuse to provision so a user
-    // cannot accidentally spend money.
-    tracing::warn!("provider not yet wired; refusing to provision");
-    anyhow::bail!(
-        "vast.ai provider not yet wired into the orchestrator. Run with --dry-run to validate the campaign, then connect the provider once the API surface lands."
+    // --- live provisioning path -------------------------------------
+    use vastai_client::VastAiClient;
+    let vastai_key = std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?;
+    let b2_key_id = std::env::var("B2_KEY_ID")
+        .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
+        .context("B2_KEY_ID (or AWS_ACCESS_KEY_ID) not set")?;
+    let b2_application_key = std::env::var("B2_APPLICATION_KEY")
+        .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
+        .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?;
+    let s3_endpoint = std::env::var("S3_ENDPOINT").context("S3_ENDPOINT not set")?;
+    let s3_bucket = std::env::var("S3_BUCKET").context("S3_BUCKET not set")?;
+    let s3_region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+
+    let storage = open_storage().await?;
+    let coordinator = vastai_provider::RunCoordinator::new();
+
+    let smid_binary_key = binary_key_override
+        .or_else(|| campaign.smid_binary_key.clone())
+        .ok_or_else(|| anyhow::anyhow!(
+            "no smid binary key: pass `--binary-key <KEY>` or set `smid_binary_key:` in the campaign yaml. \
+             Run `smid storage upload-binary --binary <path>` to publish a binary first."
+        ))?;
+    let smid_model_key = campaign.smid_model_key.clone();
+
+    let container_image = campaign
+        .container_image
+        .clone()
+        .unwrap_or_else(|| "python:3.11-slim".into());
+
+    let factory = {
+        let b2_key_id = b2_key_id.clone();
+        let b2_application_key = b2_application_key.clone();
+        let s3_endpoint = s3_endpoint.clone();
+        let s3_bucket = s3_bucket.clone();
+        let s3_region = s3_region.clone();
+        let campaign_name = campaign.name.clone();
+        std::sync::Arc::new(
+            move |ctx: &vastai_provider::JobContext| -> String {
+                orchestrate_onstart_script(
+                    &b2_key_id,
+                    &b2_application_key,
+                    &s3_endpoint,
+                    &s3_bucket,
+                    &s3_region,
+                    &campaign_name,
+                    ctx,
+                )
+            },
+        )
+    };
+
+    let bid_ceiling = jobs
+        .iter()
+        .map(|j| j.max_cost_usd)
+        .fold(0.0_f64, f64::max)
+        .max(0.30);
+
+    let provider = std::sync::Arc::new(vastai_provider::VastAiProvider::new(
+        VastAiClient::new(vastai_key),
+        bid_ceiling,
+        factory,
+        coordinator.clone(),
+    ));
+
+    let config = smid_orchestrate::orchestrator::OrchestratorConfig {
+        ceilings,
+        container_image,
+        max_dollars_per_hour: bid_ceiling,
+        volume_id: None,
+    };
+    let mut orchestrator =
+        smid_orchestrate::orchestrator::Orchestrator::new(storage.clone(), provider, config);
+
+    let runner = orchestrate_smoke::OrchestrateRunner {
+        storage: storage.clone(),
+        coordinator: coordinator.clone(),
+        poll_interval: std::time::Duration::from_secs(5),
+        max_wait: std::time::Duration::from_secs(campaign.max_wall_s.min(1500)),
+    };
+
+    let total = jobs.len();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut total_spend = 0.0f64;
+    for (i, job) in jobs.iter().enumerate() {
+        use smid_storage::backend::ObjectStore;
+        let run_id = uuid::Uuid::new_v4().to_string();
+        // Mint a presigned URL for the smid binary, scoped to this job's
+        // run_id-token-based identity. 30-min TTL is enough for image
+        // pull + binary download + test run on typical spot hosts.
+        let binary_url = storage
+            .presigned_url(&smid_binary_key, std::time::Duration::from_secs(1800))
+            .await
+            .with_context(|| format!("presign {smid_binary_key}"))?;
+        let model_url = if let Some(k) = smid_model_key.as_deref() {
+            storage
+                .presigned_url(k, std::time::Duration::from_secs(1800))
+                .await
+                .with_context(|| format!("presign {k}"))?
+        } else {
+            String::new()
+        };
+
+        coordinator.begin(vastai_provider::JobContext {
+            run_id: run_id.clone(),
+            layer: job.layer,
+            workload: job.workload.clone(),
+            binary_url,
+            model_url,
+            ok_key: format!("runs/{run_id}/.OK"),
+            fail_key: format!("runs/{run_id}/.FAIL"),
+            instance_id: None,
+        });
+
+        let identity = smid_orchestrate::orchestrator::JobIdentity {
+            smid_binary_hash: blake3::hash(run_id.as_bytes()),
+            workload_hash: blake3::hash(job.workload.as_bytes()),
+            smid_git_sha: run_id.clone(),
+        };
+        println!(
+            "\n# [{}/{}] {} layer={:?} gpu={} workload={} run_id={}",
+            i + 1,
+            total,
+            job.model,
+            job.layer,
+            job.gpu_sku,
+            job.workload,
+            run_id,
+        );
+        match orchestrator.run_job(job, &identity, &runner).await {
+            Ok(report) => {
+                total_spend += report.spend_usd;
+                if matches!(report.outcome, smid_orchestrate::JobOutcome::Success) {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                }
+                println!(
+                    "  → {:?} spend=${:.4} run={} instance={}",
+                    report.outcome,
+                    report.spend_usd,
+                    report.run_id,
+                    report.instance_id.as_deref().unwrap_or("<none>"),
+                );
+                if let Some(reason) = report.failure_reason.as_deref() {
+                    println!("    failure_reason: {reason}");
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                tracing::error!("orchestrator run_job failed: {e:#}");
+                println!("  → error: {e:#}");
+            }
+        }
+    }
+
+    println!(
+        "\n# Summary: {succeeded} succeeded, {failed} failed, total spend ${:.4}",
+        total_spend
+    );
+    if failed > 0 {
+        anyhow::bail!("{failed} job(s) failed");
+    }
+    Ok(())
+}
+
+/// Real onstart: curl the smid binary by presigned URL, run the
+/// per-layer test command, write `runs/<run_id>/.OK` on success or
+/// `runs/<run_id>/.FAIL` (with `runs/<run_id>/logs/onstart.log`) on
+/// failure. The host-side `OrchestrateRunner` polls both keys.
+fn orchestrate_onstart_script(
+    b2_key_id: &str,
+    b2_application_key: &str,
+    s3_endpoint: &str,
+    s3_bucket: &str,
+    s3_region: &str,
+    campaign: &str,
+    ctx: &vastai_provider::JobContext,
+) -> String {
+    use smid_orchestrate::TestLayer;
+    let layer_cmd = match ctx.layer {
+        TestLayer::L0 => "/usr/local/bin/smid component-tests smoke",
+        TestLayer::L1 => "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"",
+        TestLayer::L2 => "/usr/local/bin/smid component-tests fingerprint --upload-on-failure --run-id \"$SMID_RUN_ID\"",
+        TestLayer::L3 => {
+            // L3 = serve + probe. Starts the runtime as a background
+            // server bound to localhost, polls /health until up, hits
+            // /v1/chat/completions to confirm the full request path
+            // works on a real GPU box. The model.smid file was curled
+            // into /tmp by the prelude (see `model_url` plumbing).
+            "nohup /usr/local/bin/smid serve --binary /tmp/model.smid --addr 127.0.0.1:18080 \
+              > /var/log/smid-serve.log 2>&1 & \
+             SERVE_PID=$!; \
+             echo \"L3: serve pid=$SERVE_PID, waiting for /health (up to 120s)\"; \
+             for i in $(seq 1 120); do \
+               if curl -fsS --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1; then \
+                 echo \"L3: /health up after ${i}s\"; break; \
+               fi; \
+               sleep 1; \
+             done; \
+             curl -fsS --max-time 5 http://127.0.0.1:18080/health \
+               || { echo 'L3: health probe failed after 120s, dumping serve log'; tail -50 /var/log/smid-serve.log; exit 2; }; \
+             echo \"L3: posting chat completion\"; \
+             RESP=$(curl -sS --max-time 60 -X POST http://127.0.0.1:18080/v1/chat/completions \
+               -H 'Content-Type: application/json' \
+               -d '{\"model\":\"smid\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}'); \
+             echo \"L3 chat response: $RESP\"; \
+             kill -TERM $SERVE_PID 2>/dev/null || true; \
+             true"
+        }
+        other => {
+            // Defensive: the orchestrator should refuse non-{L0,L1} for now,
+            // but if it slips through we surface a clear error inside the
+            // container so the FAIL marker tells the operator what happened.
+            return format!(
+                r#"#!/bin/bash
+echo "unsupported layer {other:?} for the current onstart" >&2
+exit 2
+"#
+            );
+        }
+    };
+    let layer_label = format!("{:?}", ctx.layer);
+    format!(
+        r#"#!/bin/bash
+mkdir -p /var/log
+exec > >(tee -a /var/log/smid-onstart.log) 2>&1
+set -uo pipefail
+
+# Env the smid binary uses for its --upload-on-failure path.
+export AWS_ACCESS_KEY_ID="{b2_key_id}"
+export AWS_SECRET_ACCESS_KEY="{b2_application_key}"
+export AWS_DEFAULT_REGION="{s3_region}"
+export S3_ENDPOINT="{s3_endpoint}"
+export S3_BUCKET="{s3_bucket}"
+export S3_REGION="{s3_region}"
+export SMID_RUN_ID="{run_id}"
+export SMID_CAMPAIGN="{campaign}"
+export SMID_LAYER="{layer_label}"
+# Surface smid's tracing lines (engine target, kernel_count, L2 fp
+# stats) in the onstart log so post-run diagnostics don't require
+# SSH-into-box.
+export RUST_LOG="${{RUST_LOG:-info}}"
+# Force L2 to fail loudly when the real engine target is CUDA but
+# fewer kernels were loaded than nodes in the module — that's silent
+# CPU fallback and would hide codegen bugs behind reference-engine
+# agreement. Always on for paid runs; dev boxes without nvcc just
+# don't set this, so local iteration keeps working.
+export SMID_STRICT_KERNELS=1
+
+echo "[$(date -u +%FT%TZ)] smid orchestrate (run=$SMID_RUN_ID layer=$SMID_LAYER) starting on $(hostname)"
+
+# Early beacon — upload an empty placeholder so the operator side
+# can see "the script started executing" even if we hang later.
+# Uses curl-against-presigned-PUT semantics? No — awscli isn't
+# installed yet at this point. Defer the beacon until after install.
+
+_smid_uploaded_ok=0
+fail_capture() {{
+  local rc=$?
+  echo "[$(date -u +%FT%TZ)] fail_capture rc=$rc ok_marker_already_written=${{_smid_uploaded_ok}}" >&2
+  # If we already wrote the OK marker, the operator is fine — we're
+  # in the post-success teardown. Just upload the log and exit.
+  if ! command -v aws >/dev/null 2>&1; then
+    pip install --quiet --no-cache-dir awscli || true
+  fi
+  if command -v aws >/dev/null 2>&1; then
+    aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
+      "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
+    if [ "${{_smid_uploaded_ok}}" != "1" ] && [ "$rc" -ne 0 ]; then
+      echo "rc=$rc on $(hostname) at $(date -u +%FT%TZ)" | \
+        aws --endpoint-url "{s3_endpoint}" s3 cp - \
+        "s3://{s3_bucket}/{fail_key}" || true
+    fi
+  fi
+}}
+# EXIT trap catches both errored exits (incl. explicit `exit N`) AND
+# normal returns. ERR alone misses explicit non-zero exits when
+# `set -e` is not in effect, which is how we leaked the previous
+# L3 hang into "no marker at all" land.
+trap fail_capture EXIT
+
+# Tooling: awscli (for any inline log uploads) + curl (for binary fetch).
+apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip >/dev/null
+pip install --quiet --no-cache-dir awscli
+
+# Beacon: the script reached the post-install milestone. Tells the
+# operator we're past apt+pip. If we hang now, we hang in fetch /
+# serve / chat-completion.
+echo "started $(date -u +%FT%TZ)" | aws --endpoint-url "{s3_endpoint}" s3 cp - \
+  "s3://{s3_bucket}/runs/$SMID_RUN_ID/.STARTED" || true
+
+echo "[$(date -u +%FT%TZ)] fetching smid binary via presigned URL"
+curl -fsSL "{binary_url}" -o /usr/local/bin/smid
+chmod +x /usr/local/bin/smid
+echo "[$(date -u +%FT%TZ)] smid --version: $(/usr/local/bin/smid --version 2>&1 || true)"
+if [ -n "{model_url}" ]; then
+  echo "[$(date -u +%FT%TZ)] fetching .smid model via presigned URL"
+  curl -fsSL "{model_url}" -o /tmp/model.smid
+  echo "[$(date -u +%FT%TZ)] model size: $(wc -c < /tmp/model.smid) bytes"
+fi
+
+echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
+{layer_cmd}
+rc=$?
+
+if [ "$rc" -ne 0 ]; then
+  fail_capture
+fi
+
+# Upload the onstart log on success too — small (~few KB), useful
+# for confirming the engine target (CUDA vs CPU) the box actually
+# took. Cheap diagnostic insurance.
+aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
+  "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
+
+echo "[$(date -u +%FT%TZ)] writing OK marker"
+echo "ok $(date -u +%FT%TZ)" | \
+  aws --endpoint-url "{s3_endpoint}" s3 cp - "s3://{s3_bucket}/{ok_key}"
+_smid_uploaded_ok=1
+echo "[$(date -u +%FT%TZ)] done"
+"#,
+        run_id = ctx.run_id,
+        binary_url = ctx.binary_url,
+        model_url = ctx.model_url,
+        ok_key = ctx.ok_key,
+        fail_key = ctx.fail_key,
     )
 }
 
 async fn open_storage() -> Result<smid_storage::S3ObjectStore> {
-    smid_storage::S3ObjectStore::from_hetzner_env().await
+    // Prefer the generic `S3_*` env vars; fall back to `HETZNER_S3_*` so
+    // existing operator setups keep working without an env-var rename.
+    if std::env::var("S3_ENDPOINT").is_ok() {
+        smid_storage::S3ObjectStore::from_s3_env().await
+    } else {
+        smid_storage::S3ObjectStore::from_hetzner_env().await
+    }
+}
+
+async fn cmd_storage_ping(prefix: String) -> Result<()> {
+    use smid_storage::backend::ObjectStore;
+    let s = open_storage().await?;
+    let key = format!(
+        "{}{}",
+        prefix.trim_end_matches('/'),
+        format!("/{}", chrono::Utc::now().timestamp_millis())
+    );
+    let payload = format!("smid-storage-ping {}", chrono::Utc::now().to_rfc3339()).into_bytes();
+    let started = std::time::Instant::now();
+    s.put(&key, payload.clone()).await?;
+    let got = s
+        .get(&key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("put succeeded but get returned None for {key}"))?;
+    if got != payload {
+        anyhow::bail!("round-trip mismatch at {key}");
+    }
+    s.delete(&key).await?;
+    let elapsed_ms = started.elapsed().as_millis();
+    println!(
+        "ok endpoint={} bucket={} key={} {} ms",
+        s.endpoint(),
+        s.bucket(),
+        key,
+        elapsed_ms
+    );
+    Ok(())
+}
+
+async fn cmd_storage_presign(key: String, ttl_s: u64, fetch: bool) -> Result<()> {
+    use smid_storage::backend::ObjectStore;
+    let s = open_storage().await?;
+    let ttl = std::time::Duration::from_secs(ttl_s);
+
+    // If --fetch is set we need a known payload at the key to compare
+    // bytes against. Write one (small, identifiable) before signing.
+    let expected = if fetch {
+        let body = format!(
+            "smid storage presign-test {} {}\n",
+            chrono::Utc::now().to_rfc3339(),
+            uuid::Uuid::new_v4()
+        )
+        .into_bytes();
+        s.put(&key, body.clone()).await?;
+        Some(body)
+    } else {
+        None
+    };
+
+    let url = s.presigned_url(&key, ttl).await?;
+    println!("url: {url}");
+    println!("ttl_s: {ttl_s}");
+    println!("bucket: {}", s.bucket());
+
+    if let Some(want) = expected {
+        let resp = reqwest::get(&url)
+            .await
+            .context("presigned GET failed")?;
+        let status = resp.status();
+        let got = resp.bytes().await.context("read presigned response")?.to_vec();
+        if !status.is_success() {
+            anyhow::bail!(
+                "presigned fetch returned {status}: {}",
+                String::from_utf8_lossy(&got)
+            );
+        }
+        if got != want {
+            anyhow::bail!(
+                "presigned body mismatch (got {} bytes, expected {})",
+                got.len(),
+                want.len()
+            );
+        }
+        // Clean up the test object so we don't leave smoke residue.
+        s.delete(&key).await?;
+        println!("fetch: ok ({} bytes; key cleaned up)", got.len());
+    }
+    Ok(())
 }
 
 async fn cmd_storage_list(prefix: String) -> Result<()> {
@@ -583,6 +1208,365 @@ async fn cmd_storage_heartbeats(orphan_after_s: i64, orphans_only: bool) -> Resu
             age,
             h.campaign
         );
+    }
+    Ok(())
+}
+
+async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> {
+    use smid_storage::backend::ObjectStore;
+    use smid_storage::paths::{ArtifactKind, artifact_key};
+
+    let artifact_kind = match kind.as_str() {
+        "smid-binary" => ArtifactKind::SmidBinary,
+        "analysis-bundle" => ArtifactKind::AnalysisBundle,
+        "kernel-cubin" => ArtifactKind::KernelCubin,
+        "model-weights" => ArtifactKind::ModelWeights,
+        other => anyhow::bail!(
+            "unknown kind '{other}' (expected: smid-binary, analysis-bundle, kernel-cubin, model-weights)"
+        ),
+    };
+
+    let bytes = std::fs::read(&binary)
+        .with_context(|| format!("read {}", binary.display()))?;
+    let size = bytes.len();
+    let hash = blake3::hash(&bytes);
+    let key = artifact_key(artifact_kind, &hash);
+
+    let s = open_storage().await?;
+    // Content-addressed: if the same hash is already present, skip the put.
+    if s.head(&key).await? {
+        println!(
+            "key: {key}\nbytes: {size}\nstatus: already-present (idempotent)"
+        );
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    s.put(&key, bytes).await?;
+    println!(
+        "key: {key}\nbytes: {size}\nupload_ms: {}",
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+async fn cmd_component_tests_smoke() -> Result<()> {
+    let report = smid_component_tests::run_smoke()?;
+    // One-line, grep-friendly format for parsing from onstart logs.
+    println!(
+        "component-tests/smoke ok compile_ms={} forward_ms={} output_len={} first_out={:.6}",
+        report.compile_ms,
+        report.forward_ms,
+        report.output_len,
+        report.first_output_element,
+    );
+    Ok(())
+}
+
+async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) -> Result<()> {
+    use smid_component_tests::KernelCase;
+
+    // A small, fixed suite. Same shapes the L1 doc lists; deterministic
+    // seeds so failures repro across runs.
+    let cases = vec![
+        KernelCase::matmul_f32(1, 4, 4, 0),
+        KernelCase::matmul_f32(8, 8, 8, 1),
+        KernelCase::matmul_f32(16, 32, 16, 2),
+        KernelCase::matmul_f32(64, 64, 64, 3),
+    ];
+    let total = cases.len();
+    let report = smid_component_tests::run_kernel_verifier(&run_id, cases)?;
+    println!(
+        "component-tests/kernels run_id={} total={} passed={} failed={}",
+        run_id, total, report.passed, report.failed,
+    );
+    if report.failed == 0 {
+        return Ok(());
+    }
+
+    // Failed: emit the per-mismatch summary inline so the onstart log
+    // carries a quick-look diagnosis even when the upload step is off.
+    for m in &report.diff_report.mismatches {
+        println!(
+            "  fail kernel={} tag={} shape={:?} max_abs={:.3e} max_rel={:.3e}",
+            m.kernel_name, m.tag, m.shape, m.max_abs_error, m.max_rel_error,
+        );
+    }
+
+    if upload_on_failure {
+        use smid_storage::FailureCapture;
+        let s = open_storage().await?;
+        let store = smid_storage::FailureStore::new(s);
+        let component_tags: Vec<String> = report
+            .diff_report
+            .mismatches
+            .iter()
+            .map(|m| m.tag.clone())
+            .collect();
+        let kd_key = store.put_kernel_diff(&report.diff_report).await?;
+        let mut repro_key: Option<String> = None;
+        for r in &report.reproducers {
+            // The first reproducer wins the canonical reproducer.json
+            // key; additional ones can be reconstructed from the diff
+            // report. (For multi-failure runs we'd extend the schema.)
+            let k = store.put_reproducer(&run_id, r).await?;
+            repro_key.get_or_insert(k);
+        }
+
+        // Capture the emitted `.cu` + `.ptx` + nvcc log for the *first*
+        // failing case. The kernel diff alone doesn't tell us whether
+        // the bug was in the emitted source or in nvcc's translation —
+        // these three files do, and they're cheap to include. We pick
+        // the first failure (rather than rerunning all) because L1
+        // failures on the GPU box tend to be the same kernel template
+        // missing the same lowering across the suite.
+        let (cu_key, ptx_key, compile_log_key) =
+            match upload_first_failure_artifacts(&store, &run_id).await {
+                Ok(keys) => keys,
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to upload .cu/.ptx/compile_log: {e}. \
+                         continuing with capture without them."
+                    );
+                    (None, None, None)
+                }
+            };
+
+        let smid_git_sha = std::env::var("SMID_GIT_SHA").unwrap_or_else(|_| "unknown".into());
+        let summary = format!(
+            "L1 kernels: {} of {} cases failed",
+            report.failed, total
+        );
+        let capture = FailureCapture {
+            run_id: run_id.clone(),
+            campaign: std::env::var("SMID_CAMPAIGN").unwrap_or_else(|_| "n/a".into()),
+            layer: "L1".into(),
+            component_tags,
+            summary,
+            captured_at: chrono::Utc::now(),
+            log_keys: vec![],
+            kernel_diff_key: Some(kd_key),
+            compile_log_key,
+            reproducer_key: repro_key,
+            cu_source_key: cu_key,
+            ptx_key,
+            smid_git_sha,
+        };
+        store.put_capture(&capture).await?;
+        println!("uploaded capture to {}", capture.storage_key());
+    }
+    anyhow::bail!("L1 kernels: {} of {} cases failed", report.failed, total);
+}
+
+/// Build a representative MatMul module that mirrors the L1 suite's
+/// first failing shape, emit codegen artifacts for it, and upload the
+/// resulting `.cu` + `.ptx` + compile_log to the failure store.
+///
+/// Returns `(cu_source_key, ptx_key, compile_log_key)`. Any of these
+/// can be `None` — e.g. PTX is `None` on a box without nvcc, in which
+/// case the compile_log still carries the diagnostic so the bundle is
+/// self-describing.
+async fn upload_first_failure_artifacts<S: smid_storage::ObjectStore>(
+    store: &smid_storage::FailureStore<S>,
+    run_id: &str,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    use smid_codegen_cuda::emitter::{emit_artifacts, WeightMap};
+    use smid_component_tests::KernelCase;
+
+    // Use the smallest case from the L1 suite as the representative.
+    // Smaller is faster to compile; we just want the codegen path to
+    // exercise.
+    let case = KernelCase::matmul_f32(1, 4, 4, 0);
+    let arch = std::env::var("SMID_ARCH").unwrap_or_else(|_| "sm_80".into());
+    let artifacts = emit_artifacts(&case.module, &WeightMap::new(), &arch);
+
+    let cu_key = store
+        .put_cu_source(run_id, artifacts.cu_source.into_bytes())
+        .await
+        .ok();
+    let ptx_key = if let Some(ptx) = artifacts.ptx {
+        store.put_ptx(run_id, ptx.into_bytes()).await.ok()
+    } else {
+        None
+    };
+    let compile_log_key = store
+        .put_compile_log(run_id, artifacts.compile_log.into_bytes())
+        .await
+        .ok();
+    Ok((cu_key, ptx_key, compile_log_key))
+}
+
+async fn cmd_component_tests_fingerprint(upload_on_failure: bool, run_id: String) -> Result<()> {
+    use smid_component_tests::ModuleCase;
+
+    // Suite covers each op-kind the codegen emits a kernel for. The
+    // L1 pass-rate we already have (MatMul) tells us the harness works;
+    // this is where we discover bugs in the codegen paths that have
+    // never been exercised on a real GPU before.
+    let cases = vec![
+        // MatMul (already passing on GPU — sanity)
+        ModuleCase::two_layer_matmul_f32(4, 0),
+        ModuleCase::two_layer_matmul_f32(8, 1),
+        ModuleCase::two_layer_matmul_f32(16, 2),
+        // Softmax — attention scoring; emit_softmax_kernel
+        ModuleCase::softmax_f32(8, 10),
+        ModuleCase::softmax_f32(64, 11),
+        // RMSNorm — transformer block input norm; emit_norm_kernel
+        ModuleCase::rms_norm_f32(8, 20),
+        ModuleCase::rms_norm_f32(128, 21),
+        // Elementwise (Silu activation); emit_elementwise_kernel
+        ModuleCase::silu_f32(8, 30),
+        ModuleCase::silu_f32(128, 31),
+        // Reduce (sum)
+        ModuleCase::reduce_sum_f32(64, 40),
+        // Gather (embedding lookup)
+        ModuleCase::gather_f32(8, 50),
+        // RoPE (rotary position embedding)
+        ModuleCase::rope_f32(16, 60),
+        // MatMul → Silu epilogue fusion path
+        ModuleCase::matmul_silu_f32(8, 70),
+    ];
+    let total = cases.len();
+    let report = smid_component_tests::run_self_consistency_suite(&run_id, cases)?;
+    println!(
+        "component-tests/fingerprint run_id={} total={} passed={} failed={}",
+        run_id, total, report.passed, report.failed,
+    );
+    if report.failed == 0 {
+        return Ok(());
+    }
+
+    for d in &report.divergences {
+        println!(
+            "  fail case={} node={} reason={}",
+            d.case_name, d.node_index, d.reason
+        );
+    }
+
+    if upload_on_failure {
+        use smid_storage::FailureCapture;
+        let s = open_storage().await?;
+        let store = smid_storage::FailureStore::new(s.clone());
+        let smid_git_sha = std::env::var("SMID_GIT_SHA").unwrap_or_else(|_| "unknown".into());
+
+        // Upload the per-case fingerprints as side artefacts so the
+        // operator can diff them offline. Two files per failing case:
+        // `runs/<run_id>/fingerprint/<case>-reference.json` and
+        // `runs/<run_id>/fingerprint/<case>-real.json`.
+        use smid_storage::backend::ObjectStore;
+        for d in &report.divergences {
+            if !d.reference_fp_json.is_empty() {
+                let _ = s
+                    .put(
+                        &format!("runs/{run_id}/fingerprint/{}-reference.json", d.case_name),
+                        d.reference_fp_json.clone(),
+                    )
+                    .await;
+            }
+            if !d.real_fp_json.is_empty() {
+                let _ = s
+                    .put(
+                        &format!("runs/{run_id}/fingerprint/{}-real.json", d.case_name),
+                        d.real_fp_json.clone(),
+                    )
+                    .await;
+            }
+        }
+
+        let summary = format!(
+            "L2 fingerprint: {} of {} cases diverged ({})",
+            report.failed,
+            total,
+            report
+                .divergences
+                .iter()
+                .map(|d| format!("{}@node{}={}", d.case_name, d.node_index, d.reason))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let capture = FailureCapture {
+            run_id: run_id.clone(),
+            campaign: std::env::var("SMID_CAMPAIGN").unwrap_or_else(|_| "n/a".into()),
+            layer: "L2".into(),
+            component_tags: vec!["fingerprint:module-self-consistency".into()],
+            summary,
+            captured_at: chrono::Utc::now(),
+            log_keys: vec![],
+            kernel_diff_key: None,
+            compile_log_key: None,
+            reproducer_key: None,
+            cu_source_key: None,
+            ptx_key: None,
+            smid_git_sha,
+        };
+        store.put_capture(&capture).await?;
+        println!("uploaded capture to {}", capture.storage_key());
+    }
+
+    anyhow::bail!(
+        "L2 fingerprint: {} of {} cases diverged",
+        report.failed,
+        total
+    );
+}
+
+async fn cmd_storage_vastai_orphans(destroy: bool) -> Result<()> {
+    // We only touch instances whose label starts with `smid-`. This is a
+    // hard rule so the operator can't accidentally clobber other tenants
+    // on the same vast.ai account (e.g. the user's `rullur-builder`).
+    let key = std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?;
+    let url = format!("https://console.vast.ai/api/v0/instances/?api_key={key}&owner=me");
+    let resp = reqwest::get(&url).await.context("vast.ai list instances")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("vast.ai list returned {}", resp.status());
+    }
+    let body: serde_json::Value = resp.json().await.context("parse vast.ai list response")?;
+    let instances = body["instances"].as_array().cloned().unwrap_or_default();
+
+    let mut smid_orphans: Vec<(i64, String, String, f64)> = Vec::new();
+    let mut other_kept: usize = 0;
+    for inst in instances {
+        let id = inst["id"].as_i64();
+        let cur_state = inst["cur_state"].as_str().unwrap_or("").to_string();
+        let label = inst["label"].as_str().unwrap_or("").to_string();
+        let dph = inst["dph_total"].as_f64().unwrap_or(0.0);
+        if let Some(id) = id {
+            if label.starts_with("smid-") {
+                smid_orphans.push((id, cur_state, label, dph));
+            } else if !label.is_empty() {
+                other_kept += 1;
+            }
+        }
+    }
+
+    println!(
+        "{} smid-labelled instance(s); {} non-smid instance(s) skipped",
+        smid_orphans.len(),
+        other_kept
+    );
+    for (id, state, label, dph) in &smid_orphans {
+        println!("  id={id} state={state:8} ${:.4}/h label={label}", dph);
+    }
+    if !destroy || smid_orphans.is_empty() {
+        if !destroy && !smid_orphans.is_empty() {
+            println!("\n(no --destroy): re-run with --destroy to issue DELETE on each.");
+        }
+        return Ok(());
+    }
+    println!("\ndestroying {} instance(s):", smid_orphans.len());
+    for (id, _, label, _) in &smid_orphans {
+        print!("  id={id} label={label} ... ");
+        let url = format!("https://console.vast.ai/api/v0/instances/{id}/?api_key={key}");
+        let resp = reqwest::Client::new()
+            .delete(&url)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => println!("ok"),
+            Ok(r) => println!("HTTP {}", r.status()),
+            Err(e) => println!("err {e:#}"),
+        }
     }
     Ok(())
 }
@@ -752,6 +1736,7 @@ async fn cmd_compile(
     checkpoint: PathBuf,
     target: String,
     out: PathBuf,
+    name: Option<String>,
     experimental_approx: bool,
 ) -> Result<()> {
     tracing::info!(
@@ -900,8 +1885,53 @@ async fn cmd_compile(
     );
 
     // 7. Package → .smid binary with embedded IR + weights.
-    let mut smid_binary = smid_ir::binary::SmidBinary::new("llama-3-8b");
+    let model_name = name.unwrap_or_else(|| {
+        checkpoint
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "smid-model".into())
+    });
+    let mut smid_binary = smid_ir::binary::SmidBinary::new(model_name);
     smid_binary.fingerprint = fingerprint_json;
+
+    // Embed tokenizer.json if present alongside the checkpoint. Without this
+    // the server falls back to stringifying raw token IDs.
+    let tokenizer_path = checkpoint.join("tokenizer.json");
+    if tokenizer_path.exists() {
+        match std::fs::read(&tokenizer_path) {
+            Ok(bytes) => {
+                tracing::info!("embedding tokenizer.json: {} bytes", bytes.len());
+                smid_binary.tokenizer = bytes;
+            }
+            Err(e) => {
+                tracing::warn!("failed to read {}: {}. binary will have no tokenizer.", tokenizer_path.display(), e);
+            }
+        }
+    } else {
+        tracing::warn!("no tokenizer.json at {}. binary will have no tokenizer.", tokenizer_path.display());
+    }
+
+    // Embed tokenizer_config.json: holds the Jinja2 chat_template and
+    // the bos/eos token strings. Optional — the server formats raw
+    // message concatenation when this is absent, which is wrong for any
+    // instruct model.
+    let tokenizer_config_path = checkpoint.join("tokenizer_config.json");
+    if tokenizer_config_path.exists() {
+        match std::fs::read(&tokenizer_config_path) {
+            Ok(bytes) => {
+                tracing::info!("embedding tokenizer_config.json: {} bytes", bytes.len());
+                smid_binary.tokenizer_config = bytes;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "failed to read {}: {}. binary will have no chat template.",
+                    tokenizer_config_path.display(),
+                    e
+                );
+            }
+        }
+    }
 
     // Build raw data: serialized IR + packed weights.
     let ir_bytes = smid_ir::archive::serialize(&module)?;

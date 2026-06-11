@@ -165,10 +165,25 @@ fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
     match (producer, consumer) {
         // Elementwise chains.
         (Op::Elementwise(_), Op::Elementwise(_)) => true,
-        // Matmul epilogue fusion (unary only for Phase 1).
-        (Op::MatMul(_), Op::Elementwise(_)) => true,
-        // Multiple matmuls sharing input (QKV).
-        (Op::MatMul(_), Op::MatMul(_)) => true,
+        // (MatMul, Elementwise) epilogue fusion suffers from the same
+        // fused-kernel-name vs engine-lookup mismatch we hit on
+        // (MatMul, MatMul). L2 strict mode caught it on the
+        // `matmul-silu` case (CUDA_ERROR_NOT_FOUND). Re-enable once the
+        // engine learns to look up `smid_fused_<id>` for grouped
+        // nodes — until then, separate kernels keep correctness.
+        (Op::MatMul(_), Op::Elementwise(_)) => false,
+        // (MatMul, MatMul) was previously fused under the comment
+        // "Multiple matmuls sharing input (QKV)", but this rule is
+        // applied to producer-consumer edges — i.e. chained MatMuls
+        // like A→W0→W1 — not the shared-input QKV pattern. Chain
+        // fusion has no perf upside (the data dependency serialises
+        // the matmuls) AND it broke correctness: the fused kernel was
+        // named `smid_fused_<first>` while the engine load_ptx hunted
+        // for `smid_kernel_<id>` per node and silently fell back to
+        // the CPU reference — caught by L2 strict mode (SMID_STRICT_KERNELS=1).
+        // Re-enable separately once true shared-input QKV detection +
+        // engine-side fused-name lookup are both in place.
+        (Op::MatMul(_), Op::MatMul(_)) => false,
         _ => false,
     }
 }
@@ -314,6 +329,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "(MatMul, Elementwise) fusion disabled at the can_fuse_edge level — re-enable once engine learns to look up `smid_fused_<id>` for grouped nodes"]
     fn matmul_elementwise_fuses() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
