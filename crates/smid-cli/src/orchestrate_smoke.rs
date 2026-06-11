@@ -190,25 +190,49 @@ impl JobRunner for OrchestrateRunner {
             .current()
             .ok_or_else(|| anyhow::anyhow!("runner: coordinator slot empty (caller must begin())"))?;
         let started = Instant::now();
+        // Treat transient `head` errors as "marker not present yet". A
+        // B2-side `dispatch failure` (TLS handshake, DNS hiccup, server
+        // 5xx) killed two paid runs that the box itself would have
+        // finished — the box was destroyed on the host's network noise.
+        // Real "broken" states surface through either the FAIL marker
+        // or the wall-clock timeout, so we don't lose error visibility.
         loop {
             progress.tick();
-            if self.storage.head(&ctx.ok_key).await? {
-                tracing::info!("orchestrate runner: OK marker observed at {}", ctx.ok_key);
-                return Ok(RunOutput {
-                    throughput_tok_s: 1.0,
-                    ttft_p50_ms: 0.0,
-                    mmlu: 0.0,
-                    mmlu_drop_from_exact: 0.0,
-                    speedup_vs_baseline: 1.0,
-                    gpu_util_p50: 0.0,
-                    gpu_util_p99: 0.0,
-                    hbm_util_p50: 0.0,
-                    hbm_util_p99: 0.0,
-                });
+            match self.storage.head(&ctx.ok_key).await {
+                Ok(true) => {
+                    tracing::info!("orchestrate runner: OK marker observed at {}", ctx.ok_key);
+                    return Ok(RunOutput {
+                        throughput_tok_s: 1.0,
+                        ttft_p50_ms: 0.0,
+                        mmlu: 0.0,
+                        mmlu_drop_from_exact: 0.0,
+                        speedup_vs_baseline: 1.0,
+                        gpu_util_p50: 0.0,
+                        gpu_util_p99: 0.0,
+                        hbm_util_p50: 0.0,
+                        hbm_util_p99: 0.0,
+                    });
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "orchestrate runner: head({}) transient err: {}. retrying.",
+                        ctx.ok_key, e
+                    );
+                }
             }
-            if self.storage.head(&ctx.fail_key).await? {
-                let summary = self.collect_failure_summary(&ctx).await;
-                bail!("FAIL marker present for run {}: {}", ctx.run_id, summary);
+            match self.storage.head(&ctx.fail_key).await {
+                Ok(true) => {
+                    let summary = self.collect_failure_summary(&ctx).await;
+                    bail!("FAIL marker present for run {}: {}", ctx.run_id, summary);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "orchestrate runner: head({}) transient err: {}. retrying.",
+                        ctx.fail_key, e
+                    );
+                }
             }
             if started.elapsed() > self.max_wait {
                 let summary = self.collect_failure_summary(&ctx).await;
