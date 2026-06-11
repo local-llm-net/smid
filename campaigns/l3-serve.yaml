@@ -16,5 +16,5 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/07/07e0f3c8a8d596eed7bdd4fad13b0d830675fd0387d19a087833d3c7c2bc359c"
+smid_binary_key: "artifacts/smid-binary/61/61ac4b5d92113e8fa3ff87f79a6d6a420b1f6b9984b11a6937782ee74af7a3ca"
 smid_model_key:  "artifacts/model-weights/8b/8b5425786f459c073a573718ae3440bd740bcc7f1e223445969b32b80e7d4f85"
