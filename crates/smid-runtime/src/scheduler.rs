@@ -275,7 +275,13 @@ impl Scheduler {
             // enough pages for the full prompt + generation budget.
             if let Some(page) = self.cache.alloc() {
                 req.cache_pages.push(page);
-                req.prefill_done = true; // Phase 1: instant prefill
+                // `prefill_done = false`: the generate_tokens loop runs
+                // the prompt through the engine on its first tick,
+                // filling the per-request KV cache so the first
+                // decode step has real attention context. Previous
+                // behaviour set this true on admission, which meant
+                // the model never "saw" the user's question — the
+                // prompt's last token was the only context.
                 info!("admitted request {:?} with cache page {}", req.id, page);
                 self.running.push(req);
             } else {
@@ -322,6 +328,36 @@ impl Scheduler {
             let result = match engine {
                 Some(eng) => {
                     let req = &mut self.running[idx];
+                    // Prompt prefill — runs once on the first decode
+                    // tick. Feeds every prompt token through the
+                    // engine at its sequence position so the per-
+                    // layer KV cache holds the prompt's K/V history.
+                    // The argmax of the last prefill step becomes
+                    // `last_token_id` — that's the model's first
+                    // generated token, the conventional "answer
+                    // starts here" position.
+                    if !req.prefill_done && !req.prompt_tokens.is_empty() {
+                        let prompt_tokens = req.prompt_tokens.clone();
+                        let mut last_logits_argmax = req.last_token_id;
+                        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                            match run_one_step(eng, tok, pos as u32, &mut req.kv_cache) {
+                                Ok((next, _)) => last_logits_argmax = next,
+                                Err(e) => {
+                                    warn!(
+                                        "prefill step failed for {:?} at pos {}: {}",
+                                        req.id, pos, e
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        req.last_token_id = last_logits_argmax;
+                        req.prefill_done = true;
+                        info!(
+                            "request {:?} prefill complete: {} prompt tokens, first decode input={}",
+                            req.id, prompt_tokens.len(), req.last_token_id,
+                        );
+                    }
                     let input_token = req.last_token_id;
                     let position = req.prompt_tokens.len() as u32 + req.tokens_generated;
                     match run_one_step(eng, input_token, position, &mut req.kv_cache) {
