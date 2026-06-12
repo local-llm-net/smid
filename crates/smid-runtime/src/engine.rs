@@ -44,6 +44,10 @@ pub struct Engine {
     _cuda_dev: Option<std::sync::Arc<cudarc::driver::CudaDevice>>,
     /// Weight tensors loaded from the binary: name → f32 data.
     pub weights: HashMap<String, Vec<f32>>,
+    /// Per-node device-resident weight slices. Populated by
+    /// `compile_cuda_with_weights` so the runtime never re-copies a
+    /// projection's W to GPU mid-request. Empty on CPU paths.
+    device_weights: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>>,
 }
 
 /// Execution target: GPU or CPU.
@@ -159,35 +163,22 @@ impl Engine {
             Err(e) => anyhow::bail!("CUDA device unavailable: {}", e),
         }
 
-        // Build the weight-map keyed by node id for codegen. Only
-        // include `b_is_weight` MatMuls that have a name and a
-        // matching loaded tensor; everything else falls through to
-        // CPU at runtime.
-        let mut weight_map = smid_codegen_cuda::emitter::WeightMap::new();
-        for node in &module.nodes {
-            if let Op::MatMul(m) = &node.op {
-                if m.b_is_weight {
-                    if let Some(name) = m.weight_name.as_ref() {
-                        if let Some(w) = weights.get(name) {
-                            weight_map.insert(node.id.0, w.clone());
-                        }
-                    }
-                }
-            }
-        }
-
+        // Non-folded codegen: each weighted MatMul gets a kernel
+        // `(a, w, c, m, n, k)`. We copy each W to device once below
+        // and reuse the resulting CudaSlice on every step. The
+        // constant-folded path inlines ~1.5 GB of float literals
+        // into `.cu` for a 30-layer model — beyond what nvcc can
+        // compile in any reasonable time.
         let tmp = tempfile::tempdir()?;
         let arch = "sm_50";
-        let paths = smid_codegen_cuda::emitter::emit_and_compile_with_weights_and_target(
+        let paths = smid_codegen_cuda::emit_and_compile_with_target(
             module,
             tmp.path(),
-            &weight_map,
             arch,
         )?;
         let cu_path = paths
             .first()
-            .ok_or_else(|| anyhow::anyhow!("emit_and_compile_with_weights produced no files"))?;
-
+            .ok_or_else(|| anyhow::anyhow!("emit_and_compile produced no files"))?;
         let ptx_path = smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), arch)?;
 
         use cudarc::driver::CudaDevice;
@@ -205,25 +196,28 @@ impl Engine {
         dev.load_ptx(ptx, "smid_module", &kernel_names)?;
 
         let mut kernels = HashMap::new();
+        let mut device_weights: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>> =
+            HashMap::new();
         for node in &module.nodes {
             // Only register kernels we actually intend to call
             // GPU-side. Today: weighted MatMul. Everything else
             // stays on the CPU reference inside `run_module_inner`.
             if let Op::MatMul(m) = &node.op {
-                if m.b_is_weight && weight_map.contains_key(&node.id.0) {
-                    let name = format!("smid_kernel_{}", node.id.0);
-                    if let Some(func) = dev.get_func("smid_module", &name) {
-                        let (grid, block) = launch_dims_for(&node.op);
-                        kernels.insert(
-                            node.id,
-                            KernelEntry::Cuda { func, grid, block },
-                        );
-                    }
+                if m.b_is_weight {
+                    let Some(name) = m.weight_name.as_ref() else { continue };
+                    let Some(w_host) = weights.get(name) else { continue };
+                    let name_sym = format!("smid_kernel_{}", node.id.0);
+                    let Some(func) = dev.get_func("smid_module", &name_sym) else { continue };
+                    let w_dev = dev.htod_copy(w_host.clone())?;
+                    let (grid, block) = launch_dims_for(&node.op);
+                    kernels.insert(
+                        node.id,
+                        KernelEntry::Cuda { func, grid, block },
+                    );
+                    device_weights.insert(node.id, w_dev);
                 }
             }
         }
-        // Keep the tempdir alive for the device lifetime so the PTX
-        // file the loader mmap'd doesn't vanish underneath us.
         let _ = Box::leak(Box::new(tmp));
         Ok(Self {
             module: module.clone(),
@@ -232,7 +226,46 @@ impl Engine {
             _cpu_lib: None,
             _cuda_dev: Some(dev),
             weights: HashMap::new(),
+            device_weights,
         })
+    }
+
+    /// Execute a weighted MatMul on GPU using a device-resident weight.
+    /// The kernel signature is `(a, w, c, m, n, k)` where `w` is the
+    /// pre-loaded `CudaSlice<f32>` for this node's weight tensor.
+    fn exec_weighted_matmul_dev(
+        &self,
+        node_id: NodeId,
+        a: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        let (Some(dev), Some(KernelEntry::Cuda { func, grid, block }), Some(w_dev)) = (
+            self._cuda_dev.as_ref(),
+            self.kernels.get(&node_id),
+            self.device_weights.get(&node_id),
+        ) else {
+            anyhow::bail!(
+                "exec_weighted_matmul_dev: missing device / kernel / weight for node {:?}",
+                node_id
+            );
+        };
+        use cudarc::driver::LaunchAsync;
+        let a_dev = dev.htod_copy(a.to_vec())?;
+        let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: *grid,
+            block_dim: *block,
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.clone().launch(
+                cfg,
+                (&a_dev, w_dev, &mut c_dev, m as u32, n as u32, k as u32),
+            )?;
+        }
+        Ok(dev.dtoh_sync_copy(&c_dev)?)
     }
 
     /// Compile for CPU fallback using emitted C code via clang/gcc.
@@ -272,6 +305,7 @@ impl Engine {
                 _cpu_lib: None,
                 _cuda_dev: None,
                 weights: HashMap::new(),
+            device_weights: HashMap::new(),
             });
         };
 
@@ -303,6 +337,7 @@ impl Engine {
                     _cpu_lib: Some(lib),
                     _cuda_dev: None,
                     weights: HashMap::new(),
+            device_weights: HashMap::new(),
                 })
             }
             _ => {
@@ -314,6 +349,7 @@ impl Engine {
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
+            device_weights: HashMap::new(),
                 })
             }
         }
@@ -350,6 +386,7 @@ impl Engine {
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
+            device_weights: HashMap::new(),
                 });
             }
         };
@@ -368,6 +405,7 @@ impl Engine {
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
+            device_weights: HashMap::new(),
                 });
             }
         };
@@ -407,6 +445,7 @@ impl Engine {
             _cpu_lib: None,
             _cuda_dev: Some(dev),
             weights: HashMap::new(),
+            device_weights: HashMap::new(),
         })
     }
 
@@ -482,6 +521,7 @@ impl Engine {
             _cpu_lib: Some(lib),
             _cuda_dev: None,
             weights: HashMap::new(),
+            device_weights: HashMap::new(),
         })
     }
 
@@ -631,15 +671,17 @@ impl Engine {
                     if mm.b_is_weight {
                         // Prefer the loaded GPU kernel when present.
                         // `compile_cuda_with_weights` only registers
-                        // an entry when the constant-folded codegen +
-                        // PTX load both succeeded for this node, so a
-                        // hit here means we have a working
-                        // `smid_kernel_N(a, c, m)` to launch.
+                        // an entry when the kernel + device weight
+                        // both succeeded for this node, so a hit
+                        // here means we have a working
+                        // `smid_kernel_N(a, w, c, m, n, k)` plus a
+                        // resident weight slice to launch against.
                         if matches!(
                             self.kernels.get(&node.id),
                             Some(KernelEntry::Cuda { .. })
-                        ) && self._cuda_dev.is_some() {
-                            self.exec_constant_folded_matmul(node.id, in0, m, n)?
+                        ) && self.device_weights.contains_key(&node.id)
+                            && self._cuda_dev.is_some() {
+                            self.exec_weighted_matmul_dev(node.id, in0, m, n, k)?
                         } else {
                         // Look up weight from the provided weight map.
                         let weight_data = mm.weight_name.as_ref()

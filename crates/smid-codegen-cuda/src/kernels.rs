@@ -91,8 +91,12 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
         return emit_matmul_tensorcore_kernel(m, name);
     }
 
+    // Both branches compute `C = A @ W^T`, with `W` in HuggingFace
+    // `(out_dim=n, in_dim=k)` row-major. Matches `run_matmul_xwt_cpu`
+    // and the constant-folded path; same fix as the CPU reference,
+    // applied here so the GPU kernel doesn't silently transpose
+    // every projection.
     if use_f16 {
-        // Naive FP16 matmul with float accumulator.
         format!(
             "__global__ void {name}(const {ta}* a, const {tb}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
     uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
@@ -101,7 +105,7 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
         float acc = 0.0f;
         for (uint32_t i = 0; i < k; ++i) {{
             float av = __half2float(a[row * k + i]);
-            float bv = __half2float(b[i * n + col]);
+            float bv = __half2float(b[col * k + i]);
             acc = fmaf(av, bv, acc);
         }}
         c[row * n + col] = __float2half(acc);
@@ -113,7 +117,6 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
             tc = tc
         )
     } else {
-        // Generic float accumulator version.
         format!(
             "__global__ void {name}(const {ta}* a, const {tb}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
     uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
@@ -121,7 +124,7 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
     if (row < m && col < n) {{
         float acc = 0.0f;
         for (uint32_t i = 0; i < k; ++i) {{
-            acc += (float)a[row * k + i] * (float)b[i * n + col];
+            acc += (float)a[row * k + i] * (float)b[col * k + i];
         }}
         c[row * n + col] = ({tc})acc;
     }}
