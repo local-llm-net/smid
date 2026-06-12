@@ -174,9 +174,13 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
     // bf16-specific branch yet. Future: 32-thread warp loading 16
     // bf16 weights into shared memory and accumulating in f32.
     let _ = (n, k);
+    // `cuda_bf16.h` is included at the .cu file scope (see
+    // `emitter.rs`) — must NOT be re-included inside the
+    // `extern "C"` wrapper that surrounds every kernel, or nvcc
+    // tries to give the C++ operator overloads C linkage and the
+    // build fails.
     format!(
-        "#include <cuda_bf16.h>\n\
-__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
+        "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
     uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
     uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < m && col < n) {{
@@ -210,9 +214,10 @@ fn emit_matmul_tensorcore_kernel(m: &MatMul, name: &str) -> String {
         _ => unreachable!(),
     };
 
+    // `mma.h` is included at .cu file scope; see the bf16 emitter
+    // for the same reasoning around `extern "C"` and C++ headers.
     format!(
-        "#include <mma.h>\n\
-__global__ void {name}(const {elem_type}* a, const {elem_type}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
+        "__global__ void {name}(const {elem_type}* a, const {elem_type}* b, {tc}* c, uint32_t m, uint32_t n, uint32_t k) {{
     using namespace nvcuda::wmma;
 
     int tile_m = blockIdx.y;
@@ -753,7 +758,10 @@ mod tests {
             weight_name: None,
         };
         let kernel = emit_matmul_kernel(&m, "test_tc");
-        assert!(kernel.contains("#include <mma.h>"));
+        // `mma.h` is now included at .cu file scope by the emitter
+        // (it has overloaded C++ operators that can't live inside
+        // the kernel's `extern "C"` wrapper).
+        assert!(!kernel.contains("#include <mma.h>"));
         assert!(kernel.contains("nvcuda::wmma"));
         assert!(kernel.contains("load_matrix_sync"));
         assert!(kernel.contains("mma_sync"));
@@ -776,7 +784,7 @@ mod tests {
             weight_name: None,
         };
         let kernel = emit_matmul_kernel(&m, "test_tc_bf16");
-        assert!(kernel.contains("#include <mma.h>"));
+        assert!(!kernel.contains("#include <mma.h>"));
         assert!(kernel.contains("__nv_bfloat16"));
     }
 
@@ -865,7 +873,5 @@ mod tests {
         assert!(kernel.contains("__bfloat162float"));
         // x @ W^T layout: `w[col * k + i]` (HF safetensors convention).
         assert!(kernel.contains("w[col * k + i]"));
-        // Required header for __nv_bfloat16.
-        assert!(kernel.contains("cuda_bf16.h"));
     }
 }
