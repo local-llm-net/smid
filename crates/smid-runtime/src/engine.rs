@@ -97,10 +97,142 @@ impl Engine {
             weights.insert(name.clone(), data);
         }
 
-        // Build a CPU engine (no GPU kernel launch in Phase 1 — we use CPU fallbacks).
+        // Try CUDA first — the .smid binary has constant-folded `.cu`
+        // source for every weighted MatMul, and on a vast.ai box the
+        // `nvidia/cuda:12.6.0-devel` image has `nvcc`. Any failure
+        // (no GPU, no nvcc, PTX compilation breaks) falls back to the
+        // CPU path so dev iteration on macOS still works.
+        match Self::compile_cuda_with_weights(&module, &weights) {
+            Ok(mut engine) => {
+                engine.weights = weights;
+                tracing::info!(
+                    "engine compiled: cuda, {} kernels loaded",
+                    engine.kernels.len()
+                );
+                return Ok(engine);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "CUDA compile path failed: {}. Falling back to CPU reference.",
+                    e
+                );
+            }
+        }
         let mut engine = Self::compile_cpu_fallback(&module)?;
         engine.weights = weights;
+        tracing::info!(
+            "engine compiled: cpu fallback, {} kernels loaded",
+            engine.kernels.len()
+        );
         Ok(engine)
+    }
+
+    /// Compile for CUDA using the constant-folded codegen — every
+    /// `MatMul` with `b_is_weight=true` gets a kernel with its weight
+    /// inlined as `__constant__` floats. The runtime's `Op::MatMul`
+    /// arm prefers this kernel over the CPU reference when present.
+    ///
+    /// Returns an error (no Ok-with-empty-kernels) when nvcc, the
+    /// CUDA device, or PTX loading fails — the caller is expected to
+    /// fall back to CPU on Err.
+    pub fn compile_cuda_with_weights(
+        module: &IrModule,
+        weights: &HashMap<String, Vec<f32>>,
+    ) -> Result<Self> {
+        use smid_ir::ops::Op;
+
+        // Short-circuit before emission. For a 30-layer real model
+        // the constant-folded `.cu` source is ~1.5 GB of float
+        // literals; we don't want to write it just to discover that
+        // the local box has no `nvcc` (the macOS dev case) or no
+        // CUDA device. Probe both up-front.
+        let nvcc_ok = std::process::Command::new("nvcc")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !nvcc_ok {
+            anyhow::bail!("nvcc not found in PATH; skipping CUDA compile");
+        }
+        match cudarc::driver::CudaDevice::new(0) {
+            Ok(_) => {}
+            Err(e) => anyhow::bail!("CUDA device unavailable: {}", e),
+        }
+
+        // Build the weight-map keyed by node id for codegen. Only
+        // include `b_is_weight` MatMuls that have a name and a
+        // matching loaded tensor; everything else falls through to
+        // CPU at runtime.
+        let mut weight_map = smid_codegen_cuda::emitter::WeightMap::new();
+        for node in &module.nodes {
+            if let Op::MatMul(m) = &node.op {
+                if m.b_is_weight {
+                    if let Some(name) = m.weight_name.as_ref() {
+                        if let Some(w) = weights.get(name) {
+                            weight_map.insert(node.id.0, w.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let arch = "sm_50";
+        let paths = smid_codegen_cuda::emitter::emit_and_compile_with_weights_and_target(
+            module,
+            tmp.path(),
+            &weight_map,
+            arch,
+        )?;
+        let cu_path = paths
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("emit_and_compile_with_weights produced no files"))?;
+
+        let ptx_path = smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), arch)?;
+
+        use cudarc::driver::CudaDevice;
+        use cudarc::nvrtc::Ptx;
+        let dev = CudaDevice::new(0)?;
+        let ptx = Ptx::from_file(&ptx_path);
+        let kernel_names: Vec<&str> = module
+            .nodes
+            .iter()
+            .map(|n| {
+                let s = format!("smid_kernel_{}", n.id.0);
+                Box::leak(s.into_boxed_str()) as &str
+            })
+            .collect();
+        dev.load_ptx(ptx, "smid_module", &kernel_names)?;
+
+        let mut kernels = HashMap::new();
+        for node in &module.nodes {
+            // Only register kernels we actually intend to call
+            // GPU-side. Today: weighted MatMul. Everything else
+            // stays on the CPU reference inside `run_module_inner`.
+            if let Op::MatMul(m) = &node.op {
+                if m.b_is_weight && weight_map.contains_key(&node.id.0) {
+                    let name = format!("smid_kernel_{}", node.id.0);
+                    if let Some(func) = dev.get_func("smid_module", &name) {
+                        let (grid, block) = launch_dims_for(&node.op);
+                        kernels.insert(
+                            node.id,
+                            KernelEntry::Cuda { func, grid, block },
+                        );
+                    }
+                }
+            }
+        }
+        // Keep the tempdir alive for the device lifetime so the PTX
+        // file the loader mmap'd doesn't vanish underneath us.
+        let _ = Box::leak(Box::new(tmp));
+        Ok(Self {
+            module: module.clone(),
+            kernels,
+            target: ExecutionTarget::Cuda,
+            _cpu_lib: None,
+            _cuda_dev: Some(dev),
+            weights: HashMap::new(),
+        })
     }
 
     /// Compile for CPU fallback using emitted C code via clang/gcc.
@@ -497,6 +629,18 @@ impl Engine {
                     let n = mm.n as usize;
                     let k = mm.k as usize;
                     if mm.b_is_weight {
+                        // Prefer the loaded GPU kernel when present.
+                        // `compile_cuda_with_weights` only registers
+                        // an entry when the constant-folded codegen +
+                        // PTX load both succeeded for this node, so a
+                        // hit here means we have a working
+                        // `smid_kernel_N(a, c, m)` to launch.
+                        if matches!(
+                            self.kernels.get(&node.id),
+                            Some(KernelEntry::Cuda { .. })
+                        ) && self._cuda_dev.is_some() {
+                            self.exec_constant_folded_matmul(node.id, in0, m, n)?
+                        } else {
                         // Look up weight from the provided weight map.
                         let weight_data = mm.weight_name.as_ref()
                             .and_then(|wn| weights.get(wn));
@@ -525,6 +669,7 @@ impl Engine {
                                     _ => vec![0.0f32; m * n],
                                 }
                             }
+                        }
                         }
                     } else if node.inputs.len() >= 2 {
                         let in1 = tensors

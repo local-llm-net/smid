@@ -523,8 +523,9 @@ mod tests {
             !content.contains("const __half* b,"),
             "constant-folded kernel should not accept B as argument"
         );
-        // Must reference the constant array inside the kernel.
-        assert!(content.contains("smid_kernel_0_b_weight[i * n + col]"));
+        // Must reference the constant array inside the kernel with
+        // HuggingFace `(out=n, in=k)` row-major indexing.
+        assert!(content.contains("smid_kernel_0_b_weight[col * k + i]"));
     }
 
     /// GPU smoke test: attempt to compile the emitted `.cu` with `nvcc`.

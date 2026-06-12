@@ -409,8 +409,15 @@ fn emit_sample_kernel(_s: &Sample, name: &str) -> String {
 
 /// Emit a matmul kernel with the B matrix baked in as a `__constant__` array.
 ///
+/// Computes `C = A @ W^T` where W has HuggingFace `(out_dim=n, in_dim=k)`
+/// row-major layout — i.e. the same convention as PyTorch's `nn.Linear`
+/// and as `run_matmul_xwt_cpu` in the runtime engine. The previous
+/// version of this kernel indexed `W[ki * n + ni]` which interpreted
+/// the buffer as `(k, n)` row-major; for HF weights that's a silent
+/// transpose and produced the same gibberish output that the CPU
+/// reference did before the parallel fix landed.
+///
 /// Phase 1: uses float32 constants regardless of original dtype.
-/// The weight tensor is stored in column-major order (B[i * cols + j]).
 fn emit_constant_folded_matmul_kernel(
     data: &[f32],
     rows: usize,
@@ -448,7 +455,10 @@ __global__ void {name}(const {ta}* a, {tc}* c, uint32_t m) {{
         float acc = 0.0f;
         for (uint32_t i = 0; i < k; ++i) {{
             float av = (float)a[row * k + i];
-            float bv = {name}_b_weight[i * n + col];
+            // HF `(out=n, in=k)` row-major: W[col, i] lives at
+            // flat offset `col * k + i`. The C = A @ W^T axis
+            // interpretation (PyTorch nn.Linear convention).
+            float bv = {name}_b_weight[col * k + i];
             acc = fmaf(av, bv, acc);
         }}
         c[row * n + col] = ({tc})acc;
@@ -466,36 +476,36 @@ __global__ void {name}(const {ta}* a, {tc}* c, uint32_t m) {{
 }
 
 fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
-    // Previously the codegen declared two `__constant__` lookup tables
-    // (`{name}_cos[max_pos][half_dim]`, `{name}_sin[...]`). Two problems:
-    // (1) at `max_position_embeddings >= 4096`, head_dim=8, those
-    //     overflow the 64 KB per-kernel `__constant__` budget (ptxas:
-    //     "File uses too much global constant data"), caught by L2
-    //     on the `rope-f32-16-seed60` case;
-    // (2) the kernel never had host-side code to populate those tables
-    //     anyway — the values would have been zero, silently producing
-    //     wrong output even when it did compile.
+    // HuggingFace Llama uses the split-half RoPE convention: for each
+    // head's `(head_dim,)` slice, rotate `(x[j], x[j + head_dim/2])`
+    // for `j in 0..head_dim/2`. (SmolLM2's `rope_interleaved: false`
+    // selects this path.) Previously this kernel rotated adjacent
+    // pairs `(x[2j], x[2j+1])` — the GPT-NeoX / OPT convention — which
+    // silently broke positional encoding for every Llama-family model.
+    // Mirrored from the CPU fix in `engine.rs::run_rope_cpu`.
     //
-    // The fix below computes cos/sin inline per element. Slightly more
-    // FLOPs per thread but no memory limit, deterministic, and
-    // correct. Phase-2 perf work can revisit if this shows up as a
-    // bottleneck.
+    // The earlier version of this kernel also used `__constant__`
+    // cos/sin lookup tables that (a) overflowed the 64 KB per-kernel
+    // budget at `max_position_embeddings ≥ 4096` and (b) were never
+    // populated by host-side code. The inline `powf` + `cosf`/`sinf`
+    // path below is correct and bounded by FLOPs, not memory.
     format!(
         "#include <math.h>\n\
 \n\
 __global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem) {{\n\
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
     if (i >= nelem) return;\n\
-    uint32_t d = i % {head_dim}u;\n\
-    uint32_t pair = d / 2u;\n\
-    float x0 = x[i];\n\
-    float x1 = (d % 2u == 0u) ? x[i + 1u] : x[i - 1u];\n\
-    // theta_i = pos / (rope_theta ** (2*pair / head_dim))
-    float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float){head_dim}u);\n\
+    uint32_t head_start = (i / {head_dim}u) * {head_dim}u;\n\
+    uint32_t j = i - head_start;\n\
+    uint32_t half = {head_dim}u / 2u;\n\
+    uint32_t pair_idx = (j < half) ? j : (j - half);\n\
+    float x0 = x[head_start + pair_idx];\n\
+    float x1 = x[head_start + half + pair_idx];\n\
+    float freq = powf({rope_theta:e}f, -2.0f * (float)pair_idx / (float){head_dim}u);\n\
     float angle = (float)pos * freq;\n\
     float cs = cosf(angle);\n\
     float sn = sinf(angle);\n\
-    if (d % 2u == 0u) {{\n\
+    if (j < half) {{\n\
         out[i] = x0 * cs - x1 * sn;\n\
     }} else {{\n\
         out[i] = x1 * cs + x0 * sn;\n\
