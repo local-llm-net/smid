@@ -524,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "fusion disabled at the can_fuse_edge level — re-enable once engine learns to look up `smid_fused_<id>` for grouped nodes (task #63)"]
     fn emit_elementwise_chain_fused_kernel() {
         let module = IrModule {
             inputs: vec![TensorId(0)],

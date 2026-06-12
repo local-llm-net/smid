@@ -162,30 +162,19 @@ fn can_fuse_parallel(op: &Op, group: &[NodeId], module: &IrModule) -> bool {
 
 /// Fusion rule: can a producer and consumer be fused into the same kernel?
 fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
-    match (producer, consumer) {
-        // Elementwise chains.
-        (Op::Elementwise(_), Op::Elementwise(_)) => true,
-        // (MatMul, Elementwise) epilogue fusion suffers from the same
-        // fused-kernel-name vs engine-lookup mismatch we hit on
-        // (MatMul, MatMul). L2 strict mode caught it on the
-        // `matmul-silu` case (CUDA_ERROR_NOT_FOUND). Re-enable once the
-        // engine learns to look up `smid_fused_<id>` for grouped
-        // nodes — until then, separate kernels keep correctness.
-        (Op::MatMul(_), Op::Elementwise(_)) => false,
-        // (MatMul, MatMul) was previously fused under the comment
-        // "Multiple matmuls sharing input (QKV)", but this rule is
-        // applied to producer-consumer edges — i.e. chained MatMuls
-        // like A→W0→W1 — not the shared-input QKV pattern. Chain
-        // fusion has no perf upside (the data dependency serialises
-        // the matmuls) AND it broke correctness: the fused kernel was
-        // named `smid_fused_<first>` while the engine load_ptx hunted
-        // for `smid_kernel_<id>` per node and silently fell back to
-        // the CPU reference — caught by L2 strict mode (SMID_STRICT_KERNELS=1).
-        // Re-enable separately once true shared-input QKV detection +
-        // engine-side fused-name lookup are both in place.
-        (Op::MatMul(_), Op::MatMul(_)) => false,
-        _ => false,
-    }
+    // All fusion is disabled until the engine's GPU dispatch grows a
+    // `smid_fused_<id>` lookup path. The engine currently calls into
+    // kernels by node-id (`smid_kernel_<id>`); any fused group folds
+    // multiple nodes into a single kernel under the fused name and
+    // the per-node lookup misses, fails with
+    // `CUDA_ERROR_NOT_FOUND, "named symbol not found"`, and the
+    // whole CUDA compile path silently falls back to CPU. The
+    // (Elementwise, Elementwise) rule exists in SmolLM2's MLP
+    // (silu(gate) * up) so this is the load-bearing toggle for
+    // first-cut GPU dispatch. Re-enable per-edge once #63 lands the
+    // engine-side fused-name resolver.
+    let _ = (producer, consumer);
+    false
 }
 
 /// Finalize a fusion group: compute external inputs and outputs.
@@ -310,6 +299,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "elementwise chain fusion disabled at the can_fuse_edge level — re-enable once engine learns to look up `smid_fused_<id>` for grouped nodes (task #63)"]
     fn elementwise_chain_fuses() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
@@ -326,6 +316,27 @@ mod tests {
         assert_eq!(groups[0].inputs, vec![TensorId(0)]);
         assert_eq!(groups[0].outputs, vec![TensorId(3)]);
         assert!(!groups[0].has_matmul);
+    }
+
+    /// With all fusion rules off (the default until task #63), every
+    /// node becomes its own singleton group. Smoke-tests that the
+    /// emitter's `if group.nodes.len() == 1` branch fires.
+    #[test]
+    fn fusion_off_yields_singleton_groups() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                silu_node(0, 0, 1),
+                gelu_node(1, 1, 2),
+                silu_node(2, 2, 3),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 3);
+        for g in &groups {
+            assert_eq!(g.nodes.len(), 1);
+        }
     }
 
     #[test]
