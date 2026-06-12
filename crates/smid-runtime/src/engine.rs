@@ -48,6 +48,11 @@ pub struct Engine {
     /// `compile_cuda_with_weights` so the runtime never re-copies a
     /// projection's W to GPU mid-request. Empty on CPU paths.
     device_weights: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>>,
+    /// Per-node bf16-packed device weight slices for nodes promoted
+    /// into the `(f32 a, bf16 w, f32 c)` kernel by the
+    /// `SMID_BF16_MATMUL=1` toggle. Mutually exclusive with
+    /// `device_weights` for a given node id.
+    device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>>,
 }
 
 /// Execution target: GPU or CPU.
@@ -163,16 +168,74 @@ impl Engine {
             Err(e) => anyhow::bail!("CUDA device unavailable: {}", e),
         }
 
+        // Decide which weighted MatMul nodes get promoted to the
+        // bf16-weight kernel. Gated by `SMID_BF16_MATMUL=1` so the
+        // f32 baseline path (which is what every validated SmolLM2
+        // and Llama-family check has been running on) remains the
+        // default until GPU validation lands. Size threshold: we
+        // only promote matmuls whose weight has ≥ 100k elements —
+        // below that, kernel-launch overhead dominates and the
+        // halved HBM read doesn't actually pay back.
+        let bf16_enabled = std::env::var("SMID_BF16_MATMUL")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let mut bf16_node_ids: std::collections::HashSet<smid_ir::ir::NodeId> =
+            std::collections::HashSet::new();
+        if bf16_enabled {
+            for node in &module.nodes {
+                if let Op::MatMul(m) = &node.op {
+                    if m.b_is_weight
+                        && (m.n as usize) * (m.k as usize) >= 100_000
+                    {
+                        bf16_node_ids.insert(node.id);
+                    }
+                }
+            }
+        }
+        if bf16_enabled {
+            tracing::info!(
+                "bf16-matmul: promoting {} of {} weighted matmuls (threshold n*k>=100k)",
+                bf16_node_ids.len(),
+                module.nodes.iter().filter(|n| matches!(&n.op, Op::MatMul(m) if m.b_is_weight)).count(),
+            );
+        }
+
         // Non-folded codegen: each weighted MatMul gets a kernel
         // `(a, w, c, m, n, k)`. We copy each W to device once below
         // and reuse the resulting CudaSlice on every step. The
         // constant-folded path inlines ~1.5 GB of float literals
         // into `.cu` for a 30-layer model — beyond what nvcc can
         // compile in any reasonable time.
+        //
+        // When any node is bf16-promoted, hand the codegen a
+        // mutated clone whose qualifying MatMul nodes have
+        // `b_dtype = Bf16`. The codegen routes those to
+        // `emit_matmul_bf16weight_kernel` (signature
+        // `(f32* a, __nv_bfloat16* w, f32* c, ...)`); the rest stay
+        // on the existing f32 path. The engine's own copy of the
+        // module stays unmutated so the host-side `run_module_inner`
+        // CPU fallback (if it ever fires for a bf16 node) still
+        // sees the original f32 dtype.
         let tmp = tempfile::tempdir()?;
         let arch = "sm_50";
+        let module_owned;
+        let module_for_codegen: &IrModule = if bf16_node_ids.is_empty() {
+            module
+        } else {
+            let mut cloned = module.clone();
+            for node in &mut cloned.nodes {
+                if !bf16_node_ids.contains(&node.id) {
+                    continue;
+                }
+                if let Op::MatMul(mm) = &mut node.op {
+                    mm.b_dtype = smid_ir::ops::DType::Bf16;
+                }
+            }
+            module_owned = cloned;
+            &module_owned
+        };
         let paths = smid_codegen_cuda::emit_and_compile_with_target(
-            module,
+            module_for_codegen,
             tmp.path(),
             arch,
         )?;
@@ -198,6 +261,8 @@ impl Engine {
         let mut kernels = HashMap::new();
         let mut device_weights: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>> =
             HashMap::new();
+        let mut device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>> =
+            HashMap::new();
         for node in &module.nodes {
             // Only register kernels we actually intend to call
             // GPU-side. Today: weighted MatMul. Everything else
@@ -208,13 +273,27 @@ impl Engine {
                     let Some(w_host) = weights.get(name) else { continue };
                     let name_sym = format!("smid_kernel_{}", node.id.0);
                     let Some(func) = dev.get_func("smid_module", &name_sym) else { continue };
-                    let w_dev = dev.htod_copy(w_host.clone())?;
                     let (grid, block) = launch_dims_for(&node.op);
-                    kernels.insert(
-                        node.id,
-                        KernelEntry::Cuda { func, grid, block },
-                    );
-                    device_weights.insert(node.id, w_dev);
+                    if bf16_node_ids.contains(&node.id) {
+                        // Convert f32 → bf16 with the host-side
+                        // RTNE helper, upload as a `CudaSlice<u16>`
+                        // (the kernel reinterprets the bits as
+                        // `__nv_bfloat16` via the typed pointer).
+                        let packed = crate::dtype::f32_slice_to_bf16(w_host);
+                        let w_dev = dev.htod_copy(packed)?;
+                        kernels.insert(
+                            node.id,
+                            KernelEntry::Cuda { func, grid, block },
+                        );
+                        device_weights_bf16.insert(node.id, w_dev);
+                    } else {
+                        let w_dev = dev.htod_copy(w_host.clone())?;
+                        kernels.insert(
+                            node.id,
+                            KernelEntry::Cuda { func, grid, block },
+                        );
+                        device_weights.insert(node.id, w_dev);
+                    }
                 }
             }
         }
@@ -227,12 +306,15 @@ impl Engine {
             _cuda_dev: Some(dev),
             weights: HashMap::new(),
             device_weights,
+            device_weights_bf16,
         })
     }
 
     /// Execute a weighted MatMul on GPU using a device-resident weight.
     /// The kernel signature is `(a, w, c, m, n, k)` where `w` is the
-    /// pre-loaded `CudaSlice<f32>` for this node's weight tensor.
+    /// pre-loaded `CudaSlice<f32>` for this node's weight tensor (or
+    /// `CudaSlice<u16>` for the bf16-promoted path — same launch
+    /// shape, the kernel reinterprets the bits as `__nv_bfloat16`).
     fn exec_weighted_matmul_dev(
         &self,
         node_id: NodeId,
@@ -241,13 +323,15 @@ impl Engine {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let (Some(dev), Some(KernelEntry::Cuda { func, grid, block }), Some(w_dev)) = (
-            self._cuda_dev.as_ref(),
-            self.kernels.get(&node_id),
-            self.device_weights.get(&node_id),
-        ) else {
+        let Some(dev) = self._cuda_dev.as_ref() else {
             anyhow::bail!(
-                "exec_weighted_matmul_dev: missing device / kernel / weight for node {:?}",
+                "exec_weighted_matmul_dev: no CUDA device for node {:?}",
+                node_id
+            );
+        };
+        let Some(KernelEntry::Cuda { func, grid, block }) = self.kernels.get(&node_id) else {
+            anyhow::bail!(
+                "exec_weighted_matmul_dev: no CUDA kernel for node {:?}",
                 node_id
             );
         };
@@ -258,6 +342,25 @@ impl Engine {
             grid_dim: *grid,
             block_dim: *block,
             shared_mem_bytes: 0,
+        };
+        // bf16 path takes precedence: if this node was promoted at
+        // compile time, only `device_weights_bf16` has its W. The
+        // emitted kernel expects a `__nv_bfloat16*` for the weight
+        // arg; `&CudaSlice<u16>` passes the matching device pointer.
+        if let Some(w_dev_bf16) = self.device_weights_bf16.get(&node_id) {
+            unsafe {
+                func.clone().launch(
+                    cfg,
+                    (&a_dev, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
+                )?;
+            }
+            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+        }
+        let Some(w_dev) = self.device_weights.get(&node_id) else {
+            anyhow::bail!(
+                "exec_weighted_matmul_dev: no device weight (f32 or bf16) for node {:?}",
+                node_id
+            );
         };
         unsafe {
             func.clone().launch(
@@ -306,6 +409,7 @@ impl Engine {
                 _cuda_dev: None,
                 weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
             });
         };
 
@@ -338,6 +442,7 @@ impl Engine {
                     _cuda_dev: None,
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
                 })
             }
             _ => {
@@ -350,6 +455,7 @@ impl Engine {
                     _cuda_dev: None,
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
                 })
             }
         }
@@ -387,6 +493,7 @@ impl Engine {
                     _cuda_dev: None,
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
                 });
             }
         };
@@ -406,6 +513,7 @@ impl Engine {
                     _cuda_dev: None,
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
                 });
             }
         };
@@ -446,6 +554,7 @@ impl Engine {
             _cuda_dev: Some(dev),
             weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
         })
     }
 
@@ -522,6 +631,7 @@ impl Engine {
             _cuda_dev: None,
             weights: HashMap::new(),
             device_weights: HashMap::new(),
+            device_weights_bf16: HashMap::new(),
         })
     }
 
@@ -852,7 +962,8 @@ impl Engine {
                         if matches!(
                             self.kernels.get(&node.id),
                             Some(KernelEntry::Cuda { .. })
-                        ) && self.device_weights.contains_key(&node.id)
+                        ) && (self.device_weights.contains_key(&node.id)
+                            || self.device_weights_bf16.contains_key(&node.id))
                             && self._cuda_dev.is_some()
                         {
                             self.exec_weighted_matmul_dev(node.id, in0, m, n, k)?

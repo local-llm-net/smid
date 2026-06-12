@@ -86,6 +86,17 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
         && matches!(m.b_dtype, DType::F16)
         && matches!(m.c_dtype, DType::F16);
 
+    // Bf16-weight path: `(f32 a, bf16 w, f32 c)` — the engine's
+    // memory-bandwidth optimisation for the m=1 decode matmul. Has
+    // to short-circuit before the tensor-core check because that
+    // path assumes `a` is the same dtype as `b`.
+    if matches!(m.a_dtype, DType::F32)
+        && matches!(m.b_dtype, DType::Bf16)
+        && matches!(m.c_dtype, DType::F32)
+    {
+        return emit_matmul_bf16weight_kernel(m, name);
+    }
+
     // Phase 1: use tensor cores for large, tile-aligned fp16/bf16 shapes.
     if use_tensor_cores(m.m, m.n, m.k, m.a_dtype) {
         return emit_matmul_tensorcore_kernel(m, name);
