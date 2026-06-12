@@ -343,6 +343,27 @@ enum ComponentTestsCmd {
         #[arg(long, default_value = "local")]
         run_id: String,
     },
+    /// Compare smid's per-step logits against a HuggingFace reference
+    /// dumped by `scripts/dump_hf_reference.py`. Reports the
+    /// first sequence position where the absolute / relative error
+    /// exceeds tolerance — gives a quick "does smid produce
+    /// numerically the same forward as transformers?" answer
+    /// without paying for a paid run.
+    CompareHf {
+        /// Path to the compiled `.smid` binary.
+        #[arg(long)]
+        binary: PathBuf,
+        /// Directory written by `scripts/dump_hf_reference.py`. Must
+        /// contain `index.json` plus `logits.bin`.
+        #[arg(long)]
+        reference: PathBuf,
+        /// Absolute tolerance.
+        #[arg(long, default_value_t = 5e-3f32)]
+        atol: f32,
+        /// Relative tolerance.
+        #[arg(long, default_value_t = 5e-3f32)]
+        rtol: f32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -414,6 +435,12 @@ async fn main() -> Result<()> {
                 upload_on_failure,
                 run_id,
             } => cmd_component_tests_fingerprint(upload_on_failure, run_id).await,
+            ComponentTestsCmd::CompareHf {
+                binary,
+                reference,
+                atol,
+                rtol,
+            } => cmd_component_tests_compare_hf(binary, reference, atol, rtol).await,
         },
         Commands::Orchestrate {
             campaign,
@@ -1734,6 +1761,138 @@ async fn cmd_select(bundle: PathBuf, target: String) -> Result<()> {
     // Phase 1: selection is a no-op CLI (it's done inside compile).
     tracing::info!("selection complete (integrated into compile pipeline)");
 
+    Ok(())
+}
+
+async fn cmd_component_tests_compare_hf(
+    binary: PathBuf,
+    reference: PathBuf,
+    atol: f32,
+    rtol: f32,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use smid_runtime::engine::{Engine, RequestKvCache};
+    use smid_ir::TensorId;
+
+    // 1. Load the smid binary + build engine.
+    tracing::info!("compare-hf: loading {}", binary.display());
+    let bytes = std::fs::read(&binary)?;
+    let archive = smid_ir::binary::SmidBinaryArchive::parse(&bytes)?;
+    let engine = Engine::from_binary(&archive)?;
+
+    // 2. Load the HF reference index.
+    let index_path = reference.join("index.json");
+    let index_raw = std::fs::read_to_string(&index_path)
+        .with_context(|| format!("read {}", index_path.display()))?;
+    let index: serde_json::Value = serde_json::from_str(&index_raw)?;
+    let prompt_token_ids: Vec<u32> = index["prompt_token_ids"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("index.json missing prompt_token_ids"))?
+        .iter()
+        .map(|v| v.as_u64().unwrap_or(0) as u32)
+        .collect();
+    if prompt_token_ids.is_empty() {
+        anyhow::bail!("index.json prompt_token_ids is empty");
+    }
+    println!("prompt has {} tokens", prompt_token_ids.len());
+
+    // 3. Pull the HF logits dump. Shape is `(1, seq_len, vocab)`
+    // little-endian f32. We compare smid's last-step logits to
+    // the corresponding sequence slot.
+    let logits_meta = index["captures"]["logits"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("index.json captures.logits missing"))?;
+    let shape: Vec<usize> = logits_meta["shape"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("logits.shape missing"))?
+        .iter()
+        .map(|v| v.as_u64().unwrap_or(0) as usize)
+        .collect();
+    if shape.len() != 3 {
+        anyhow::bail!("expected logits shape (1, seq, vocab), got {:?}", shape);
+    }
+    let (seq_len, vocab) = (shape[1], shape[2]);
+    let logits_path = reference.join(logits_meta["path"].as_str().unwrap_or("logits.bin"));
+    let logits_bytes = std::fs::read(&logits_path)?;
+    let hf_logits_flat: Vec<f32> = logits_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if hf_logits_flat.len() != seq_len * vocab {
+        anyhow::bail!(
+            "logits.bin len {} != seq*vocab {}",
+            hf_logits_flat.len(),
+            seq_len * vocab
+        );
+    }
+    if seq_len != prompt_token_ids.len() {
+        anyhow::bail!(
+            "logits seq_len {} != prompt token count {}",
+            seq_len, prompt_token_ids.len()
+        );
+    }
+
+    // 4. Run smid's engine over the prompt tokens, capture the
+    // last-step logits via the same observer hook the sampling path
+    // uses.
+    let mut cache = RequestKvCache::new();
+    let module = engine.module();
+    let input_tensor = module
+        .inputs
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+    let mut smid_logits: Option<Vec<f32>> = None;
+    for (pos, &tok) in prompt_token_ids.iter().enumerate() {
+        let mut inputs = HashMap::<TensorId, Vec<f32>>::new();
+        inputs.insert(input_tensor, vec![tok as f32]);
+        let l = engine.run_module_with_kv_cache_logits(&inputs, pos as u32, &mut cache)?;
+        if pos == prompt_token_ids.len() - 1 {
+            smid_logits = Some(l);
+        }
+    }
+    let smid_logits =
+        smid_logits.ok_or_else(|| anyhow::anyhow!("engine never produced logits"))?;
+
+    // 5. Slice the HF logits to the last sequence position.
+    let last_start = (seq_len - 1) * vocab;
+    let hf_last = &hf_logits_flat[last_start..last_start + vocab];
+
+    // 6. Diff with the existing `reference::compare` helper.
+    let result = smid_component_tests::reference::compare(
+        &smid_logits,
+        hf_last,
+        rtol as f64,
+        atol as f64,
+    );
+    println!(
+        "last-step logits diff: passed={} max_abs={:.3e} (idx {}) max_rel={:.3e}",
+        result.passed, result.max_abs_error, result.max_abs_index, result.max_rel_error
+    );
+    for s in result.mismatched_samples.iter().take(8) {
+        println!(
+            "  i={} smid={:.6} hf={:.6} abs={:.3e} rel={:.3e}",
+            s.index, s.smid, s.reference, s.abs_diff, s.rel_diff
+        );
+    }
+    let smid_argmax = smid_logits
+        .iter()
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+            if v > bv { (i, v) } else { (bi, bv) }
+        })
+        .0;
+    let hf_argmax = hf_last
+        .iter()
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+            if v > bv { (i, v) } else { (bi, bv) }
+        })
+        .0;
+    println!("argmax: smid={} hf={}", smid_argmax, hf_argmax);
+    if !result.passed {
+        anyhow::bail!("compare-hf: logits diverged");
+    }
     Ok(())
 }
 
