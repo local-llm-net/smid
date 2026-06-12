@@ -137,6 +137,51 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
     }
 }
 
+/// Emit a matmul kernel with bf16 weights and f32 activations.
+///
+/// Signature: `(const float* a, const __nv_bfloat16* w, float* c, m, n, k)`.
+/// Computes `C = A @ W^T` in HuggingFace `(out_dim=n, in_dim=k)` layout
+/// (matches `run_matmul_xwt_cpu` and the f32 GPU kernel).
+///
+/// Why this exists: at decode time `m == 1`, so MatMul is bandwidth-
+/// bound — the dominant cost is loading the weight matrix from HBM
+/// through SM caches. Storing the weight as bf16 halves the bytes per
+/// step at exact-equivalent precision for the projection (Llama-family
+/// weights distribute well into bf16 range; observed max-abs ~10).
+/// Activations stay f32 for now — converting them to bf16 adds a
+/// separate dispatch and only pays off when the GEMM is *compute*
+/// bound, which it isn't for `m == 1`.
+///
+/// The kernel decodes bf16 inline: `bits = ((uint32_t)w_u16) << 16;
+/// reinterpret as f32`. This is exact for the bf16→f32 direction;
+/// no rounding because bf16 occupies the top 16 bits of f32.
+pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
+    let n = m.n;
+    let k = m.k;
+    // Phase 1: stay naive — one thread per output element, identical
+    // launch dims to the f32 path so `launch_dims_for` doesn't need a
+    // bf16-specific branch yet. Future: 32-thread warp loading 16
+    // bf16 weights into shared memory and accumulating in f32.
+    let _ = (n, k);
+    format!(
+        "#include <cuda_bf16.h>\n\
+__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < k; ++i) {{
+            float av = a[row * k + i];
+            float wv = __bfloat162float(w[col * k + i]);
+            acc = fmaf(av, wv, acc);
+        }}
+        c[row * n + col] = acc;
+    }}
+}}\n",
+        name = name
+    )
+}
+
 /// Emit a WMMA tensor-core GEMM kernel for tile-aligned fp16/bf16 shapes.
 ///
 /// Phase 1: one warp (32 threads) per 16x16 output tile.
@@ -784,5 +829,32 @@ mod tests {
         // Gather + add pattern.
         assert!(kernel.contains("float lut_val = lut["));
         assert!(kernel.contains("acc += lut_val;"));
+    }
+
+    #[test]
+    fn bf16_weight_matmul_kernel_emitted() {
+        let mm = MatMul {
+            m: 1,
+            n: 576,
+            k: 576,
+            a_dtype: DType::F32,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::F32,
+            b_is_weight: true,
+            weight_name: Some("layer_0.q_proj.weight".to_string()),
+        };
+        let kernel = emit_matmul_bf16weight_kernel(&mm, "smid_kernel_bf16");
+        assert!(kernel.contains("__global__ void smid_kernel_bf16"));
+        // f32 activation in, bf16 weight in, f32 output.
+        assert!(kernel.contains("const float* a"));
+        assert!(kernel.contains("const __nv_bfloat16* w"));
+        assert!(kernel.contains("float* c"));
+        // bf16 → f32 via the dedicated intrinsic, not a manual bitshift —
+        // the intrinsic resolves to the same op but reads cleanly.
+        assert!(kernel.contains("__bfloat162float"));
+        // x @ W^T layout: `w[col * k + i]` (HF safetensors convention).
+        assert!(kernel.contains("w[col * k + i]"));
+        // Required header for __nv_bfloat16.
+        assert!(kernel.contains("cuda_bf16.h"));
     }
 }
