@@ -1923,39 +1923,32 @@ async fn cmd_compile(
 
     // 2. Analyze → AnalysisBundle + collect weights for constant-folding.
     let mut bundle = smid_analysis::bundle::AnalysisBundle::new(module.nodes.len() as u32);
-    let mut weight_map = smid_codegen_cuda::emitter::WeightMap::new();
+    let weight_map = smid_codegen_cuda::emitter::WeightMap::new();
     for node in &module.nodes {
         use smid_ir::ops::Op;
         if let Op::MatMul(m) = &node.op {
             let rows = m.k as usize;
             let cols = m.n as usize;
 
-            let data: Vec<f32> = if let Some(name) = m.weight_name.as_ref() {
-                tracing::info!("reading real weight: {} ({}x{})", name, rows, cols);
+            // Phase 2/3 weight-structure analysis (sparsity, low-rank,
+            // outliers). For Phase 1 we never use the result for
+            // selection — the exact algorithm wins regardless — so
+            // skip the whole load+analyze pass for non-trivially-sized
+            // matrices. On SmolLM2-1.7B this saves ~15 minutes of
+            // safetensors decoding (each weight is bf16 → f32 = 8 MB
+            // up to ~100 MB) per compile. Small matrices are cheap
+            // enough to keep analyzing for the Phase 2 fingerprint.
+            let analysis = if rows.saturating_mul(cols) >= 1_000_000 {
+                smid_analysis::weight_structure::WeightAnalysis::default()
+            } else if let Some(name) = m.weight_name.as_ref() {
+                tracing::info!("analyzing weight: {} ({}x{})", name, rows, cols);
                 match smid_ingest::checkpoint::load_tensor_f32(&checkpoint, name) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!("failed to read weight {}: {}. using synthetic fallback.", name, e);
-                        (0..rows * cols)
-                            .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-                            .collect()
-                    }
+                    Ok(d) => smid_analysis::weight_structure::analyze_matrix(&d, rows, cols)?,
+                    Err(_) => smid_analysis::weight_structure::WeightAnalysis::default(),
                 }
             } else {
-                tracing::debug!("no weight_name for node {:?}, using synthetic", node.id);
-                (0..rows * cols)
-                    .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-                    .collect()
+                smid_analysis::weight_structure::WeightAnalysis::default()
             };
-
-            // Store weight for constant-folding if this is a weight matrix.
-            if m.b_is_weight {
-                weight_map.insert(node.id.0, data.clone());
-            }
-
-            let analysis =
-                smid_analysis::weight_structure::analyze_matrix(&data, rows, cols,
-                )?;
             let mut hash = [0u8; 32];
             hash[0] = node.id.0 as u8;
             bundle.insert_weight(hash, analysis);

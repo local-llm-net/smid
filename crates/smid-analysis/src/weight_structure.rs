@@ -8,7 +8,7 @@ use anyhow::Result;
 use ndarray::{Array1, Array2, Axis};
 
 /// Per-tensor weight-structure analysis result.
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct WeightAnalysis {
     /// Shape of the weight tensor.
@@ -30,7 +30,7 @@ pub struct WeightAnalysis {
 }
 
 /// Basic tensor statistics.
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct TensorStats {
     pub mean: f32,
@@ -72,7 +72,7 @@ pub struct BlockSparsityInfo {
 }
 
 /// Outlier summary.
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct OutlierInfo {
     /// Number of outliers (|v| > threshold).
