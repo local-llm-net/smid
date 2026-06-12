@@ -620,6 +620,101 @@ impl Engine {
         self.run_module_inner(inputs, &self.weights, position, Some(cache), |_, _, _| {})
     }
 
+    /// Multi-token prefill: feed an N-length prompt through the
+    /// engine in a *single* forward pass, append every prompt
+    /// position's K/V to the cache, and return the LM-head logits
+    /// for the **last** prompt token (which the caller samples to
+    /// get the first decode token).
+    ///
+    /// The historical path called `run_module_with_kv_cache` once
+    /// per prompt token; for a 36-token chat-mixed prompt that's 36
+    /// kernel-launch round-trips. The multi-token path runs every
+    /// op on an `(N, hidden)` activation, growing the KV cache by
+    /// `N` entries per layer in one go. On SmolLM2-1.7B CPU prefill
+    /// drops from ~22 s × 36 to one call; on GPU it shrinks
+    /// proportionally and is the dominant prefill perf lever for
+    /// Phase 1.
+    pub fn run_module_prefill_with_kv_cache(
+        &self,
+        prompt_token_ids: &[u32],
+        base_position: u32,
+        cache: &mut RequestKvCache,
+    ) -> Result<Vec<f32>> {
+        use smid_ir::ops::{Op, ReduceOp};
+        if prompt_token_ids.is_empty() {
+            anyhow::bail!("run_module_prefill_with_kv_cache: empty prompt");
+        }
+
+        // Locate the LM-head MatMul (the node whose output is the
+        // `(N, vocab)` logits — the one immediately before the
+        // trailing `Reduce::Argmax`). Used by the observer below to
+        // capture the multi-token logits, of which we keep only the
+        // last row.
+        let lm_head_id: Option<smid_ir::ir::NodeId> = {
+            let mut found = None;
+            let mut argmax_id = None;
+            for node in self.module.nodes.iter().rev() {
+                if matches!(&node.op, Op::Reduce(r) if matches!(r.op, ReduceOp::Argmax)) {
+                    argmax_id = Some(node.id);
+                    break;
+                }
+            }
+            if let Some(arg_id) = argmax_id {
+                for node in &self.module.nodes {
+                    if node.id == arg_id {
+                        break;
+                    }
+                    if matches!(&node.op, Op::MatMul(_)) {
+                        found = Some(node.id);
+                    }
+                }
+            }
+            found
+        };
+
+        // The input tensor takes the full prompt as f32 token ids.
+        // `run_module_inner` propagates `actual_m = in0.len() / k`
+        // through every op so the rest of the graph processes
+        // `(N, hidden_for_this_op)` row-major shapes without any IR
+        // changes.
+        let input_tensor = self
+            .module
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+        let token_floats: Vec<f32> = prompt_token_ids.iter().map(|&t| t as f32).collect();
+        let mut inputs = HashMap::<TensorId, Vec<f32>>::new();
+        inputs.insert(input_tensor, token_floats);
+
+        let captured: std::cell::RefCell<Option<Vec<f32>>> = std::cell::RefCell::new(None);
+        self.run_module_inner(
+            &inputs,
+            &self.weights,
+            base_position,
+            Some(cache),
+            |nid, _label, out| {
+                if Some(nid) == lm_head_id {
+                    *captured.borrow_mut() = Some(out.to_vec());
+                }
+            },
+        )?;
+
+        let full = captured
+            .into_inner()
+            .ok_or_else(|| anyhow::anyhow!("logits observer never fired during prefill"))?;
+        // `full` is `(N, vocab)` row-major; slice the last row.
+        let n = prompt_token_ids.len();
+        let vocab = full.len() / n.max(1);
+        if vocab * n != full.len() {
+            anyhow::bail!(
+                "prefill: lm-head output len {} not divisible by N={}", full.len(), n
+            );
+        }
+        let last_start = (n - 1) * vocab;
+        Ok(full[last_start..last_start + vocab].to_vec())
+    }
+
     /// Forward pass that returns the LM-head's logits rather than
     /// the post-`Reduce::Argmax` token id. Lets the scheduler apply
     /// temperature / top-k / top-p sampling outside the engine.
@@ -719,6 +814,21 @@ impl Engine {
             tensors.insert(tid, data.clone());
         }
 
+        // Prefill row count: the engine accepts a single token id per step
+        // during decode (len=1) and N token ids during prefill (len=N). The
+        // main input is the first module input — Gather expands it to
+        // (N, embed_dim) and every downstream tensor inherits N as its
+        // leading axis. We read N here once so the RoPE / Attention /
+        // Argmax handlers can switch between the single-token fast path
+        // and the multi-token prefill path.
+        let actual_m: usize = self
+            .module
+            .inputs
+            .first()
+            .and_then(|tid| tensors.get(tid))
+            .map(|v| v.len().max(1))
+            .unwrap_or(1);
+
         let mut final_out = Vec::new();
 
         for node in &self.module.nodes {
@@ -728,53 +838,39 @@ impl Engine {
 
             let out = match &node.op {
                 Op::MatMul(mm) => {
-                    let m = mm.m as usize;
+                    // The IR's `m` is the single-token convention
+                    // (`m=1`). At runtime the input may carry an
+                    // arbitrary row count — Gather emits `(N, embed)`
+                    // for an N-token prefill, and every downstream
+                    // intermediate inherits the N. Recover the
+                    // actual row count from the input length so the
+                    // matmul produces `(actual_m, n)` outputs.
                     let n = mm.n as usize;
                     let k = mm.k as usize;
+                    let m = (in0.len() / k.max(1)).max(1);
                     if mm.b_is_weight {
-                        // Prefer the loaded GPU kernel when present.
-                        // `compile_cuda_with_weights` only registers
-                        // an entry when the kernel + device weight
-                        // both succeeded for this node, so a hit
-                        // here means we have a working
-                        // `smid_kernel_N(a, w, c, m, n, k)` plus a
-                        // resident weight slice to launch against.
                         if matches!(
                             self.kernels.get(&node.id),
                             Some(KernelEntry::Cuda { .. })
                         ) && self.device_weights.contains_key(&node.id)
-                            && self._cuda_dev.is_some() {
+                            && self._cuda_dev.is_some()
+                        {
                             self.exec_weighted_matmul_dev(node.id, in0, m, n, k)?
                         } else {
-                        // Look up weight from the provided weight map.
-                        let weight_data = mm.weight_name.as_ref()
-                            .and_then(|wn| weights.get(wn));
-                        match weight_data {
-                            Some(w) => {
-                                // HF safetensors store Llama-family
-                                // weights as `(out_dim=n, in_dim=k)`
-                                // row-major, i.e. PyTorch's `nn.Linear`
-                                // does `x @ W^T`. The legacy
-                                // `run_matmul_cpu` reads them as
-                                // `(k, n)` — i.e. transposed — which
-                                // sent every q/k/v/o/gate/up/down/
-                                // lm_head MatMul reading wrong-element
-                                // weights and made paid L3 runs return
-                                // gibberish. Use the dedicated helper
-                                // that matches HF's shape convention.
-                                run_matmul_xwt_cpu(in0, w, m, n, k)
-                            }
-                            None => {
-                                // Try kernel execution, fall back to zeros.
-                                let kernel = self.kernels.get(&node.id);
-                                match kernel {
-                                    Some(KernelEntry::Cuda { .. }) | Some(KernelEntry::Cpu { .. }) => {
-                                        self.exec_constant_folded_matmul(node.id, in0, m, n)?
+                            let weight_data = mm.weight_name.as_ref()
+                                .and_then(|wn| weights.get(wn));
+                            match weight_data {
+                                Some(w) => run_matmul_xwt_cpu(in0, w, m, n, k),
+                                None => {
+                                    let kernel = self.kernels.get(&node.id);
+                                    match kernel {
+                                        Some(KernelEntry::Cuda { .. }) | Some(KernelEntry::Cpu { .. }) => {
+                                            self.exec_constant_folded_matmul(node.id, in0, m, n)?
+                                        }
+                                        _ => vec![0.0f32; m * n],
                                     }
-                                    _ => vec![0.0f32; m * n],
                                 }
                             }
-                        }
                         }
                     } else if node.inputs.len() >= 2 {
                         let in1 = tensors
@@ -853,9 +949,20 @@ impl Engine {
                     // every argmax would trivially pick 0 — which is
                     // exactly the bug that masked the eos saturation
                     // in the SmolLM2 paid-L3 runs.
+                    //
+                    // For multi-token prefill the LM-head argmax has to
+                    // pick the *last* row's argmax — earlier rows were
+                    // needed to populate the KV cache but only the
+                    // final position drives next-token sampling.
                     match r.op {
                         smid_ir::ops::ReduceOp::Argmax => {
-                            run_argmax_cpu(in0, in0.len())
+                            if actual_m > 1 {
+                                let row_size = in0.len() / actual_m;
+                                let last_start = (actual_m - 1) * row_size;
+                                run_argmax_cpu(&in0[last_start..last_start + row_size], row_size)
+                            } else {
+                                run_argmax_cpu(in0, in0.len())
+                            }
                         }
                         _ => in0.clone(),
                     }
@@ -870,8 +977,13 @@ impl Engine {
                     // because nothing in the hidden state ever differs
                     // step to step. The scheduler passes
                     // `tokens_generated` as `position` via the
-                    // run_module_at_position entry point.
-                    run_rope_cpu(in0, rope.head_dim as usize, position, rope.rope_theta)
+                    // run_module_at_position entry point. For prefill,
+                    // each row's position is `position + row_idx`.
+                    if actual_m > 1 {
+                        run_rope_seq_cpu(in0, rope.head_dim as usize, position, rope.rope_theta, actual_m)
+                    } else {
+                        run_rope_cpu(in0, rope.head_dim as usize, position, rope.rope_theta)
+                    }
                 }
                 Op::Attention(attn) => {
                     // Multi-head attention with the per-request KV
@@ -891,13 +1003,24 @@ impl Engine {
                     let v_now = in2.as_slice();
 
                     if let Some(cache) = kv_cache.as_deref_mut() {
-                        run_attention_with_cache(
-                            attn,
-                            q_now,
-                            k_now,
-                            v_now,
-                            cache,
-                        )
+                        if actual_m > 1 {
+                            run_attention_multi_token_with_cache(
+                                attn,
+                                q_now,
+                                k_now,
+                                v_now,
+                                cache,
+                                actual_m,
+                            )
+                        } else {
+                            run_attention_with_cache(
+                                attn,
+                                q_now,
+                                k_now,
+                                v_now,
+                                cache,
+                            )
+                        }
                     } else {
                         // Fallback for unit-test callers that don't
                         // pass a cache: degenerate single-token
@@ -1264,6 +1387,42 @@ fn run_rope_cpu(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f3
     out
 }
 
+/// Multi-token RoPE: input is `(num_rows, row_size)` row-major, where
+/// `row_size = num_heads * head_dim` for Q or `num_kv_heads * head_dim`
+/// for K. Row `r` is rotated at absolute position `base_pos + r`. This
+/// is what `run_module_prefill_with_kv_cache` calls during prefill.
+fn run_rope_seq_cpu(
+    x: &[f32],
+    head_dim: usize,
+    base_pos: u32,
+    rope_theta: f32,
+    num_rows: usize,
+) -> Vec<f32> {
+    let mut out = x.to_vec();
+    let half = head_dim / 2;
+    let row_size = out.len() / num_rows.max(1);
+    for row in 0..num_rows {
+        let pos = base_pos + row as u32;
+        let row_start = row * row_size;
+        for head_start in (0..row_size).step_by(head_dim) {
+            if head_start + head_dim > row_size {
+                break;
+            }
+            let base = row_start + head_start;
+            for j in 0..half {
+                let freq = 1.0 / rope_theta.powf((2 * j) as f32 / head_dim as f32);
+                let cos = (pos as f32 * freq).cos();
+                let sin = (pos as f32 * freq).sin();
+                let x0 = out[base + j];
+                let x1 = out[base + half + j];
+                out[base + j] = x0 * cos - x1 * sin;
+                out[base + half + j] = x1 * cos + x0 * sin;
+            }
+        }
+    }
+    out
+}
+
 /// Per-request KV cache. One `LayerCache` per `Op::Attention.cache_id`
 /// (which is the layer index by convention). Each `LayerCache` stores
 /// the K and V tensors produced at every past step, concatenated by
@@ -1368,6 +1527,88 @@ fn run_attention_with_cache(
             let w = scores[t];
             for d in 0..head_dim {
                 out[out_off + d] += w * layer.v[v_off + d];
+            }
+        }
+    }
+    out
+}
+
+/// Multi-token attention with KV cache and causal mask.
+///
+/// Inputs:
+/// - `q_now`: `(num_rows, num_heads * head_dim)` flat, RoPE-rotated.
+/// - `k_now`: `(num_rows, num_kv_heads * head_dim)` flat, RoPE-rotated.
+/// - `v_now`: `(num_rows, num_kv_heads * head_dim)` flat.
+///
+/// Appends all `num_rows` rows of K/V to the cache, then for each
+/// query row `r` computes attention over cached steps
+/// `0..=(prev_step + r)` — the causal mask. Output is
+/// `(num_rows, num_heads * head_dim)` flat. The o_proj MatMul (called
+/// next) sees the multi-row activation and naturally produces
+/// `(num_rows, hidden)`.
+fn run_attention_multi_token_with_cache(
+    attn: &smid_ir::ops::Attention,
+    q_now: &[f32],
+    k_now: &[f32],
+    v_now: &[f32],
+    cache: &mut RequestKvCache,
+    num_rows: usize,
+) -> Vec<f32> {
+    let num_heads = attn.num_heads as usize;
+    let num_kv_heads = attn.num_kv_heads as usize;
+    let head_dim = attn.head_dim as usize;
+    let q_per_row = num_heads * head_dim;
+    let kv_per_row = num_kv_heads * head_dim;
+
+    let layer = cache.layers.entry(attn.cache_id).or_default();
+    let prev_step = layer.step_count as usize;
+    layer.k.extend_from_slice(k_now);
+    layer.v.extend_from_slice(v_now);
+    layer.step_count += num_rows as u32;
+
+    let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
+    let group = num_heads / num_kv_heads.max(1);
+    let mut out = vec![0.0f32; num_rows * q_per_row];
+
+    for r in 0..num_rows {
+        // Causal mask: query at position (prev_step + r) attends to
+        // keys 0..=(prev_step + r), i.e. itself and all earlier
+        // tokens.
+        let allowed = prev_step + r + 1;
+        for h in 0..num_heads {
+            let kv_h = h / group.max(1);
+            let q_off = r * q_per_row + h * head_dim;
+            let mut scores = Vec::with_capacity(allowed);
+            for t in 0..allowed {
+                let k_off = t * kv_per_row + kv_h * head_dim;
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_now[q_off + d] * layer.k[k_off + d];
+                }
+                scores.push(dot * inv_sqrt_d);
+            }
+            let mut max_s = f32::NEG_INFINITY;
+            for &s in &scores {
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                sum += *s;
+            }
+            let inv_sum = 1.0 / sum;
+            for s in &mut scores {
+                *s *= inv_sum;
+            }
+            let out_off = r * q_per_row + h * head_dim;
+            for t in 0..allowed {
+                let v_off = t * kv_per_row + kv_h * head_dim;
+                let w = scores[t];
+                for d in 0..head_dim {
+                    out[out_off + d] += w * layer.v[v_off + d];
+                }
             }
         }
     }

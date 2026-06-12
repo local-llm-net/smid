@@ -4073,6 +4073,7 @@ dependencies = [
  "axum",
  "blake3",
  "cudarc",
+ "fastrand",
  "hyper 1.9.0",
  "libloading",
  "memmap2",

@@ -1854,6 +1854,34 @@ async fn cmd_component_tests_compare_hf(
     let smid_logits =
         smid_logits.ok_or_else(|| anyhow::anyhow!("engine never produced logits"))?;
 
+    // 4b. Parity check: multi-token prefill should produce
+    // numerically identical logits to the per-token loop above. If
+    // the two diverge here we know the multi-token RoPE / attention
+    // helpers regressed before we even compare to HF.
+    {
+        let mut prefill_cache = RequestKvCache::new();
+        let prefill_logits =
+            engine.run_module_prefill_with_kv_cache(&prompt_token_ids, 0, &mut prefill_cache)?;
+        let parity = smid_component_tests::reference::compare(
+            &prefill_logits,
+            &smid_logits,
+            1e-3,
+            1e-4,
+        );
+        println!(
+            "multi-token-prefill vs per-token parity: passed={} max_abs={:.3e} (idx {})",
+            parity.passed, parity.max_abs_error, parity.max_abs_index
+        );
+        if !parity.passed {
+            for s in parity.mismatched_samples.iter().take(4) {
+                println!(
+                    "  PARITY i={} prefill={:.6} per_token={:.6} abs={:.3e}",
+                    s.index, s.smid, s.reference, s.abs_diff
+                );
+            }
+        }
+    }
+
     // 5. Slice the HF logits to the last sequence position.
     let last_start = (seq_len - 1) * vocab;
     let hf_last = &hf_logits_flat[last_start..last_start + vocab];

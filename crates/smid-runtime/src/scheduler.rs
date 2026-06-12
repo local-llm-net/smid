@@ -359,20 +359,58 @@ impl Scheduler {
                     // starts here" position.
                     if !req.prefill_done && !req.prompt_tokens.is_empty() {
                         let prompt_tokens = req.prompt_tokens.clone();
-                        let mut last_logits_argmax = req.last_token_id;
-                        for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                            match run_one_step(eng, tok, pos as u32, &mut req.kv_cache) {
-                                Ok((next, _)) => last_logits_argmax = next,
-                                Err(e) => {
-                                    warn!(
-                                        "prefill step failed for {:?} at pos {}: {}",
-                                        req.id, pos, e
-                                    );
-                                    break;
+                        // Multi-token prefill: feed the whole prompt
+                        // through the engine in *one* forward pass.
+                        // The old per-token loop ran the same module
+                        // N times — for a 36-token chat-mixed prompt
+                        // that's 36 × 484 kernel launches. The
+                        // multi-token entry point processes the
+                        // entire prompt as `(N, hidden)` activations
+                        // and appends N rows to each layer's KV cache
+                        // in a single call. The returned logits are
+                        // the final prompt position's `(vocab,)` row,
+                        // which we sample (or argmax) to get the
+                        // first generated token.
+                        let is_sampling_prefill = req.sampling.is_sampling();
+                        match eng.run_module_prefill_with_kv_cache(
+                            &prompt_tokens,
+                            0,
+                            &mut req.kv_cache,
+                        ) {
+                            Ok(logits) if !logits.is_empty() => {
+                                let next = if is_sampling_prefill {
+                                    crate::sampling::sample(&logits, &req.sampling, &mut req.rng)
+                                } else {
+                                    crate::sampling::greedy_argmax(&logits)
+                                };
+                                req.last_token_id = next;
+                            }
+                            Ok(_) => {
+                                warn!(
+                                    "prefill returned empty logits for {:?}", req.id
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "multi-token prefill failed for {:?}: {} — falling back to per-token loop",
+                                    req.id, e
+                                );
+                                let mut last_logits_argmax = req.last_token_id;
+                                for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                                    match run_one_step(eng, tok, pos as u32, &mut req.kv_cache) {
+                                        Ok((next, _)) => last_logits_argmax = next,
+                                        Err(e2) => {
+                                            warn!(
+                                                "prefill fallback step failed for {:?} at pos {}: {}",
+                                                req.id, pos, e2
+                                            );
+                                            break;
+                                        }
+                                    }
                                 }
+                                req.last_token_id = last_logits_argmax;
                             }
                         }
-                        req.last_token_id = last_logits_argmax;
                         req.prefill_done = true;
                         info!(
                             "request {:?} prefill complete: {} prompt tokens, first decode input={}",
