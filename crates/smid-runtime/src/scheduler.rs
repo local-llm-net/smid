@@ -90,6 +90,14 @@ pub struct ScheduledRequest {
     /// to generate one response. Grows by one step's K/V each forward
     /// pass; dropped along with the request after teardown.
     pub kv_cache: crate::engine::RequestKvCache,
+    /// Per-request sampling configuration parsed from the chat
+    /// completion request. Greedy by default; the scheduler routes
+    /// to logits + sampler only when `is_sampling()` is true.
+    pub sampling: crate::sampling::SamplingConfig,
+    /// Deterministic PRNG keyed by `sampling.seed` (or a fallback
+    /// from the request id). Lives on the request so each step uses
+    /// the same chain — same seed → same response across replays.
+    pub rng: fastrand::Rng,
 }
 
 /// Batch of requests scheduled for a single forward pass.
@@ -205,6 +213,17 @@ impl Scheduler {
         // back to a BOS-style 1 when the prompt is empty.
         let seed = prompt_tokens.last().copied().unwrap_or(1u32);
 
+        // Pull sampling params out of the request once, build the
+        // SamplingConfig + a request-scoped PRNG.
+        let sampling = crate::sampling::SamplingConfig {
+            temperature: request.temperature.unwrap_or(0.0),
+            top_k: request.top_k,
+            top_p: request.top_p,
+            seed: request.seed,
+        };
+        let rng_seed = request.seed.unwrap_or(id.0);
+        let rng = fastrand::Rng::with_seed(rng_seed);
+
         let req = ScheduledRequest {
             id,
             request,
@@ -220,6 +239,8 @@ impl Scheduler {
             prompt_tokens,
             generated: Vec::new(),
             kv_cache: crate::engine::RequestKvCache::new(),
+            sampling,
+            rng,
         };
 
         self.queue.push_back(req);
@@ -360,7 +381,20 @@ impl Scheduler {
                     }
                     let input_token = req.last_token_id;
                     let position = req.prompt_tokens.len() as u32 + req.tokens_generated;
-                    match run_one_step(eng, input_token, position, &mut req.kv_cache) {
+                    let is_sampling = req.sampling.is_sampling();
+                    let step_result = if is_sampling {
+                        run_one_step_sample(
+                            eng,
+                            input_token,
+                            position,
+                            &mut req.kv_cache,
+                            &req.sampling,
+                            &mut req.rng,
+                        )
+                    } else {
+                        run_one_step(eng, input_token, position, &mut req.kv_cache)
+                    };
+                    match step_result {
                         Ok((next_token_id, token_str)) => (next_token_id, token_str),
                         Err(e) => {
                             warn!("engine step failed for {:?}: {}", req.id, e);
@@ -502,6 +536,35 @@ fn run_one_step(
     Ok((next_token_id, format!("{}", next_token_id)))
 }
 
+/// Sampling-aware forward step. Calls the logits-returning entry
+/// point on the engine, then applies temperature / top-k / top-p
+/// via the `sampling` module. Same RNG → same token, so a
+/// `(prompt, sampling, seed)` triple is reproducible across runs.
+fn run_one_step_sample(
+    engine: &crate::engine::Engine,
+    token_id: u32,
+    position: u32,
+    kv_cache: &mut crate::engine::RequestKvCache,
+    cfg: &crate::sampling::SamplingConfig,
+    rng: &mut fastrand::Rng,
+) -> anyhow::Result<(u32, String)> {
+    let module = engine.module();
+    let mut inputs = std::collections::HashMap::new();
+    let input_tensor = module
+        .inputs
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+    let input_data = vec![token_id as f32];
+    inputs.insert(input_tensor, input_data);
+    let logits = engine.run_module_with_kv_cache_logits(&inputs, position, kv_cache)?;
+    if logits.is_empty() {
+        return Ok((0, "[empty]".into()));
+    }
+    let next_token_id = crate::sampling::sample(&logits, cfg, rng);
+    Ok((next_token_id, format!("{}", next_token_id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +579,10 @@ mod tests {
             }],
             stream,
             max_tokens: Some(3),
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            seed: None,
         }
     }
 

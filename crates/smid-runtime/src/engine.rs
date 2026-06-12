@@ -620,6 +620,69 @@ impl Engine {
         self.run_module_inner(inputs, &self.weights, position, Some(cache), |_, _, _| {})
     }
 
+    /// Forward pass that returns the LM-head's logits rather than
+    /// the post-`Reduce::Argmax` token id. Lets the scheduler apply
+    /// temperature / top-k / top-p sampling outside the engine.
+    ///
+    /// Implementation: run the standard forward via an observer that
+    /// captures the output of the *penultimate* node — the LM-head
+    /// MatMul that produces `(1, vocab_size)` logits. The trailing
+    /// `Op::Reduce(Argmax)` still executes but its output is
+    /// discarded. Cheaper than a separate-engine refactor and zero
+    /// risk of divergence from the argmax path.
+    pub fn run_module_with_kv_cache_logits(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        position: u32,
+        cache: &mut RequestKvCache,
+    ) -> Result<Vec<f32>> {
+        use smid_ir::ops::{Op, ReduceOp};
+        // Locate the last LM-head-shaped MatMul (the one whose
+        // output is the vocab-size logits vector). Convention: it's
+        // the MatMul immediately before the trailing
+        // `Op::Reduce(Argmax)`. Cache the node id so the observer
+        // can grab its output without re-walking the module.
+        let mut argmax_node_id: Option<smid_ir::ir::NodeId> = None;
+        for node in self.module.nodes.iter().rev() {
+            if matches!(&node.op, Op::Reduce(r) if matches!(r.op, ReduceOp::Argmax)) {
+                argmax_node_id = Some(node.id);
+                break;
+            }
+        }
+        let lm_head_id = if let Some(arg_id) = argmax_node_id {
+            // Penultimate MatMul-shaped node = the one whose output
+            // is consumed by argmax.
+            let mut found: Option<smid_ir::ir::NodeId> = None;
+            for node in &self.module.nodes {
+                if node.id == arg_id {
+                    break;
+                }
+                if matches!(&node.op, Op::MatMul(_)) {
+                    found = Some(node.id);
+                }
+            }
+            found
+        } else {
+            None
+        };
+
+        let captured: std::cell::RefCell<Option<Vec<f32>>> = std::cell::RefCell::new(None);
+        self.run_module_inner(
+            inputs,
+            &self.weights,
+            position,
+            Some(cache),
+            |nid, _label, out| {
+                if Some(nid) == lm_head_id {
+                    *captured.borrow_mut() = Some(out.to_vec());
+                }
+            },
+        )?;
+        captured
+            .into_inner()
+            .ok_or_else(|| anyhow::anyhow!("logits observer never fired"))
+    }
+
     /// Execute a multi-node module, calling `observer(node_id, op_label, &output)`
     /// after each node completes. The L2 per-op fingerprint uses this to
     /// hash every intermediate boundary; the existing `run_module` paths
