@@ -991,13 +991,27 @@ impl Engine {
                             // box would see, without spending. The
                             // env var is read once per invocation —
                             // cheap enough for a per-matmul check.
-                            let bf16_sim = std::env::var("SMID_BF16_MATMUL")
+                            let bf16_w_sim = std::env::var("SMID_BF16_MATMUL")
+                                .map(|v| v == "1")
+                                .unwrap_or(false)
+                                && n * k >= 100_000;
+                            // Tighter follow-on flag: round
+                            // activations to bf16 *as well as*
+                            // weights, modelling the tensor-core
+                            // kernel which consumes bf16 fragments
+                            // for both inputs. The bf16-only weight
+                            // sim above is the conservative
+                            // half-precision path; this is the
+                            // throughput-optimal one.
+                            let bf16_ab_sim = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
                                 .map(|v| v == "1")
                                 .unwrap_or(false)
                                 && n * k >= 100_000;
                             match weight_data {
                                 Some(w) => {
-                                    if bf16_sim {
+                                    if bf16_ab_sim {
+                                        run_matmul_xwt_bf16ab_cpu(in0, w, m, n, k)
+                                    } else if bf16_w_sim {
                                         run_matmul_xwt_bf16w_cpu(in0, w, m, n, k)
                                     } else {
                                         run_matmul_xwt_cpu(in0, w, m, n, k)
@@ -1406,6 +1420,39 @@ fn run_matmul_xwt_bf16w_cpu(
                     crate::dtype::f32_to_bf16_bits(w[ni * k + ki]),
                 );
                 acc += a[mi * k + ki] * w_bf;
+            }
+            c[mi * n + ni] = acc;
+        }
+    }
+    c
+}
+
+/// CPU simulation of the tensor-core (WMMA) kernel: round BOTH a and
+/// w to bf16 before each fma, accumulate in f32. The tensor-core
+/// kernel can only consume bf16 fragments for both inputs, so we
+/// need to know up-front whether dragging activations into bf16
+/// preserves argmax / max_abs against the HF reference. The path
+/// fires under `SMID_BF16_MATMUL_ACTIVATIONS=1`, which the runner
+/// reads alongside the weight-only flag.
+fn run_matmul_xwt_bf16ab_cpu(
+    a: &[f32],
+    w: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                let a_bf = crate::dtype::bf16_bits_to_f32(
+                    crate::dtype::f32_to_bf16_bits(a[mi * k + ki]),
+                );
+                let w_bf = crate::dtype::bf16_bits_to_f32(
+                    crate::dtype::f32_to_bf16_bits(w[ni * k + ki]),
+                );
+                acc += a_bf * w_bf;
             }
             c[mi * n + ni] = acc;
         }
