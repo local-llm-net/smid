@@ -90,11 +90,25 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
     // memory-bandwidth optimisation for the m=1 decode matmul. Has
     // to short-circuit before the tensor-core check because that
     // path assumes `a` is the same dtype as `b`.
+    //
+    // When n and k are both multiples of 16 we ALSO emit a second
+    // kernel `{name}_tc` using the WMMA tensor-core path. The
+    // runtime checks the actual prefill m at launch time and picks
+    // the tensor-core variant when `m >= 16 && m % 16 == 0`, falling
+    // back to the naive bf16-weight kernel otherwise (decode m=1,
+    // odd batch sizes, etc.). Two kernels in one .cu means one
+    // extra symbol per promoted node; the engine wiring registers
+    // both.
     if matches!(m.a_dtype, DType::F32)
         && matches!(m.b_dtype, DType::Bf16)
         && matches!(m.c_dtype, DType::F32)
     {
-        return emit_matmul_bf16weight_kernel(m, name);
+        let mut out = emit_matmul_bf16weight_kernel(m, name);
+        if m.n % 16 == 0 && m.k % 16 == 0 {
+            let tc_name = format!("{name}_tc");
+            out.push_str(&emit_matmul_bf16ab_tensorcore_kernel(m.m, m.n, m.k, &tc_name));
+        }
+        return out;
     }
 
     // Phase 1: use tensor cores for large, tile-aligned fp16/bf16 shapes.
@@ -944,6 +958,47 @@ mod tests {
         assert!(kernel.contains("__bfloat162float"));
         // x @ W^T layout: `w[col * k + i]` (HF safetensors convention).
         assert!(kernel.contains("w[col * k + i]"));
+    }
+
+    #[test]
+    fn bf16_matmul_emits_dual_kernel_when_tile_aligned() {
+        // 576 is multiple of 16 → both naive bf16-weight and
+        // tensor-core variants should be present in the emitted
+        // body so the engine has a fast path for prefill m>=16.
+        let mm = MatMul {
+            m: 1,
+            n: 576,
+            k: 576,
+            a_dtype: DType::F32,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::F32,
+            b_is_weight: true,
+            weight_name: Some("layer_0.q_proj.weight".to_string()),
+        };
+        let kernel = emit_matmul_kernel(&mm, "smid_kernel_7");
+        assert!(kernel.contains("__global__ void smid_kernel_7("));
+        assert!(kernel.contains("__global__ void smid_kernel_7_tc("));
+    }
+
+    #[test]
+    fn bf16_matmul_only_naive_when_not_aligned() {
+        // 49152 is a multiple of 16, but if k were 7 (intentionally
+        // odd here for the test, even though real Llama-family
+        // checkpoints never produce this), only the naive kernel
+        // should appear — WMMA needs k%16==0.
+        let mm = MatMul {
+            m: 1,
+            n: 49152,
+            k: 7,
+            a_dtype: DType::F32,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::F32,
+            b_is_weight: true,
+            weight_name: None,
+        };
+        let kernel = emit_matmul_kernel(&mm, "smid_kernel_42");
+        assert!(kernel.contains("__global__ void smid_kernel_42("));
+        assert!(!kernel.contains("__global__ void smid_kernel_42_tc("));
     }
 
     #[test]

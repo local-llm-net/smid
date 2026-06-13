@@ -53,6 +53,14 @@ pub struct Engine {
     /// `SMID_BF16_MATMUL=1` toggle. Mutually exclusive with
     /// `device_weights` for a given node id.
     device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>>,
+    /// Optional tensor-core (WMMA) kernel companion for bf16-promoted
+    /// matmuls whose IR n, k are both multiples of 16. Registered
+    /// alongside the naive bf16-weight kernel; the dispatch in
+    /// `exec_weighted_matmul_dev` picks this variant at launch time
+    /// when the runtime `m` is also a multiple of 16 and `>= 16`.
+    /// Falls through to the naive kernel for decode (m=1) and any
+    /// non-aligned batch size.
+    tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
 }
 
 /// Execution target: GPU or CPU.
@@ -217,7 +225,12 @@ impl Engine {
         // CPU fallback (if it ever fires for a bf16 node) still
         // sees the original f32 dtype.
         let tmp = tempfile::tempdir()?;
-        let arch = "sm_50";
+        // Bumped from sm_50 (Maxwell) so the WMMA bf16 tensor-core
+        // kernel compiles. WMMA bf16 needs sm_80 (Ampere). Every
+        // vast.ai box from the past 5 years (A100, H100, RTX 40)
+        // qualifies; the L3 campaign uses `any-cuda-spot` which
+        // selects from this pool.
+        let arch = "sm_80";
         let module_owned;
         let module_for_codegen: &IrModule = if bf16_node_ids.is_empty() {
             module
@@ -248,7 +261,14 @@ impl Engine {
         use cudarc::nvrtc::Ptx;
         let dev = CudaDevice::new(0)?;
         let ptx = Ptx::from_file(&ptx_path);
-        let kernel_names: Vec<&str> = module
+        // Register one `smid_kernel_N` per node plus a
+        // `smid_kernel_N_tc` companion for every bf16-promoted
+        // matmul whose IR n, k are both multiples of 16 — the
+        // codegen emits both when the alignment is right and the
+        // engine picks at launch time. Failed `get_func` lookups
+        // for `_tc` are silently ignored below; non-promoted nodes
+        // simply don't have a `_tc` partner symbol.
+        let mut kernel_names: Vec<&str> = module
             .nodes
             .iter()
             .map(|n| {
@@ -256,6 +276,16 @@ impl Engine {
                 Box::leak(s.into_boxed_str()) as &str
             })
             .collect();
+        for nid in &bf16_node_ids {
+            if let Some(node) = module.nodes.iter().find(|n| n.id == *nid) {
+                if let Op::MatMul(m) = &node.op {
+                    if m.n % 16 == 0 && m.k % 16 == 0 {
+                        let s = format!("smid_kernel_{}_tc", nid.0);
+                        kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                    }
+                }
+            }
+        }
         dev.load_ptx(ptx, "smid_module", &kernel_names)?;
 
         let mut kernels = HashMap::new();
@@ -263,6 +293,7 @@ impl Engine {
             HashMap::new();
         let mut device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>> =
             HashMap::new();
+        let mut tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
         for node in &module.nodes {
             // Only register kernels we actually intend to call
             // GPU-side. Today: weighted MatMul. Everything else
@@ -286,6 +317,21 @@ impl Engine {
                             KernelEntry::Cuda { func, grid, block },
                         );
                         device_weights_bf16.insert(node.id, w_dev);
+                        // Companion WMMA kernel for the tile-
+                        // aligned bf16 matmul. Registered iff the
+                        // codegen actually emitted a `_tc` symbol
+                        // for this node (n, k both multiples of
+                        // 16). Launch dims are recomputed at
+                        // dispatch time from the runtime m.
+                        if m.n % 16 == 0 && m.k % 16 == 0 {
+                            let tc_sym = format!("smid_kernel_{}_tc", node.id.0);
+                            if let Some(tc_func) = dev.get_func("smid_module", &tc_sym) {
+                                tc_kernels.insert(
+                                    node.id,
+                                    KernelEntry::Cuda { func: tc_func, grid, block },
+                                );
+                            }
+                        }
                     } else {
                         let w_dev = dev.htod_copy(w_host.clone())?;
                         kernels.insert(
@@ -307,6 +353,7 @@ impl Engine {
             weights: HashMap::new(),
             device_weights,
             device_weights_bf16,
+            tc_kernels,
         })
     }
 
@@ -338,15 +385,68 @@ impl Engine {
         use cudarc::driver::LaunchAsync;
         let a_dev = dev.htod_copy(a.to_vec())?;
         let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
-        // Launch grid is derived from the runtime `(m, n)` shape, NOT
-        // from the IR's compile-time `m.m`. The IR carries `m.m = 1`
-        // (single-token convention); during decode that matches
-        // reality, but multi-token prefill calls the same kernel with
-        // `m = N` and we must launch with `N` rows. The compile-time
-        // `grid_y/block_y` baked into `KernelEntry::Cuda` was
-        // single-row, so prefill on the GPU never computed rows 1..N
-        // and the KV cache filled with zeros — surfacing as a chat
-        // probe that emits one near-coherent token then saturates.
+        // bf16 path takes precedence: if this node was promoted at
+        // compile time, only `device_weights_bf16` has its W. The
+        // emitted kernel expects a `__nv_bfloat16*` for the weight
+        // arg; `&CudaSlice<u16>` passes the matching device pointer.
+        if let Some(w_dev_bf16) = self.device_weights_bf16.get(&node_id) {
+            // WMMA tensor-core fast path: requires runtime m, n, k
+            // all multiples of 16 AND the operator opted in via
+            // `SMID_BF16_MATMUL_ACTIVATIONS=1`. The companion `_tc`
+            // kernel was registered at compile time iff n, k were
+            // aligned; the m check is dynamic (decode m=1 doesn't
+            // qualify, prefill m=16+ does on aligned prompts).
+            //
+            // WMMA grid: one warp per 16×16 output tile, so block is
+            // exactly 32 threads and the grid covers
+            // (n/16, m/16, 1).
+            let tc_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            if tc_enabled
+                && m >= 16
+                && m % 16 == 0
+                && n % 16 == 0
+                && k % 16 == 0
+            {
+                if let Some(KernelEntry::Cuda { func: tc_func, .. }) = self.tc_kernels.get(&node_id)
+                {
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: ((n / 16) as u32, (m / 16) as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        tc_func.clone().launch(
+                            cfg,
+                            (&a_dev, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
+                        )?;
+                    }
+                    return Ok(dev.dtoh_sync_copy(&c_dev)?);
+                }
+            }
+
+            // Naive bf16-weight fallback (decode m=1, non-aligned, or
+            // when the activation flag is off).
+            let block_x: u32 = 16.min(n as u32).max(1);
+            let block_y: u32 = 16.min(m as u32).max(1);
+            let grid_x: u32 = (n as u32).div_ceil(block_x);
+            let grid_y: u32 = (m as u32).div_ceil(block_y);
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: (grid_x, grid_y, 1),
+                block_dim: (block_x, block_y, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                func.clone().launch(
+                    cfg,
+                    (&a_dev, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
+                )?;
+            }
+            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+        }
+
+        // f32 path: same runtime-derived launch dims as before.
         let block_x: u32 = 16.min(n as u32).max(1);
         let block_y: u32 = 16.min(m as u32).max(1);
         let grid_x: u32 = (n as u32).div_ceil(block_x);
@@ -356,19 +456,6 @@ impl Engine {
             block_dim: (block_x, block_y, 1),
             shared_mem_bytes: 0,
         };
-        // bf16 path takes precedence: if this node was promoted at
-        // compile time, only `device_weights_bf16` has its W. The
-        // emitted kernel expects a `__nv_bfloat16*` for the weight
-        // arg; `&CudaSlice<u16>` passes the matching device pointer.
-        if let Some(w_dev_bf16) = self.device_weights_bf16.get(&node_id) {
-            unsafe {
-                func.clone().launch(
-                    cfg,
-                    (&a_dev, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
-                )?;
-            }
-            return Ok(dev.dtoh_sync_copy(&c_dev)?);
-        }
         let Some(w_dev) = self.device_weights.get(&node_id) else {
             anyhow::bail!(
                 "exec_weighted_matmul_dev: no device weight (f32 or bf16) for node {:?}",
@@ -423,6 +510,7 @@ impl Engine {
                 weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
             });
         };
 
@@ -456,6 +544,7 @@ impl Engine {
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
                 })
             }
             _ => {
@@ -469,6 +558,7 @@ impl Engine {
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
                 })
             }
         }
@@ -507,6 +597,7 @@ impl Engine {
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
                 });
             }
         };
@@ -527,6 +618,7 @@ impl Engine {
                     weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
                 });
             }
         };
@@ -568,6 +660,7 @@ impl Engine {
             weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
         })
     }
 
@@ -645,6 +738,7 @@ impl Engine {
             weights: HashMap::new(),
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
+            tc_kernels: HashMap::new(),
         })
     }
 
