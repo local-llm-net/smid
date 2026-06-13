@@ -329,7 +329,7 @@ impl Engine {
                 node_id
             );
         };
-        let Some(KernelEntry::Cuda { func, grid, block }) = self.kernels.get(&node_id) else {
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
             anyhow::bail!(
                 "exec_weighted_matmul_dev: no CUDA kernel for node {:?}",
                 node_id
@@ -338,9 +338,22 @@ impl Engine {
         use cudarc::driver::LaunchAsync;
         let a_dev = dev.htod_copy(a.to_vec())?;
         let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+        // Launch grid is derived from the runtime `(m, n)` shape, NOT
+        // from the IR's compile-time `m.m`. The IR carries `m.m = 1`
+        // (single-token convention); during decode that matches
+        // reality, but multi-token prefill calls the same kernel with
+        // `m = N` and we must launch with `N` rows. The compile-time
+        // `grid_y/block_y` baked into `KernelEntry::Cuda` was
+        // single-row, so prefill on the GPU never computed rows 1..N
+        // and the KV cache filled with zeros — surfacing as a chat
+        // probe that emits one near-coherent token then saturates.
+        let block_x: u32 = 16.min(n as u32).max(1);
+        let block_y: u32 = 16.min(m as u32).max(1);
+        let grid_x: u32 = (n as u32).div_ceil(block_x);
+        let grid_y: u32 = (m as u32).div_ceil(block_y);
         let cfg = cudarc::driver::LaunchConfig {
-            grid_dim: *grid,
-            block_dim: *block,
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (block_x, block_y, 1),
             shared_mem_bytes: 0,
         };
         // bf16 path takes precedence: if this node was promoted at
