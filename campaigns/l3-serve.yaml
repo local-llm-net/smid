@@ -16,5 +16,10 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/9a/9aec0215633721a6e554a071766280d0478ef86e4892889fc2b027b401131e14"
+smid_binary_key: "artifacts/smid-binary/70/70cee923caa6cd513bbdba7328201b2b655df5df5bb42d0ae54227a24bb08c36"
 smid_model_key:  "artifacts/model-weights/a9/a9587862466512ad33b1c2db3ed345eda4fc7a4c106ff190cc155391ba11e167"
+# Engine reads this at compile time. Promotes weighted MatMuls with
+# n*k >= 100k to a bf16-weight × f32-activation CUDA kernel (half the
+# HBM bytes per decode step). The bf16 path is fully gated by this
+# env var; the f32 baseline kicks in when it's unset.
+runtime_env: ["SMID_BF16_MATMUL=1"]

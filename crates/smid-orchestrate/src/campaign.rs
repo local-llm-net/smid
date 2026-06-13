@@ -68,6 +68,15 @@ pub struct Campaign {
     /// `nvidia/cuda:12.6.0-devel-ubuntu22.04` (or similar).
     #[serde(default)]
     pub container_image: Option<String>,
+
+    /// Extra `KEY=VALUE` env vars to export before the smid
+    /// command runs. Used for runtime opt-in flags like
+    /// `SMID_BF16_MATMUL=1`. Values are passed through verbatim;
+    /// the orchestrator does no shell-quoting beyond what bash's
+    /// `export` does, so don't put unescaped spaces or quotes in
+    /// the value.
+    #[serde(default)]
+    pub runtime_env: Vec<String>,
 }
 
 fn default_layers() -> Vec<TestLayer> {

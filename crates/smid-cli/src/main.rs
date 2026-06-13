@@ -811,6 +811,7 @@ async fn cmd_orchestrate(
         let s3_bucket = s3_bucket.clone();
         let s3_region = s3_region.clone();
         let campaign_name = campaign.name.clone();
+        let runtime_env = campaign.runtime_env.clone();
         std::sync::Arc::new(
             move |ctx: &vastai_provider::JobContext| -> String {
                 orchestrate_onstart_script(
@@ -820,6 +821,7 @@ async fn cmd_orchestrate(
                     &s3_bucket,
                     &s3_region,
                     &campaign_name,
+                    &runtime_env,
                     ctx,
                 )
             },
@@ -952,9 +954,28 @@ fn orchestrate_onstart_script(
     s3_bucket: &str,
     s3_region: &str,
     campaign: &str,
+    runtime_env: &[String],
     ctx: &vastai_provider::JobContext,
 ) -> String {
     use smid_orchestrate::TestLayer;
+    // Bash `export` block emitted just before the layer command.
+    // Empty when the campaign sets no `runtime_env:` field. Used for
+    // runtime toggles like `SMID_BF16_MATMUL=1` that the engine reads
+    // when it builds the CUDA dispatch table.
+    let runtime_env_exports: String = if runtime_env.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::new();
+        for kv in runtime_env {
+            s.push_str("export ");
+            s.push_str(kv);
+            s.push_str(";\n");
+        }
+        s.push_str("echo \"runtime_env applied: ");
+        s.push_str(&runtime_env.join(" "));
+        s.push_str("\";\n");
+        s
+    };
     let layer_cmd = match ctx.layer {
         TestLayer::L0 => "/usr/local/bin/smid component-tests smoke",
         TestLayer::L1 => "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"",
@@ -1083,7 +1104,7 @@ if [ -n "{model_url}" ]; then
 fi
 
 echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
-{layer_cmd}
+{runtime_env_exports}{layer_cmd}
 rc=$?
 
 if [ "$rc" -ne 0 ]; then

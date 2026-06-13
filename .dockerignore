@@ -8,6 +8,14 @@ dist/
 *.swp
 .DS_Store
 
+# Scratch / cache directories that hold compiled .smid binaries,
+# downloaded checkpoints, and HF reference dumps. None of these are
+# needed for the cross-compile, and at multi-GB they trip the Docker
+# context transfer limit.
+.scratch/
+hf-reference/
+.hf-cache/
+
 # Local secrets & smoke artefacts
 .aws-credentials.local
 .r2-credentials.local
