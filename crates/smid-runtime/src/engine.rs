@@ -411,6 +411,24 @@ impl Engine {
             {
                 if let Some(KernelEntry::Cuda { func: tc_func, .. }) = self.tc_kernels.get(&node_id)
                 {
+                    // First-fire marker: easier to grep on the L3
+                    // onstart log than reverse-engineering kernel
+                    // counts. info-level once per process is
+                    // cheap; subsequent fires log at trace level
+                    // only.
+                    static WMMA_FIRED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WMMA_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            "wmma fast-path fired: node={:?} m={} n={} k={}",
+                            node_id, m, n, k
+                        );
+                    } else {
+                        tracing::trace!(
+                            "wmma fast-path: node={:?} m={} n={} k={}",
+                            node_id, m, n, k
+                        );
+                    }
                     let cfg = cudarc::driver::LaunchConfig {
                         grid_dim: ((n / 16) as u32, (m / 16) as u32, 1),
                         block_dim: (32, 1, 1),
