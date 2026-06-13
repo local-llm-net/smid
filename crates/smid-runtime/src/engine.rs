@@ -983,8 +983,26 @@ impl Engine {
                         } else {
                             let weight_data = mm.weight_name.as_ref()
                                 .and_then(|wn| weights.get(wn));
+                            // CPU bf16 simulation mirrors the GPU
+                            // promotion logic exactly (env var +
+                            // `n*k >= 100k` threshold) so a local
+                            // `compare-hf --atol …` run quantifies
+                            // the same precision drop the paid L3
+                            // box would see, without spending. The
+                            // env var is read once per invocation —
+                            // cheap enough for a per-matmul check.
+                            let bf16_sim = std::env::var("SMID_BF16_MATMUL")
+                                .map(|v| v == "1")
+                                .unwrap_or(false)
+                                && n * k >= 100_000;
                             match weight_data {
-                                Some(w) => run_matmul_xwt_cpu(in0, w, m, n, k),
+                                Some(w) => {
+                                    if bf16_sim {
+                                        run_matmul_xwt_bf16w_cpu(in0, w, m, n, k)
+                                    } else {
+                                        run_matmul_xwt_cpu(in0, w, m, n, k)
+                                    }
+                                }
                                 None => {
                                     let kernel = self.kernels.get(&node.id);
                                     match kernel {
@@ -1357,6 +1375,37 @@ fn run_matmul_xwt_cpu(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec
             let mut acc = 0.0f32;
             for ki in 0..k {
                 acc += a[mi * k + ki] * w[ni * k + ki];
+            }
+            c[mi * n + ni] = acc;
+        }
+    }
+    c
+}
+
+/// CPU simulation of the bf16-weight × f32-activation kernel: round
+/// every weight element to bf16 (round-to-nearest-even, matching
+/// `dtype::f32_to_bf16_bits`), then compute the matmul in f32. The
+/// rounded weight is what the GPU kernel sees after the host-side
+/// `f32_slice_to_bf16` step; the f32 accumulator matches the GPU
+/// `__bfloat162float`-then-`fmaf` chain. Used to quantify bf16's
+/// precision drop against HF references via `compare-hf` without
+/// having to ship every check through a paid L3 run.
+fn run_matmul_xwt_bf16w_cpu(
+    a: &[f32],
+    w: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                let w_bf = crate::dtype::bf16_bits_to_f32(
+                    crate::dtype::f32_to_bf16_bits(w[ni * k + ki]),
+                );
+                acc += a[mi * k + ki] * w_bf;
             }
             c[mi * n + ni] = acc;
         }
