@@ -197,6 +197,77 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
     )
 }
 
+/// Emit a tensor-core matmul that takes f32 activations and bf16
+/// weights, returning f32. Computes `C = A @ W^T` where W is in
+/// HuggingFace `(out_dim=n, in_dim=k)` row-major layout — same
+/// semantics as `run_matmul_xwt_cpu` and the bf16-weight kernel,
+/// but with the WMMA hardware path for compute-bound prefill.
+///
+/// Why the f32-input variant exists: the existing
+/// `emit_matmul_tensorcore_kernel` requires both inputs as bf16
+/// device pointers, which would need a per-step f32→bf16
+/// conversion kernel ahead of every matmul. Instead this kernel
+/// folds the conversion in: one warp cooperatively loads the
+/// 16×16 A tile from f32 into shared memory with
+/// `__float2bfloat16`, then `load_matrix_sync` from shared. Saves
+/// the extra global-memory round-trip the conversion kernel would
+/// pay.
+///
+/// W layout trick: HF stores W as `(n, k)` row-major (`w[ni*k+ki]`).
+/// WMMA loads B-fragments in either row-major or col-major. Loading
+/// W's `(n, k)` row-major pointer AS `matrix_b col_major` is
+/// mathematically identical to loading W^T as a row-major matrix —
+/// exactly the operand we need for `C = A @ W^T`.
+///
+/// Constraints: m, n, k must all be multiples of 16 — the runtime
+/// dispatch is expected to check and fall back to the naive
+/// bf16-weight kernel otherwise.
+pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) -> String {
+    let _ = (m, n, k);
+    format!(
+        "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t M, uint32_t N, uint32_t K) {{
+    using namespace nvcuda::wmma;
+
+    int tile_m = blockIdx.y;
+    int tile_n = blockIdx.x;
+    if (tile_m * 16 >= (int)M || tile_n * 16 >= (int)N) return;
+
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
+    fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.0f);
+
+    __shared__ __nv_bfloat16 a_tile[16 * 16];
+    int lane = threadIdx.x;
+
+    for (uint32_t tile_k = 0; tile_k < K; tile_k += 16) {{
+        // Cooperatively load and convert the 16x16 A tile from f32
+        // to bf16 in shared memory. 32 threads × 8 elements = 256.
+        for (int i = 0; i < 8; ++i) {{
+            int idx = lane * 8 + i;
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            int a_col = (int)tile_k + col;
+            float v = ((uint32_t)a_row < M && (uint32_t)a_col < K)
+                ? a[a_row * (int)K + a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(v);
+        }}
+        __syncwarp();
+        load_matrix_sync(a_frag, a_tile, 16);
+        // W in HF (n, k) row-major; loading as col_major matrix_b
+        // yields the W^T view the GEMM needs.
+        load_matrix_sync(b_frag, w + tile_n * 16 * (int)K + (int)tile_k, K);
+        mma_sync(acc, a_frag, b_frag, acc);
+    }}
+
+    store_matrix_sync(c + tile_m * 16 * (int)N + tile_n * 16, acc, N, mem_row_major);
+}}\n",
+        name = name
+    )
+}
+
 /// Emit a WMMA tensor-core GEMM kernel for tile-aligned fp16/bf16 shapes.
 ///
 /// Phase 1: one warp (32 threads) per 16x16 output tile.
@@ -873,5 +944,38 @@ mod tests {
         assert!(kernel.contains("__bfloat162float"));
         // x @ W^T layout: `w[col * k + i]` (HF safetensors convention).
         assert!(kernel.contains("w[col * k + i]"));
+    }
+
+    #[test]
+    fn bf16ab_tensorcore_kernel_emitted() {
+        let kernel = emit_matmul_bf16ab_tensorcore_kernel(64, 64, 64, "smid_kernel_tc");
+        // Same f32 in / bf16 weight / f32 out signature as the
+        // naive kernel — the engine can swap between them without
+        // changing the host-side launch arguments.
+        assert!(kernel.contains("__global__ void smid_kernel_tc"));
+        assert!(kernel.contains("const float* a"));
+        assert!(kernel.contains("const __nv_bfloat16* w"));
+        assert!(kernel.contains("float* c"));
+        // The f32→bf16 conversion happens in shared memory before
+        // the WMMA load; no per-step pre-conversion kernel.
+        assert!(kernel.contains("__shared__ __nv_bfloat16 a_tile"));
+        assert!(kernel.contains("__float2bfloat16"));
+        assert!(kernel.contains("__syncwarp"));
+        // WMMA primitives the kernel must use.
+        assert!(kernel.contains("nvcuda::wmma"));
+        assert!(kernel.contains("load_matrix_sync(a_frag"));
+        assert!(kernel.contains("load_matrix_sync(b_frag"));
+        assert!(kernel.contains("mma_sync(acc, a_frag, b_frag, acc)"));
+        assert!(kernel.contains("store_matrix_sync"));
+        // Accumulator must be f32 — that's what makes bf16 inputs
+        // numerically safe (the accumulate-and-truncate sequence).
+        assert!(kernel.contains("fragment<accumulator, 16, 16, 16, float>"));
+        // W layout: load HF (n, k) row-major as col_major matrix_b
+        // — equivalent to W^T, which is the operand we want.
+        assert!(kernel.contains("matrix_b, 16, 16, 16, __nv_bfloat16, col_major"));
+        // The kernel should NOT re-include cuda_bf16.h or mma.h —
+        // those live at .cu file scope, hoisted out of `extern "C"`.
+        assert!(!kernel.contains("#include <cuda_bf16.h>"));
+        assert!(!kernel.contains("#include <mma.h>"));
     }
 }
