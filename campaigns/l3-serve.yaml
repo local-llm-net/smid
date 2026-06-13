@@ -5,7 +5,7 @@ name: l3-serve
 # CUDA-capable spot box.
 
 models:    ["SmolLM2-135M-Instruct"]
-gpus:      ["any-cuda-spot"]
+gpus:      ["a100-sxm-40gb"]
 workloads: ["serve-probe"]
 layers:    ["L3"]
 max_cost_per_job_usd:     0.50
@@ -16,10 +16,10 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/70/70cee923caa6cd513bbdba7328201b2b655df5df5bb42d0ae54227a24bb08c36"
+smid_binary_key: "artifacts/smid-binary/19/1990c862b697a968c897ff803a0c91581f26b7e5d030bb38f4ad03c9e029c691"
 smid_model_key:  "artifacts/model-weights/a9/a9587862466512ad33b1c2db3ed345eda4fc7a4c106ff190cc155391ba11e167"
 # Engine reads this at compile time. Promotes weighted MatMuls with
 # n*k >= 100k to a bf16-weight × f32-activation CUDA kernel (half the
 # HBM bytes per decode step). The bf16 path is fully gated by this
 # env var; the f32 baseline kicks in when it's unset.
-runtime_env: ["SMID_BF16_MATMUL=1"]
+runtime_env: ["SMID_BF16_MATMUL=1", "SMID_BF16_MATMUL_ACTIVATIONS=1"]
