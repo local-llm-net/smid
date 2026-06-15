@@ -2385,10 +2385,14 @@ async fn cmd_serve(binary: PathBuf, addr: String) -> Result<()> {
         binary.display(),
         addr
     );
-    let bytes = std::fs::read(&binary)?;
-    tracing::info!("loaded .smid binary ({} bytes)", bytes.len());
-
-    let archive = smid_ir::binary::SmidBinaryArchive::parse(&bytes)?;
+    // mmap instead of std::fs::read so a 14 GB+ .smid doesn't have
+    // to fit in RAM as a Vec<u8> on top of the engine's own weight
+    // expansion.
+    let archive = smid_ir::binary::SmidBinaryArchive::open(&binary)?;
+    tracing::info!(
+        "mmap'd .smid binary ({} bytes)",
+        std::fs::metadata(&binary).map(|m| m.len()).unwrap_or(0)
+    );
     tracing::info!(
         "parsed metadata: model={}, kernels={}, weights={}",
         archive.metadata().model_name,

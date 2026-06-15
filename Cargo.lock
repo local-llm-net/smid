@@ -4042,6 +4042,7 @@ dependencies = [
 name = "smid-ir"
 version = "0.1.0"
 dependencies = [
+ "memmap2",
  "proptest",
  "rkyv",
  "thiserror 1.0.69",
