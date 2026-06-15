@@ -2164,6 +2164,12 @@ async fn cmd_compile(
     let mut weight_offset = ir_size;
     let weight_data_offset = weight_offset;
     let mut packed_names = std::collections::HashSet::<String>::new();
+    // Weights land in the .smid binary as bf16 (`u16` LE bits), 2
+    // bytes per element. Mistral-7B drops from a 29 GB f32 file to
+    // ~14 GB, matching the source safetensors size — and the engine's
+    // bf16 matmul kernel consumes bf16 weights directly anyway, so
+    // there's no precision drop vs the previous f32 pipeline (the
+    // f32 form was already being rounded to bf16 at GPU upload time).
     let mut record_entry = |name: &str, shape: Vec<u32>, byte_size: u64,
                             smid_binary: &mut smid_ir::binary::SmidBinary,
                             weight_offset: &mut u64,
@@ -2175,7 +2181,7 @@ async fn cmd_compile(
             name: name.to_string(),
             hash: [0u8; 32],
             shape,
-            dtype: smid_ir::ops::DType::F32,
+            dtype: smid_ir::ops::DType::Bf16,
             offset: *weight_offset,
             size: byte_size,
         });
@@ -2186,7 +2192,7 @@ async fn cmd_compile(
         match &node.op {
             Op::MatMul(m) if m.b_is_weight => {
                 if let Some(wn) = m.weight_name.as_ref() {
-                    let size = (m.k as u64) * (m.n as u64) * 4;
+                    let size = (m.k as u64) * (m.n as u64) * 2;
                     record_entry(wn, vec![m.k, m.n], size, &mut smid_binary,
                                  &mut weight_offset, &mut packed_names);
                 }
@@ -2194,12 +2200,12 @@ async fn cmd_compile(
             Op::Norm(n) => {
                 if let Some(gn) = n.gamma_name.as_ref() {
                     let dim = *n.normalized_shape.last().unwrap_or(&1) as u64;
-                    record_entry(gn, vec![dim as u32], dim * 4, &mut smid_binary,
+                    record_entry(gn, vec![dim as u32], dim * 2, &mut smid_binary,
                                  &mut weight_offset, &mut packed_names);
                 }
             }
             Op::Gather(g) => {
-                let bytes = (g.vocab_size as u64) * (g.embedding_dim as u64) * 4;
+                let bytes = (g.vocab_size as u64) * (g.embedding_dim as u64) * 2;
                 record_entry(
                     "model.embed_tokens.weight",
                     vec![g.vocab_size, g.embedding_dim],
@@ -2285,23 +2291,40 @@ async fn cmd_compile(
             if written_names.contains(name) {
                 return Ok(());
             }
-            let load = ckpt_cache
+            // bf16 path: when source safetensors are already bf16 the
+            // cache returns the bytes by zero-copy; we just dump them
+            // into the .smid stream. For f32/f16 sources the cache
+            // round-to-nearest-evens to bf16 inline. The runtime's
+            // bf16 weight reader on the other side reinterprets these
+            // bytes as `__nv_bfloat16` (GPU) or expands to f32 via
+            // `bf16_bits_to_f32` (CPU).
+            let bf16_bytes: Option<Vec<u8>> = ckpt_cache
                 .as_ref()
-                .map(|c| c.load_tensor_f32(name))
-                .unwrap_or_else(|| smid_ingest::checkpoint::load_tensor_f32(&checkpoint, name));
-            let data: Vec<f32> = load.unwrap_or_else(|e| {
-                tracing::warn!(
-                    "failed to load weight {}: {}. using synthetic.",
-                    name,
-                    e
-                );
-                (0..expected_len)
-                    .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-                    .collect()
-            });
-            for v in &data {
-                w.write_all(&v.to_le_bytes())?;
-            }
+                .and_then(|c| c.load_tensor_bf16_bytes(name).ok());
+            let bytes: Vec<u8> = match bf16_bytes {
+                Some(b) => b,
+                None => {
+                    tracing::warn!(
+                        "could not load bf16 view of weight {}; falling back to synthetic.",
+                        name
+                    );
+                    // Synthetic small fill rounded to bf16.
+                    let mut out = Vec::with_capacity(expected_len * 2);
+                    for i in 0..expected_len {
+                        let v = ((i % 17) as f32 - 8.0) * 0.01;
+                        let bits = v.to_bits();
+                        let packed: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                            ((bits >> 16) as u16) | 0x0040
+                        } else {
+                            let rounding_bias = 0x7fff + ((bits >> 16) & 1);
+                            ((bits + rounding_bias) >> 16) as u16
+                        };
+                        out.extend_from_slice(&packed.to_le_bytes());
+                    }
+                    out
+                }
+            };
+            w.write_all(&bytes)?;
             written_names.insert(name.to_string());
             Ok(())
         };

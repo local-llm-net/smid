@@ -94,23 +94,49 @@ impl Engine {
     /// execution. GPU compilation is attempted first but falls back gracefully.
     pub fn from_binary(binary: &smid_ir::binary::SmidBinaryArchive) -> Result<Self> {
         let module = binary.ir_module()?;
-        let raw_weights = binary.weight_map().unwrap_or_default();
+        let raw_weights = binary.weight_map_with_dtype().unwrap_or_default();
 
-        // Convert raw weight bytes to f32.
+        // Convert raw weight bytes to f32, honouring the stored dtype
+        // tag. The .smid binary now ships weights as bf16 to halve
+        // disk + network footprint; the engine expands them back to
+        // f32 here (lossless — bf16 → f32 is exact). Legacy f32-stored
+        // binaries still load via the F32 arm.
         let mut weights: HashMap<String, Vec<f32>> = HashMap::new();
-        for (name, bytes) in &raw_weights {
-            let f32_count = bytes.len() / 4;
-            let mut data = Vec::with_capacity(f32_count);
-            for i in 0..f32_count {
-                let off = i * 4;
-                let val = f32::from_le_bytes([
-                    bytes[off],
-                    bytes[off + 1],
-                    bytes[off + 2],
-                    bytes[off + 3],
-                ]);
-                data.push(val);
-            }
+        for (name, (dtype, bytes)) in &raw_weights {
+            let data = match dtype {
+                smid_ir::ops::DType::F32 => {
+                    let f32_count = bytes.len() / 4;
+                    let mut out = Vec::with_capacity(f32_count);
+                    for i in 0..f32_count {
+                        let off = i * 4;
+                        out.push(f32::from_le_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                        ]));
+                    }
+                    out
+                }
+                smid_ir::ops::DType::Bf16 => {
+                    let count = bytes.len() / 2;
+                    let mut out = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let off = i * 2;
+                        let bits = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                        out.push(crate::dtype::bf16_bits_to_f32(bits));
+                    }
+                    out
+                }
+                other => {
+                    tracing::warn!(
+                        "unsupported weight dtype {:?} for {}; loading as zeros",
+                        other,
+                        name
+                    );
+                    vec![0.0_f32; bytes.len() / 4]
+                }
+            };
             weights.insert(name.clone(), data);
         }
 

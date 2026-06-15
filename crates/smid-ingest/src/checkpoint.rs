@@ -233,6 +233,75 @@ impl CheckpointCache {
         convert_view_to_f32(&view)
     }
 
+    /// Same lookup as `load_tensor_f32`, but returns the tensor as a
+    /// `Vec<u8>` of packed bf16 (`u16` LE bits) instead of f32. Saves
+    /// 50% over the f32 path for the same precision band — what the
+    /// engine's bf16 matmul kernels consume anyway. Fast path: source
+    /// already bf16 → just copy the safetensors view bytes. Slow
+    /// path: source is f32 or f16 → element-wise round-to-bf16 via
+    /// the same RTNE bit-twiddle the runtime's `dtype` module uses.
+    pub fn load_tensor_bf16_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        let meta = self
+            .metas
+            .iter()
+            .find(|m| m.name == name)
+            .with_context(|| format!("tensor '{}' not found in checkpoint", name))?;
+        let bytes = self
+            .shards
+            .get(&meta.file)
+            .with_context(|| format!("shard {} not mapped", meta.file.display()))?;
+        let tensors = SafeTensors::deserialize(bytes)?;
+        let view = tensors.tensor(name)?;
+        match view.dtype() {
+            safetensors::Dtype::BF16 => {
+                // Zero-copy: the source bytes are already bf16 LE.
+                Ok(view.data().to_vec())
+            }
+            safetensors::Dtype::F32 => {
+                let src = view.data();
+                let count = src.len() / 4;
+                let mut out = Vec::with_capacity(count * 2);
+                for i in 0..count {
+                    let b = &src[i * 4..i * 4 + 4];
+                    let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    let bits = v.to_bits();
+                    // Round-to-nearest-even on the bottom 16 mantissa
+                    // bits before truncation. Inlined here so the
+                    // smid-ingest crate doesn't depend on smid-runtime
+                    // for the bit-twiddle.
+                    let packed: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                        ((bits >> 16) as u16) | 0x0040
+                    } else {
+                        let rounding_bias = 0x7fff + ((bits >> 16) & 1);
+                        ((bits + rounding_bias) >> 16) as u16
+                    };
+                    out.extend_from_slice(&packed.to_le_bytes());
+                }
+                Ok(out)
+            }
+            safetensors::Dtype::F16 => {
+                let src = view.data();
+                let count = src.len() / 2;
+                let mut out = Vec::with_capacity(count * 2);
+                for i in 0..count {
+                    let b = &src[i * 2..i * 2 + 2];
+                    let bits = u16::from_le_bytes([b[0], b[1]]);
+                    let v = half::f16::from_bits(bits).to_f32();
+                    let bits = v.to_bits();
+                    let packed: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                        ((bits >> 16) as u16) | 0x0040
+                    } else {
+                        let rounding_bias = 0x7fff + ((bits >> 16) & 1);
+                        ((bits + rounding_bias) >> 16) as u16
+                    };
+                    out.extend_from_slice(&packed.to_le_bytes());
+                }
+                Ok(out)
+            }
+            other => anyhow::bail!("load_tensor_bf16_bytes: unsupported source dtype {:?}", other),
+        }
+    }
+
     /// Borrow the loaded metas list — handy when the caller wants
     /// to walk every tensor without re-parsing the directory.
     pub fn metas(&self) -> &[TensorMeta] {

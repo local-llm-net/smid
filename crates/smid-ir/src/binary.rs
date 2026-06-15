@@ -292,6 +292,32 @@ impl SmidBinaryArchive {
         Ok(map)
     }
 
+    /// Like `weight_map`, but also returns each tensor's stored dtype
+    /// so the engine knows whether to read f32 or unpack bf16 bytes.
+    /// The engine eventually expands everything to f32 in its host
+    /// `weights` map; this method just hands back the raw bytes plus
+    /// the dtype tag the compile path wrote alongside them.
+    pub fn weight_map_with_dtype(
+        &self,
+    ) -> Result<HashMap<String, (crate::ops::DType, Vec<u8>)>, ArchiveError> {
+        let meta = self.metadata();
+        let mut map = HashMap::new();
+        for entry in meta.weight_entries.iter() {
+            let name = entry.name.to_string();
+            let off = entry.offset.to_native() as usize;
+            let size = entry.size.to_native() as usize;
+            let dtype: crate::ops::DType = rkyv::deserialize::<
+                crate::ops::DType,
+                rkyv::rancor::Error,
+            >(&entry.dtype)
+            .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
+            if off + size <= self.raw_data.len() {
+                map.insert(name, (dtype, self.raw_data[off..off + size].to_vec()));
+            }
+        }
+        Ok(map)
+    }
+
     /// Access the raw data section.
     pub fn raw_data(&self) -> &[u8] {
         &self.raw_data
