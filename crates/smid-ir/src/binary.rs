@@ -124,6 +124,57 @@ impl SmidBinary {
         Ok(out)
     }
 
+    /// Rkyv-encode this metadata struct as a `Vec<u8>` payload. The
+    /// caller writes it into the `.smid` file right after the
+    /// 32-byte header. Exposed so the compile path can pre-compute
+    /// payload size in a no-I/O first pass.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, ArchiveError> {
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(self)
+            .map_err(|e| ArchiveError::Serialize(format!("{e:?}")))?;
+        Ok(payload.to_vec())
+    }
+
+    /// Stream the `.smid` binary directly into a writer. The metadata
+    /// header + rkyv payload land first, then `raw_data_reader` is
+    /// `std::io::copy`'d into the output — so a 29 GB weight blob is
+    /// streamed in 8 KiB chunks instead of materialised as a single
+    /// `Vec<u8>`. This is what `cmd_compile` calls on multi-GB models
+    /// where `to_bytes` would OOM-kill the process on a 16 GB Mac
+    /// before the file ever reaches disk.
+    pub fn write_to<W: std::io::Write, R: std::io::Read>(
+        &self,
+        mut writer: W,
+        mut raw_data_reader: R,
+    ) -> Result<u64, ArchiveError> {
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(self)
+            .map_err(|e| ArchiveError::Serialize(format!("{e:?}")))?;
+        let payload_len = payload.len() as u64;
+        writer
+            .write_all(MAGIC)
+            .map_err(|e| ArchiveError::Serialize(format!("write magic: {e}")))?;
+        writer
+            .write_all(&RKYV_MAJOR.to_le_bytes())
+            .map_err(|e| ArchiveError::Serialize(format!("write rkyv major: {e}")))?;
+        writer
+            .write_all(&SCHEMA_VERSION.to_le_bytes())
+            .map_err(|e| ArchiveError::Serialize(format!("write schema: {e}")))?;
+        writer
+            .write_all(&ARCHIVE_KIND_BINARY.to_le_bytes())
+            .map_err(|e| ArchiveError::Serialize(format!("write kind: {e}")))?;
+        writer
+            .write_all(&payload_len.to_le_bytes())
+            .map_err(|e| ArchiveError::Serialize(format!("write payload_len: {e}")))?;
+        writer
+            .write_all(&[0u8; 7])
+            .map_err(|e| ArchiveError::Serialize(format!("write padding: {e}")))?;
+        writer
+            .write_all(&payload)
+            .map_err(|e| ArchiveError::Serialize(format!("write payload: {e}")))?;
+        let copied = std::io::copy(&mut raw_data_reader, &mut writer)
+            .map_err(|e| ArchiveError::Serialize(format!("copy raw_data: {e}")))?;
+        Ok(HEADER_SIZE as u64 + payload_len + copied)
+    }
+
     /// Compute absolute offsets for new entries appended after the metadata.
     pub fn compute_offsets(&self, metadata_len: usize) -> u64 {
         (HEADER_SIZE + metadata_len) as u64

@@ -4027,6 +4027,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "half",
+ "memmap2",
  "proptest",
  "safetensors",
  "serde",

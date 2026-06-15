@@ -2139,104 +2139,73 @@ async fn cmd_compile(
         }
     }
 
-    // Build raw data: serialized IR + packed weights.
+    // Single-pass write directly into model.smid — no temp file, no
+    // intermediate Vec<u8>. The old temp-file approach hit ENOSPC on
+    // Mistral-7B (needed 2× 29 GB = 58 GB of disk during the copy);
+    // by computing the rkyv payload up-front in a no-I/O walk, we
+    // can write header + payload + raw_data in one stream and use
+    // exactly the final binary's size on disk.
+    //
+    // Layout (matches `binary.rs::to_bytes`):
+    //   [0..32]                 header (magic, versions, payload_len, padding)
+    //   [32..32+payload_len]    rkyv-encoded SmidBinary metadata
+    //   [32+payload_len..]      raw_data: IR + weights + kernels
     let ir_bytes = smid_ir::archive::serialize(&module)?;
-    let mut raw_data = Vec::new();
-
-    // IR section.
-    let ir_offset = raw_data.len() as u64;
-    raw_data.extend_from_slice(&ir_bytes);
     let ir_size = ir_bytes.len() as u64;
-    smid_binary.ir_offset = ir_offset;
-    smid_binary.ir_size = ir_size;
-
-    // Weight section: pack each weight tensor and record its offset.
     use smid_ir::ops::Op;
-    let weight_data_offset = raw_data.len() as u64;
-    let mut weight_offset = weight_data_offset;
-    // Track which checkpoint weights have already been packed so the
-    // same `model.embed_tokens.weight` (referenced from both Gather and
-    // the tied LM head) isn't stored twice.
+
+    // First pass (no I/O): walk the module and fill in every
+    // WeightEntry / KernelEntry with its raw_data-relative offset
+    // and size, computed from `n * k * 4` (or kernel file size).
+    // Once these are populated, the rkyv payload size is fixed —
+    // we don't need to know the weight bytes to encode the metadata.
+    smid_binary.ir_offset = 0;
+    smid_binary.ir_size = ir_size;
+    let mut weight_offset = ir_size;
+    let weight_data_offset = weight_offset;
     let mut packed_names = std::collections::HashSet::<String>::new();
-    let mut pack_named = |name: &str,
-                         expected_len: usize,
-                         shape: Vec<u32>,
-                         weight_offset: &mut u64,
-                         raw_data: &mut Vec<u8>,
-                         smid_binary: &mut smid_ir::binary::SmidBinary,
-                         packed_names: &mut std::collections::HashSet<String>| {
+    let mut record_entry = |name: &str, shape: Vec<u32>, byte_size: u64,
+                            smid_binary: &mut smid_ir::binary::SmidBinary,
+                            weight_offset: &mut u64,
+                            packed_names: &mut std::collections::HashSet<String>| {
         if packed_names.contains(name) {
             return;
         }
-        let data: Vec<f32> = smid_ingest::checkpoint::load_tensor_f32(&checkpoint, name)
-            .unwrap_or_else(|e| {
-                tracing::warn!("failed to load weight {}: {}. using synthetic.", name, e);
-                (0..expected_len)
-                    .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-                    .collect()
-            });
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for v in &data {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        let size = bytes.len() as u64;
         smid_binary.weight_entries.push(smid_ir::binary::WeightEntry {
             name: name.to_string(),
             hash: [0u8; 32],
             shape,
             dtype: smid_ir::ops::DType::F32,
             offset: *weight_offset,
-            size,
+            size: byte_size,
         });
-        raw_data.extend_from_slice(&bytes);
-        *weight_offset += size;
+        *weight_offset += byte_size;
         packed_names.insert(name.to_string());
     };
-
     for node in &module.nodes {
         match &node.op {
             Op::MatMul(m) if m.b_is_weight => {
                 if let Some(wn) = m.weight_name.as_ref() {
-                    pack_named(
-                        wn,
-                        (m.k as usize) * (m.n as usize),
-                        vec![m.k, m.n],
-                        &mut weight_offset,
-                        &mut raw_data,
-                        &mut smid_binary,
-                        &mut packed_names,
-                    );
+                    let size = (m.k as u64) * (m.n as u64) * 4;
+                    record_entry(wn, vec![m.k, m.n], size, &mut smid_binary,
+                                 &mut weight_offset, &mut packed_names);
                 }
             }
             Op::Norm(n) => {
                 if let Some(gn) = n.gamma_name.as_ref() {
-                    let dim = *n.normalized_shape.last().unwrap_or(&1) as usize;
-                    pack_named(
-                        gn,
-                        dim,
-                        vec![dim as u32],
-                        &mut weight_offset,
-                        &mut raw_data,
-                        &mut smid_binary,
-                        &mut packed_names,
-                    );
+                    let dim = *n.normalized_shape.last().unwrap_or(&1) as u64;
+                    record_entry(gn, vec![dim as u32], dim * 4, &mut smid_binary,
+                                 &mut weight_offset, &mut packed_names);
                 }
             }
             Op::Gather(g) => {
-                // Embedding table. Convention name; might already be
-                // packed via the tied LM-head MatMul above (SmolLM2 /
-                // Phi3 / Gemma path). pack_named dedups so a second
-                // push here is a no-op; for untied models (Llama-3)
-                // this is where the embedding gets stored.
-                let vocab = g.vocab_size as usize;
-                let dim = g.embedding_dim as usize;
-                pack_named(
+                let bytes = (g.vocab_size as u64) * (g.embedding_dim as u64) * 4;
+                record_entry(
                     "model.embed_tokens.weight",
-                    vocab * dim,
                     vec![g.vocab_size, g.embedding_dim],
-                    &mut weight_offset,
-                    &mut raw_data,
+                    bytes,
                     &mut smid_binary,
+                    &mut weight_offset,
                     &mut packed_names,
                 );
             }
@@ -2246,15 +2215,22 @@ async fn cmd_compile(
     smid_binary.weight_data_offset = weight_data_offset;
     smid_binary.weight_data_size = weight_offset - weight_data_offset;
 
+    // Kernel offsets — read each kernel file's size (small, ~MB
+    // range each) without reading its contents.
+    let mut current_offset = weight_offset;
+    let mut kernel_sizes: Vec<u64> = Vec::with_capacity(gpu_files.len());
     for (i, path) in gpu_files.iter().enumerate() {
-        let data = std::fs::read(path)?;
+        let size = std::fs::metadata(path)
+            .with_context(|| format!("stat kernel {}", path.display()))?
+            .len();
         smid_binary.kernel_entries.push(smid_ir::binary::KernelEntry {
             name: format!("smid_kernel_{}", i),
-            offset: raw_data.len() as u64,
-            size: data.len() as u64,
+            offset: current_offset,
+            size,
             arch: target.clone(),
         });
-        raw_data.extend_from_slice(&data);
+        kernel_sizes.push(size);
+        current_offset += size;
     }
 
     tracing::info!(
@@ -2265,10 +2241,116 @@ async fn cmd_compile(
         smid_binary.kernel_entries.len()
     );
 
-    let binary_bytes = smid_ir::binary::serialize_binary(&smid_binary, &raw_data)?;
+    // Second pass (I/O): open model.smid, write header + rkyv
+    // payload, then stream IR + each weight + each kernel directly
+    // into the file. No temp file; disk usage == final binary size.
     let binary_path = out.join("model.smid");
-    std::fs::write(&binary_path, &binary_bytes)?;
-    tracing::info!(".smid binary written to: {} ({} bytes)", binary_path.display(), binary_bytes.len());
+    let out_file = std::fs::File::create(&binary_path)?;
+    let mut out_writer = std::io::BufWriter::new(out_file);
+
+    use std::io::Write as _;
+    let payload = smid_binary
+        .to_payload_bytes()
+        .map_err(|e| anyhow::anyhow!("serialize metadata: {e:?}"))?;
+    let payload_len = payload.len() as u64;
+    out_writer.write_all(smid_ir::archive::MAGIC)?;
+    out_writer.write_all(&smid_ir::archive::RKYV_MAJOR.to_le_bytes())?;
+    out_writer.write_all(&smid_ir::archive::SCHEMA_VERSION.to_le_bytes())?;
+    out_writer.write_all(&smid_ir::binary::ARCHIVE_KIND_BINARY.to_le_bytes())?;
+    out_writer.write_all(&payload_len.to_le_bytes())?;
+    out_writer.write_all(&[0u8; 7])?;
+    out_writer.write_all(&payload)?;
+
+    // IR
+    out_writer.write_all(&ir_bytes)?;
+
+    // Weights: load each from the mmap'd safetensors and write its
+    // f32 bytes straight to the output. Loop matches the first pass
+    // by name (deduped) so offsets stay aligned with what the
+    // metadata records.
+    tracing::info!("preloading safetensors shards into RAM");
+    let ckpt_cache = smid_ingest::checkpoint::CheckpointCache::open(&checkpoint).ok();
+    if ckpt_cache.is_some() {
+        tracing::info!("shard cache live; weight stream will reuse it");
+    } else {
+        tracing::warn!(
+            "shard cache unavailable (non-safetensors checkpoint?); weight stream will re-read"
+        );
+    }
+    let mut written_names = std::collections::HashSet::<String>::new();
+    let mut write_weight =
+        |name: &str, expected_len: usize, written_names: &mut std::collections::HashSet<String>,
+         w: &mut std::io::BufWriter<std::fs::File>|
+         -> Result<()> {
+            if written_names.contains(name) {
+                return Ok(());
+            }
+            let load = ckpt_cache
+                .as_ref()
+                .map(|c| c.load_tensor_f32(name))
+                .unwrap_or_else(|| smid_ingest::checkpoint::load_tensor_f32(&checkpoint, name));
+            let data: Vec<f32> = load.unwrap_or_else(|e| {
+                tracing::warn!(
+                    "failed to load weight {}: {}. using synthetic.",
+                    name,
+                    e
+                );
+                (0..expected_len)
+                    .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+                    .collect()
+            });
+            for v in &data {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            written_names.insert(name.to_string());
+            Ok(())
+        };
+    for node in &module.nodes {
+        match &node.op {
+            Op::MatMul(m) if m.b_is_weight => {
+                if let Some(wn) = m.weight_name.as_ref() {
+                    write_weight(
+                        wn,
+                        (m.k as usize) * (m.n as usize),
+                        &mut written_names,
+                        &mut out_writer,
+                    )?;
+                }
+            }
+            Op::Norm(n) => {
+                if let Some(gn) = n.gamma_name.as_ref() {
+                    let dim = *n.normalized_shape.last().unwrap_or(&1) as usize;
+                    write_weight(gn, dim, &mut written_names, &mut out_writer)?;
+                }
+            }
+            Op::Gather(g) => {
+                let vocab = g.vocab_size as usize;
+                let dim = g.embedding_dim as usize;
+                write_weight(
+                    "model.embed_tokens.weight",
+                    vocab * dim,
+                    &mut written_names,
+                    &mut out_writer,
+                )?;
+            }
+            _ => {}
+        }
+    }
+
+    // Kernels
+    for path in gpu_files.iter() {
+        let data = std::fs::read(path)?;
+        out_writer.write_all(&data)?;
+    }
+    out_writer.flush()?;
+    drop(out_writer);
+    let written = std::fs::metadata(&binary_path)?.len();
+    let _ = kernel_sizes;
+    tracing::info!(
+        ".smid binary written to: {} ({} bytes)",
+        binary_path.display(),
+        written
+    );
 
     tracing::info!("compile complete");
     Ok(())

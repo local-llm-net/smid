@@ -128,6 +128,13 @@ pub fn load_tensor_f32(checkpoint_path: &Path, name: &str) -> Result<Vec<f32>> {
     let data = std::fs::read(&meta.file)?;
     let tensors = SafeTensors::deserialize(&data)?;
     let view = tensors.tensor(name)?;
+    convert_view_to_f32(&view)
+}
+
+/// Convert a safetensors tensor view into a `Vec<f32>` regardless of
+/// the source dtype. Factored out so the cached-loader path can reuse
+/// the conversion arms without copying them inline.
+fn convert_view_to_f32(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>> {
 
     match view.dtype() {
         safetensors::Dtype::F32 => {
@@ -163,6 +170,73 @@ pub fn load_tensor_f32(checkpoint_path: &Path, name: &str) -> Result<Vec<f32>> {
             Ok(out)
         }
         other => anyhow::bail!("unsupported dtype for analysis: {:?}", other),
+    }
+}
+
+/// mmap-backed view of every shard in a safetensors checkpoint.
+///
+/// Each shard is mapped (not loaded) into the process, so RSS stays
+/// at the working-set size rather than the full checkpoint size —
+/// critical for 7B+ models on a 16 GB Mac, where eagerly reading the
+/// shards (`Vec<u8>` cache) would OOM-kill the compile before the
+/// first weight was packed. The OS page cache shares pages across
+/// repeated tensor lookups, so cold compile of Mistral-7B drops
+/// from "wedged for an hour" to a handful of minutes.
+///
+/// Holds `memmap2::Mmap` handles, which keep the file descriptors
+/// alive; safe to use across the entire pack loop.
+pub struct CheckpointCache {
+    metas: Vec<TensorMeta>,
+    shards: HashMap<PathBuf, memmap2::Mmap>,
+}
+
+impl CheckpointCache {
+    /// Map every shard referenced by the checkpoint's metas. Map
+    /// failures bubble up; once successful, all subsequent
+    /// `load_tensor_f32` calls are zero-copy bytes-to-bytes plus the
+    /// dtype conversion arm.
+    pub fn open(checkpoint_path: &Path) -> Result<Self> {
+        let format = inspect_checkpoint(checkpoint_path)?;
+        if format != CheckpointFormat::Safetensors {
+            anyhow::bail!("CheckpointCache only supports safetensors checkpoints");
+        }
+        let metas = load_safetensors_meta(checkpoint_path)?;
+        let mut shards: HashMap<PathBuf, memmap2::Mmap> = HashMap::new();
+        for meta in &metas {
+            if shards.contains_key(&meta.file) {
+                continue;
+            }
+            let file = std::fs::File::open(&meta.file)
+                .with_context(|| format!("open shard {}", meta.file.display()))?;
+            let mmap = unsafe { memmap2::Mmap::map(&file) }
+                .with_context(|| format!("mmap shard {}", meta.file.display()))?;
+            shards.insert(meta.file.clone(), mmap);
+        }
+        Ok(Self { metas, shards })
+    }
+
+    /// Look up a tensor by its checkpoint name and convert to a
+    /// `Vec<f32>`. No disk I/O after `open`; the mmap region is
+    /// shared with the OS page cache.
+    pub fn load_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let meta = self
+            .metas
+            .iter()
+            .find(|m| m.name == name)
+            .with_context(|| format!("tensor '{}' not found in checkpoint", name))?;
+        let bytes = self
+            .shards
+            .get(&meta.file)
+            .with_context(|| format!("shard {} not mapped", meta.file.display()))?;
+        let tensors = SafeTensors::deserialize(bytes)?;
+        let view = tensors.tensor(name)?;
+        convert_view_to_f32(&view)
+    }
+
+    /// Borrow the loaded metas list — handy when the caller wants
+    /// to walk every tensor without re-parsing the directory.
+    pub fn metas(&self) -> &[TensorMeta] {
+        &self.metas
     }
 }
 
