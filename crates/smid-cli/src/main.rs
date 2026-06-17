@@ -1279,10 +1279,28 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
         ),
     };
 
-    let bytes = std::fs::read(&binary)
-        .with_context(|| format!("read {}", binary.display()))?;
-    let size = bytes.len();
-    let hash = blake3::hash(&bytes);
+    // Stream-hash so we don't materialise the full file in RAM —
+    // critical for 14 GB+ model.smid uploads where a `std::fs::read`
+    // would OOM on a 16 GB Mac before the upload even begins.
+    let file_size = std::fs::metadata(&binary)
+        .with_context(|| format!("stat {}", binary.display()))?
+        .len();
+    let mut hasher = blake3::Hasher::new();
+    {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(&binary)
+            .with_context(|| format!("open {}", binary.display()))?;
+        let mut buf = vec![0u8; 8 * 1024 * 1024];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    let hash = hasher.finalize();
+    let size = file_size as usize;
     let key = artifact_key(artifact_kind, &hash);
 
     let s = open_storage().await?;
@@ -1294,7 +1312,18 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
         return Ok(());
     }
     let started = std::time::Instant::now();
-    s.put(&key, bytes).await?;
+    // B2's single-PUT limit is 5 GB; switch to S3 multipart upload
+    // (100 MB parts streamed from the file) for any larger object.
+    // The threshold is set at 4 GB so we leave room for multi-byte
+    // overhead in protobuf-style payloads.
+    const SINGLE_PUT_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+    if file_size > SINGLE_PUT_LIMIT {
+        s.put_file_multipart(&key, &binary).await?;
+    } else {
+        let bytes = std::fs::read(&binary)
+            .with_context(|| format!("read {}", binary.display()))?;
+        s.put(&key, bytes).await?;
+    }
     println!(
         "key: {key}\nbytes: {size}\nupload_ms: {}",
         started.elapsed().as_millis()
