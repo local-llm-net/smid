@@ -5,8 +5,8 @@
 //! codegen → nvcc → cubin → runtime pipeline end-to-end.
 
 use smid_ir::ops::{
-    DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, MatMul, Norm, Op, Reduce,
-    ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
+    Attention, DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, MatMul, Norm, Op,
+    Reduce, ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
 };
 
 /// Map a `DType` to its CUDA C type name.
@@ -56,11 +56,7 @@ pub fn emit_kernel_body_with_weights(
         Op::Sample(s) => emit_sample_kernel(s, name),
         Op::Contract(c) => emit_contract_kernel(c, name),
         Op::RotaryPositionEmbedding(r) => emit_rope_kernel(r, name),
-        Op::Attention(_) => format!(
-            "// Attention is handled by the runtime engine, not the codegen kernel\n\
-             extern \"C\" __global__ void {name}() {{}}\n",
-            name = name
-        ),
+        Op::Attention(a) => emit_attention_kernel(a, name),
     }
 }
 
@@ -666,6 +662,156 @@ __global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem)
     )
 }
 
+/// Emit a flash-attention-style tiled CUDA kernel for `Op::Attention`.
+///
+/// One thread block per (query row, Q head); launch with
+/// `blockDim.x = head_dim` (one thread per output dim). K and V are
+/// loaded once per K-tile from global memory into shared memory; the
+/// Q tile lives in shared memory too. Online-softmax (running max +
+/// running sum + rescaled accumulator) avoids materializing the full
+/// `(seq_len,)` score row, matching the numerically-stable softmax in
+/// the CPU reference.
+///
+/// Semantics mirror `run_attention_multi_token_with_cache` in
+/// `crates/smid-runtime/src/engine.rs:1907` (and the single-token
+/// `run_attention_with_cache` at `:1832`):
+///   - RoPE is already applied to Q and K upstream — this kernel does
+///     NOT re-apply RoPE.
+///   - K and V come from the KV cache (the runtime appends the current
+///     step's K/V before launching, so `seq_len` is the post-append
+///     cache length and `past_len` is the pre-append length).
+///   - Causal mask: query row `r` (absolute position `past_len + r`)
+///     attends to keys `[0, past_len + r]` inclusive.
+///   - GQA: Q head `h` maps to KV head `h / (num_heads / num_kv_heads)`.
+///   - Scaling: `1 / sqrt(head_dim)`.
+///   - Output: `(num_rows, num_heads * head_dim)` flat, feeding o_proj.
+///
+/// Kernel signature (the engine dispatch — registering + launching
+/// this kernel from `engine.rs` — is a deliberate follow-up owned by
+/// a separate workstream):
+/// ```text
+/// __global__ void <name>(
+///     const float* Q,         // (num_rows, num_heads, head_dim)
+///     const float* K_cache,   // (seq_len, num_kv_heads, head_dim)
+///     const float* V_cache,   // (seq_len, num_kv_heads, head_dim)
+///     float* out,             // (num_rows, num_heads, head_dim)
+///     uint32_t num_rows,
+///     uint32_t seq_len,       // post-append cache length
+///     uint32_t past_len);     // pre-append cache length (causal offset)
+/// ```
+///
+/// First cut: correct, real flash-attention structure. The per-K-tile
+/// score computation is distributed across the first `Bc` threads of
+/// the block (one K col each); the redundant dot-product loop is
+/// `head_dim` wide per thread but only `Bc` threads run it. L1 silicon
+/// verification and fusion with the upstream QKV matmul group are
+/// follow-ups.
+fn emit_attention_kernel(a: &Attention, name: &str) -> String {
+    /// K/V tile columns per shared-memory tile. Must be `<= head_dim`
+    /// for the score-distribution scheme below (threads `0..Bc-1` each
+    /// own one K col). Holds for every real Llama-family head dim
+    /// (64, 80, 96, 128, 256).
+    const BC: u32 = 16;
+
+    format!(
+"__global__ void {name}(const float* Q, const float* K_cache, const float* V_cache,
+                  float* out, uint32_t num_rows, uint32_t seq_len, uint32_t past_len) {{
+    // One block per (query row, Q head). Launch with blockDim.x = head_dim.
+    uint32_t q_row = blockIdx.y;
+    uint32_t q_head = blockIdx.x;
+    if (q_row >= num_rows) return;
+    uint32_t tid = threadIdx.x;
+    const uint32_t head_dim = {head_dim}u;
+    const uint32_t num_heads = {num_heads}u;
+    const uint32_t num_kv_heads = {num_kv_heads}u;
+    const uint32_t Bc = {Bc}u;
+    const uint32_t kv_stride = num_kv_heads * head_dim;
+
+    // GQA repeat: each KV head is shared across `group` Q heads.
+    const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
+    const uint32_t kv_h = q_head / group;
+
+    // Causal mask: query at absolute position (past_len + q_row)
+    // attends to keys [0, past_len + q_row] inclusive.
+    uint32_t allowed = past_len + q_row + 1u;
+    if (allowed > seq_len) allowed = seq_len;
+
+    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+
+    // Q tile in shared memory (this block owns one Q row, one Q head).
+    // K/V tiles loaded once per K-tile from global memory.
+    __shared__ float q_tile[{head_dim}];
+    __shared__ float k_tile[{Bc} * {head_dim}];
+    __shared__ float v_tile[{Bc} * {head_dim}];
+    __shared__ float s_score[{Bc}];
+
+    if (tid < head_dim) {{
+        q_tile[tid] = Q[(q_row * num_heads + q_head) * head_dim + tid];
+    }}
+    __syncthreads();
+
+    // Online-softmax state: running max m, running sum l, rescaled
+    // accumulator acc (one per output dim owned by this thread).
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (uint32_t t0 = 0; t0 < allowed; t0 += Bc) {{
+        uint32_t tile_end = t0 + Bc;
+        if (tile_end > allowed) tile_end = allowed;
+        uint32_t tile_n = tile_end - t0;
+
+        // Cooperative load of K and V tiles for KV head kv_h.
+        // Cache layout: K_cache[t * kv_stride + kv_h * head_dim + d].
+        for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
+            uint32_t t = i / head_dim;
+            uint32_t d = i % head_dim;
+            uint32_t base = (t0 + t) * kv_stride + kv_h * head_dim + d;
+            k_tile[i] = K_cache[base];
+            v_tile[i] = V_cache[base];
+        }}
+        __syncthreads();
+
+        // Score the K tile: one K col per thread (threads 0..tile_n-1).
+        for (uint32_t t = tid; t < tile_n; t += blockDim.x) {{
+            float s = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) {{
+                s += q_tile[d] * k_tile[t * head_dim + d];
+            }}
+            s_score[t] = s * inv_sqrt_d;
+        }}
+        __syncthreads();
+
+        // Online-softmax update + V accumulation. Each thread owns
+        // output dim `tid` and rescales its accumulator on max change.
+        for (uint32_t t = 0; t < tile_n; ++t) {{
+            float s = s_score[t];
+            float m_new = fmaxf(m, s);
+            float alpha = expf(m - m_new);   // rescale factor
+            float pt = expf(s - m_new);       // new exp score
+            l = l * alpha + pt;
+            if (tid < head_dim) {{
+                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+            }}
+            m = m_new;
+        }}
+        __syncthreads();
+    }}
+
+    // Normalize by the running sum and write this thread's output dim.
+    if (tid < head_dim) {{
+        out[(q_row * num_heads + q_head) * head_dim + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+    }}
+}}
+",
+        name = name,
+        head_dim = a.head_dim,
+        num_heads = a.num_heads,
+        num_kv_heads = a.num_kv_heads,
+        Bc = BC,
+    )
+}
+
 /// Emit a Contract CUDA kernel for tensor contraction.
 ///
 /// Phase 1: handles single-dimension contraction (generalized matmul).
@@ -999,6 +1145,42 @@ mod tests {
         let kernel = emit_matmul_kernel(&mm, "smid_kernel_42");
         assert!(kernel.contains("__global__ void smid_kernel_42("));
         assert!(!kernel.contains("__global__ void smid_kernel_42_tc("));
+    }
+
+    #[test]
+    fn attention_kernel_emits_flash_attention_structure() {
+        use smid_ir::ops::Attention;
+        let a = Attention {
+            num_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            cache_id: 0,
+        };
+        let kernel = emit_attention_kernel(&a, "smid_kernel_attn");
+        // Real __global__ kernel, not the no-op stub.
+        assert!(kernel.contains("__global__ void smid_kernel_attn("));
+        assert!(!kernel.contains("Attention is handled by the runtime engine"));
+        // Shared-memory K/V load (loaded once per K-tile from global).
+        assert!(kernel.contains("__shared__ float q_tile"));
+        assert!(kernel.contains("__shared__ float k_tile"));
+        assert!(kernel.contains("__shared__ float v_tile"));
+        // Online-softmax: running max + running sum + rescaled accumulator.
+        assert!(kernel.contains("float m = -INFINITY"));
+        assert!(kernel.contains("float l = 0.0f"));
+        assert!(kernel.contains("m_new = fmaxf(m, s)"));
+        assert!(kernel.contains("alpha = expf(m - m_new)"));
+        assert!(kernel.contains("l = l * alpha + pt"));
+        assert!(kernel.contains("acc = acc * alpha"));
+        // Causal mask: row r attends to keys [0, past_len + r] inclusive.
+        assert!(kernel.contains("past_len + q_row + 1u"));
+        // GQA repeat: Q head -> KV head mapping.
+        assert!(kernel.contains("group = num_heads /"));
+        assert!(kernel.contains("kv_h = q_head / group"));
+        // Attention scaling 1/sqrt(head_dim).
+        assert!(kernel.contains("inv_sqrt_d"));
+        assert!(kernel.contains("sqrtf((float)head_dim)"));
+        // Output layout: (num_rows, num_heads, head_dim) flat.
+        assert!(kernel.contains("(q_row * num_heads + q_head) * head_dim + tid"));
     }
 
     #[test]
