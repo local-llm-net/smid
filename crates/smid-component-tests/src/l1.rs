@@ -13,10 +13,13 @@ use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use smid_ir::{
     ir::{Node, NodeId},
-    ops::{DType, MatMul, Op},
+    ops::{
+        Attention, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op,
+        RotaryPositionEmbedding, Softmax,
+    },
     IrModule, TensorId,
 };
-use smid_runtime::engine::Engine;
+use smid_runtime::engine::{Engine, RequestKvCache};
 use smid_storage::{KernelDiffReport, KernelMismatch, Reproducer};
 use std::collections::HashMap;
 
@@ -40,6 +43,8 @@ pub struct KernelCase {
     /// Input bytes for `module.inputs[0]`, packed f32 little-endian.
     pub input_bytes: Vec<u8>,
     /// Weight bytes for the MatMul (`b_is_weight=true`), packed f32 LE.
+    /// Also reused as the gamma bytes for RMSNorm cases (keyed by
+    /// `weight_name`).
     pub weight_bytes: Vec<u8>,
     /// Reference weight bytes. `None` ⇒ use `weight_bytes` (the common
     /// case). Production code uses this when smid's loaded weights have
@@ -50,6 +55,29 @@ pub struct KernelCase {
     pub atol: f64,
     /// Tolerance: relative.
     pub rtol: f64,
+    // --- Fields added for the per-op L1 expansion (RMSNorm, RoPE,
+    //     Elementwise, Softmax, Attention, bf16/tensor-core matmul) ---
+
+    /// Checkpoint-name under which `weight_bytes` is inserted into the
+    /// engine's weight map. MatMul cases use `"W"` (the historical
+    /// default); RMSNorm gamma cases use `"gamma"` (matching the IR's
+    /// `Norm.gamma_name`). Cases with no weight set this to `"W"` and
+    /// leave `weight_bytes` empty.
+    pub weight_name: String,
+    /// Input bytes for `module.inputs[1..]`, packed f32 LE, one entry
+    /// per extra input. Binary Elementwise (Add/Mul) carries `b` here;
+    /// Attention carries `[K, V]` here. Empty for single-input ops.
+    pub extra_input_bytes: Vec<Vec<u8>>,
+    /// Absolute token position threaded into `run_module_at_position`
+    /// for RoPE cases. Ignored for ops that don't read position.
+    pub position: u32,
+    /// Number of KV-cache-building steps for Attention cases. The
+    /// verifier runs the module this many times through
+    /// `run_module_with_kv_cache` (feeding the same Q/K/V each step),
+    /// then compares the final step's output against the reference
+    /// `attention_step` which accumulates the same history. `0` ⇒ use
+    /// the plain `run_module` path (no cache).
+    pub num_kv_steps: u32,
 }
 
 impl KernelCase {
@@ -95,7 +123,495 @@ impl KernelCase {
             reference_weight_bytes: None,
             atol: 1e-4,
             rtol: 1e-3,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
         }
+    }
+
+    // -------------------------------------------------------------------
+    // bf16 + tensor-core MatMul cases. These mirror the engine's CPU
+    // bf16 simulations (`run_matmul_xwt_bf16w_cpu` / `_bf16ab_cpu`) so
+    // the L1 verifier can localise a bf16-weight or WMMA regression at
+    // L1 without a paid L3 run. Tolerances are looser than the f32 path
+    // because bf16 rounding moves every element by up to ~1e-2 rel.
+    // -------------------------------------------------------------------
+
+    /// bf16-weight × f32-activation matmul. The engine rounds the
+    /// weight to bf16 (round-to-nearest-even) then accumulates in f32
+    /// — the CPU simulation of the bf16-weight GPU kernel. Tolerance
+    /// `atol=1e-3, rtol=1e-2` reflects bf16-weight rounding error.
+    pub fn matmul_bf16weight(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..m * k).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let w: Vec<f32> = (0..k * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("W".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        Self {
+            name: format!("matmul-bf16w-{m}x{n}x{k}-seed{seed}"),
+            op_kind: "MatMulBf16W".into(),
+            tag: smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into(),
+            shape: vec![m as u32, n as u32, k as u32],
+            dtypes: ["f32".into(), "bf16".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&a),
+            weight_bytes: f32_slice_to_bytes(&w),
+            reference_weight_bytes: None,
+            // bf16 weight rounding: per-element rel error up to ~2^-8
+            // ≈ 4e-3; rtol=1e-2 leaves headroom, atol=1e-3 covers the
+            // small-magnitude rows.
+            atol: 1e-3,
+            rtol: 1e-2,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    /// bf16 × bf16 tensor-core (WMMA) matmul. The engine rounds BOTH
+    /// activations and weights to bf16 per fma, accumulating in f32 —
+    /// the CPU simulation of the WMMA fragment path. Tolerance
+    /// `atol=1e-3, rtol=1e-2` reflects bf16 rounding on both inputs.
+    pub fn matmul_bf16ab_tensorcore(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..m * k).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let w: Vec<f32> = (0..k * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    a_dtype: DType::Bf16,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("W".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        Self {
+            name: format!("matmul-bf16ab-tc-{m}x{n}x{k}-seed{seed}"),
+            op_kind: "MatMulBf16AB".into(),
+            tag: smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into(),
+            shape: vec![m as u32, n as u32, k as u32],
+            dtypes: ["bf16".into(), "bf16".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&a),
+            weight_bytes: f32_slice_to_bytes(&w),
+            reference_weight_bytes: None,
+            // bf16 on both inputs: error compounds to ~2^-7 rel;
+            // rtol=1e-2 is the established L3 bar for the WMMA path.
+            atol: 1e-3,
+            rtol: 1e-2,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // RMSNorm. Standalone `Op::Norm` module. The engine's CPU path is
+    // `run_rms_norm_cpu`; the verifier reference is
+    // `reference::rms_norm_f32` (independent re-implementation). When
+    // `with_gamma` is true the case ships a gamma vector and the IR's
+    // `gamma_name` is `"gamma"`; the engine multiplies the post-RMS
+    // output by it. Tolerance `atol=1e-5, rtol=1e-5` — RMSNorm is a
+    // pure divide + scale, no transcendentals beyond the sqrt, so f32
+    // CPU paths agree to round-off.
+    // -------------------------------------------------------------------
+
+    /// RMSNorm case. `rows` rows of width `norm_size`. If `with_gamma`
+    /// is true, a per-feature gamma scale is shipped under the name
+    /// `"gamma"` and the IR's `Norm.gamma_name` points at it.
+    pub fn rms_norm(rows: usize, norm_size: usize, with_gamma: bool, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let x: Vec<f32> = (0..rows * norm_size)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect();
+        let gamma: Vec<f32> = (0..norm_size)
+            .map(|_| (rng.f32() - 0.5) * 2.0 + 1.5)
+            .collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Norm(Norm {
+                    normalized_shape: vec![norm_size as u32],
+                    has_gamma: with_gamma,
+                    has_beta: false,
+                    gamma_name: if with_gamma { Some("gamma".into()) } else { None },
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        Self {
+            name: format!(
+                "rmsnorm-{}-{rows}x{norm_size}-seed{seed}",
+                if with_gamma { "gamma" } else { "nogamma" }
+            ),
+            op_kind: "RMSNorm".into(),
+            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            shape: vec![rows as u32, norm_size as u32],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&x),
+            weight_bytes: if with_gamma { f32_slice_to_bytes(&gamma) } else { Vec::new() },
+            reference_weight_bytes: None,
+            atol: 1e-5,
+            rtol: 1e-5,
+            weight_name: "gamma".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // RoPE (Llama split-half). Standalone `Op::RotaryPositionEmbedding`
+    // module. The engine threads `position` via
+    // `run_module_at_position`; the verifier reference is
+    // `reference::rope_f32`. Tolerance `atol=1e-5, rtol=1e-5` — RoPE is
+    // a sin/cos rotation; the f32 CPU paths agree to round-off.
+    // -------------------------------------------------------------------
+
+    /// RoPE case. `num_heads` heads of `head_dim` each, rotated at
+    /// absolute `position` with base frequency `rope_theta`.
+    ///
+    /// Module layout: `inputs[0]` is a 1-element "position token" dummy
+    /// so the engine computes `actual_m = 1` and takes the single-token
+    /// RoPE path (`run_rope_cpu`). The real RoPE input (`num_heads *
+    /// head_dim` elements) is `inputs[1]`, carried in
+    /// `extra_input_bytes[0]`. The RoPE node reads only `inputs[1]`.
+    pub fn rope(num_heads: usize, head_dim: usize, position: u32, rope_theta: f32, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let n = num_heads * head_dim;
+        let x: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                    num_heads: num_heads as u32,
+                    head_dim: head_dim as u32,
+                    rope_theta,
+                    max_position_embeddings: 2048,
+                }),
+                inputs: vec![TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        Self {
+            name: format!(
+                "rope-{num_heads}h{head_dim}d-pos{position}-theta{rope_theta}-seed{seed}"
+            ),
+            op_kind: "RoPE".into(),
+            tag: smid_orchestrate::tag::KERNEL_ROPE.into(),
+            shape: vec![num_heads as u32, head_dim as u32, position],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            // inputs[0] = 1-element dummy so the engine's `actual_m`
+            // (computed from `module.inputs[0].len()`) is 1, selecting
+            // the single-token RoPE path. The real input is in
+            // `extra_input_bytes[0]` → inputs[1].
+            input_bytes: f32_slice_to_bytes(&[0.0f32]),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-5,
+            rtol: 1e-5,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![f32_slice_to_bytes(&x)],
+            position,
+            num_kv_steps: 0,
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Elementwise. Unary (SiLU, GELU, ReLU) uses a single-input
+    // `Op::Elementwise` node; binary (Add, Mul) carries a second input
+    // in `extra_input_bytes`. The engine's CPU path is
+    // `run_elementwise_unary_cpu` / `run_elementwise_cpu`; the verifier
+    // references are `reference::elementwise_unary_f32` /
+    // `reference::elementwise_binary_f32`. Tolerance `atol=1e-5,
+    // rtol=1e-5` — Add/Mul/ReLU are exact; SiLU/GELU use libm `exp`/
+    // `tanh` which agree across the two call sites to round-off.
+    // -------------------------------------------------------------------
+
+    fn elementwise_unary(n: usize, expr: ElementwiseExpr, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        // Keep inputs in [-3, 3] so SiLU/GELU are non-saturated and
+        // gradients of the comparison don't vanish.
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 6.0).collect();
+        let expr_label = match expr {
+            ElementwiseExpr::Silu => "silu",
+            ElementwiseExpr::Gelu => "gelu",
+            ElementwiseExpr::Relu => "relu",
+            _ => "unary",
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Elementwise(Elementwise { expr: expr.clone() }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        Self {
+            name: format!("elementwise-{expr_label}-n{n}-seed{seed}"),
+            op_kind: "Elementwise".into(),
+            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            shape: vec![n as u32],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&a),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-5,
+            rtol: 1e-5,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    fn elementwise_binary(n: usize, expr: ElementwiseExpr, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let b: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let expr_label = match expr {
+            ElementwiseExpr::Add => "add",
+            ElementwiseExpr::Mul => "mul",
+            _ => "binary",
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Elementwise(Elementwise { expr: expr.clone() }),
+                inputs: vec![TensorId(0), TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        Self {
+            name: format!("elementwise-{expr_label}-n{n}-seed{seed}"),
+            op_kind: "Elementwise".into(),
+            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            shape: vec![n as u32],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&a),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-5,
+            rtol: 1e-5,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![f32_slice_to_bytes(&b)],
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    /// SiLU elementwise: `x / (1 + e^-x)`.
+    pub fn elementwise_silu(n: usize, seed: u64) -> Self {
+        Self::elementwise_unary(n, ElementwiseExpr::Silu, seed)
+    }
+    /// GELU elementwise (tanh approximation).
+    pub fn elementwise_gelu(n: usize, seed: u64) -> Self {
+        Self::elementwise_unary(n, ElementwiseExpr::Gelu, seed)
+    }
+    /// ReLU elementwise: `max(0, x)`.
+    pub fn elementwise_relu(n: usize, seed: u64) -> Self {
+        Self::elementwise_unary(n, ElementwiseExpr::Relu, seed)
+    }
+    /// Add elementwise: `a + b` (binary).
+    pub fn elementwise_add(n: usize, seed: u64) -> Self {
+        Self::elementwise_binary(n, ElementwiseExpr::Add, seed)
+    }
+    /// Mul elementwise: `a * b` (binary).
+    pub fn elementwise_mul(n: usize, seed: u64) -> Self {
+        Self::elementwise_binary(n, ElementwiseExpr::Mul, seed)
+    }
+
+    // -------------------------------------------------------------------
+    // Softmax. Standalone `Op::Softmax` module, row-wise over `dim`.
+    // The engine's CPU path is `run_softmax_cpu`; the verifier
+    // reference is `reference::softmax_f32`. Tolerance `atol=1e-4,
+    // rtol=1e-3` — softmax uses `exp` per element and normalises; the
+    // f32 CPU paths agree closely but the max-subtract + exp + sum
+    // chain accumulates a few ulps, so we keep the historical L1 bar
+    // rather than the tight norm/rope bar.
+    // -------------------------------------------------------------------
+
+    /// Softmax case: `rows` rows of width `dim`, row-wise softmax.
+    pub fn softmax(rows: usize, dim: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let x: Vec<f32> = (0..rows * dim)
+            .map(|_| (rng.f32() - 0.5) * 4.0)
+            .collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Softmax(Softmax { dim: dim as u32 }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        Self {
+            name: format!("softmax-{rows}x{dim}-seed{seed}"),
+            op_kind: "Softmax".into(),
+            tag: smid_orchestrate::tag::KERNEL_SOFTMAX.into(),
+            shape: vec![rows as u32, dim as u32],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&x),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-4,
+            rtol: 1e-3,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Attention (MHA + GQA, with KV cache, causal via the cache's
+    // append-then-attend semantics). Standalone `Op::Attention` module
+    // with three inputs (Q, K, V). The verifier runs the module
+    // `num_steps` times through `run_module_with_kv_cache` (feeding the
+    // same Q/K/V each step) to build a KV history, then compares the
+    // final step's output against `reference::attention_step` which
+    // accumulates the same history. Tolerance `atol=1e-3, rtol=1e-3` —
+    // attention chains softmax (exp/sum) with a weighted sum over
+    // `seq_len` V rows; ulp error compounds with seq_len, so we use the
+    // same bar as the matmul projection path.
+    // -------------------------------------------------------------------
+
+    fn attention(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let q = (0..num_heads * head_dim).map(|_| (rng.f32() - 0.5) * 2.0).collect::<Vec<_>>();
+        let k = (0..num_kv_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let v = (0..num_kv_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        // Module layout: `inputs[0]` is a 1-element dummy so the engine
+        // computes `actual_m = 1` and takes the single-token attention
+        // path (`run_attention_with_cache`). Q/K/V are `inputs[1..3]`,
+        // carried in `extra_input_bytes[0..2]`. The Attention node
+        // reads `inputs[1..3]`.
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(3)],
+            outputs: vec![TensorId(4)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Attention(Attention {
+                    num_heads: num_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    cache_id: 0,
+                }),
+                inputs: vec![TensorId(1), TensorId(2), TensorId(3)],
+                outputs: vec![TensorId(4)],
+            }],
+        };
+        let gqa = num_heads != num_kv_heads;
+        Self {
+            name: format!(
+                "attention-{}-{}h{}kvh{}d-steps{num_steps}-seed{seed}",
+                if gqa { "gqa" } else { "mha" },
+                num_heads,
+                num_kv_heads,
+                head_dim
+            ),
+            op_kind: "Attention".into(),
+            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            shape: vec![
+                num_heads as u32,
+                num_kv_heads as u32,
+                head_dim as u32,
+                num_steps,
+            ],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            // inputs[0] = 1-element dummy so `actual_m = 1` →
+            // single-token attention path. Q/K/V are in
+            // `extra_input_bytes[0..2]` → inputs[1..3].
+            input_bytes: f32_slice_to_bytes(&[0.0f32]),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-3,
+            rtol: 1e-3,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![
+                f32_slice_to_bytes(&q),
+                f32_slice_to_bytes(&k),
+                f32_slice_to_bytes(&v),
+            ],
+            position: 0,
+            num_kv_steps: num_steps,
+        }
+    }
+
+    /// MHA attention: `num_heads` Q heads, `num_kv_heads == num_heads`,
+    /// KV cache built over `num_steps` steps.
+    pub fn attention_mha(num_heads: usize, head_dim: usize, num_steps: u32, seed: u64) -> Self {
+        Self::attention(num_heads, num_heads, head_dim, num_steps, seed)
+    }
+
+    /// GQA attention: `num_heads` Q heads share `num_kv_heads` KV heads
+    /// (`group = num_heads / num_kv_heads`), KV cache built over
+    /// `num_steps` steps.
+    pub fn attention_gqa(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        Self::attention(num_heads, num_kv_heads, head_dim, num_steps, seed)
     }
 }
 
@@ -140,6 +656,16 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
     let total = cases.len();
 
     for case in cases {
+        // Concatenation of all input byte buffers (input_bytes followed
+        // by each extra_input_bytes entry) — used for the reproducer's
+        // input hash / b64 so multi-input cases (RoPE, Attention,
+        // binary Elementwise) capture their full input state, not just
+        // `inputs[0]`. For single-input MatMul cases this is identical
+        // to the historical `case.input_bytes` content.
+        let mut all_input_bytes = case.input_bytes.clone();
+        for extra in &case.extra_input_bytes {
+            all_input_bytes.extend_from_slice(extra);
+        }
         match run_one_case(&case) {
             Ok((smid_out, ref_out, compare)) => {
                 if compare.passed {
@@ -163,9 +689,9 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                         weight_hash: Some(
                             blake3::hash(&case.weight_bytes).to_hex().to_string(),
                         ),
-                        input_bytes_b64: Some(B64.encode(&case.input_bytes)),
+                        input_bytes_b64: Some(B64.encode(&all_input_bytes)),
                         input_object_keys: vec![],
-                        input_hash: blake3::hash(&case.input_bytes).to_hex().to_string(),
+                        input_hash: blake3::hash(&all_input_bytes).to_hex().to_string(),
                         expected_output_hash: Some(
                             blake3::hash(&f32_slice_to_bytes(&ref_out)).to_hex().to_string(),
                         ),
@@ -196,9 +722,9 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                     dtypes: case.dtypes.clone(),
                     shape: case.shape.clone(),
                     weight_hash: Some(blake3::hash(&case.weight_bytes).to_hex().to_string()),
-                    input_bytes_b64: Some(B64.encode(&case.input_bytes)),
+                    input_bytes_b64: Some(B64.encode(&all_input_bytes)),
                     input_object_keys: vec![],
-                    input_hash: blake3::hash(&case.input_bytes).to_hex().to_string(),
+                    input_hash: blake3::hash(&all_input_bytes).to_hex().to_string(),
                     expected_output_hash: None,
                     smid_output_hash: None,
                     notes: Some(format!("{}: engine error: {e}", case.name)),
@@ -234,17 +760,59 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         engine.kernel_count()
     );
     let weights = bytes_to_f32_vec(&case.weight_bytes);
-    engine.weights.insert("W".to_string(), weights.clone());
+    // Insert under the case's weight name (MatMul ⇒ "W", RMSNorm ⇒
+    // "gamma"). Cases with no weight ship an empty `weight_bytes` and
+    // a placeholder name, so the insert is a harmless empty vec.
+    engine.weights.insert(case.weight_name.clone(), weights.clone());
 
     let inputs = {
         let mut m = HashMap::new();
         m.insert(case.module.inputs[0], bytes_to_f32_vec(&case.input_bytes));
+        // Feed any extra inputs (binary Elementwise `b`, Attention K/V).
+        for (i, extra) in case.extra_input_bytes.iter().enumerate() {
+            m.insert(case.module.inputs[i + 1], bytes_to_f32_vec(extra));
+        }
         m
     };
-    let smid_out = engine.run_module(&inputs)?;
+
+    // bf16 matmul cases need the engine's CPU bf16 simulation path
+    // enabled. The engine gates this on env vars + an `n*k >= 100_000`
+    // threshold; the bf16 cases below are sized to clear the threshold,
+    // and the env vars only affect matmuls past that threshold, so the
+    // small f32 MatMul cases in the same test process are untouched.
+    let smid_out = match case.op_kind.as_str() {
+        "MatMulBf16W" => {
+            std::env::set_var("SMID_BF16_MATMUL", "1");
+            let r = engine.run_module(&inputs);
+            std::env::remove_var("SMID_BF16_MATMUL");
+            r?
+        }
+        "MatMulBf16AB" => {
+            std::env::set_var("SMID_BF16_MATMUL_ACTIVATIONS", "1");
+            let r = engine.run_module(&inputs);
+            std::env::remove_var("SMID_BF16_MATMUL_ACTIVATIONS");
+            r?
+        }
+        // Attention builds a KV cache over `num_kv_steps` steps. The
+        // engine appends K/V each call and attends over the full
+        // history; the final step's output is what we compare.
+        "Attention" => {
+            let steps = case.num_kv_steps.max(1);
+            let mut cache = RequestKvCache::new();
+            let mut last = Vec::new();
+            for _ in 0..steps {
+                last = engine.run_module_with_kv_cache(&inputs, case.position, &mut cache)?;
+            }
+            last
+        }
+        // RoPE reads the absolute token position; thread it via the
+        // position-aware entry point. All other ops ignore position.
+        "RoPE" => engine.run_module_at_position(&inputs, case.position)?,
+        _ => engine.run_module(&inputs)?,
+    };
 
     let ref_out = match case.op_kind.as_str() {
-        "MatMul" => {
+        "MatMul" | "MatMulBf16W" | "MatMulBf16AB" => {
             let m = case.shape[0] as usize;
             let n = case.shape[1] as usize;
             let k = case.shape[2] as usize;
@@ -253,12 +821,101 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 Some(b) => bytes_to_f32_vec(b),
                 None => weights.clone(),
             };
-            // The engine now applies `x @ W^T` for `b_is_weight`
-            // MatMuls — matches HF projection layout. Mirror that
-            // in the reference; otherwise the synthetic L1 case
-            // disagrees with the engine purely on a transpose
-            // convention, hiding any real kernel divergence.
-            reference::matmul_xwt_f32(&a, &ref_w, m, n, k)
+            // The engine applies `x @ W^T` for `b_is_weight` MatMuls —
+            // matches HF projection layout. Mirror that in the
+            // reference; otherwise the synthetic L1 case disagrees
+            // with the engine purely on a transpose convention, hiding
+            // any real kernel divergence. The bf16 variants round the
+            // weight (and, for the tensor-core case, the activation)
+            // to bf16 before the fma, matching the engine's CPU bf16
+            // simulation bit-for-bit.
+            match case.op_kind.as_str() {
+                "MatMulBf16W" => reference::matmul_xwt_bf16w_f32(&a, &ref_w, m, n, k),
+                "MatMulBf16AB" => reference::matmul_xwt_bf16ab_f32(&a, &ref_w, m, n, k),
+                _ => reference::matmul_xwt_f32(&a, &ref_w, m, n, k),
+            }
+        }
+        "RMSNorm" => {
+            let rows = case.shape[0] as usize;
+            let norm_size = case.shape[1] as usize;
+            let x = bytes_to_f32_vec(&case.input_bytes);
+            let gamma = if case.weight_bytes.is_empty() {
+                None
+            } else {
+                Some(weights.as_slice())
+            };
+            let _ = rows;
+            reference::rms_norm_f32(&x, norm_size, gamma)
+        }
+        "RoPE" => {
+            // shape = [num_heads, head_dim, position]
+            let num_heads = case.shape[0] as usize;
+            let head_dim = case.shape[1] as usize;
+            let _ = num_heads;
+            // The real RoPE input is in extra_input_bytes[0]
+            // (inputs[1]); input_bytes is the 1-element dummy.
+            let x = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            // Recover rope_theta from the IR (the case ctor wrote it
+            // there); default to the Llama 10000.0 if the node isn't a
+            // RoPE (defensive — should not happen for a RoPE case).
+            let theta = case
+                .module
+                .nodes
+                .iter()
+                .find_map(|n| match &n.op {
+                    Op::RotaryPositionEmbedding(r) => Some(r.rope_theta),
+                    _ => None,
+                })
+                .unwrap_or(10000.0);
+            reference::rope_f32(&x, head_dim, case.position, theta)
+        }
+        "Elementwise" => {
+            let expr = case
+                .module
+                .nodes
+                .iter()
+                .find_map(|n| match &n.op {
+                    Op::Elementwise(ew) => Some(ew.expr.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("Elementwise case has no Elementwise op"))?;
+            let a = bytes_to_f32_vec(&case.input_bytes);
+            if matches!(expr, ElementwiseExpr::Add | ElementwiseExpr::Mul) {
+                let b = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+                reference::elementwise_binary_f32(&a, &b, &expr)
+            } else {
+                reference::elementwise_unary_f32(&a, &expr)
+            }
+        }
+        "Softmax" => {
+            // shape = [rows, dim]
+            let dim = case.shape[1] as usize;
+            let x = bytes_to_f32_vec(&case.input_bytes);
+            let nelem = x.len();
+            reference::softmax_f32(&x, dim, nelem)
+        }
+        "Attention" => {
+            // shape = [num_heads, num_kv_heads, head_dim, num_steps]
+            let num_heads = case.shape[0] as usize;
+            let num_kv_heads = case.shape[1] as usize;
+            let head_dim = case.shape[2] as usize;
+            let steps = case.shape[3] as usize;
+            // Q/K/V are in extra_input_bytes[0..2] (inputs[1..3]);
+            // input_bytes is the 1-element dummy.
+            let q = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let k = bytes_to_f32_vec(&case.extra_input_bytes[1]);
+            let v = bytes_to_f32_vec(&case.extra_input_bytes[2]);
+            // Mirror the engine: append the same K/V each step and
+            // attend over the accumulated history. The final step's
+            // output is the compared tensor.
+            let mut layer = reference::RefKvLayer::default();
+            let mut last = Vec::new();
+            for _ in 0..steps.max(1) {
+                last = reference::attention_step(
+                    num_heads, num_kv_heads, head_dim, &q, &k, &v, &mut layer,
+                );
+            }
+            last
         }
         other => anyhow::bail!("L1 verifier: unknown op kind {other}"),
     };
@@ -324,5 +981,124 @@ mod tests {
         assert_eq!(repro.op_kind, "MatMul");
         assert!(repro.expected_output_hash.is_some());
         assert!(repro.smid_output_hash.is_some());
+    }
+
+    // --- Per-op L1 cases. On the CPU fallback the runtime *is* the
+    //     reference, so each of these must pass; the signal value is
+    //     GPU divergence, which a future vast.ai L1 run will surface as
+    //     `failed`. ---
+
+    #[test]
+    fn rms_norm_cases_pass_on_cpu_path() {
+        let cases = vec![
+            KernelCase::rms_norm(2, 16, false, 21),
+            KernelCase::rms_norm(4, 32, true, 22),
+            KernelCase::rms_norm(1, 64, true, 23),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 3);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn rope_cases_pass_on_cpu_path() {
+        let cases = vec![
+            KernelCase::rope(4, 64, 0, 10000.0, 31),
+            KernelCase::rope(8, 128, 5, 10000.0, 32),
+            // SmolLM2 uses rope_theta = 1000000.0.
+            KernelCase::rope(4, 64, 7, 1_000_000.0, 33),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 3);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn elementwise_cases_pass_on_cpu_path() {
+        let cases = vec![
+            KernelCase::elementwise_silu(64, 41),
+            KernelCase::elementwise_gelu(64, 42),
+            KernelCase::elementwise_relu(64, 43),
+            KernelCase::elementwise_add(64, 44),
+            KernelCase::elementwise_mul(64, 45),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 5);
+        assert_eq!(report.passed, 5);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn softmax_cases_pass_on_cpu_path() {
+        let cases = vec![
+            KernelCase::softmax(2, 32, 51),
+            KernelCase::softmax(4, 64, 52),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 2);
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn attention_cases_pass_on_cpu_path() {
+        // MHA: 4 heads, head_dim 32, 3 cache steps.
+        // GQA: 8 Q heads share 2 KV heads (group=4), head_dim 32, 4 steps.
+        let cases = vec![
+            KernelCase::attention_mha(4, 32, 3, 61),
+            KernelCase::attention_gqa(8, 2, 32, 4, 62),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 2);
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn bf16_matmul_cases_pass_on_cpu_path() {
+        // n*k must clear the engine's 100_000-element bf16-sim gate.
+        // 4x320x320 ⇒ n*k = 102_400; 2x400x320 ⇒ n*k = 128_000.
+        let cases = vec![
+            KernelCase::matmul_bf16weight(4, 320, 320, 71),
+            KernelCase::matmul_bf16ab_tensorcore(2, 400, 320, 72),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 2);
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn full_l1_suite_passes_on_cpu_path() {
+        // One case per op family + the existing f32 matmul shapes, to
+        // guard against a regression in any single op's wiring.
+        let cases = vec![
+            KernelCase::matmul_f32(8, 8, 8, 1),
+            KernelCase::matmul_bf16weight(4, 320, 320, 71),
+            KernelCase::matmul_bf16ab_tensorcore(2, 400, 320, 72),
+            KernelCase::rms_norm(2, 16, true, 21),
+            KernelCase::rope(4, 64, 3, 10000.0, 31),
+            KernelCase::elementwise_silu(32, 41),
+            KernelCase::elementwise_gelu(32, 42),
+            KernelCase::elementwise_relu(32, 43),
+            KernelCase::elementwise_add(32, 44),
+            KernelCase::elementwise_mul(32, 45),
+            KernelCase::softmax(2, 32, 51),
+            KernelCase::attention_mha(4, 32, 3, 61),
+            KernelCase::attention_gqa(8, 2, 32, 4, 62),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 13);
+        assert_eq!(report.passed, 13);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
     }
 }

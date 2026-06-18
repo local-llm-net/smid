@@ -41,6 +41,280 @@ pub fn matmul_xwt_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec
     c
 }
 
+// ---------------------------------------------------------------------------
+// Per-op reference implementations, re-implemented from the engine spec
+// (engine.rs:1495-1978) WITHOUT importing smid-runtime. Each mirrors the
+// engine's CPU fallback bit-for-bit so the L1 verifier can localise a
+// fused-megakernel regression to a single op at L1 (today the CPU path
+// is the reference, so these pass on CPU; the signal is GPU divergence).
+// ---------------------------------------------------------------------------
+
+/// RMSNorm reference. Mirrors `Engine::run_rms_norm_cpu` (engine.rs:1705):
+/// per row of width `norm_size`, `out = x / sqrt(mean(x^2) + 1e-5)`,
+/// then element-wise `* gamma` if provided. Beta unused (Llama has no
+/// beta; hook for future LayerNorm).
+pub fn rms_norm_f32(x: &[f32], norm_size: usize, gamma: Option<&[f32]>) -> Vec<f32> {
+    let rows = x.len() / norm_size;
+    let mut out = x.to_vec();
+    for row in 0..rows {
+        let off = row * norm_size;
+        let sum_sq: f32 = out[off..off + norm_size].iter().map(|v| v * v).sum();
+        let rms = (sum_sq / norm_size as f32 + 1e-5f32).sqrt();
+        let inv_rms = 1.0 / rms;
+        for i in off..off + norm_size {
+            out[i] *= inv_rms;
+        }
+        if let Some(g) = gamma {
+            let lim = norm_size.min(g.len());
+            for j in 0..lim {
+                out[off + j] *= g[j];
+            }
+        }
+    }
+    out
+}
+
+/// RoPE reference, HuggingFace Llama split-half convention. Mirrors
+/// `Engine::run_rope_cpu` (engine.rs:1791): for each head's
+/// `(head_dim,)` slice, rotate `(x[j], x[j + head_dim/2])` for
+/// `j in 0..head_dim/2` by `pos * freq` where
+/// `freq = 1 / theta^(2j / head_dim)`.
+pub fn rope_f32(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f32> {
+    let mut out = x.to_vec();
+    let half = head_dim / 2;
+    let n = out.len();
+    for head_start in (0..n).step_by(head_dim) {
+        if head_start + head_dim > n {
+            break;
+        }
+        for j in 0..half {
+            let freq = 1.0 / rope_theta.powf((2 * j) as f32 / head_dim as f32);
+            let cos = (pos as f32 * freq).cos();
+            let sin = (pos as f32 * freq).sin();
+            let x0 = out[head_start + j];
+            let x1 = out[head_start + half + j];
+            out[head_start + j] = x0 * cos - x1 * sin;
+            out[head_start + half + j] = x1 * cos + x0 * sin;
+        }
+    }
+    out
+}
+
+/// Unary elementwise reference. Mirrors `Engine::run_elementwise_unary_cpu`
+/// (engine.rs:1748). SiLU = `x / (1 + e^-x)`; GELU = tanh-approx; ReLU;
+/// Rsqrt = `1 / sqrt(x)`.
+pub fn elementwise_unary_f32(
+    a: &[f32],
+    expr: &smid_ir::ops::ElementwiseExpr,
+) -> Vec<f32> {
+    a.iter()
+        .map(|&v| match expr {
+            smid_ir::ops::ElementwiseExpr::Silu => v / (1.0 + (-v).exp()),
+            smid_ir::ops::ElementwiseExpr::Gelu => {
+                let cdf = 0.5 * (1.0 + (0.7978845608 * (v + 0.044715 * v * v * v)).tanh());
+                v * cdf
+            }
+            smid_ir::ops::ElementwiseExpr::Relu => if v > 0.0 { v } else { 0.0 },
+            smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
+            _ => v,
+        })
+        .collect()
+}
+
+/// Binary elementwise reference. Mirrors `Engine::run_elementwise_cpu`
+/// (engine.rs:1732). Add / Mul over the min-length prefix.
+pub fn elementwise_binary_f32(
+    a: &[f32],
+    b: &[f32],
+    expr: &smid_ir::ops::ElementwiseExpr,
+) -> Vec<f32> {
+    let n = a.len().min(b.len());
+    let mut out = vec![0.0f32; n];
+    match expr {
+        smid_ir::ops::ElementwiseExpr::Add => {
+            for i in 0..n {
+                out[i] = a[i] + b[i];
+            }
+        }
+        smid_ir::ops::ElementwiseExpr::Mul => {
+            for i in 0..n {
+                out[i] = a[i] * b[i];
+            }
+        }
+        _ => out.copy_from_slice(&a[..n]),
+    }
+    out
+}
+
+/// Softmax reference over the last dim. Mirrors `Engine::run_softmax_cpu`
+/// (engine.rs:1666): row-wise max-subtract + exp + normalise when
+/// `nelem % dim == 0`, else full-tensor softmax.
+pub fn softmax_f32(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
+    let mut out = x.to_vec();
+    if dim == 0 || nelem % dim != 0 {
+        let max_val = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = x.iter().map(|v| (v - max_val).exp()).sum();
+        let inv_sum = 1.0 / sum;
+        for o in &mut out {
+            *o = ((*o - max_val).exp()) * inv_sum;
+        }
+    } else {
+        let rows = nelem / dim;
+        for row in 0..rows {
+            let off = row * dim;
+            let max_val = out[off..off + dim]
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = out[off..off + dim]
+                .iter()
+                .map(|v| (v - max_val).exp())
+                .sum();
+            let inv_sum = 1.0 / sum;
+            for i in off..off + dim {
+                out[i] = ((out[i] - max_val).exp()) * inv_sum;
+            }
+        }
+    }
+    out
+}
+
+/// One layer's KV history for the attention reference (mirrors
+/// `engine::LayerCache`).
+#[derive(Default, Clone)]
+pub struct RefKvLayer {
+    /// Concatenated K tensors, length `step_count * num_kv_heads * head_dim`.
+    pub k: Vec<f32>,
+    /// Concatenated V tensors, same shape as `k`.
+    pub v: Vec<f32>,
+    /// Number of steps already stored.
+    pub step_count: u32,
+}
+
+/// Single-step attention with KV cache. Mirrors
+/// `Engine::run_attention_with_cache` (engine.rs:1896): append `k_now`
+/// / `v_now` to the layer, then for each Q head compute
+/// `softmax(Q_h · K_hist^T / sqrt(d)) · V_hist` with GQA broadcasting
+/// (`group = num_heads / num_kv_heads`; Q head `h` uses KV head
+/// `h / group`).
+pub fn attention_step(
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    q_now: &[f32],
+    k_now: &[f32],
+    v_now: &[f32],
+    layer: &mut RefKvLayer,
+) -> Vec<f32> {
+    layer.k.extend_from_slice(k_now);
+    layer.v.extend_from_slice(v_now);
+    layer.step_count += 1;
+    let seq_len = layer.step_count as usize;
+    let kv_per_step = num_kv_heads * head_dim;
+    let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
+    let group = num_heads / num_kv_heads.max(1);
+    let mut out = vec![0.0f32; num_heads * head_dim];
+    for h in 0..num_heads {
+        let kv_h = h / group.max(1);
+        let q_off = h * head_dim;
+        let mut scores = Vec::with_capacity(seq_len);
+        for t in 0..seq_len {
+            let k_off = t * kv_per_step + kv_h * head_dim;
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q_now[q_off + d] * layer.k[k_off + d];
+            }
+            scores.push(dot * inv_sqrt_d);
+        }
+        let mut max_s = f32::NEG_INFINITY;
+        for &s in &scores {
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut sum = 0.0f32;
+        for s in &mut scores {
+            *s = (*s - max_s).exp();
+            sum += *s;
+        }
+        let inv_sum = 1.0 / sum;
+        for s in &mut scores {
+            *s *= inv_sum;
+        }
+        let out_off = h * head_dim;
+        for t in 0..seq_len {
+            let v_off = t * kv_per_step + kv_h * head_dim;
+            let w = scores[t];
+            for d in 0..head_dim {
+                out[out_off + d] += w * layer.v[v_off + d];
+            }
+        }
+    }
+    out
+}
+
+// --- bf16 helpers --------------------------------------------------------
+
+/// f32 → bf16 bit pattern, round-to-nearest-even. Re-implemented from
+/// `smid_runtime::dtype::f32_to_bf16_bits` so the L1 bf16-weight /
+/// tensor-core references match the engine's CPU bf16 simulation
+/// bit-for-bit without importing smid-runtime.
+#[inline]
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        // NaN — canonicalise to a quiet bf16 NaN.
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x7fff + ((bits >> 16) & 1);
+    ((bits + rounding_bias) >> 16) as u16
+}
+
+/// Inverse of [`f32_to_bf16_bits`]: bf16 bit pattern → f32 (zero-extend
+/// the mantissa).
+#[inline]
+pub fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+/// `C = A @ W^T` with W rounded to bf16 first (f32 activations, f32
+/// accumulator). Mirrors `Engine::run_matmul_xwt_bf16w_cpu`
+/// (engine.rs:1609) — the CPU simulation of the bf16-weight GPU kernel.
+pub fn matmul_xwt_bf16w_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                let w_bf = bf16_bits_to_f32(f32_to_bf16_bits(w[ni * k + ki]));
+                acc += a[mi * k + ki] * w_bf;
+            }
+            c[mi * n + ni] = acc;
+        }
+    }
+    c
+}
+
+/// `C = A @ W^T` with BOTH A and W rounded to bf16 per fma, accumulated
+/// in f32. Mirrors `Engine::run_matmul_xwt_bf16ab_cpu` (engine.rs:1639)
+/// — the CPU simulation of the tensor-core (WMMA) kernel which consumes
+/// bf16 fragments for both inputs.
+pub fn matmul_xwt_bf16ab_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for mi in 0..m {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                let a_bf = bf16_bits_to_f32(f32_to_bf16_bits(a[mi * k + ki]));
+                let w_bf = bf16_bits_to_f32(f32_to_bf16_bits(w[ni * k + ki]));
+                acc += a_bf * w_bf;
+            }
+            c[mi * n + ni] = acc;
+        }
+    }
+    c
+}
+
 /// Compare two output tensors with absolute + relative tolerance.
 pub fn compare(
     smid: &[f32],

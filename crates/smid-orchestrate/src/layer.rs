@@ -101,6 +101,11 @@ pub mod tag {
     pub const KERNEL_GATHER: &str = "kernel:gather";
     /// `kernel:reduce`
     pub const KERNEL_REDUCE: &str = "kernel:reduce";
+    /// `kernel:fused-block` — tag for the forthcoming fused-megakernel
+    /// block (one megakernel per transformer layer). Defined here so
+    /// the L1 verifier + campaign YAML can reference it before the
+    /// kernel itself lands; not yet wired to any `KernelCase`.
+    pub const KERNEL_FUSED_BLOCK: &str = "kernel:fused-block";
 
     /// `engine:exec_matmul`
     pub const ENGINE_EXEC_MATMUL: &str = "engine:exec_matmul";
@@ -145,6 +150,7 @@ pub mod tag {
         KERNEL_ROPE,
         KERNEL_GATHER,
         KERNEL_REDUCE,
+        KERNEL_FUSED_BLOCK,
         ENGINE_EXEC_MATMUL,
         ENGINE_EXEC_CONST_FOLDED,
         ENGINE_RUN_MODULE,
