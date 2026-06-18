@@ -46,6 +46,7 @@ pub mod inventory;
 pub mod job;
 pub mod layer;
 pub mod orchestrator;
+pub mod progress;
 pub mod provider;
 pub mod triage;
 pub mod volume;

@@ -924,6 +924,15 @@ async fn cmd_orchestrate(
                 if let Some(reason) = report.failure_reason.as_deref() {
                     println!("    failure_reason: {reason}");
                 }
+                // Append a per-run summary to the local `progress/runs/`
+                // journal when a progress dir is configured (opt-in via
+                // `progress/` or `SMID_PROGRESS_DIR`). No-op otherwise,
+                // so campaigns without a local journal are unaffected.
+                if let Err(e) =
+                    smid_orchestrate::progress::write_local_progress(&report, i + 1, total)
+                {
+                    tracing::warn!("progress: write_local_progress failed: {e:#}");
+                }
             }
             Err(e) => {
                 failed += 1;

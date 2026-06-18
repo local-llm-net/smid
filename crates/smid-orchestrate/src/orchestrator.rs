@@ -283,6 +283,13 @@ where
             headline.as_ref(),
         );
         let _ = TelemetryStore::new(self.storage.clone()).put(&record).await;
+        // Mirror the full per-run report to `runs/{run_id}/report.md` —
+        // the documented per-run report slot. Best-effort: a failed
+        // mirror must not abort run completion (the telemetry record is
+        // already durably written above).
+        if let Err(e) = crate::progress::mirror_report(&self.storage, &record).await {
+            tracing::warn!("progress: mirror_report failed: {e:#}");
+        }
 
         if matches!(job_outcome, JobOutcome::Success) {
             let _ = dedup

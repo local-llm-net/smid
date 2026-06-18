@@ -19,6 +19,15 @@ Layer support today: **L0** (`smid component-tests smoke`, CPU-only, `python:3.1
 
 Spend guard rails: `--confirm-spend` is required for live provisioning; `--dry-run` parses + prints the matrix and exits. `SpendTracker` enforces per-job + per-session caps; provider's `provision` has try/destroy-on-error; `terminate_instance` double-DELETEs failed-boot stopped contracts; `smid storage vastai-orphans [--destroy]` is the label-gated leak-detector.
 
+## Progress
+
+Live dev-loop + GPU-run log: see `progress/CURRENT.md` (regenerable; chronological entries in `progress/runs/` and `progress/iterations/`). The orchestrator mirrors every run to `runs/{run_id}/report.md` in the object store on completion; subagents append one file per iteration via `scripts/progress.sh log` per `progress/README.md` — never edit an existing entry. The lead refreshes this snapshot with `scripts/progress.sh rollup`.
+
+Snapshot (2026-06-18):
+- Iterations: `fusion-dispatch-resolver-elementwise` (workstream A — #63 engine `smid_fused_<id>` resolver + `(Elementwise,Elementwise)` fusion), `attention-kernel-and-l1-safety-net` (workstreams C+D — flash-attention tiled kernel for `Op::Attention` + L1 safety net for RMSNorm/RoPE/elementwise/softmax/attention + bf16/tensor-core). All committed (`946fe3c`, `2d0a990`, `20f08b6`); 330 tests passing.
+- Last run: L0 · l0-real · Success — $0.02 — cca58490-… (progress-log system validated end-to-end against live vast.ai + B2).
+- Next: workstream B (device-resident activations) — the lever that makes fused matmul+epilogue a net win and unblocks `(MatMul,Elementwise)` fusion + the attention GPU dispatch; will land gated behind an env flag so the validated CPU baseline stays the default until GPU validation.
+
 ## Read these first
 
 In this order:
