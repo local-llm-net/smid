@@ -34,8 +34,14 @@ pub fn capture(
     module_hash: impl Into<String>,
 ) -> Result<ModuleFingerprint> {
     let mut fp = ModuleFingerprint::new(module_hash);
+    // The observer receives `&Activation` (host or device). The flag-off
+    // L2 path keeps every activation host-resident, so `host_vec` is a
+    // cheap clone with no device touch; on a GPU box with
+    // `SMID_DEVICE_ACTIVATIONS=1` it dtohs once per node for hashing.
+    let dev = engine.cuda_dev();
     engine.run_module_with_observer(inputs, &engine.weights.clone(), |node_id, op_kind, out| {
-        fp.push(NodeFingerprint::from_output(node_id.0, op_kind, out));
+        let bytes = out.host_vec(dev.as_ref()).unwrap_or_default();
+        fp.push(NodeFingerprint::from_output(node_id.0, op_kind, &bytes));
     })?;
     Ok(fp)
 }

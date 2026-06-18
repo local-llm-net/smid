@@ -259,6 +259,9 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
             out.push('\n');
         }
     }
+    // Fixed-name helper kernel (device K/V cache append, workstream B).
+    // Not tied to an IR node; the engine resolves it by name.
+    out.push_str(&kernels::emit_kvwrite_helper());
     out.push_str("} // extern \"C\"\n");
     out
 }

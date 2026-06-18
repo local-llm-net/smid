@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use cudarc::driver::DeviceSlice;
 use smid_ir::{ir::NodeId, ops::Op, IrModule, TensorId};
 
 /// A compiled kernel entry point.
@@ -28,6 +29,188 @@ pub enum KernelEntry {
     },
     /// Placeholder for unimplemented ops.
     Stub,
+}
+
+/// Where an activation currently lives — host `Vec<f32>` or a device
+/// `CudaSlice<f32>`.
+///
+/// Workstream B (`SMID_DEVICE_ACTIVATIONS=1`): the engine keeps GPU-op
+/// outputs on the device across consecutive ops (matmul → norm →
+/// elementwise → …) so the megakernel chain never round-trips
+/// activations through HBM. CPU-boundary ops (Gather, Reduce, the
+/// returned logits, the observer) sync back to host via the lazy
+/// `to_host`/`to_device` helpers. With the flag **off** every
+/// activation is `Host` and the dispatch is bit-identical to the
+/// all-CPU path — no device is touched, no copies are paid.
+///
+/// `Device` holds an `Arc<CudaSlice>` so an `Activation` is `Clone`
+/// (cheap ref-bump on the device side, matching the host `Vec` clone
+/// the all-CPU path already pays when inserting into `tensors`).
+#[derive(Debug, Clone)]
+pub enum Activation {
+    /// Host-resident activation (the only variant on the flag-off path).
+    Host(Vec<f32>),
+    /// Device-resident activation (flag-on GPU-op output).
+    Device(std::sync::Arc<cudarc::driver::CudaSlice<f32>>),
+}
+
+impl Activation {
+    /// Element count, regardless of where the activation lives.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Host(v) => v.len(),
+            Self::Device(d) => d.len(),
+        }
+    }
+
+    /// `true` if this activation holds zero elements.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrow as a host slice if already host-resident; else `None`.
+    pub fn as_host(&self) -> Option<&[f32]> {
+        match self {
+            Self::Host(v) => Some(v.as_slice()),
+            Self::Device(_) => None,
+        }
+    }
+
+    /// Borrow as a device slice if already device-resident; else `None`.
+    pub fn as_device(&self) -> Option<&std::sync::Arc<cudarc::driver::CudaSlice<f32>>> {
+        match self {
+            Self::Host(_) => None,
+            Self::Device(d) => Some(d),
+        }
+    }
+
+    /// Ensure this activation is device-resident, htod-copying in place if
+    /// it is currently host. Memoized: a second call is a no-op. Flag-on
+    /// path only — requires a device. The returned `&CudaSlice` borrows the
+    /// activation for the same lifetime as `&mut self`.
+    pub fn to_device<'a>(
+        &'a mut self,
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    ) -> Result<&'a cudarc::driver::CudaSlice<f32>> {
+        if let Self::Device(_) = &*self {
+            // already device-resident
+        } else {
+            let v = std::mem::replace(self, Self::Host(Vec::new()));
+            let host = match v {
+                Self::Host(h) => h,
+                _ => unreachable!(),
+            };
+            *self = Self::Device(std::sync::Arc::new(dev.htod_copy(host)?));
+        }
+        // Re-borrow `self` immutably so the returned `&CudaSlice` carries
+        // the outer `'a` lifetime (matching `&*self` rather than the
+        // transient `&mut` match binding).
+        match &*self {
+            Self::Device(d) => Ok(d.as_ref()),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Ensure this activation is host-resident, dtoh-copying in place if it
+    /// is currently device. Memoized. `dev` is only touched when the
+    /// current variant is `Device`; on the flag-off path every activation
+    /// is `Host` and this is a cheap borrow with no device touch.
+    pub fn to_host(
+        &mut self,
+        dev: Option<&std::sync::Arc<cudarc::driver::CudaDevice>>,
+    ) -> Result<&[f32]> {
+        if let Self::Host(v) = self {
+            return Ok(v.as_slice());
+        }
+        let dev = dev.ok_or_else(|| {
+            anyhow::anyhow!("Activation::to_host: device required to sync a Device activation")
+        })?;
+        let v = std::mem::replace(self, Self::Host(Vec::new()));
+        let d = match v {
+            Self::Device(a) => a,
+            _ => unreachable!(),
+        };
+        let host = dev.dtoh_sync_copy(d.as_ref())?;
+        *self = Self::Host(host);
+        match self {
+            Self::Host(v) => Ok(v.as_slice()),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Borrow as a host slice, dtoh-copying only if currently device.
+    /// On the flag-off path every activation is `Host`, so this is a
+    /// free borrow with no copy — identical to today's `&[f32]` path. On
+    /// the flag-on path a `Device` input to a host-boundary op dtohs once.
+    pub fn host_view<'a>(
+        &'a self,
+        dev: Option<&std::sync::Arc<cudarc::driver::CudaDevice>>,
+    ) -> Result<std::borrow::Cow<'a, [f32]>> {
+        match self {
+            Self::Host(v) => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
+            Self::Device(d) => {
+                let dev = dev.ok_or_else(|| {
+                    anyhow::anyhow!("Activation::host_view: device required for a Device activation")
+                })?;
+                Ok(std::borrow::Cow::Owned(dev.dtoh_sync_copy(d.as_ref())?))
+            }
+        }
+    }
+
+    /// Get a device handle, htod-copying only if currently host. Returns
+    /// an owned `Arc<CudaSlice>` so the caller need not hold a borrow on
+    /// the `Activation`: `Device` inputs reuse the existing slice (Arc
+    /// bump, no copy), `Host` inputs htod once.
+    pub fn device_arc(
+        &self,
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    ) -> Result<std::sync::Arc<cudarc::driver::CudaSlice<f32>>> {
+        match self {
+            Self::Device(d) => Ok(d.clone()),
+            Self::Host(h) => Ok(std::sync::Arc::new(dev.htod_copy(h.clone())?)),
+        }
+    }
+
+    /// Non-mutating host copy: returns an owned `Vec<f32>`, dtoh-copying if
+    /// the activation is currently device. Used by observer captures that
+    /// receive `&Activation` (immutable). `dev` is only needed for the
+    /// `Device` variant; `None` is fine on the flag-off path.
+    pub fn host_vec(
+        &self,
+        dev: Option<&std::sync::Arc<cudarc::driver::CudaDevice>>,
+    ) -> Result<Vec<f32>> {
+        match self {
+            Self::Host(v) => Ok(v.clone()),
+            Self::Device(d) => {
+                let dev = dev.ok_or_else(|| {
+                    anyhow::anyhow!("Activation::host_vec: device required for a Device activation")
+                })?;
+                Ok(dev.dtoh_sync_copy(d.as_ref())?)
+            }
+        }
+    }
+
+    /// Consume into an owned host `Vec<f32>`, dtoh-copying if device.
+    pub fn into_host_vec(
+        mut self,
+        dev: Option<&std::sync::Arc<cudarc::driver::CudaDevice>>,
+    ) -> Result<Vec<f32>> {
+        self.to_host(dev)?;
+        match std::mem::replace(&mut self, Self::Host(Vec::new())) {
+            Self::Host(v) => Ok(v),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Read the `SMID_DEVICE_ACTIVATIONS` flag (`=1` to enable). Mirrors the
+/// `SMID_BF16_MATMUL` idiom: read fresh per invocation, default off, so the
+/// validated CPU baseline is the default and the device path only runs on a
+/// GPU box where it can be validated by the L1 harness.
+fn device_activations() -> bool {
+    std::env::var("SMID_DEVICE_ACTIVATIONS")
+        .map(|v| v == "1")
+        .unwrap_or(false)
 }
 
 /// Engine-facing view of the codegen fusion pass: which nodes fold into
@@ -110,6 +293,16 @@ pub struct Engine {
     /// Falls through to the naive kernel for decode (m=1) and any
     /// non-aligned batch size.
     tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
+    /// Per-Norm-node device-resident gamma (RMSNorm scale), uploaded once at
+    /// compile time so the device Norm kernel never re-copies it per step.
+    /// Empty unless a CUDA device is present. Tiny (hidden_dim floats).
+    device_norm_gamma: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>>,
+    /// Max KV-cache row capacity for the device-resident cache (one value
+    /// for all layers), sized from the module's
+    /// `RotaryPositionEmbedding.max_position_embeddings` at compile time.
+    /// `None` when there's no RoPE op / no CUDA device — device attention
+    /// then falls back to the host cache path.
+    device_kv_capacity_rows: Option<u32>,
 }
 
 /// Execution target: GPU or CPU.
@@ -361,6 +554,13 @@ impl Engine {
                 }
             }
         }
+        // Workstream B — fixed-name device K/V-cache append helper.
+        // Emitted once per module by `build_cu_source` (not tied to an
+        // IR node); listed here so `dev.get_func("smid_module",
+        // "smid_kvwrite")` resolves when the device-attention path
+        // appends RoPE'd K/V rows into the pre-allocated device cache.
+        kernel_names.push("smid_kvwrite");
+
         // Task #63 — engine-side `smid_fused_<id>` resolver. The
         // codegen's group-based emitter emits `smid_fused_<head>` (and
         // NOT the per-node `smid_kernel_<id>`) for every multi-node
@@ -384,17 +584,25 @@ impl Engine {
         let mut device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>> =
             HashMap::new();
         let mut tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
+        // Workstream B — device-resident activations. Register every op
+        // the engine can GPU-dispatch (not just weighted MatMul) and
+        // upload the Norm gamma once, so the runtime
+        // `SMID_DEVICE_ACTIVATIONS` flag alone decides CPU-vs-GPU
+        // dispatch — no recompile needed to flip it. With the flag off
+        // these registrations are inert: the dispatch arms only consult
+        // `self.kernels` for non-MatMul ops when the flag is on.
+        let mut device_norm_gamma: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>> =
+            HashMap::new();
+        // One capacity for all layers, taken from the module's RoPE op.
+        let mut device_kv_capacity_rows: Option<u32> = None;
         for node in &module.nodes {
-            // Only register kernels we actually intend to call
-            // GPU-side. Today: weighted MatMul. Everything else
-            // stays on the CPU reference inside `run_module_inner`.
+            let name_sym = format!("smid_kernel_{}", node.id.0);
+            let (grid, block) = launch_dims_for(&node.op);
             if let Op::MatMul(m) = &node.op {
                 if m.b_is_weight {
                     let Some(name) = m.weight_name.as_ref() else { continue };
                     let Some(w_host) = weights.get(name) else { continue };
-                    let name_sym = format!("smid_kernel_{}", node.id.0);
                     let Some(func) = dev.get_func("smid_module", &name_sym) else { continue };
-                    let (grid, block) = launch_dims_for(&node.op);
                     if bf16_node_ids.contains(&node.id) {
                         // Convert f32 → bf16 with the host-side
                         // RTNE helper, upload as a `CudaSlice<u16>`
@@ -431,6 +639,37 @@ impl Engine {
                         device_weights.insert(node.id, w_dev);
                     }
                 }
+                // Non-weighted (two-activation) MatMul stays
+                // CPU-resident to preserve the existing dispatch —
+                // `exec_matmul` only GPU-launches when a kernel was
+                // registered, which we deliberately don't do here.
+                continue;
+            }
+            // Device-op kernel registration (flag-gated at dispatch
+            // time). `func` is the per-node `smid_kernel_<id>` symbol,
+            // already in PTX for every node.
+            if let Some(func) = dev.get_func("smid_module", &name_sym) {
+                match &node.op {
+                    Op::Norm(n) => {
+                        kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
+                        if let Some(gname) = n.gamma_name.as_deref() {
+                            if let Some(g_host) = weights.get(gname) {
+                                let g_dev = dev.htod_copy(g_host.clone())?;
+                                device_norm_gamma.insert(node.id, g_dev);
+                            }
+                        }
+                    }
+                    Op::RotaryPositionEmbedding(r) => {
+                        kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
+                        if device_kv_capacity_rows.is_none() {
+                            device_kv_capacity_rows = Some(r.max_position_embeddings);
+                        }
+                    }
+                    Op::Softmax(_) | Op::Elementwise(_) | Op::Attention(_) => {
+                        kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
+                    }
+                    _ => {}
+                }
             }
         }
         let _ = Box::leak(Box::new(tmp));
@@ -444,6 +683,8 @@ impl Engine {
             device_weights,
             device_weights_bf16,
             tc_kernels,
+            device_norm_gamma,
+            device_kv_capacity_rows,
         })
     }
 
@@ -452,14 +693,22 @@ impl Engine {
     /// pre-loaded `CudaSlice<f32>` for this node's weight tensor (or
     /// `CudaSlice<u16>` for the bf16-promoted path — same launch
     /// shape, the kernel reinterprets the bits as `__nv_bfloat16`).
+    ///
+    /// `dev_act` selects the residency of the result: when true
+    /// (`SMID_DEVICE_ACTIVATIONS=1`) the input is reused-or-htod'd and
+    /// the output stays on device (no dtoh) so the next op in the
+    /// device-resident chain consumes it directly. When false the
+    /// input is htod'd and the output is dtoh'd — bit-identical to the
+    /// pre-B host round-trip path.
     fn exec_weighted_matmul_dev(
         &self,
         node_id: NodeId,
-        a: &[f32],
+        a: &Activation,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<Vec<f32>> {
+        dev_act: bool,
+    ) -> Result<Activation> {
         let Some(dev) = self._cuda_dev.as_ref() else {
             anyhow::bail!(
                 "exec_weighted_matmul_dev: no CUDA device for node {:?}",
@@ -473,7 +722,11 @@ impl Engine {
             );
         };
         use cudarc::driver::LaunchAsync;
-        let a_dev = dev.htod_copy(a.to_vec())?;
+        // Reuse the device slice if `a` is already device-resident;
+        // otherwise htod once. The Arc is held across the launch so the
+        // slice stays alive regardless of the source `Activation`.
+        let a_dev = a.device_arc(dev)?;
+        let a_ref = a_dev.as_ref();
         let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
         // bf16 path takes precedence: if this node was promoted at
         // compile time, only `device_weights_bf16` has its W. The
@@ -527,10 +780,10 @@ impl Engine {
                     unsafe {
                         tc_func.clone().launch(
                             cfg,
-                            (&a_dev, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
+                            (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                         )?;
                     }
-                    return Ok(dev.dtoh_sync_copy(&c_dev)?);
+                    return self.finish_dev_matmul(dev, c_dev, dev_act);
                 }
             }
 
@@ -548,10 +801,10 @@ impl Engine {
             unsafe {
                 func.clone().launch(
                     cfg,
-                    (&a_dev, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
+                    (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                 )?;
             }
-            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+            return self.finish_dev_matmul(dev, c_dev, dev_act);
         }
 
         // f32 path: same runtime-derived launch dims as before.
@@ -573,10 +826,331 @@ impl Engine {
         unsafe {
             func.clone().launch(
                 cfg,
-                (&a_dev, w_dev, &mut c_dev, m as u32, n as u32, k as u32),
+                (a_ref, w_dev, &mut c_dev, m as u32, n as u32, k as u32),
             )?;
         }
-        Ok(dev.dtoh_sync_copy(&c_dev)?)
+        self.finish_dev_matmul(dev, c_dev, dev_act)
+    }
+
+    /// Finish a device matmul: keep `c_dev` on device when `dev_act`,
+    /// else dtoh into a host `Vec`. Centralises the residency decision
+    /// so the bf16-WMMA / bf16-naive / f32 matmul branches share it.
+    fn finish_dev_matmul(
+        &self,
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+        c_dev: cudarc::driver::CudaSlice<f32>,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        if dev_act {
+            Ok(Activation::Device(std::sync::Arc::new(c_dev)))
+        } else {
+            Ok(Activation::Host(dev.dtoh_sync_copy(&c_dev)?))
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Workstream B — device-resident op dispatchers.
+    //
+    // Each helper takes `&Activation` input(s), htods once if the input
+    // is currently host-resident (the flag-on entry point is Gather's
+    // `Host` output), allocates the output on device, launches the
+    // per-node `smid_kernel_<id>` symbol, and returns an `Activation`
+    // — `Device` when `dev_act` (so the next op reuses it) or `Host`
+    // (dtoh) when not. Launch dims are computed inline from the runtime
+    // tensor shape + op fields, NOT from the stored `KernelEntry`
+    // grid/block (which is shape-independent and only correct for
+    // MatMul, whose dims are fully in the op). This is the fix for the
+    // dormant-kernel launch-dims bug: the `_` arm of `launch_dims_for`
+    // cannot know the row count, so the device helpers own it.
+    // -----------------------------------------------------------------
+
+    /// Device RMSNorm. Kernel signature:
+    /// `(const float* in, [const float* gamma,] float* out, uint32_t size)`.
+    /// One block per row (`row = blockIdx.x`); threads cooperatively
+    /// scan `norm_size` then a single thread writes the row.
+    fn exec_norm_dev(
+        &self,
+        node_id: NodeId,
+        a: &Activation,
+        norm_size: usize,
+        has_gamma: bool,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_norm_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_norm_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        let a_dev = a.device_arc(dev)?;
+        let a_ref = a_dev.as_ref();
+        let n = a.len();
+        let rows = (n / norm_size.max(1)).max(1);
+        let mut out_dev = dev.alloc_zeros::<f32>(n)?;
+        let block_x = (norm_size as u32).clamp(1, 256);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (block_x, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        if has_gamma {
+            let Some(g) = self.device_norm_gamma.get(&node_id) else {
+                anyhow::bail!("exec_norm_dev: no device gamma for node {:?}", node_id);
+            };
+            unsafe {
+                func.clone()
+                    .launch(cfg, (a_ref, g, &mut out_dev, norm_size as u32))?;
+            }
+        } else {
+            unsafe {
+                func.clone()
+                    .launch(cfg, (a_ref, &mut out_dev, norm_size as u32))?;
+            }
+        }
+        self.finish_dev_matmul(dev, out_dev, dev_act)
+    }
+
+    /// Device Softmax over the last dim. Kernel signature:
+    /// `(const float* in, float* out, uint32_t dim)`. One block per row.
+    fn exec_softmax_dev(
+        &self,
+        node_id: NodeId,
+        a: &Activation,
+        dim: usize,
+        nelem: usize,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_softmax_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_softmax_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        let a_dev = a.device_arc(dev)?;
+        let a_ref = a_dev.as_ref();
+        let rows = (nelem / dim.max(1)).max(1);
+        let mut out_dev = dev.alloc_zeros::<f32>(nelem)?;
+        let block_x = (dim as u32).clamp(1, 256);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (block_x, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.clone()
+                .launch(cfg, (a_ref, &mut out_dev, dim as u32))?;
+        }
+        self.finish_dev_matmul(dev, out_dev, dev_act)
+    }
+
+    /// Device Elementwise (unary or binary). Kernel signatures:
+    /// unary  `(const float* a, float* out, uint32_t n)`,
+    /// binary `(const float* a, const float* b, float* out, uint32_t n)`.
+    fn exec_elementwise_dev(
+        &self,
+        node_id: NodeId,
+        a: &Activation,
+        b: Option<&Activation>,
+        is_binary: bool,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_elementwise_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_elementwise_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        let a_dev = a.device_arc(dev)?;
+        let a_ref = a_dev.as_ref();
+        let n = a.len();
+        let mut out_dev = dev.alloc_zeros::<f32>(n)?;
+        let block = 256u32;
+        let grid_x = (n as u32).div_ceil(block);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_x, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        if is_binary {
+            let b_act = b
+                .ok_or_else(|| anyhow::anyhow!("exec_elementwise_dev: binary op missing b input"))?;
+            let b_dev = b_act.device_arc(dev)?;
+            let b_ref = b_dev.as_ref();
+            unsafe {
+                func.clone().launch(cfg, (a_ref, b_ref, &mut out_dev, n as u32))?;
+            }
+        } else {
+            unsafe {
+                func.clone().launch(cfg, (a_ref, &mut out_dev, n as u32))?;
+            }
+        }
+        self.finish_dev_matmul(dev, out_dev, dev_act)
+    }
+
+    /// Device RoPE. Kernel signature:
+    /// `(const float* x, float* out, uint32_t pos, uint32_t nelem)`. The
+    /// per-head `head_dim` is baked into the kernel as a literal, so the
+    /// host-side launch needs only the element count.
+    fn exec_rope_dev(
+        &self,
+        node_id: NodeId,
+        a: &Activation,
+        position: u32,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_rope_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_rope_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        let a_dev = a.device_arc(dev)?;
+        let a_ref = a_dev.as_ref();
+        let n = a.len();
+        let mut out_dev = dev.alloc_zeros::<f32>(n)?;
+        let block = 256u32;
+        let grid_x = (n as u32).div_ceil(block);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_x, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.clone()
+                .launch(cfg, (a_ref, &mut out_dev, position, n as u32))?;
+        }
+        self.finish_dev_matmul(dev, out_dev, dev_act)
+    }
+
+    /// Device flash-attention with the device KV cache. Appends the
+    /// current step's RoPE'd K/V into the pre-allocated per-layer cache
+    /// via the fixed-name `smid_kvwrite` helper, then launches
+    /// `emit_attention_kernel` with `seq_len` = post-append cache
+    /// length and `past_len` = pre-append length. Mirrors
+    /// `run_attention_multi_token_with_cache` / `run_attention_with_cache`.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_attention_dev(
+        &self,
+        node_id: NodeId,
+        attn: &smid_ir::ops::Attention,
+        q: &Activation,
+        k_in: &Activation,
+        v_in: &Activation,
+        num_rows: usize,
+        device_kv: &mut DeviceKvCache,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_attention_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_attention_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        let num_heads = attn.num_heads;
+        let num_kv_heads = attn.num_kv_heads;
+        let head_dim = attn.head_dim;
+        let kv_row_elems = (num_kv_heads * head_dim) as usize;
+        let capacity_rows = device_kv.capacity_rows;
+
+        // Lazily allocate this layer's device K/V buffers (once per
+        // request). Pre-allocated to `capacity_rows * kv_row_elems` so
+        // appends are in-place device→device copies.
+        let layer = if let Some(l) = device_kv.layers.get_mut(&attn.cache_id) {
+            l
+        } else {
+            let cap = capacity_rows as usize * kv_row_elems;
+            let k_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
+            let v_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
+            device_kv.layers.insert(
+                attn.cache_id,
+                DeviceLayerCache {
+                    k: k_buf,
+                    v: v_buf,
+                    step_count: 0,
+                },
+            );
+            device_kv.layers.get_mut(&attn.cache_id).expect("just inserted")
+        };
+
+        let past_len = layer.step_count;
+        let append_elems = (num_rows * kv_row_elems) as u32;
+        let offset = past_len * kv_row_elems as u32;
+        let q_dev = q.device_arc(dev)?;
+        let k_dev = k_in.device_arc(dev)?;
+        let v_dev = v_in.device_arc(dev)?;
+        let q_ref = q_dev.as_ref();
+        let k_ref = k_dev.as_ref();
+        let v_ref = v_dev.as_ref();
+
+        // Append the new K/V rows into the cache at the live offset.
+        // `smid_kvwrite(float* cache, uint32_t offset, const float* in,
+        // uint32_t size)`. The cache Arc is unique here (not yet cloned
+        // for the attention read), so `Arc::get_mut` gives an exclusive
+        // device-slice borrow for the output pointer.
+        let kvwrite = dev
+            .get_func("smid_module", "smid_kvwrite")
+            .ok_or_else(|| anyhow::anyhow!("exec_attention_dev: smid_kvwrite not found"))?;
+        let block = 256u32;
+        let grid_x = append_elems.div_ceil(block);
+        {
+            let k_cache = std::sync::Arc::get_mut(&mut layer.k)
+                .expect("device K cache Arc must be unique during append");
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: (grid_x, 1, 1),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                kvwrite
+                    .clone()
+                    .launch(cfg, (k_cache, offset, k_ref, append_elems))?;
+            }
+        }
+        {
+            let v_cache = std::sync::Arc::get_mut(&mut layer.v)
+                .expect("device V cache Arc must be unique during append");
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: (grid_x, 1, 1),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                kvwrite
+                    .clone()
+                    .launch(cfg, (v_cache, offset, v_ref, append_elems))?;
+            }
+        }
+
+        // Attention: one block per (query row, Q head); block.x = head_dim.
+        let seq_len = past_len + num_rows as u32;
+        let out_elems = num_rows * (num_heads as usize) * (head_dim as usize);
+        let mut out_dev = dev.alloc_zeros::<f32>(out_elems)?;
+        let attn_cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (num_heads, num_rows as u32, 1),
+            block_dim: (head_dim, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.clone().launch(
+                attn_cfg,
+                (
+                    q_ref,
+                    layer.k.as_ref(),
+                    layer.v.as_ref(),
+                    &mut out_dev,
+                    num_rows as u32,
+                    seq_len,
+                    past_len,
+                ),
+            )?;
+        }
+        layer.step_count = seq_len;
+        self.finish_dev_matmul(dev, out_dev, dev_act)
     }
 
     /// Compile for CPU fallback using emitted C code via clang/gcc.
@@ -619,6 +1193,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
             });
         };
 
@@ -653,6 +1229,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
                 })
             }
             _ => {
@@ -667,6 +1245,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
                 })
             }
         }
@@ -706,6 +1286,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
                 });
             }
         };
@@ -727,6 +1309,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
                 });
             }
         };
@@ -769,6 +1353,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
         })
     }
 
@@ -847,6 +1433,8 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            device_norm_gamma: HashMap::new(),
+            device_kv_capacity_rows: None,
         })
     }
 
@@ -872,7 +1460,16 @@ impl Engine {
                 let k = mm.k as usize;
                 assert_eq!(a.len(), m * k, "input A size mismatch");
                 assert_eq!(b.len(), k * n, "input B size mismatch");
-                return self.exec_matmul(node.id, a, b, m, n, k);
+                let out = self.exec_matmul(
+                    node.id,
+                    &Activation::Host(a.to_vec()),
+                    &Activation::Host(b.to_vec()),
+                    m,
+                    n,
+                    k,
+                    device_activations(),
+                )?;
+                return out.into_host_vec(self._cuda_dev.as_ref());
             }
         }
 
@@ -1012,7 +1609,9 @@ impl Engine {
         let mut inputs = HashMap::<TensorId, Vec<f32>>::new();
         inputs.insert(input_tensor, token_floats);
 
-        let captured: std::cell::RefCell<Option<Vec<f32>>> = std::cell::RefCell::new(None);
+        let dev = self._cuda_dev.clone();
+        let captured: std::cell::RefCell<Option<Result<Vec<f32>, anyhow::Error>>> =
+            std::cell::RefCell::new(None);
         self.run_module_inner(
             &inputs,
             &self.weights,
@@ -1020,14 +1619,15 @@ impl Engine {
             Some(cache),
             |nid, _label, out| {
                 if Some(nid) == lm_head_id {
-                    *captured.borrow_mut() = Some(out.to_vec());
+                    *captured.borrow_mut() = Some(out.host_vec(dev.as_ref()));
                 }
             },
         )?;
 
         let full = captured
             .into_inner()
-            .ok_or_else(|| anyhow::anyhow!("logits observer never fired during prefill"))?;
+            .ok_or_else(|| anyhow::anyhow!("logits observer never fired during prefill"))?
+            .map_err(|e| anyhow::anyhow!("logits capture failed: {e:#}"))?;
         // `full` is `(N, vocab)` row-major; slice the last row.
         let n = prompt_token_ids.len();
         let vocab = full.len() / n.max(1);
@@ -1086,7 +1686,9 @@ impl Engine {
             None
         };
 
-        let captured: std::cell::RefCell<Option<Vec<f32>>> = std::cell::RefCell::new(None);
+        let dev = self._cuda_dev.clone();
+        let captured: std::cell::RefCell<Option<Result<Vec<f32>, anyhow::Error>>> =
+            std::cell::RefCell::new(None);
         self.run_module_inner(
             inputs,
             &self.weights,
@@ -1094,13 +1696,14 @@ impl Engine {
             Some(cache),
             |nid, _label, out| {
                 if Some(nid) == lm_head_id {
-                    *captured.borrow_mut() = Some(out.to_vec());
+                    *captured.borrow_mut() = Some(out.host_vec(dev.as_ref()));
                 }
             },
         )?;
         captured
             .into_inner()
-            .ok_or_else(|| anyhow::anyhow!("logits observer never fired"))
+            .ok_or_else(|| anyhow::anyhow!("logits observer never fired"))?
+            .map_err(|e| anyhow::anyhow!("logits capture failed: {e:#}"))
     }
 
     /// Execute a multi-node module, calling `observer(node_id, op_label, &output)`
@@ -1114,9 +1717,18 @@ impl Engine {
         observer: F,
     ) -> Result<Vec<f32>>
     where
-        F: FnMut(smid_ir::ir::NodeId, &'static str, &[f32]),
+        F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
     {
         self.run_module_inner(inputs, weights, 0, None, observer)
+    }
+
+    /// Clone of the CUDA device handle (if any). Lets observer / capture
+    /// closures dtoh a `&Activation` without reaching into private
+    /// engine state. Cheap (`Arc` ref bump); `None` on the CPU-fallback
+    /// and stub-kernel paths where every activation is `Host` and no
+    /// device is needed.
+    pub fn cuda_dev(&self) -> Option<std::sync::Arc<cudarc::driver::CudaDevice>> {
+        self._cuda_dev.clone()
     }
 
     /// All the actual work. The public methods are thin wrappers that
@@ -1132,11 +1744,25 @@ impl Engine {
         mut observer: F,
     ) -> Result<Vec<f32>>
     where
-        F: FnMut(smid_ir::ir::NodeId, &'static str, &[f32]),
+        F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
     {
-        let mut tensors: HashMap<TensorId, Vec<f32>> = HashMap::new();
+        // Workstream B: every intermediate is an `Activation` (host or
+        // device). With `SMID_DEVICE_ACTIVATIONS` off, every activation
+        // is `Host` and `host_view` is a free borrow — the dispatch is
+        // bit-identical to the historical all-CPU path. With the flag
+        // on, GPU ops (MatMul/Norm/Elementwise/RoPE/Softmax/Attention)
+        // keep their outputs device-resident so a fused chain never
+        // round-trips through HBM; CPU-boundary ops (Gather, Reduce,
+        // the returned logits, the observer) dtoh lazily.
+        let dev = self._cuda_dev.as_ref();
+        let dev_act = device_activations();
+        let has_cuda_kernel = |nid: smid_ir::ir::NodeId| {
+            matches!(self.kernels.get(&nid), Some(KernelEntry::Cuda { .. }))
+        };
+
+        let mut tensors: HashMap<TensorId, Activation> = HashMap::new();
         for (&tid, data) in inputs {
-            tensors.insert(tid, data.clone());
+            tensors.insert(tid, Activation::Host(data.clone()));
         }
 
         // Prefill row count: the engine accepts a single token id per step
@@ -1154,7 +1780,7 @@ impl Engine {
             .map(|v| v.len().max(1))
             .unwrap_or(1);
 
-        let mut final_out = Vec::new();
+        let mut final_out: Activation = Activation::Host(Vec::new());
 
         for node in &self.module.nodes {
             let in0 = tensors
@@ -1174,14 +1800,16 @@ impl Engine {
                     let k = mm.k as usize;
                     let m = (in0.len() / k.max(1)).max(1);
                     if mm.b_is_weight {
-                        if matches!(
-                            self.kernels.get(&node.id),
-                            Some(KernelEntry::Cuda { .. })
-                        ) && (self.device_weights.contains_key(&node.id)
-                            || self.device_weights_bf16.contains_key(&node.id))
+                        if has_cuda_kernel(node.id)
+                            && (self.device_weights.contains_key(&node.id)
+                                || self.device_weights_bf16.contains_key(&node.id))
                             && self._cuda_dev.is_some()
                         {
-                            self.exec_weighted_matmul_dev(node.id, in0, m, n, k)?
+                            // GPU weighted matmul. `dev_act` decides
+                            // whether the result stays device-resident
+                            // (flag on) or dtohs to match the historical
+                            // host-Vec contract (flag off).
+                            self.exec_weighted_matmul_dev(node.id, in0, m, n, k, dev_act)?
                         } else {
                             let weight_data = mm.weight_name.as_ref()
                                 .and_then(|wn| weights.get(wn));
@@ -1209,23 +1837,25 @@ impl Engine {
                                 .map(|v| v == "1")
                                 .unwrap_or(false)
                                 && n * k >= 100_000;
+                            let in0_h = in0.host_view(dev)?;
+                            let in0_s: &[f32] = &in0_h;
                             match weight_data {
                                 Some(w) => {
-                                    if bf16_ab_sim {
-                                        run_matmul_xwt_bf16ab_cpu(in0, w, m, n, k)
+                                    let c = if bf16_ab_sim {
+                                        run_matmul_xwt_bf16ab_cpu(in0_s, w, m, n, k)
                                     } else if bf16_w_sim {
-                                        run_matmul_xwt_bf16w_cpu(in0, w, m, n, k)
+                                        run_matmul_xwt_bf16w_cpu(in0_s, w, m, n, k)
                                     } else {
-                                        run_matmul_xwt_cpu(in0, w, m, n, k)
-                                    }
+                                        run_matmul_xwt_cpu(in0_s, w, m, n, k)
+                                    };
+                                    Activation::Host(c)
                                 }
                                 None => {
-                                    let kernel = self.kernels.get(&node.id);
-                                    match kernel {
+                                    match self.kernels.get(&node.id) {
                                         Some(KernelEntry::Cuda { .. }) | Some(KernelEntry::Cpu { .. }) => {
-                                            self.exec_constant_folded_matmul(node.id, in0, m, n)?
+                                            self.exec_constant_folded_matmul(node.id, in0, m, n, dev_act)?
                                         }
-                                        _ => vec![0.0f32; m * n],
+                                        _ => Activation::Host(vec![0.0f32; m * n]),
                                     }
                                 }
                             }
@@ -1234,7 +1864,7 @@ impl Engine {
                         let in1 = tensors
                             .get(&node.inputs[1])
                             .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?;
-                        self.exec_matmul(node.id, in0, in1, m, n, k)?
+                        self.exec_matmul(node.id, in0, in1, m, n, k, dev_act)?
                     } else {
                         anyhow::bail!("MatMul node {:?} requires weight or second input", node.id);
                     }
@@ -1242,42 +1872,83 @@ impl Engine {
                 Op::Softmax(sm) => {
                     let dim = sm.dim as usize;
                     let nelem = in0.len();
-                    run_softmax_cpu(in0, dim, nelem)
+                    if dev_act && has_cuda_kernel(node.id) {
+                        self.exec_softmax_dev(node.id, in0, dim, nelem, dev_act)?
+                    } else {
+                        let h = in0.host_view(dev)?;
+                        Activation::Host(run_softmax_cpu(&h, dim, nelem))
+                    }
                 }
                 Op::Norm(norm) => {
                     let norm_size = *norm.normalized_shape.last().unwrap_or(&1) as usize;
-                    let gamma = norm
-                        .gamma_name
-                        .as_deref()
-                        .and_then(|name| weights.get(name))
-                        .map(|v| v.as_slice());
-                    run_rms_norm_cpu(in0, norm_size, gamma, norm.has_beta)
+                    let has_gamma = norm.has_gamma;
+                    // Device path needs the gamma on device; fall back
+                    // to CPU if it was never uploaded (e.g. the
+                    // auto-detect `Engine::compile` path, which
+                    // registers kernels but doesn't upload gamma).
+                    let dev_norm_ready = dev_act
+                        && has_cuda_kernel(node.id)
+                        && (!has_gamma || self.device_norm_gamma.contains_key(&node.id));
+                    if dev_norm_ready {
+                        self.exec_norm_dev(node.id, in0, norm_size, has_gamma, dev_act)?
+                    } else {
+                        let gamma = norm
+                            .gamma_name
+                            .as_deref()
+                            .and_then(|name| weights.get(name))
+                            .map(|v| v.as_slice());
+                        let h = in0.host_view(dev)?;
+                        Activation::Host(run_rms_norm_cpu(&h, norm_size, gamma, norm.has_beta))
+                    }
                 }
                 Op::Elementwise(ew) => {
-                    if matches!(ew.expr, smid_ir::ops::ElementwiseExpr::Add | smid_ir::ops::ElementwiseExpr::Mul) && node.inputs.len() >= 2 {
+                    let is_binary = matches!(
+                        ew.expr,
+                        smid_ir::ops::ElementwiseExpr::Add | smid_ir::ops::ElementwiseExpr::Mul
+                    ) && node.inputs.len() >= 2;
+                    if dev_act && has_cuda_kernel(node.id) {
+                        let in1 = if is_binary {
+                            Some(
+                                tensors
+                                    .get(&node.inputs[1])
+                                    .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?,
+                            )
+                        } else {
+                            None
+                        };
+                        self.exec_elementwise_dev(node.id, in0, in1, is_binary, dev_act)?
+                    } else if is_binary {
                         let in1 = tensors
                             .get(&node.inputs[1])
                             .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?;
-                        run_elementwise_cpu(in0, in1, &ew.expr)
+                        let h0 = in0.host_view(dev)?;
+                        let h1 = in1.host_view(dev)?;
+                        Activation::Host(run_elementwise_cpu(&h0, &h1, &ew.expr))
                     } else {
-                        run_elementwise_unary_cpu(in0, &ew.expr)
+                        let h = in0.host_view(dev)?;
+                        Activation::Host(run_elementwise_unary_cpu(&h, &ew.expr))
                     }
                 }
                 Op::Gather(g) => {
-                    // Embedding lookup. The IR builder doesn't tag the
-                    // Gather node with a weight name (Gather only has
-                    // shape info), so the engine convention-loads
+                    // Embedding lookup — stays on the host. The IR
+                    // builder doesn't tag the Gather node with a
+                    // weight name (Gather only has shape info), so
+                    // the engine convention-loads
                     // `model.embed_tokens.weight` — the universal HF
                     // name for the input embedding table. Falls back
-                    // to zeros only if no embedding table was bundled,
-                    // so the synthetic plumbing tests still produce
-                    // *something* non-error.
+                    // to zeros only if no embedding table was
+                    // bundled, so the synthetic plumbing tests still
+                    // produce *something* non-error. The `Host` output
+                    // is the flag-on path's first htod point — the
+                    // next GPU op lazily uploads it.
                     let embed_dim = g.embedding_dim as usize;
+                    let h = in0.host_view(dev)?;
+                    let idxs: &[f32] = &h;
                     match weights.get("model.embed_tokens.weight") {
                         Some(table) => {
                             let vocab = g.vocab_size as usize;
-                            let mut out = Vec::with_capacity(in0.len() * embed_dim);
-                            for &idx_f in in0 {
+                            let mut out = Vec::with_capacity(idxs.len() * embed_dim);
+                            for &idx_f in idxs {
                                 // Indices arrive as f32 because the IR's
                                 // single-input convention packs everything
                                 // through a Vec<f32>. Round and bounds-check.
@@ -1289,9 +1960,9 @@ impl Engine {
                                     out.extend(std::iter::repeat(0.0f32).take(embed_dim));
                                 }
                             }
-                            out
+                            Activation::Host(out)
                         }
-                        None => vec![0.0f32; in0.len() * embed_dim],
+                        None => Activation::Host(vec![0.0f32; idxs.len() * embed_dim]),
                     }
                 }
                 Op::Reduce(r) => {
@@ -1312,17 +1983,25 @@ impl Engine {
                     // pick the *last* row's argmax — earlier rows were
                     // needed to populate the KV cache but only the
                     // final position drives next-token sampling.
+                    //
+                    // Stays on host: the small index vector drives
+                    // sampling and is the flag-on exit dtoh point.
+                    let h = in0.host_view(dev)?;
+                    let s: &[f32] = &h;
                     match r.op {
                         smid_ir::ops::ReduceOp::Argmax => {
                             if actual_m > 1 {
-                                let row_size = in0.len() / actual_m;
+                                let row_size = s.len() / actual_m;
                                 let last_start = (actual_m - 1) * row_size;
-                                run_argmax_cpu(&in0[last_start..last_start + row_size], row_size)
+                                Activation::Host(run_argmax_cpu(
+                                    &s[last_start..last_start + row_size],
+                                    row_size,
+                                ))
                             } else {
-                                run_argmax_cpu(in0, in0.len())
+                                Activation::Host(run_argmax_cpu(s, s.len()))
                             }
                         }
-                        _ => in0.clone(),
+                        _ => Activation::Host(s.to_vec()),
                     }
                 }
                 Op::RotaryPositionEmbedding(rope) => {
@@ -1337,10 +2016,26 @@ impl Engine {
                     // `tokens_generated` as `position` via the
                     // run_module_at_position entry point. For prefill,
                     // each row's position is `position + row_idx`.
-                    if actual_m > 1 {
-                        run_rope_seq_cpu(in0, rope.head_dim as usize, position, rope.rope_theta, actual_m)
+                    if dev_act && has_cuda_kernel(node.id) {
+                        self.exec_rope_dev(node.id, in0, position, dev_act)?
                     } else {
-                        run_rope_cpu(in0, rope.head_dim as usize, position, rope.rope_theta)
+                        let h = in0.host_view(dev)?;
+                        if actual_m > 1 {
+                            Activation::Host(run_rope_seq_cpu(
+                                &h,
+                                rope.head_dim as usize,
+                                position,
+                                rope.rope_theta,
+                                actual_m,
+                            ))
+                        } else {
+                            Activation::Host(run_rope_cpu(
+                                &h,
+                                rope.head_dim as usize,
+                                position,
+                                rope.rope_theta,
+                            ))
+                        }
                     }
                 }
                 Op::Attention(attn) => {
@@ -1356,35 +2051,69 @@ impl Engine {
                     let in2 = tensors
                         .get(&node.inputs[2])
                         .ok_or_else(|| anyhow::anyhow!("attn: missing V (input[2]) on node {:?}", node.id))?;
-                    let q_now = in0.as_slice();
-                    let k_now = in1.as_slice();
-                    let v_now = in2.as_slice();
 
-                    if let Some(cache) = kv_cache.as_deref_mut() {
-                        if actual_m > 1 {
-                            run_attention_multi_token_with_cache(
-                                attn,
-                                q_now,
-                                k_now,
-                                v_now,
-                                cache,
-                                actual_m,
-                            )
-                        } else {
-                            run_attention_with_cache(
-                                attn,
-                                q_now,
-                                k_now,
-                                v_now,
-                                cache,
-                            )
+                    // Device attention needs the per-request device KV
+                    // cache, whose capacity comes from the RoPE op's
+                    // `max_position_embeddings`. Fall back to the host
+                    // path when the capacity isn't known (the
+                    // auto-detect `Engine::compile` path) so
+                    // correctness is never gated on having built via
+                    // `compile_cuda_with_weights`.
+                    let dev_attn_ready = dev_act
+                        && has_cuda_kernel(node.id)
+                        && self._cuda_dev.is_some()
+                        && self.device_kv_capacity_rows.is_some();
+                    if dev_attn_ready {
+                        let cache = kv_cache
+                            .as_deref_mut()
+                            .ok_or_else(|| anyhow::anyhow!("device attention requires a kv_cache on node {:?}", node.id))?;
+                        if cache.device.is_none() {
+                            let cap = self
+                                .device_kv_capacity_rows
+                                .expect("dev_attn_ready checked capacity is Some");
+                            cache.device = Some(DeviceKvCache {
+                                layers: std::collections::HashMap::new(),
+                                capacity_rows: cap,
+                            });
                         }
+                        let device_kv = cache
+                            .device
+                            .as_mut()
+                            .expect("just initialized device kv cache");
+                        self.exec_attention_dev(
+                            node.id, attn, in0, in1, in2, actual_m, device_kv, dev_act,
+                        )?
                     } else {
-                        // Fallback for unit-test callers that don't
-                        // pass a cache: degenerate single-token
-                        // attention. Produces *something* but not the
-                        // sequence-aware logits a real chat needs.
-                        run_attention_single_token(attn, q_now, k_now, v_now)
+                        let q_h = in0.host_view(dev)?;
+                        let k_h = in1.host_view(dev)?;
+                        let v_h = in2.host_view(dev)?;
+                        let q_now: &[f32] = &q_h;
+                        let k_now: &[f32] = &k_h;
+                        let v_now: &[f32] = &v_h;
+                        if let Some(cache) = kv_cache.as_deref_mut() {
+                            if actual_m > 1 {
+                                Activation::Host(run_attention_multi_token_with_cache(
+                                    attn,
+                                    q_now,
+                                    k_now,
+                                    v_now,
+                                    cache,
+                                    actual_m,
+                                ))
+                            } else {
+                                Activation::Host(run_attention_with_cache(
+                                    attn, q_now, k_now, v_now, cache,
+                                ))
+                            }
+                        } else {
+                            // Fallback for unit-test callers that don't
+                            // pass a cache: degenerate single-token
+                            // attention. Produces *something* but not the
+                            // sequence-aware logits a real chat needs.
+                            Activation::Host(run_attention_single_token(
+                                attn, q_now, k_now, v_now,
+                            ))
+                        }
                     }
                 }
                 _ => {
@@ -1411,12 +2140,14 @@ impl Engine {
                 // Per-node summary: lets `RUST_LOG=smid_runtime::engine=debug`
                 // localise where the signal dies during a real-model
                 // forward pass. NaN-aware so silent garbage doesn't get
-                // swept under a Mean-Of-NaN. Hot path otherwise.
-                let len = out.len();
+                // swept under a Mean-Of-NaN. Hot path otherwise. dtohs
+                // the activation only when debug logging is on.
+                let out_h = out.host_view(dev)?;
+                let len = out_h.len();
                 let mut sum = 0.0f64;
                 let mut max_abs = 0.0f32;
                 let mut nan_count = 0usize;
-                for &v in &out {
+                for &v in out_h.iter() {
                     if v.is_nan() {
                         nan_count += 1;
                     } else {
@@ -1445,7 +2176,9 @@ impl Engine {
             final_out = out;
         }
 
-        Ok(final_out)
+        // The public contract returns the final activation as a host
+        // `Vec<f32>` — the flag-on exit dtoh point.
+        final_out.into_host_vec(dev)
     }
 
     /// Execute a single MatMul node (GPU or CPU).
@@ -1454,21 +2187,27 @@ impl Engine {
     /// signature `void smid_kernel_N(const float* a, const float* b,
     /// float* c, uint32_t m, uint32_t n, uint32_t k)`. Otherwise falls back
     /// to the CPU reference implementation.
+    #[allow(clippy::too_many_arguments)]
     fn exec_matmul(
         &self,
         node_id: NodeId,
-        a: &[f32],
-        b: &[f32],
+        a: &Activation,
+        b: &Activation,
         m: usize,
         n: usize,
         k: usize,
-    ) -> Result<Vec<f32>> {
+        dev_act: bool,
+    ) -> Result<Activation> {
         if let (Some(dev), Some(KernelEntry::Cuda { func, grid, block })) =
-            (&self._cuda_dev, self.kernels.get(&node_id))
+            (self._cuda_dev.as_ref(), self.kernels.get(&node_id))
         {
             use cudarc::driver::LaunchAsync;
-            let a_dev = dev.htod_copy(a.to_vec())?;
-            let b_dev = dev.htod_copy(b.to_vec())?;
+            // Reuse the device slices if the inputs are already
+            // device-resident; otherwise htod once each.
+            let a_dev = a.device_arc(dev)?;
+            let b_dev = b.device_arc(dev)?;
+            let a_ref = a_dev.as_ref();
+            let b_ref = b_dev.as_ref();
             let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim: *grid,
@@ -1478,32 +2217,39 @@ impl Engine {
             unsafe {
                 func.clone().launch(
                     cfg,
-                    (&a_dev, &b_dev, &mut c_dev, m as u32, n as u32, k as u32),
+                    (a_ref, b_ref, &mut c_dev, m as u32, n as u32, k as u32),
                 )?;
             }
-            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+            return self.finish_dev_matmul(dev, c_dev, dev_act);
         }
 
-        Ok(run_matmul_cpu(a, b, m, n, k))
+        let dev = self._cuda_dev.as_ref();
+        let a_host = a.host_view(dev)?;
+        let b_host = b.host_view(dev)?;
+        Ok(Activation::Host(run_matmul_cpu(&a_host, &b_host, m, n, k)))
     }
 
     /// Execute a constant-folded MatMul (weight baked in kernel).
     ///
     /// The emitted kernel signature is `void smid_kernel_N(const float* a,
     /// float* c, uint32_t m)` — k and n are folded into the kernel as
-    /// `__constant__` weights and literal dims.
+    /// `__constant__` weights and literal dims. The CPU fallback returns
+    /// zeros: the weight lives only in the baked kernel, so without a GPU
+    /// there is nothing to multiply by (preserved pre-existing behaviour).
     fn exec_constant_folded_matmul(
         &self,
         node_id: NodeId,
-        a: &[f32],
+        a: &Activation,
         m: usize,
         n: usize,
-    ) -> Result<Vec<f32>> {
+        dev_act: bool,
+    ) -> Result<Activation> {
         if let (Some(dev), Some(KernelEntry::Cuda { func, grid, block })) =
-            (&self._cuda_dev, self.kernels.get(&node_id))
+            (self._cuda_dev.as_ref(), self.kernels.get(&node_id))
         {
             use cudarc::driver::LaunchAsync;
-            let a_dev = dev.htod_copy(a.to_vec())?;
+            let a_dev = a.device_arc(dev)?;
+            let a_ref = a_dev.as_ref();
             let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim: *grid,
@@ -1511,11 +2257,11 @@ impl Engine {
                 shared_mem_bytes: 0,
             };
             unsafe {
-                func.clone().launch(cfg, (&a_dev, &mut c_dev, m as u32))?;
+                func.clone().launch(cfg, (a_ref, &mut c_dev, m as u32))?;
             }
-            return Ok(dev.dtoh_sync_copy(&c_dev)?);
+            return self.finish_dev_matmul(dev, c_dev, dev_act);
         }
-        Ok(vec![0.0f32; m * n])
+        Ok(Activation::Host(vec![0.0f32; m * n]))
     }
 
     /// Reference to the IR module.
@@ -1854,6 +2600,38 @@ fn run_rope_seq_cpu(
 pub struct RequestKvCache {
     /// `layer_idx -> LayerCache`. Lazily populated.
     pub layers: std::collections::HashMap<u32, LayerCache>,
+    /// Optional device-resident mirror of the cache (workstream B,
+    /// `SMID_DEVICE_ACTIVATIONS=1`). Lazily allocated on the first
+    /// device attention call; stays `None` on the flag-off path so the
+    /// host cache remains the only copy and behavior is bit-identical.
+    pub device: Option<DeviceKvCache>,
+}
+
+/// Device-resident KV cache mirror. One `DeviceLayerCache` per layer,
+/// pre-allocated to `capacity_rows` rows so appends are in-place
+/// device→device copies (via the fixed-name `smid_kvwrite` helper kernel)
+/// instead of grow-and-copy. Layout matches `LayerCache`'s flat
+/// `(step_count, num_kv_heads, head_dim)` row-major buffer, so the
+/// flash-attention kernel reads it unchanged.
+#[derive(Debug, Default, Clone)]
+pub struct DeviceKvCache {
+    /// `layer_idx -> DeviceLayerCache`. Lazily populated per layer.
+    pub layers: std::collections::HashMap<u32, DeviceLayerCache>,
+    /// Max rows per layer (one capacity for all layers).
+    pub capacity_rows: u32,
+}
+
+/// One layer's device K/V buffers, pre-allocated to `capacity_rows *
+/// num_kv_heads * head_dim` floats. `step_count` tracks how many rows
+/// are live; the trailing capacity is scratch for future appends.
+#[derive(Debug, Clone)]
+pub struct DeviceLayerCache {
+    /// Pre-allocated K buffer.
+    pub k: std::sync::Arc<cudarc::driver::CudaSlice<f32>>,
+    /// Pre-allocated V buffer.
+    pub v: std::sync::Arc<cudarc::driver::CudaSlice<f32>>,
+    /// Rows currently live (appended so far).
+    pub step_count: u32,
 }
 
 /// One layer's K and V history. Stored as flat `Vec<f32>` of length

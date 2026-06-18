@@ -373,47 +373,39 @@ fn emit_softmax_kernel(_s: &Softmax, name: &str) -> String {
 }
 
 fn emit_norm_kernel(n: &Norm, name: &str) -> String {
+    // Pure RMSNorm — matches `run_rms_norm_cpu` (engine.rs): no mean subtraction,
+    // no beta. `inv_rms = rsqrtf(sum_sq/norm_size + 1e-5)`; `out = v * inv_rms * g`.
     let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
     let has_gamma = n.has_gamma;
-    let has_beta = n.has_beta;
 
     let gamma_arg = if has_gamma { "const float* gamma," } else { "" };
-    let beta_arg = if has_beta { "const float* beta," } else { "" };
     let gamma_load = if has_gamma { "float g = gamma[i];" } else { "float g = 1.0f;" };
-    let beta_load = if has_beta { "float b = beta[i];" } else { "float b = 0.0f;" };
 
     format!(
-        "__global__ void {name}(const float* in, {gamma_arg} {beta_arg} float* out, uint32_t size) {{
+        "__global__ void {name}(const float* in, {gamma_arg} float* out, uint32_t size) {{
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
     uint32_t stride = blockDim.x;
 
-    float sum = 0.0f;
     float sum_sq = 0.0f;
     for (uint32_t i = tid; i < {norm_size}; i += stride) {{
         float v = in[row * {norm_size} + i];
-        sum += v;
         sum_sq += v * v;
     }}
     // Phase 1: single-thread reduction (slow but correct)
     if (tid == 0) {{
-        float mean = sum / {norm_size};
-        float var = sum_sq / {norm_size} - mean * mean;
-        float inv_rms = rsqrtf(var + 1e-5f);
+        float inv_rms = rsqrtf(sum_sq / {norm_size} + 1e-5f);
         for (uint32_t i = 0; i < {norm_size}; ++i) {{
             float v = in[row * {norm_size} + i];
             {gamma_load}
-            {beta_load}
-            out[row * {norm_size} + i] = (v - mean) * inv_rms * g + b;
+            out[row * {norm_size} + i] = v * inv_rms * g;
         }}
     }}
 }}\n",
         name = name,
         norm_size = norm_size,
         gamma_arg = gamma_arg,
-        beta_arg = beta_arg,
-        gamma_load = gamma_load,
-        beta_load = beta_load
+        gamma_load = gamma_load
     )
 }
 
@@ -533,6 +525,22 @@ fn emit_kv_write_kernel(_k: &KvWrite, name: &str) -> String {
 }}\n",
         name = name
     )
+}
+
+/// Emit the fixed-name `smid_kvwrite` helper kernel — a device→device copy
+/// that writes `in[0..size)` into `cache[offset..offset+size)`. Used by the
+/// engine's device-resident K/V cache (workstream B) to append the RoPE'd
+/// K/V rows into the pre-allocated device cache each step. Emitted once per
+/// module (not per-node) so the engine can `get_func("smid_module",
+/// "smid_kvwrite")` by name without a backing IR node.
+pub fn emit_kvwrite_helper() -> String {
+    "__global__ void smid_kvwrite(float* cache, uint32_t offset, const float* in, uint32_t size) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        cache[offset + i] = in[i];
+    }
+}\n"
+    .to_string()
 }
 
 fn emit_sample_kernel(_s: &Sample, name: &str) -> String {
@@ -1214,5 +1222,37 @@ mod tests {
         // those live at .cu file scope, hoisted out of `extern "C"`.
         assert!(!kernel.contains("#include <cuda_bf16.h>"));
         assert!(!kernel.contains("#include <mma.h>"));
+    }
+
+    #[test]
+    fn norm_kernel_is_pure_rmsnorm() {
+        // Must match `run_rms_norm_cpu` (engine.rs) / `reference::rms_norm_f32`:
+        // out = v * rsqrtf(mean(x^2) + 1e-5) * gamma. No mean subtraction,
+        // no beta — the old LayerNorm form `(v - mean) * inv_rms * g + b`
+        // silently diverged from the CPU reference.
+        use smid_ir::ops::Norm;
+        let kernel = emit_norm_kernel(
+            &Norm {
+                normalized_shape: vec![4],
+                has_gamma: true,
+                has_beta: true, // must be ignored
+                gamma_name: Some("g".into()),
+            },
+            "smid_kernel_n",
+        );
+        assert!(kernel.contains("sum_sq += v * v;"));
+        assert!(kernel.contains("rsqrtf(sum_sq / 4 + 1e-5f)"));
+        assert!(kernel.contains("out[row * 4 + i] = v * inv_rms * g;"));
+        assert!(!kernel.contains("(v - mean)"));
+        assert!(!kernel.contains("+ b"));
+        assert!(!kernel.contains("const float* beta"));
+    }
+
+    #[test]
+    fn kvwrite_helper_emits_fixed_name_copy_at_offset() {
+        let kernel = emit_kvwrite_helper();
+        assert!(kernel.contains("__global__ void smid_kvwrite("));
+        assert!(kernel.contains("float* cache, uint32_t offset, const float* in, uint32_t size"));
+        assert!(kernel.contains("cache[offset + i] = in[i];"));
     }
 }
