@@ -1316,7 +1316,7 @@ impl Engine {
         };
 
         let ptx = Ptx::from_file(&ptx_path);
-        let kernel_names: Vec<&str> = module
+        let mut kernel_names: Vec<&str> = module
             .nodes
             .iter()
             .map(|n| {
@@ -1325,6 +1325,20 @@ impl Engine {
                 Box::leak(s.into_boxed_str()) as &str
             })
             .collect();
+        // Workstream B follow-up: the auto-detect path must also resolve
+        // the fixed-name `smid_kvwrite` helper (device K/V cache append)
+        // and any `smid_fused_<head>` symbols, so an engine built via
+        // `Engine::compile` (not `compile_cuda_with_weights`) can run the
+        // device-attention path — and later the fused-matmul path — once
+        // `SMID_DEVICE_ACTIVATIONS=1` and device resources are uploaded.
+        // The symbols are already in PTX for every module; listing them
+        // here is what makes `dev.get_func("smid_module", ..)` resolve.
+        kernel_names.push("smid_kvwrite");
+        let fusion_index = build_fusion_index(module);
+        for &head in &fusion_index.multi_node_heads {
+            let s = format!("smid_fused_{}", head.0);
+            kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+        }
         dev.load_ptx(ptx, "smid_module", &kernel_names)?;
 
         let mut kernels = HashMap::new();
@@ -1356,6 +1370,82 @@ impl Engine {
             device_norm_gamma: HashMap::new(),
             device_kv_capacity_rows: None,
         })
+    }
+
+    /// Upload device-resident resources (weights, Norm gamma, KV-cache
+    /// capacity) for the auto-detect `Engine::compile` path, which
+    /// registers kernels but defers device-resource upload until the
+    /// caller has populated `self.weights`.
+    ///
+    /// This is what lets the L1 component-test harness exercise the
+    /// *full* `SMID_DEVICE_ACTIVATIONS` device path — weighted matmul,
+    /// Norm, Attention — instead of only the Elementwise/Softmax/RoPE
+    /// arms (which need no per-node device resource). Without it, those
+    /// three ops silently fall back to CPU and a paid GPU run validates
+    /// nothing new.
+    ///
+    /// f32-only: the bf16 promotion path belongs to
+    /// `compile_cuda_with_weights` (which mutates the module dtype and
+    /// emits `_tc` companion kernels). The harness's bf16 cases test
+    /// the CPU bf16 *simulation* reference and must NOT call this —
+    /// an f32 device weight would launch the full-precision kernel
+    /// against a bf16-rounded reference and false-fail.
+    ///
+    /// `kv_capacity_hint` supplies the device K/V-cache row capacity
+    /// for standalone Attention modules (which have no RoPE op to read
+    /// `max_position_embeddings` from); real modules derive it from
+    /// their RoPE op and ignore the hint.
+    pub fn upload_device_resources(
+        &mut self,
+        module: &IrModule,
+        kv_capacity_hint: Option<u32>,
+    ) -> Result<()> {
+        use smid_ir::ops::Op;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("upload_device_resources: no CUDA device");
+        };
+        for node in &module.nodes {
+            if let Op::MatMul(m) = &node.op {
+                if m.b_is_weight {
+                    let Some(name) = m.weight_name.as_ref() else { continue };
+                    if self.device_weights.contains_key(&node.id) {
+                        continue;
+                    }
+                    // `.cloned()` drops the `&self.weights` borrow
+                    // before the `&mut self.device_weights` insert
+                    // below (htod_copy takes the Vec by value anyway).
+                    let Some(w_host) = self.weights.get(name).cloned() else { continue };
+                    let w_dev = dev.htod_copy(w_host)?;
+                    self.device_weights.insert(node.id, w_dev);
+                }
+                continue;
+            }
+            match &node.op {
+                Op::Norm(n) => {
+                    if let Some(gname) = n.gamma_name.as_deref() {
+                        if self.device_norm_gamma.contains_key(&node.id) {
+                            continue;
+                        }
+                        let Some(g_host) = self.weights.get(gname).cloned() else { continue };
+                        let g_dev = dev.htod_copy(g_host)?;
+                        self.device_norm_gamma.insert(node.id, g_dev);
+                    }
+                }
+                Op::RotaryPositionEmbedding(r) => {
+                    self.device_kv_capacity_rows.get_or_insert(r.max_position_embeddings);
+                }
+                _ => {}
+            }
+        }
+        // Standalone Attention modules have no RoPE op; fall back to
+        // the hint (e.g. the case's num_kv_steps) so the device K/V
+        // cache is pre-allocated with enough rows.
+        if self.device_kv_capacity_rows.is_none() {
+            if let Some(hint) = kv_capacity_hint {
+                self.device_kv_capacity_rows = Some(hint);
+            }
+        }
+        Ok(())
     }
 
     /// Compile for CPU using emitted C + clang/gcc.

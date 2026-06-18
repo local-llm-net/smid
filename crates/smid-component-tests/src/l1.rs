@@ -765,6 +765,23 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     // a placeholder name, so the insert is a harmless empty vec.
     engine.weights.insert(case.weight_name.clone(), weights.clone());
 
+    // Workstream B follow-up: when device-resident activations are
+    // requested and we actually have a CUDA device, upload the
+    // device-side resources (weights, Norm gamma, KV-cache capacity)
+    // that the auto-detect `Engine::compile` path defers. Without this,
+    // weighted matmul / Norm / Attention silently fall back to CPU and
+    // a paid GPU run validates nothing new. The bf16 cases are
+    // excluded: they test the CPU bf16 *simulation* reference and must
+    // keep that path — an f32 device weight would false-fail against
+    // the bf16-rounded reference.
+    let dev_act = std::env::var("SMID_DEVICE_ACTIVATIONS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let is_bf16_case = matches!(case.op_kind.as_str(), "MatMulBf16W" | "MatMulBf16AB");
+    if dev_act && engine.cuda_dev().is_some() && !is_bf16_case {
+        engine.upload_device_resources(&case.module, Some(case.num_kv_steps.max(1)))?;
+    }
+
     let inputs = {
         let mut m = HashMap::new();
         m.insert(case.module.inputs[0], bytes_to_f32_vec(&case.input_bytes));
