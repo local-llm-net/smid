@@ -10,7 +10,7 @@
 #   B2_KEY_ID             — B2 application key id (used as AWS_ACCESS_KEY_ID)
 #   B2_APPLICATION_KEY    — B2 application key (used as AWS_SECRET_ACCESS_KEY)
 #   B2_BUCKET             — bucket name, e.g. smid-test
-#   B2_REGION             — bucket region, e.g. us-west-004
+#   B2_REGION             — bucket region, e.g. us-west-000
 #
 # Local dependencies: bash, curl, jq, aws-cli v2 (for the operator-side poll).
 

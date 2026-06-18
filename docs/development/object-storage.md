@@ -1,13 +1,13 @@
 # Object Storage
 
-An **S3-compatible bucket** is the source-of-truth store for everything smid writes during a campaign: build artefacts, analysis bundles, `.smid` binaries, per-run telemetry, failure captures, reproducers, instance heartbeats, and volume inventories. The current default is **Backblaze B2** (`smid-test` in `us-west-004`); Hetzner Object Storage is also supported via the `HETZNER_S3_*` env-var shim. We use S3-compatible storage because:
+An **S3-compatible bucket** is the source-of-truth store for everything smid writes during a campaign: build artefacts, analysis bundles, `.smid` binaries, per-run telemetry, failure captures, reproducers, instance heartbeats, and volume inventories. The current default is **Backblaze B2** (`smid-test` in `us-west-000`); Hetzner Object Storage is also supported via the `HETZNER_S3_*` env-var shim. We use S3-compatible storage because:
 
 - S3-compatible API → `aws-sdk-s3` plus an endpoint override works unchanged.
 - Storage cost is competitive (B2 ~$0.006/GB-month with 3× free egress relative to stored volume; Hetzner ~€0.005/GB-month flat).
 - Egress is cheap on both; the volumes the orchestrator writes are small (telemetry is tiny JSON, artefacts are gated by dedup).
 - Per-bucket scoped credentials work the same way on every supported backend.
 
-The code in `crates/smid-storage` is provider-agnostic — any S3-compatible endpoint works via `S3ObjectStore::from_env(endpoint, bucket, region)`. Helpers exist for the two backends we test: `b2_endpoint("us-west-004")` and `hetzner_endpoint("fsn1")` / `hel1` / `nbg1`.
+The code in `crates/smid-storage` is provider-agnostic — any S3-compatible endpoint works via `S3ObjectStore::from_env(endpoint, bucket, region)`. Helpers exist for the two backends we test: `b2_endpoint("us-west-000")` and `hetzner_endpoint("fsn1")` / `hel1` / `nbg1`.
 
 ## Where it lives in code
 
@@ -82,9 +82,9 @@ The S3 client reads five env vars. `smid_storage::S3ObjectStore::from_s3_env()` 
 
 | Variable | Purpose |
 |---|---|
-| `S3_ENDPOINT` | e.g. `https://s3.us-west-004.backblazeb2.com` (B2) or `https://fsn1.your-objectstorage.com` (Hetzner) |
+| `S3_ENDPOINT` | e.g. `https://s3.us-west-000.backblazeb2.com` (B2) or `https://fsn1.your-objectstorage.com` (Hetzner) |
 | `S3_BUCKET`   | bucket name, e.g. `smid-test` |
-| `S3_REGION`   | provider region code, e.g. `us-west-004` (B2 Sacramento) or `eu-central` (Hetzner). Defaults to `us-east-1` if unset. |
+| `S3_REGION`   | provider region code, e.g. `us-west-000` (B2 Sacramento) or `eu-central` (Hetzner). Defaults to `us-east-1` if unset. |
 | `AWS_ACCESS_KEY_ID` | provider access key |
 | `AWS_SECRET_ACCESS_KEY` | provider secret |
 

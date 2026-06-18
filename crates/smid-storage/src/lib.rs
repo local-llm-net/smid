@@ -1,6 +1,6 @@
 //! S3-compatible object-storage client for smid.
 //!
-//! The default deployment uses Backblaze B2 (region `us-west-004`,
+//! The default deployment uses Backblaze B2 (region `us-west-000`,
 //! bucket `smid-test` for the smoke phase). The crate is provider-
 //! agnostic — any S3-compatible endpoint works via
 //! `S3ObjectStore::from_env(endpoint, bucket, region)`. Hetzner is
