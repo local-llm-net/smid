@@ -30,6 +30,55 @@ pub enum KernelEntry {
     Stub,
 }
 
+/// Engine-facing view of the codegen fusion pass: which nodes fold into
+/// a single `smid_fused_<head>` kernel, and the symbol names the engine
+/// must register with `load_ptx` so those fused kernels are resolvable
+/// later via `dev.get_func`. Built once at CUDA compile time (task #63).
+///
+/// Today the engine registers the fused symbols but still dispatches
+/// per-node on the CPU path — the GPU launch of fused kernels is gated
+/// on device-resident activations (workstream B), since with
+/// host-resident `Vec<f32>` activations a pure-elementwise fused kernel
+/// would pay htod+dtoh for a chain the CPU already holds. Only
+/// `(Elementwise, Elementwise)` groups form for now; see
+/// `smid_codegen_cuda::fusion::can_fuse_edge` for why matmul-containing
+/// fusion is held.
+#[derive(Debug, Clone)]
+pub struct FusionIndex {
+    /// All fusion groups (one per emitted kernel), in emission order.
+    pub groups: Vec<smid_codegen_cuda::fusion::FusionGroup>,
+    /// Node → head of its group (head == node for singletons).
+    pub node_to_head: HashMap<NodeId, NodeId>,
+    /// Heads of multi-node groups — each emits a `smid_fused_<head>`
+    /// symbol the engine registers with `load_ptx`.
+    pub multi_node_heads: std::collections::HashSet<NodeId>,
+}
+
+/// Run the codegen fusion pass and reduce it to the lookups the engine
+/// dispatch needs. Pure (no GPU, no FS) so it unit-tests without a
+/// device. The engine calls this in `compile_cuda_with_weights` to
+/// populate the `load_ptx` kernel-name list with `smid_fused_<head>`
+/// entries — the `smid_fused_<id>` resolver requested by task #63.
+pub fn build_fusion_index(module: &IrModule) -> FusionIndex {
+    let groups = smid_codegen_cuda::fusion::fuse_module(module);
+    let mut node_to_head = HashMap::new();
+    let mut multi_node_heads = std::collections::HashSet::new();
+    for g in &groups {
+        let head = g.nodes[0];
+        if g.nodes.len() > 1 {
+            multi_node_heads.insert(head);
+        }
+        for &nid in &g.nodes {
+            node_to_head.insert(nid, head);
+        }
+    }
+    FusionIndex {
+        groups,
+        node_to_head,
+        multi_node_heads,
+    }
+}
+
 /// Compiled model ready for execution.
 pub struct Engine {
     /// Original IR module.
@@ -311,6 +360,21 @@ impl Engine {
                     }
                 }
             }
+        }
+        // Task #63 — engine-side `smid_fused_<id>` resolver. The
+        // codegen's group-based emitter emits `smid_fused_<head>` (and
+        // NOT the per-node `smid_kernel_<id>`) for every multi-node
+        // fusion group; listing those fused names here is what makes
+        // them resolvable later via `dev.get_func`. Today only
+        // `(Elementwise, Elementwise)` groups form (matmul-containing
+        // fusion is held — see fusion::can_fuse_edge), and the engine
+        // still dispatches per-node on the CPU path; the GPU launch of
+        // fused kernels is gated on device-resident activations
+        // (workstream B).
+        let fusion_index = build_fusion_index(module);
+        for &head in &fusion_index.multi_node_heads {
+            let s = format!("smid_fused_{}", head.0);
+            kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
         }
         dev.load_ptx(ptx, "smid_module", &kernel_names)?;
 
@@ -2007,9 +2071,76 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{Node, NodeId},
-        ops::{DType, MatMul, Op},
+        ops::{DType, Elementwise, ElementwiseExpr, MatMul, Op},
         IrModule, TensorId,
     };
+
+    /// `build_fusion_index` (task #63 resolver) folds an
+    /// `(Elementwise, Elementwise)` chain into one multi-node group
+    /// under the chain's head. Pure — no GPU needed.
+    #[test]
+    fn build_fusion_index_groups_elementwise_chain() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Gelu }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let idx = build_fusion_index(&module);
+        // One fused group covering all three nodes, headed by node 0.
+        assert_eq!(idx.multi_node_heads.len(), 1);
+        assert!(idx.multi_node_heads.contains(&NodeId(0)));
+        assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
+        assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(0)));
+        assert_eq!(idx.node_to_head.get(&NodeId(2)), Some(&NodeId(0)));
+    }
+
+    /// Unrelated elementwise nodes (disjoint inputs, no
+    /// producer-consumer) stay singleton: each maps to itself, no
+    /// multi-node heads → no `smid_fused_<id>` symbol registered.
+    #[test]
+    fn build_fusion_index_singleton_for_unrelated_nodes() {
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2), TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Gelu }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let idx = build_fusion_index(&module);
+        assert!(idx.multi_node_heads.is_empty());
+        assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
+        assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(1)));
+    }
 
     #[test]
     fn engine_compiles_single_matmul() {

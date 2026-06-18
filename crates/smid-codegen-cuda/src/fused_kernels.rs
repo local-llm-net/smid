@@ -524,7 +524,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fusion disabled at the can_fuse_edge level — re-enable once engine learns to look up `smid_fused_<id>` for grouped nodes (task #63)"]
     fn emit_elementwise_chain_fused_kernel() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
@@ -561,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "(MatMul, Elementwise) fusion disabled — see fusion::can_fuse_edge"]
+    #[ignore = "(MatMul, Elementwise) fusion held: pulling a weighted matmul into a fused group removes its `smid_kernel_<id>` symbol → silent GPU→CPU regression. Re-enable once the engine GPU-launches the fused matmul+epilogue kernel (needs device-resident activations, workstream B)."]
     fn emit_matmul_elementwise_fused_kernel() {
         let module = IrModule {
             inputs: vec![TensorId(0)],

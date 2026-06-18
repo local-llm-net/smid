@@ -161,20 +161,42 @@ fn can_fuse_parallel(op: &Op, group: &[NodeId], module: &IrModule) -> bool {
 }
 
 /// Fusion rule: can a producer and consumer be fused into the same kernel?
+///
+/// Gated on what the engine can actually dispatch, not just what the
+/// codegen can emit. The emitter is group-based: a multi-node group
+/// emits ONLY `smid_fused_<head>` and DROPS the per-node
+/// `smid_kernel_<id>` for every node folded into the group. So flipping
+/// an edge that pulls a GPU-dispatched op into a fused group steals its
+/// symbol — the engine's per-node `get_func` lookup misses and it
+/// silently falls back to CPU (the regression this toggle historically
+/// guarded against).
 fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
-    // All fusion is disabled until the engine's GPU dispatch grows a
-    // `smid_fused_<id>` lookup path. The engine currently calls into
-    // kernels by node-id (`smid_kernel_<id>`); any fused group folds
-    // multiple nodes into a single kernel under the fused name and
-    // the per-node lookup misses, fails with
-    // `CUDA_ERROR_NOT_FOUND, "named symbol not found"`, and the
-    // whole CUDA compile path silently falls back to CPU. The
-    // (Elementwise, Elementwise) rule exists in SmolLM2's MLP
-    // (silu(gate) * up) so this is the load-bearing toggle for
-    // first-cut GPU dispatch. Re-enable per-edge once #63 lands the
-    // engine-side fused-name resolver.
-    let _ = (producer, consumer);
-    false
+    // (Elementwise → Elementwise): ENABLED. Elementwise nodes are never
+    // GPU-launched by the engine — they run on the CPU `Op::Elementwise`
+    // arm — so folding two adjacent elementwise nodes into one
+    // `smid_fused_<head>` kernel steals no `smid_kernel_<id>` symbol.
+    // The fused kernel is emitted + registered by the engine's
+    // `build_fusion_index` (task #63) but is NOT yet GPU-launched: with
+    // host-resident `Vec<f32>` activations a pure-elementwise GPU kernel
+    // would pay htod+dtoh for a chain the CPU already holds, a net loss.
+    // The GPU launch is gated on device-resident activations
+    // (workstream B). Safe to enable now because there is no GPU
+    // regression — the per-node CPU path still runs each elementwise op,
+    // and no matmul is pulled into a fused group. This is the
+    // load-bearing toggle for SmolLM2's MLP `silu(gate) * up` chain.
+    //
+    // (MatMul → Elementwise): HELD. Would pull the gate/up projection
+    // matmuls into a fused group (they feed silu(gate)*up), removing
+    // their `smid_kernel_<id>` symbols → silent GPU→CPU regression.
+    // Re-enable only once the engine GPU-launches the fused
+    // matmul+epilogue kernel, which needs device-resident activations so
+    // the matmul's output stays on-device for the epilogue to consume
+    // without an HBM round-trip. See `matmul_elementwise_fuses` and
+    // `emit_matmul_elementwise_fused_kernel` (still `#[ignore]`'d).
+    matches!(
+        (producer, consumer),
+        (Op::Elementwise(_), Op::Elementwise(_))
+    )
 }
 
 /// Finalize a fusion group: compute external inputs and outputs.
@@ -299,7 +321,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "elementwise chain fusion disabled at the can_fuse_edge level — re-enable once engine learns to look up `smid_fused_<id>` for grouped nodes (task #63)"]
     fn elementwise_chain_fuses() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
@@ -318,29 +339,8 @@ mod tests {
         assert!(!groups[0].has_matmul);
     }
 
-    /// With all fusion rules off (the default until task #63), every
-    /// node becomes its own singleton group. Smoke-tests that the
-    /// emitter's `if group.nodes.len() == 1` branch fires.
     #[test]
-    fn fusion_off_yields_singleton_groups() {
-        let module = IrModule {
-            inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(3)],
-            nodes: vec![
-                silu_node(0, 0, 1),
-                gelu_node(1, 1, 2),
-                silu_node(2, 2, 3),
-            ],
-        };
-        let groups = fuse_module(&module);
-        assert_eq!(groups.len(), 3);
-        for g in &groups {
-            assert_eq!(g.nodes.len(), 1);
-        }
-    }
-
-    #[test]
-    #[ignore = "(MatMul, Elementwise) fusion disabled at the can_fuse_edge level — re-enable once engine learns to look up `smid_fused_<id>` for grouped nodes"]
+    #[ignore = "(MatMul, Elementwise) fusion held: pulling a weighted matmul into a fused group removes its `smid_kernel_<id>` symbol → silent GPU→CPU regression. Re-enable once the engine GPU-launches the fused matmul+epilogue kernel (needs device-resident activations, workstream B)."]
     fn matmul_elementwise_fuses() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
