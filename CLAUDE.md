@@ -9,7 +9,7 @@ An AOT inference compiler for transformer LLMs. Reads a checkpoint, produces a `
 ## Current phase
 
 **Phase 1 — Exact Specialization (v0.2), ~92% complete as of 2026-06-10.**
-Workspace: **282 tests passing.** Runtime drives multi-node CPU inference; GPU launch path is wired via cudarc and the harness can now drive real L0/L1 component-tests on a vast.ai box. The autonomous dev-loop infrastructure (campaign orchestrator, L0–L2 verifiers, replay, triage) is **live** end-to-end against vast.ai + Backblaze B2.
+Workspace: **342 tests passing.** Runtime drives multi-node CPU inference; GPU launch path is wired via cudarc and the harness can now drive real L0/L1 component-tests on a vast.ai box. The autonomous dev-loop infrastructure (campaign orchestrator, L0–L2 verifiers, replay, triage) is **live** end-to-end against vast.ai + Backblaze B2.
 
 Object store: **Backblaze B2** (bucket `smid-test`, region `us-west-000`) is the live default. Hetzner still works via `from_hetzner_env()`. `smid storage ping` / `presign` / `upload-binary` / `vastai-orphans` all validated against the live bucket.
 
@@ -24,9 +24,9 @@ Spend guard rails: `--confirm-spend` is required for live provisioning; `--dry-r
 Live dev-loop + GPU-run log: see `progress/CURRENT.md` (regenerable; chronological entries in `progress/runs/` and `progress/iterations/`). The orchestrator mirrors every run to `runs/{run_id}/report.md` in the object store on completion; subagents append one file per iteration via `scripts/progress.sh log` per `progress/README.md` — never edit an existing entry. The lead refreshes this snapshot with `scripts/progress.sh rollup`.
 
 Snapshot (2026-06-22):
-- Iterations: `fusion-dispatch-resolver-elementwise` (workstream A), `attention-kernel-and-l1-safety-net` (workstreams C+D), `workstream-b-device-activations` (B landed, gated behind `SMID_DEVICE_ACTIVATIONS=1`), `workstream-b-gpu-validated` (B's matmul device path GPU-validated), `device-chain-gpu-validated` (full device chain — RMSNorm/RoPE/Elementwise/Softmax/Attention — GPU-validated; RMSNorm kernel reduction bug fixed). All committed; 330+ tests passing, flag-off baseline bit-identical.
-- Last run: L1 · l1-real · Success — $0.008 — 4186726e-… — 10/10 cases pass on CUDA with `SMID_DEVICE_ACTIVATIONS=1` (`engine target=Cuda kernels_loaded=1`): MatMul×4, RMSNorm, RoPE, SiLU, GELU, Softmax, Attention (flash-attention + device K/V cache). The expanded suite surfaced one dormant GPU bug, now fixed: the RMSNorm kernel's `sum_sq` was a per-thread local with no reduction, so `inv_rms` came from a single element (`smid == ref × sqrt(S/v0²)`). No tolerance bumps — GPU `rsqrtf`/`sinf`/`cosf`/`expf`/`tanhf` all within 1e-5.
-- Next: re-enable the held `(MatMul,Elementwise)` fusion rule + GPU-launch `smid_fused_<head>` — B's device-resident activations are now GPU-validated across all op kinds, which was the prerequisite. Needs reconciling `emit_fused_matmul_inline` W indexing to HF `(n,k)` W^T (`fused_kernels.rs:283-331`) and an L1 case exercising a fused MatMul+Elementwise node on GPU. Rotate the vast.ai token + B2 application key (exposed in a prior session transcript).
+- Iterations: `fusion-dispatch-resolver-elementwise` (workstream A), `attention-kernel-and-l1-safety-net` (workstreams C+D), `workstream-b-device-activations` (B landed, gated behind `SMID_DEVICE_ACTIVATIONS=1`), `workstream-b-gpu-validated` (B's matmul device path GPU-validated), `device-chain-gpu-validated` (full device chain — RMSNorm/RoPE/Elementwise/Softmax/Attention — GPU-validated; RMSNorm kernel reduction bug fixed), `fused-matmul-epilogue-gpu-validated` ((MatMul,Elementwise) fusion re-enabled + GPU-validated; the dormant fused-matmul W-indexing bug fixed; emitter now emits both per-node + fused symbols so the rule flip never regresses the per-node GPU path). All committed; 342 tests passing, flag-off baseline bit-identical.
+- Last run: L1 · l1-real · Success — $0.0056 — 300d125c-… — 12/12 cases pass on CUDA with `SMID_DEVICE_ACTIVATIONS=1` + `SMID_FUSED_MATMUL=1`: MatMul×4, RMSNorm, RoPE, SiLU, GELU, Softmax, Attention (flash-attention + device K/V cache), fused-matmul-silu×2. The re-enabled fusion surfaced one dormant codegen bug, now fixed: `emit_fused_matmul_inline` indexed the HF `(n,k)` W^T weight as `b[kk*n+col]` (the `(k,n)` convention) instead of `b[col*k+kk]` → transposed product; the fused kernel now matches the per-node `emit_matmul_kernel` indexing. `exec_fused_dev` GPU-launches `smid_fused_<head>` and returned `Some` for the 2-node MatMul→SiLU group (device weight uploaded + fused symbol registered), so the fused kernel fired — output matched `silu(x@W^T)` within 1e-4. No tolerance bumps; GPU transcendentals within 1e-5.
+- Next: follow up on the silent onstart.log success-upload (`main.rs:1156`, `|| true` swallowed a failure this run — per-case `engine target=Cuda` log isn't in B2; the new "fused fired" tracing marker will surface once the upload is reliable). Rotate the vast.ai token + B2 application key (exposed in a prior session transcript).
 
 ## Read these first
 
@@ -99,6 +99,6 @@ smid storage volume-inventory --volume-id vol-1 --instance-id i-1
 
 ## Workspace
 
-- Run `cargo test --workspace --no-fail-fast` to verify (271 tests today).
+- Run `cargo test --workspace --no-fail-fast` to verify (342 tests today).
 - The volume is sometimes tight on disk (~1 GiB free is typical mid-iteration). `cargo clean -p smid-cli` frees ~1.5 GiB without rebuilding the rest of the workspace.
 - Linker warnings about "older macOS version" from `aws_lc_sys` are noise; safe to ignore.
