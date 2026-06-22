@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use smid_ir::{ir::Node, IrModule};
 
+use crate::fusion::FusionGroup;
 use crate::kernels;
 
 /// Weight data for constant-folding, keyed by node ID.
@@ -75,6 +76,10 @@ pub fn emit_and_compile_with_target(
             let node = module.nodes.iter().find(|n| n.id == group.nodes[0]).unwrap();
             emit_kernel(node, &mut out);
         } else {
+            // Keep the per-node symbols alongside the fused kernel so the
+            // engine's per-node GPU dispatch never regresses (see
+            // `emit_group_node_kernels`).
+            emit_group_node_kernels(group, module, &WeightMap::new(), &mut out);
             let fused = crate::fused_kernels::emit_fused_kernel(group, &module.nodes, &WeightMap::new());
             out.push_str(&fused);
             out.push('\n');
@@ -150,6 +155,7 @@ pub fn emit_and_compile_with_weights_and_target(
             let node = module.nodes.iter().find(|n| n.id == group.nodes[0]).unwrap();
             emit_kernel_with_weights(node, weights, &mut out);
         } else {
+            emit_group_node_kernels(group, module, weights, &mut out);
             let fused = crate::fused_kernels::emit_fused_kernel(group, &module.nodes, weights);
             out.push_str(&fused);
             out.push('\n');
@@ -263,6 +269,7 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
                 emit_kernel_with_weights(node, weights, &mut out);
             }
         } else {
+            emit_group_node_kernels(group, module, weights, &mut out);
             let fused = crate::fused_kernels::emit_fused_kernel(group, &module.nodes, weights);
             out.push_str(&fused);
             out.push('\n');
@@ -273,6 +280,36 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
     out.push_str(&kernels::emit_kvwrite_helper());
     out.push_str("} // extern \"C\"\n");
     out
+}
+
+/// Emit the per-node `smid_kernel_<id>` for every node folded into a
+/// multi-node fusion group, in addition to the fused `smid_fused_<head>`
+/// kernel the caller emits separately.
+///
+/// Historically a multi-node group emitted ONLY `smid_fused_<head>` and
+/// DROPPED the per-node `smid_kernel_<id>` for every folded node. That
+/// made flipping a fusion rule that pulls a GPU-dispatched op (MatMul)
+/// into a group steal its per-node symbol — the engine's per-node
+/// `get_func` lookup would miss and it would silently fall back to CPU,
+/// the regression the `(MatMul, Elementwise)` rule was held against.
+///
+/// Now the per-node symbols are ALWAYS emitted, so the engine's
+/// validated per-node GPU dispatch path is the default regardless of
+/// which fusion rules are active. The fused `smid_fused_<head>` kernel
+/// is an opt-in launch the engine selects under `SMID_FUSED_MATMUL=1`;
+/// with the flag off the engine runs each folded node per-node via
+/// these symbols. Dead PTX when the flag is on is the cost of decoupling
+/// "the codegen can fuse" from "the engine GPU-launches the fused
+/// kernel" — a net win for regression safety.
+fn emit_group_node_kernels(group: &FusionGroup, module: &IrModule, weights: &WeightMap, out: &mut String) {
+    for &nid in &group.nodes {
+        let node = module.nodes.iter().find(|n| n.id == nid).unwrap();
+        if weights.is_empty() {
+            emit_kernel(node, out);
+        } else {
+            emit_kernel_with_weights(node, weights, out);
+        }
+    }
 }
 
 /// Compile a module to PTX-or-fail and return everything that nvcc

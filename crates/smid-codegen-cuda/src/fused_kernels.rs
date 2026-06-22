@@ -306,9 +306,13 @@ fn emit_fused_matmul_inline(
         "{}for (uint32_t kk = 0; kk < {}; ++kk) {{\n",
         outer_indent, k
     ));
+    // B is the HF `(n, k)` W^T weight, row-major — same layout the
+    // per-node `emit_matmul_kernel` indexes as `b[col * k + i]`. Indexing
+    // it as `b[kk * n + col]` (the `(k, n)` convention) computes the
+    // transposed product and silently diverges from the CPU reference.
     body.push_str(&format!(
-        "{}acc_{} += (float){}[row * {} + kk] * (float){}[kk * {} + col];\n",
-        inner_indent, node_id, a_var, k, b_ref, n_name
+        "{}acc_{} += (float){}[row * {} + kk] * (float){}[col * {} + kk];\n",
+        inner_indent, node_id, a_var, k, b_ref, k
     ));
     body.push_str(&format!("{}}};\n", outer_indent));
     body.push_str(&format!("{}{} = acc_{};\n", outer_indent, reg, node_id));
@@ -388,8 +392,8 @@ fn emit_fused_sparse_matmul_inline(
         inner_indent, block_k, block_k, k
     ));
     body.push_str(&format!(
-        "{}        acc_{} += (float){}[row * {} + kk] * (float){}[kk * {} + col];\n",
-        inner_indent, node_id, a_var, k, b_ref, n_name
+        "{}        acc_{} += (float){}[row * {} + kk] * (float){}[col * {} + kk];\n",
+        inner_indent, node_id, a_var, k, b_ref, k
     ));
     body.push_str(&format!("{}    }}\n", inner_indent));
     body.push_str(&format!("{}}}\n", inner_indent));
@@ -560,7 +564,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "(MatMul, Elementwise) fusion held: pulling a weighted matmul into a fused group removes its `smid_kernel_<id>` symbol → silent GPU→CPU regression. Re-enable once the engine GPU-launches the fused matmul+epilogue kernel (needs device-resident activations, workstream B)."]
     fn emit_matmul_elementwise_fused_kernel() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
@@ -580,6 +583,11 @@ mod tests {
         // Matmul body.
         assert!(kernel.contains("acc_0"));
         assert!(kernel.contains("row * 128 + kk"));
+        // B is indexed as the HF `(n, k)` W^T weight — `b[col * k + kk]`,
+        // NOT the `(k, n)` `b[kk * n + col]` (which would transpose W and
+        // diverge from the CPU reference). k=128 here.
+        assert!(kernel.contains("weight_0[col * 128 + kk]"));
+        assert!(!kernel.contains("weight_0[kk * 64 + col]"));
         // Silu epilogue.
         assert!(kernel.contains("reg_2 = v / (1.0f + expf(-v))"));
         // Output write.
@@ -654,8 +662,10 @@ mod tests {
         assert!(kernel.contains("__constant__ float smid_kernel_0_b_weight"));
         // Should NOT take B as an argument.
         assert!(!kernel.contains("const float* weight_0"));
-        // Should reference the constant in the matmul body.
-        assert!(kernel.contains("smid_kernel_0_b_weight[kk * n + col]"));
+        // Should reference the constant in the matmul body, indexed as the
+        // HF `(n, k)` W^T weight: `b[col * k + kk]` (k=4 here).
+        assert!(kernel.contains("smid_kernel_0_b_weight[col * 4 + kk]"));
+        assert!(!kernel.contains("smid_kernel_0_b_weight[kk * 4 + col]"));
     }
 
     #[test]

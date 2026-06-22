@@ -163,39 +163,34 @@ fn can_fuse_parallel(op: &Op, group: &[NodeId], module: &IrModule) -> bool {
 /// Fusion rule: can a producer and consumer be fused into the same kernel?
 ///
 /// Gated on what the engine can actually dispatch, not just what the
-/// codegen can emit. The emitter is group-based: a multi-node group
-/// emits ONLY `smid_fused_<head>` and DROPS the per-node
-/// `smid_kernel_<id>` for every node folded into the group. So flipping
-/// an edge that pulls a GPU-dispatched op into a fused group steals its
-/// symbol — the engine's per-node `get_func` lookup misses and it
-/// silently falls back to CPU (the regression this toggle historically
-/// guarded against).
+/// codegen can emit. The emitter emits `smid_fused_<head>` for a
+/// multi-node group AND, since the device-resident-activations landing,
+/// keeps the per-node `smid_kernel_<id>` for every folded node too (see
+/// `emit_and_compile_with_target`). So folding a GPU-dispatched op into
+/// a fused group no longer steals its per-node symbol — the engine's
+/// per-node `get_func` lookup still resolves, and the fused kernel is
+/// an *additional* launch path the engine opt-ins to via
+/// `SMID_FUSED_MATMUL`. That decouples "the codegen can fuse" from "the
+/// engine GPU-launches the fused kernel", which is what lets these
+/// edges flip without a silent GPU→CPU regression.
 fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
-    // (Elementwise → Elementwise): ENABLED. Elementwise nodes are never
-    // GPU-launched by the engine — they run on the CPU `Op::Elementwise`
-    // arm — so folding two adjacent elementwise nodes into one
-    // `smid_fused_<head>` kernel steals no `smid_kernel_<id>` symbol.
-    // The fused kernel is emitted + registered by the engine's
-    // `build_fusion_index` (task #63) but is NOT yet GPU-launched: with
-    // host-resident `Vec<f32>` activations a pure-elementwise GPU kernel
-    // would pay htod+dtoh for a chain the CPU already holds, a net loss.
-    // The GPU launch is gated on device-resident activations
-    // (workstream B). Safe to enable now because there is no GPU
-    // regression — the per-node CPU path still runs each elementwise op,
-    // and no matmul is pulled into a fused group. This is the
-    // load-bearing toggle for SmolLM2's MLP `silu(gate) * up` chain.
+    // (Elementwise → Elementwise): the SmolLM2 MLP `silu(gate) * up`
+    // tail. The per-node elementwise kernels stay present (emitter keeps
+    // them), so the validated per-node GPU path is the default; the
+    // fused `smid_fused_<head>` is an opt-in launch.
     //
-    // (MatMul → Elementwise): HELD. Would pull the gate/up projection
-    // matmuls into a fused group (they feed silu(gate)*up), removing
-    // their `smid_kernel_<id>` symbols → silent GPU→CPU regression.
-    // Re-enable only once the engine GPU-launches the fused
-    // matmul+epilogue kernel, which needs device-resident activations so
-    // the matmul's output stays on-device for the epilogue to consume
-    // without an HBM round-trip. See `matmul_elementwise_fuses` and
-    // `emit_matmul_elementwise_fused_kernel` (still `#[ignore]`'d).
+    // (MatMul → Elementwise): the gate/up projection matmul feeding its
+    // SiLU/GELU epilogue — the load-bearing fusion for the megakernel
+    // thesis (matmul output stays in registers for the epilogue, no HBM
+    // round-trip). Re-enabled now that the engine GPU-launches the fused
+    // matmul+epilogue kernel under `SMID_FUSED_MATMUL=1` (device-resident
+    // activations, workstream B, are the prerequisite). With the flag
+    // off the per-node matmul + per-node elementwise kernels still run
+    // (both symbols are emitted), so the validated baseline is unchanged.
     matches!(
         (producer, consumer),
         (Op::Elementwise(_), Op::Elementwise(_))
+            | (Op::MatMul(_), Op::Elementwise(_))
     )
 }
 
@@ -340,7 +335,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "(MatMul, Elementwise) fusion held: pulling a weighted matmul into a fused group removes its `smid_kernel_<id>` symbol → silent GPU→CPU regression. Re-enable once the engine GPU-launches the fused matmul+epilogue kernel (needs device-resident activations, workstream B)."]
     fn matmul_elementwise_fuses() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
