@@ -23,11 +23,17 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/00/005e25493c4963d5f062bc652af9e2ace1a0f759f2e2caa97434dedfcf5a9eb5"
+smid_binary_key: "artifacts/smid-binary/96/9631a4270e04cea887b0f9227129eef1c0e98905b0f09dbd3166c48ff291088e"
 # Workstream B GPU validation: flip the engine onto its device-resident
 # activations path. The auto-detect `Engine::compile` path now uploads
 # device resources (weights / Norm gamma / KV-cache capacity) at L1
 # harness time, so this run exercises the *full* device chain (weighted
 # matmul / Norm / Attention), not just Elementwise/Softmax/RoPE.
+#
+# SMID_FUSED_MATMUL=1: GPU-launch the re-enabled (MatMul, Elementwise)
+# fused `smid_fused_<head>` kernel for the 2 fused-matmul-silu cases
+# (matmul output stays in registers for the SiLU epilogue, no HBM
+# round-trip). The other 10 cases run per-node as before.
 runtime_env:
   - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_FUSED_MATMUL=1"

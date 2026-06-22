@@ -966,6 +966,22 @@ impl Engine {
             shared_mem_bytes: 0,
         };
         use cudarc::driver::LaunchAsync;
+        // First-fire marker: easier to grep in the onstart log (when it
+        // uploads) than reverse-engineering kernel counts. info once per
+        // process; trace after.
+        static FUSED_FIRED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !FUSED_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "fused matmul+epilogue fired: node={:?} m={} n={} k={} epilogue={:?}",
+                head_node.id, m, n, k, _ew.expr
+            );
+        } else {
+            tracing::trace!(
+                "fused matmul+epilogue: node={:?} m={} n={} k={}",
+                head_node.id, m, n, k
+            );
+        }
         // smid_fused_<head>(const float* input_0, float* output_0,
         //                   const float* weight_0, uint32_t m,
         //                   uint32_t k, uint32_t n) — arg order matches
