@@ -1069,7 +1069,14 @@ echo "[$(date -u +%FT%TZ)] smid orchestrate (run=$SMID_RUN_ID layer=$SMID_LAYER)
 
 _smid_uploaded_ok=0
 fail_capture() {{
-  local rc=$?
+  # Accept the failing rc as $1 (explicit call) so the function can
+  # see the *real* layer-command exit code. Without this, `local rc=$?`
+  # captured the exit status of the `if [ "$rc" -ne 0 ]` test that
+  # wraps the explicit call — which is always 0 — so fail_capture could
+  # never observe a nonzero rc and never wrote `.FAIL`. The EXIT-trap
+  # call passes no arg, so `${{1:-$?}}` falls back to the script's exit
+  # status, which is the real failing code when we `exit "$rc"`.
+  local rc="${{1:-$?}}"
   echo "[$(date -u +%FT%TZ)] fail_capture rc=$rc ok_marker_already_written=${{_smid_uploaded_ok}}" >&2
   # If we already wrote the OK marker, the operator is fine — we're
   # in the post-success teardown. Just upload the log and exit.
@@ -1106,6 +1113,22 @@ echo "[$(date -u +%FT%TZ)] fetching smid binary via presigned URL"
 curl -fsSL "{binary_url}" -o /usr/local/bin/smid
 chmod +x /usr/local/bin/smid
 echo "[$(date -u +%FT%TZ)] smid --version: $(/usr/local/bin/smid --version 2>&1 || true)"
+# Binary health check: if smid can't even print --version, the host's
+# glibc/arch is older than the binary was built against (the classic
+# "GLIBC_2.x not found" loader error). Previously this was masked by
+# `|| true` and the run then "succeeded" with zero smid code executed.
+# Fail loudly instead — exit nonzero so the EXIT trap writes `.FAIL`
+# and the orchestrator reports the real outcome.
+if ! /usr/local/bin/smid --version >/dev/null 2>&1; then
+  echo "[FATAL] smid binary will not execute on this host — likely a glibc/arch mismatch. diag:" >&2
+  /usr/local/bin/smid --version 2>&1 | head -20 >&2
+  echo "[FATAL] ldd summary:" >&2
+  ldd /usr/local/bin/smid 2>&1 | head -20 >&2 || true
+  echo "[FATAL] host glibc:" >&2
+  ldd --version 2>&1 | head -2 >&2 || true
+  fail_capture 71
+  exit 71
+fi
 if [ -n "{model_url}" ]; then
   echo "[$(date -u +%FT%TZ)] fetching .smid model via presigned URL"
   curl -fsSL "{model_url}" -o /tmp/model.smid
@@ -1117,7 +1140,14 @@ echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
 rc=$?
 
 if [ "$rc" -ne 0 ]; then
-  fail_capture
+  # Exit with the real rc so the EXIT trap (fail_capture) writes `.FAIL`
+  # under the real code. Previously there was no `exit` here, so a
+  # crashed layer command fell through to the `.OK` marker below and
+  # the orchestrator reported Success — masking every binary/crash
+  # failure as a green run.
+  echo "[$(date -u +%FT%TZ)] layer command FAILED rc=$rc — aborting before .OK" >&2
+  fail_capture "$rc"
+  exit "$rc"
 fi
 
 # Upload the onstart log on success too — small (~few KB), useful
