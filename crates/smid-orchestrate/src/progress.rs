@@ -133,16 +133,69 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
 /// Mirror the full per-run report to the object store at
 /// `runs/{run_id}/report.md` — the documented per-run report slot.
 ///
-/// Best-effort from the orchestrator's perspective: callers should log and
-/// continue on error rather than aborting run completion.
+/// Also fetches the onstart log (`runs/{run_id}/logs/onstart.log`, written
+/// by the onstart script) and appends its tail to the report. This is the
+/// durable home for the per-case `engine target=Cuda kernels_loaded=1`
+/// dispatch evidence: the standalone marker/log keys are removed B2-side
+/// after the run, but `report.md` is host-uploaded and persists, so the
+/// evidence survives. Best-effort — a missing/unreadable log appends a
+/// note rather than failing the mirror.
 pub async fn mirror_report<S>(storage: &S, record: &TelemetryRecord) -> Result<()>
 where
     S: ObjectStore + Clone + 'static,
 {
-    let md = render_run_entry(record);
+    let mut md = render_run_entry(record);
+    // Fetch the onstart log while it's still in B2 (the onstart script
+    // uploads it during the run; B2-side cleanup removes it later, but
+    // mirror runs at completion, before any TTL elapses). Best-effort.
+    let log_key = smid_storage::paths::onstart_log_key(&record.run_id);
+    match storage.get(&log_key).await {
+        Ok(Some(bytes)) => {
+            md.push_str("\n## Onstart log\n");
+            md.push_str(&tail_or_full(&bytes, ONSTART_LOG_CAP));
+            md.push('\n');
+        }
+        Ok(None) => {
+            md.push_str("\n## Onstart log\n_onstart.log absent in B2 at mirror time_\n");
+        }
+        Err(e) => {
+            tracing::warn!("progress: onstart.log fetch failed: {e:#}");
+            md.push_str(&format!("\n## Onstart log\n_onstart.log read error: {e}_\n"));
+        }
+    }
     let key = run_report_key(&record.run_id);
     storage.put(&key, md.into_bytes()).await?;
     Ok(())
+}
+
+/// Largest onstart.log payload embedded verbatim in `report.md`. Beyond
+/// this, the tail is kept so the final per-case summary + dispatch markers
+/// (which come last in the log) always survive. Component-tests runs are
+/// short (tens of seconds, ~12 cases) and well under this cap.
+const ONSTART_LOG_CAP: usize = 48 * 1024;
+
+/// Return the payload as a fenced string, full if under `cap`, else the last
+/// `cap` bytes prefixed with a truncation note. The tail — not the head —
+/// is kept because the per-case `passed=N failed=M` summary and the
+/// "fired" tracing markers come at the end of the log.
+fn tail_or_full(bytes: &[u8], cap: usize) -> String {
+    let body = if bytes.len() <= cap {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        let start = bytes.len() - cap;
+        format!(
+            "_(truncated; showing last {} of {} bytes)_\n\n```log\n{}```",
+            cap,
+            bytes.len(),
+            String::from_utf8_lossy(&bytes[start..])
+        )
+    };
+    // Wrap the un-truncated case in a log fence too, for clean rendering.
+    if bytes.len() <= cap {
+        format!("```log\n{body}```")
+    } else {
+        body
+    }
 }
 
 /// Render a compact per-run summary for the local journal, from the
@@ -404,6 +457,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(again, got);
+    }
+
+    #[tokio::test]
+    async fn mirror_report_embeds_onstart_log_when_present() {
+        let storage = InMemoryObjectStore::new();
+        // Seed the onstart log the onstart script would have written.
+        let log = b"engine target=Cuda kernels_loaded=1\nfused matmul+epilogue fired: node=NodeId(0)\npassed=12 failed=0\n";
+        storage
+            .put("runs/r-123/logs/onstart.log", log.to_vec())
+            .await
+            .unwrap();
+        mirror_report(&storage, &sample_record()).await.unwrap();
+        let md = String::from_utf8(
+            storage
+                .get("runs/r-123/report.md")
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(md.contains("## Onstart log"));
+        // Per-case dispatch evidence survives inside the host-uploaded report.
+        assert!(md.contains("engine target=Cuda kernels_loaded=1"));
+        assert!(md.contains("fused matmul+epilogue fired"));
+        assert!(md.contains("passed=12 failed=0"));
+        assert!(md.contains("```log"));
+    }
+
+    #[tokio::test]
+    async fn mirror_report_notes_absent_onstart_log() {
+        let storage = InMemoryObjectStore::new();
+        mirror_report(&storage, &sample_record()).await.unwrap();
+        let md = String::from_utf8(
+            storage
+                .get("runs/r-123/report.md")
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(md.contains("## Onstart log"));
+        assert!(md.contains("onstart.log absent in B2 at mirror time"));
+        // The headline report is still intact.
+        assert!(md.contains("# L1 · nightly · Success"));
+    }
+
+    #[test]
+    fn tail_or_full_keeps_tail_when_over_cap() {
+        // A payload over the cap keeps the LAST cap bytes — the per-case
+        // summary + "fired" markers come at the end of the log, so the
+        // tail (not the head) is what must survive truncation.
+        let big = vec![b'x'; ONSTART_LOG_CAP + 1000];
+        let rendered = tail_or_full(&big, ONSTART_LOG_CAP);
+        assert!(rendered.contains("truncated"));
+        assert!(rendered.contains("showing last"));
+        // 1000-byte unique tail marker must be present; 1000-byte head
+        // marker must not.
+        let mut head = vec![b'H'; 1000];
+        head.extend_from_slice(&vec![b'x'; ONSTART_LOG_CAP]);
+        let r = tail_or_full(&head, ONSTART_LOG_CAP);
+        assert!(!r.contains('H'), "head bytes leaked into the tail");
     }
 
     #[test]

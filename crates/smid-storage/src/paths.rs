@@ -56,6 +56,15 @@ pub fn run_report_key(run_id: &str) -> String {
     format!("runs/{run_id}/report.md")
 }
 
+/// Per-run onstart log key — written by the onstart script
+/// (`/var/log/smid-onstart.log` → `runs/{run_id}/logs/onstart.log`) and
+/// mirrored into `report.md` by [`mirror_report`] so the per-case
+/// `engine target=Cuda kernels_loaded=1` dispatch evidence survives the
+/// B2-side cleanup that removes the standalone marker/log keys.
+pub fn onstart_log_key(run_id: &str) -> String {
+    format!("runs/{run_id}/logs/onstart.log")
+}
+
 /// Campaign-level dashboard key.
 pub fn campaign_report_key(date: &str, campaign: &str) -> String {
     format!("reports/{date}/{campaign}.md")
