@@ -213,6 +213,19 @@ fn device_activations() -> bool {
         .unwrap_or(false)
 }
 
+/// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
+/// kernel. Off by default: the engine dispatches each folded node
+/// per-node (the validated path — per-node symbols are always emitted).
+/// On: a `(MatMul -> unary Elementwise)` group launches the single fused
+/// kernel so the matmul output stays in registers for the epilogue, no
+/// HBM round-trip. Requires `SMID_DEVICE_ACTIVATIONS=1` too (the fused
+/// launch is device-resident).
+fn fused_matmul_epilogue() -> bool {
+    std::env::var("SMID_FUSED_MATMUL")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
 /// Engine-facing view of the codegen fusion pass: which nodes fold into
 /// a single `smid_fused_<head>` kernel, and the symbol names the engine
 /// must register with `load_ptx` so those fused kernels are resolvable
@@ -846,6 +859,124 @@ impl Engine {
         } else {
             Ok(Activation::Host(dev.dtoh_sync_copy(&c_dev)?))
         }
+    }
+
+    /// GPU-launch the fused `smid_fused_<head>` kernel for a multi-node
+    /// fusion group, returning the group's external output activations
+    /// keyed by `TensorId`. Returns `Ok(None)` for any group shape this
+    /// path doesn't handle yet — the caller then falls back to per-node
+    /// dispatch, which is always safe because the per-node
+    /// `smid_kernel_<id>` symbols are emitted for every folded node (see
+    /// `emit_group_node_kernels`).
+    ///
+    /// Currently handles exactly the 2-node
+    /// `(MatMul(b_is_weight, f32) -> unary Elementwise)` group — the
+    /// re-enabled `(MatMul, Elementwise)` fusion rule and the SmolLM2 MLP
+    /// gate/up projection → SiLU/GELU epilogue. The fused kernel keeps the
+    /// matmul output in registers for the epilogue (no HBM round-trip).
+    /// QKV (multi-matmul), binary-elementwise, bf16, and groups whose
+    /// matmul intermediate is consumed outside the group (a residual tap)
+    /// return `None` → per-node fallback, since the fused kernel never
+    /// materialises the intermediate.
+    fn exec_fused_dev(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        tensors: &HashMap<TensorId, Activation>,
+        dev_act: bool,
+    ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        use smid_ir::ops::{ElementwiseExpr, Op};
+        // Only the 2-node (MatMul -> unary Elementwise) shape.
+        if group.nodes.len() != 2 {
+            return Ok(None);
+        }
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            return Ok(None);
+        };
+        let head_node = self
+            .module
+            .nodes
+            .iter()
+            .find(|n| n.id == group.nodes[0])
+            .unwrap();
+        let epi_node = self
+            .module
+            .nodes
+            .iter()
+            .find(|n| n.id == group.nodes[1])
+            .unwrap();
+        let (mm, _ew) = match (&head_node.op, &epi_node.op) {
+            (Op::MatMul(m), Op::Elementwise(e)) => (m, e),
+            _ => return Ok(None),
+        };
+        // Binary epilogue needs a second input we don't thread through the
+        // fused kernel here; the matmul must be a weighted (f32) projection.
+        if matches!(
+            _ew.expr,
+            ElementwiseExpr::Add | ElementwiseExpr::Mul
+        ) {
+            return Ok(None);
+        }
+        if !mm.b_is_weight {
+            return Ok(None);
+        }
+        // f32 device weight only; bf16 fused launch is a follow-up.
+        let w_dev = match self.device_weights.get(&head_node.id) {
+            Some(w) => w,
+            None => return Ok(None),
+        };
+        // The fused kernel keeps the matmul output in registers, so it can
+        // only satisfy groups whose sole external output is the epilogue's.
+        // A residual tap on the matmul output (group.outputs has the
+        // intermediate) can't be served → per-node fallback.
+        let epi_out = match epi_node.outputs.get(0).copied() {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        if group.outputs.len() != 1 || group.outputs[0] != epi_out {
+            return Ok(None);
+        }
+        // Resolve the fused symbol (registered at compile time).
+        let sym = format!("smid_fused_{}", head_node.id.0);
+        let func = match dev.get_func("smid_module", &sym) {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        // Input activation = the matmul's input (group.inputs[0]).
+        let in_tid = match group.inputs.get(0).copied() {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let a = match tensors.get(&in_tid) {
+            Some(a) => a,
+            None => return Ok(None),
+        };
+        let k = mm.k as usize;
+        let n = mm.n as usize;
+        let m = (a.len() / k.max(1)).max(1);
+        let a_dev = a.device_arc(dev)?;
+        let a_ref = a_dev.as_ref();
+        let mut out_dev = dev.alloc_zeros::<f32>(m * n)?;
+        // 2D grid covering (n cols, m rows) — same topology as the
+        // per-node f32 matmul. The fused kernel guards `row < m && col < n`.
+        let block_x: u32 = 16.min(n as u32).max(1);
+        let block_y: u32 = 16.min(m as u32).max(1);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(block_x), (m as u32).div_ceil(block_y), 1),
+            block_dim: (block_x, block_y, 1),
+            shared_mem_bytes: 0,
+        };
+        use cudarc::driver::LaunchAsync;
+        // smid_fused_<head>(const float* input_0, float* output_0,
+        //                   const float* weight_0, uint32_t m,
+        //                   uint32_t k, uint32_t n) — arg order matches
+        // `emit_fused_kernel` (inputs, outputs, weight_ptrs, m, k, n).
+        unsafe {
+            func.launch(cfg, (a_ref, &mut out_dev, w_dev, m as u32, k as u32, n as u32))?;
+        }
+        let out = self.finish_dev_matmul(dev, out_dev, dev_act)?;
+        let mut outs = HashMap::new();
+        outs.insert(epi_out, out);
+        Ok(Some(outs))
     }
 
     // -----------------------------------------------------------------
@@ -1850,6 +1981,13 @@ impl Engine {
             matches!(self.kernels.get(&nid), Some(KernelEntry::Cuda { .. }))
         };
 
+        // Fusion index for the fused matmul+epilogue launch. Computed once
+        // per step (pure; `build_fusion_index` is a no-GPU pass). Cached on
+        // the Engine struct as a follow-up — for now the per-step cost is
+        // negligible next to the CUDA launches in the loop below.
+        let fusion_index = build_fusion_index(&self.module);
+        let fused_on = fused_matmul_epilogue() && dev_act && dev.is_some();
+
         let mut tensors: HashMap<TensorId, Activation> = HashMap::new();
         for (&tid, data) in inputs {
             tensors.insert(tid, Activation::Host(data.clone()));
@@ -1872,7 +2010,43 @@ impl Engine {
 
         let mut final_out: Activation = Activation::Host(Vec::new());
 
-        for node in &self.module.nodes {
+        let nodes = &self.module.nodes;
+        let mut idx = 0;
+        while idx < nodes.len() {
+            let node = &nodes[idx];
+
+            // Fused matmul+epilogue launch (opt-in via SMID_FUSED_MATMUL).
+            // When this node heads a multi-node fusion group and the path
+            // handles the group shape, launch `smid_fused_<head>` once and
+            // skip the folded tail. `None` → per-node fallback (safe; the
+            // per-node `smid_kernel_<id>` symbols are always emitted).
+            if fused_on && fusion_index.multi_node_heads.contains(&node.id) {
+                let group = fusion_index
+                    .groups
+                    .iter()
+                    .find(|g| g.nodes[0] == node.id)
+                    .expect("multi_node_heads entry has a group");
+                if let Some(outs) = self.exec_fused_dev(group, &tensors, dev_act)? {
+                    // Materialise the group's external outputs.
+                    let mut last_out = Activation::Host(Vec::new());
+                    for &tid in &group.outputs {
+                        let o = outs
+                            .get(&tid)
+                            .cloned()
+                            .expect("exec_fused_dev returned the group outputs");
+                        last_out = o.clone();
+                        tensors.insert(tid, o);
+                    }
+                    // Observer for the head only; folded intermediates
+                    // are never materialised, so their per-node observers
+                    // don't fire on the fused path.
+                    observer(node.id, "MatMul", &last_out);
+                    final_out = last_out;
+                    idx += group.nodes.len();
+                    continue;
+                }
+            }
+
             let in0 = tensors
                 .get(&node.inputs[0])
                 .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[0], node.id))?;
@@ -2264,6 +2438,7 @@ impl Engine {
                 tensors.insert(tid, out.clone());
             }
             final_out = out;
+            idx += 1;
         }
 
         // The public contract returns the final activation as a host

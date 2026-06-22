@@ -465,6 +465,68 @@ impl KernelCase {
     }
 
     // -------------------------------------------------------------------
+    // Fused MatMul → Elementwise. A 2-node module (weighted MatMul feeding
+    // a unary elementwise epilogue) that the re-enabled (MatMul, Elementwise)
+    // fusion rule folds into one `smid_fused_<head>` kernel. With
+    // SMID_FUSED_MATMUL=1 + SMID_DEVICE_ACTIVATIONS=1 the engine launches
+    // the fused kernel on GPU; with the flags off it runs the two ops
+    // per-node (matmul + elementwise), still correct — so this case
+    // validates both the per-node 2-node device chain and the fused
+    // kernel. Reference: `silu(x @ W^T)`.
+    // -------------------------------------------------------------------
+
+    /// Fused MatMul→SiLU: weighted matmul followed by a SiLU epilogue.
+    pub fn fused_matmul_silu(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..m * k).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let w: Vec<f32> = (0..k * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("W".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+            ],
+        };
+        Self {
+            name: format!("fused-matmul-silu-{m}x{n}x{k}-seed{seed}"),
+            op_kind: "FusedMatmulSilu".into(),
+            tag: smid_orchestrate::tag::KERNEL_MATMUL_CONST_FOLDED.into(),
+            shape: vec![m as u32, n as u32, k as u32],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&a),
+            weight_bytes: f32_slice_to_bytes(&w),
+            reference_weight_bytes: None,
+            atol: 1e-4,
+            rtol: 1e-3,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
+    // -------------------------------------------------------------------
     // Softmax. Standalone `Op::Softmax` module, row-wise over `dim`.
     // The engine's CPU path is `run_softmax_cpu`; the verifier
     // reference is `reference::softmax_f32`. Tolerance `atol=1e-4,
@@ -851,6 +913,20 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 "MatMulBf16AB" => reference::matmul_xwt_bf16ab_f32(&a, &ref_w, m, n, k),
                 _ => reference::matmul_xwt_f32(&a, &ref_w, m, n, k),
             }
+        }
+        "FusedMatmulSilu" => {
+            // silu(x @ W^T): the matmul reference then the unary SiLU
+            // reference applied to its (m, n) output.
+            let m = case.shape[0] as usize;
+            let n = case.shape[1] as usize;
+            let k = case.shape[2] as usize;
+            let a = bytes_to_f32_vec(&case.input_bytes);
+            let ref_w = match &case.reference_weight_bytes {
+                Some(b) => bytes_to_f32_vec(b),
+                None => weights.clone(),
+            };
+            let mm = reference::matmul_xwt_f32(&a, &ref_w, m, n, k);
+            reference::elementwise_unary_f32(&mm, &ElementwiseExpr::Silu)
         }
         "RMSNorm" => {
             let rows = case.shape[0] as usize;

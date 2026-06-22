@@ -1413,6 +1413,13 @@ async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) ->
         KernelCase::softmax(4, 16, 14),
         // Attention — the flash-attention device path + device K/V cache.
         KernelCase::attention_mha(2, 8, 4, 15),
+        // Fused MatMul→SiLU — the re-enabled (MatMul, Elementwise) fusion.
+        // Launches `smid_fused_<head>` under SMID_FUSED_MATMUL=1; per-node
+        // matmul+silu otherwise. m=1 is the decode shape (the hardest case
+        // for the 2D grid: grid_y=1, one row of threads).
+        KernelCase::fused_matmul_silu(1, 16, 8, 20),
+        // Fused MatMul→SiLU at a prefill-ish row count (grid_y > 1).
+        KernelCase::fused_matmul_silu(8, 32, 16, 21),
     ];
     let total = cases.len();
     let report = smid_component_tests::run_kernel_verifier(&run_id, cases)?;
