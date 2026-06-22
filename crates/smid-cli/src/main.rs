@@ -1388,11 +1388,31 @@ async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) ->
 
     // A small, fixed suite. Same shapes the L1 doc lists; deterministic
     // seeds so failures repro across runs.
+    //
+    // The non-MatMul cases exercise the workstream-B/C+D device-resident
+    // arms (RMSNorm / RoPE / Elementwise / Softmax / Attention) on GPU
+    // when `SMID_DEVICE_ACTIVATIONS=1` — without them only MatMul is
+    // GPU-validated. These are the cases that actually touch GPU
+    // transcendentals (rsqrtf / sinf-cosf / expf / tanhf); their
+    // constructors keep the tight 1e-5 tolerance and we bump ONLY if a
+    // GPU run shows a real numeric miss, not pre-emptively.
     let cases = vec![
+        // MatMul (f32) — the weighted-matmul device path.
         KernelCase::matmul_f32(1, 4, 4, 0),
         KernelCase::matmul_f32(8, 8, 8, 1),
         KernelCase::matmul_f32(16, 32, 16, 2),
         KernelCase::matmul_f32(64, 64, 64, 3),
+        // RMSNorm — rsqrtf on the device path.
+        KernelCase::rms_norm(4, 8, true, 10),
+        // RoPE — sinf/cosf rotation on the device path.
+        KernelCase::rope(2, 8, 3, 10000.0, 11),
+        // Elementwise — SiLU (sigmoid/expf) and GELU (tanhf) variants.
+        KernelCase::elementwise_silu(32, 12),
+        KernelCase::elementwise_gelu(32, 13),
+        // Softmax — expf on the device path (looser 1e-4 tol).
+        KernelCase::softmax(4, 16, 14),
+        // Attention — the flash-attention device path + device K/V cache.
+        KernelCase::attention_mha(2, 8, 4, 15),
     ];
     let total = cases.len();
     let report = smid_component_tests::run_kernel_verifier(&run_id, cases)?;
