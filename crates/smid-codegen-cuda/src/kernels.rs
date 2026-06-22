@@ -384,16 +384,21 @@ fn emit_norm_kernel(n: &Norm, name: &str) -> String {
     format!(
         "__global__ void {name}(const float* in, {gamma_arg} float* out, uint32_t size) {{
     uint32_t row = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    uint32_t stride = blockDim.x;
-
-    float sum_sq = 0.0f;
-    for (uint32_t i = tid; i < {norm_size}; i += stride) {{
-        float v = in[row * {norm_size} + i];
-        sum_sq += v * v;
-    }}
-    // Phase 1: single-thread reduction (slow but correct)
-    if (tid == 0) {{
+    // Single-thread per row: correct, slow. The hidden dim
+    // (`norm_size`) is small and this matches `run_rms_norm_cpu`
+    // bit-for-bit. The earlier version kept a per-thread `sum_sq`
+    // across the {norm_size}-wide block with no cross-thread
+    // reduction, so thread 0's `sum_sq` held only `v[0]^2` and
+    // `inv_rms` was computed from a single element — a ~2.5x scale
+    // error that surfaced as soon as the L1 suite exercised Norm on
+    // GPU. (`size` is unused; the launch config covers `rows` blocks.)
+    (void)size;
+    if (threadIdx.x == 0) {{
+        float sum_sq = 0.0f;
+        for (uint32_t i = 0; i < {norm_size}; ++i) {{
+            float v = in[row * {norm_size} + i];
+            sum_sq += v * v;
+        }}
         float inv_rms = rsqrtf(sum_sq / {norm_size} + 1e-5f);
         for (uint32_t i = 0; i < {norm_size}; ++i) {{
             float v = in[row * {norm_size} + i];
@@ -1246,6 +1251,39 @@ mod tests {
         assert!(!kernel.contains("(v - mean)"));
         assert!(!kernel.contains("+ b"));
         assert!(!kernel.contains("const float* beta"));
+    }
+
+    #[test]
+    fn norm_kernel_sums_on_one_thread_not_a_partial_stride_loop() {
+        // The reduction must be a single-thread full sum over the row,
+        // not a per-thread `sum_sq` advanced by `blockDim.x` with no
+        // cross-thread combine. The latter left thread 0 holding only
+        // `v[0]^2` (stride == norm_size => one element per thread), so
+        // `inv_rms` was computed from a single element — a ~2.5x scale
+        // error that the L1 GPU run caught as `max_abs ~ 30` on a
+        // `rmsnorm-gamma-4x8` case (`smid == ref * sqrt(S / v0^2)`).
+        use smid_ir::ops::Norm;
+        let kernel = emit_norm_kernel(
+            &Norm {
+                normalized_shape: vec![8],
+                has_gamma: true,
+                has_beta: false,
+                gamma_name: Some("g".into()),
+            },
+            "smid_kernel_n",
+        );
+        // Buggy form: a per-thread stride loop feeding a separate `if (tid==0)`.
+        assert!(
+            !kernel.contains("i += stride"),
+            "norm kernel must not use a per-thread stride reduction; got:\n{kernel}"
+        );
+        assert!(
+            !kernel.contains("uint32_t stride = blockDim.x;"),
+            "norm kernel must not depend on blockDim for the sum; got:\n{kernel}"
+        );
+        // Correct form: thread 0 of each row-block does the full sum.
+        assert!(kernel.contains("if (threadIdx.x == 0)"));
+        assert!(kernel.contains("for (uint32_t i = 0; i < 8; ++i)"));
     }
 
     #[test]
