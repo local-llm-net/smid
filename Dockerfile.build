@@ -11,7 +11,14 @@
 # path from a macOS dev box. See docs/development/cross-compilation.md
 # for the wider design.
 
-FROM rust:1.85-bookworm AS build
+# bullseye (Debian 11, glibc 2.31) — NOT bookworm (Debian 12, 2.36).
+# The L1 instance image is `nvidia/cuda:…-ubuntu22.04` (glibc 2.35)
+# and the L0 image is `python:3.11-slim` (bookworm, 2.36). A binary
+# built against bookworm's 2.36 won't load on ubuntu22.04's 2.35
+# ("GLIBC_2.36 not found"), and the orchestrator's onstart used to mask
+# that loader failure as a false Success. bullseye's 2.31 is ≤ both, so
+# the published binary runs on every target image.
+FROM rust:1.85-bullseye AS build
 
 # pkg-config + libssl-dev cover ring/openssl; cmake is needed by
 # aws-lc-sys's build script.

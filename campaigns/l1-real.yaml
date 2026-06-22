@@ -23,4 +23,11 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"
+smid_binary_key: "artifacts/smid-binary/c7/c78b83299fe0978a2c4a1209ddb61b8f316324d2a5260779c8047f9e788e328f"
+# Workstream B GPU validation: flip the engine onto its device-resident
+# activations path. The auto-detect `Engine::compile` path now uploads
+# device resources (weights / Norm gamma / KV-cache capacity) at L1
+# harness time, so this run exercises the *full* device chain (weighted
+# matmul / Norm / Attention), not just Elementwise/Softmax/RoPE.
+runtime_env:
+  - "SMID_DEVICE_ACTIVATIONS=1"
