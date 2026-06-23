@@ -133,34 +133,31 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
 /// Mirror the full per-run report to the object store at
 /// `runs/{run_id}/report.md` — the documented per-run report slot.
 ///
-/// Also fetches the onstart log (`runs/{run_id}/logs/onstart.log`, written
-/// by the onstart script) and appends its tail to the report. This is the
-/// durable home for the per-case `engine target=Cuda kernels_loaded=1`
-/// dispatch evidence: the standalone marker/log keys are removed B2-side
-/// after the run, but `report.md` is host-uploaded and persists, so the
-/// evidence survives. Best-effort — a missing/unreadable log appends a
-/// note rather than failing the mirror.
-pub async fn mirror_report<S>(storage: &S, record: &TelemetryRecord) -> Result<()>
+/// `onstart_log` is the onstart log the orchestrator fetched **immediately
+/// on Success** (before `terminate_instance`), while it was still in B2 —
+/// the standalone marker/log keys are removed B2-side within ~minutes, so
+/// fetching at mirror time (post-terminate) would find it absent. Embedded
+/// as the durable home for the per-case `engine target=Cuda kernels_loaded=1`
+/// dispatch evidence: `report.md` is host-uploaded and persists. Pass `None`
+/// when the log wasn't captured (e.g. a failure path that already carries
+/// the summary in `failure_reason`) — a note is appended instead.
+pub async fn mirror_report<S>(
+    storage: &S,
+    record: &TelemetryRecord,
+    onstart_log: Option<&[u8]>,
+) -> Result<()>
 where
     S: ObjectStore + Clone + 'static,
 {
     let mut md = render_run_entry(record);
-    // Fetch the onstart log while it's still in B2 (the onstart script
-    // uploads it during the run; B2-side cleanup removes it later, but
-    // mirror runs at completion, before any TTL elapses). Best-effort.
-    let log_key = smid_storage::paths::onstart_log_key(&record.run_id);
-    match storage.get(&log_key).await {
-        Ok(Some(bytes)) => {
+    match onstart_log {
+        Some(bytes) if !bytes.is_empty() => {
             md.push_str("\n## Onstart log\n");
-            md.push_str(&tail_or_full(&bytes, ONSTART_LOG_CAP));
+            md.push_str(&tail_or_full(bytes, ONSTART_LOG_CAP));
             md.push('\n');
         }
-        Ok(None) => {
-            md.push_str("\n## Onstart log\n_onstart.log absent in B2 at mirror time_\n");
-        }
-        Err(e) => {
-            tracing::warn!("progress: onstart.log fetch failed: {e:#}");
-            md.push_str(&format!("\n## Onstart log\n_onstart.log read error: {e}_\n"));
+        _ => {
+            md.push_str("\n## Onstart log\n_onstart.log not captured for this run_\n");
         }
     }
     let key = run_report_key(&record.run_id);
@@ -440,7 +437,7 @@ mod tests {
     async fn mirror_report_writes_report_md_key() {
         let storage = InMemoryObjectStore::new();
         let record = sample_record();
-        mirror_report(&storage, &record).await.unwrap();
+        mirror_report(&storage, &record, None).await.unwrap();
         let got = storage
             .get("runs/r-123/report.md")
             .await
@@ -450,7 +447,7 @@ mod tests {
         assert!(md.contains("# L1 · nightly · Success"));
         assert!(md.contains("r-123"));
         // Idempotent: re-mirror writes the same key, no duplicate.
-        mirror_report(&storage, &record).await.unwrap();
+        mirror_report(&storage, &record, None).await.unwrap();
         let again = storage
             .get("runs/r-123/report.md")
             .await
@@ -462,13 +459,10 @@ mod tests {
     #[tokio::test]
     async fn mirror_report_embeds_onstart_log_when_present() {
         let storage = InMemoryObjectStore::new();
-        // Seed the onstart log the onstart script would have written.
+        // The orchestrator fetches the onstart log immediately on Success
+        // (before B2-side cleanup removes it) and passes it here.
         let log = b"engine target=Cuda kernels_loaded=1\nfused matmul+epilogue fired: node=NodeId(0)\npassed=12 failed=0\n";
-        storage
-            .put("runs/r-123/logs/onstart.log", log.to_vec())
-            .await
-            .unwrap();
-        mirror_report(&storage, &sample_record()).await.unwrap();
+        mirror_report(&storage, &sample_record(), Some(log)).await.unwrap();
         let md = String::from_utf8(
             storage
                 .get("runs/r-123/report.md")
@@ -488,7 +482,7 @@ mod tests {
     #[tokio::test]
     async fn mirror_report_notes_absent_onstart_log() {
         let storage = InMemoryObjectStore::new();
-        mirror_report(&storage, &sample_record()).await.unwrap();
+        mirror_report(&storage, &sample_record(), None).await.unwrap();
         let md = String::from_utf8(
             storage
                 .get("runs/r-123/report.md")
@@ -498,7 +492,7 @@ mod tests {
         )
         .unwrap();
         assert!(md.contains("## Onstart log"));
-        assert!(md.contains("onstart.log absent in B2 at mirror time"));
+        assert!(md.contains("onstart.log not captured for this run"));
         // The headline report is still intact.
         assert!(md.contains("# L1 · nightly · Success"));
     }

@@ -238,9 +238,26 @@ where
         let output = runner.run(job, &instance, &mut progress).await;
         refresh_handle.abort();
 
+        // On Success, fetch the onstart log IMMEDIATELY — before
+        // `terminate_instance` below — while it's still in B2. B2-side
+        // lifecycle removes the marker/log keys (`runs/{id}/.OK`,
+        // `logs/onstart.log`) within ~minutes of upload, so fetching at
+        // mirror time (post-terminate) would find it absent (confirmed
+        // across runs). The runner just saw `.OK` (seconds old at most),
+        // so `onstart.log` (uploaded just before `.OK`) is still fresh
+        // here. This is the durable channel for the per-case
+        // `engine target=Cuda kernels_loaded=1` dispatch evidence: it
+        // gets embedded into the host-uploaded `report.md`, which
+        // persists. Best-effort — a miss appends a note, not a failure.
+        let mut onstart_log: Option<Vec<u8>> = None;
         let (job_outcome, failure_reason, headline) = match output {
             Ok(out) => {
                 outcome_for_telemetry = RunOutcome::Success;
+                let log_key = smid_storage::paths::onstart_log_key(&run_id);
+                match self.storage.get(&log_key).await {
+                    Ok(b) => onstart_log = b,
+                    Err(e) => tracing::warn!("orchestrate: onstart.log fetch on success: {e:#}"),
+                }
                 (JobOutcome::Success, None, Some(out))
             }
             Err(e) => {
@@ -287,7 +304,7 @@ where
         // the documented per-run report slot. Best-effort: a failed
         // mirror must not abort run completion (the telemetry record is
         // already durably written above).
-        if let Err(e) = crate::progress::mirror_report(&self.storage, &record).await {
+        if let Err(e) = crate::progress::mirror_report(&self.storage, &record, onstart_log.as_deref()).await {
             tracing::warn!("progress: mirror_report failed: {e:#}");
         }
 
