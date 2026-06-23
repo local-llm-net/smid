@@ -274,6 +274,32 @@ pub async fn run_mmlu_over_http(
 }
 
 // ------------------------------------------------------------------
+// Statistics
+// ------------------------------------------------------------------
+
+/// Compute the p50 (median) of a slice of `f64` samples.
+///
+/// Sorts `samples` in place and returns the median: the middle value for an
+/// odd count, or the average of the two middle values for an even count.
+/// Returns `0.0` for an empty slice.
+///
+/// Used to aggregate per-run TTFT / throughput across `measured_runs` passes
+/// so reported metrics are the p50 across N measured runs rather than a
+/// single-shot value (Phase-1 reproducibility protocol).
+fn p50(samples: &mut [f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = samples.len();
+    if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        (samples[n / 2 - 1] + samples[n / 2]) / 2.0
+    }
+}
+
+// ------------------------------------------------------------------
 // Orchestration
 // ------------------------------------------------------------------
 
@@ -317,26 +343,40 @@ pub async fn run_benchmark(
     }
     tracing::info!("completed {} warm-up runs for {}", protocol.warm_up_runs, baseline.name);
 
-    // Measured runs.
-    let mut total_ttft = 0.0f64;
-    let mut total_throughput = 0.0f64;
+    // Measured runs: collect per-run mean TTFT / throughput across
+    // `protocol.measured_runs` passes, then report the p50 across runs.
+    let measured = protocol.measured_runs.max(1) as usize;
+    let mut run_ttfts: Vec<f64> = Vec::with_capacity(measured);
+    let mut run_throughputs: Vec<f64> = Vec::with_capacity(measured);
     let mut total_tokens = 0u32;
     let run_start = Instant::now();
 
-    for prompt in &workload.prompts {
-        match send_streaming_request(&base_url, &baseline.model_name, prompt, workload.max_tokens).await {
-            Ok(m) => {
-                total_ttft += m.ttft_ms;
-                total_throughput += m.throughput_tok_s;
-                total_tokens += m.tokens_generated;
+    for _ in 0..measured {
+        let mut pass_ttft = 0.0f64;
+        let mut pass_throughput = 0.0f64;
+        let mut pass_ok = 0u32;
+        for prompt in &workload.prompts {
+            match send_streaming_request(&base_url, &baseline.model_name, prompt, workload.max_tokens).await {
+                Ok(m) => {
+                    pass_ttft += m.ttft_ms;
+                    pass_throughput += m.throughput_tok_s;
+                    total_tokens += m.tokens_generated;
+                    pass_ok += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("request failed for {}: {e}", baseline.name);
+                }
             }
-            Err(e) => {
-                tracing::warn!("request failed for {}: {e}", baseline.name);
-            }
+        }
+        if pass_ok > 0 {
+            let n = pass_ok as f64;
+            run_ttfts.push(pass_ttft / n);
+            run_throughputs.push(pass_throughput / n);
         }
     }
 
-    let n = workload.prompts.len().max(1) as f64;
+    let ttft_ms = p50(&mut run_ttfts);
+    let throughput_tok_s = p50(&mut run_throughputs);
     let duration = run_start.elapsed();
 
     let mmlu_score = match run_mmlu_over_http(&base_url, &baseline.model_name, 10).await {
@@ -352,8 +392,8 @@ pub async fn run_benchmark(
     Ok(RunResult {
         baseline: baseline.name.clone(),
         workload: workload.name.clone(),
-        ttft_ms: total_ttft / n,
-        throughput_tok_s: total_throughput / n,
+        ttft_ms,
+        throughput_tok_s,
         mmlu_score,
         error_budget: 0.0,
         speedup: 1.0,
@@ -400,25 +440,40 @@ pub async fn run_smid_benchmark(
         let _ = send_streaming_request(&base_url, model_name, warm_prompt, 16).await;
     }
 
-    let mut total_ttft = 0.0f64;
-    let mut total_throughput = 0.0f64;
+    // Measured runs: collect per-run mean TTFT / throughput across
+    // `protocol.measured_runs` passes, then report the p50 across runs.
+    let measured = protocol.measured_runs.max(1) as usize;
+    let mut run_ttfts: Vec<f64> = Vec::with_capacity(measured);
+    let mut run_throughputs: Vec<f64> = Vec::with_capacity(measured);
     let mut total_tokens = 0u32;
     let run_start = Instant::now();
 
-    for prompt in &workload.prompts {
-        match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
-            Ok(m) => {
-                total_ttft += m.ttft_ms;
-                total_throughput += m.throughput_tok_s;
-                total_tokens += m.tokens_generated;
+    for _ in 0..measured {
+        let mut pass_ttft = 0.0f64;
+        let mut pass_throughput = 0.0f64;
+        let mut pass_ok = 0u32;
+        for prompt in &workload.prompts {
+            match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
+                Ok(m) => {
+                    pass_ttft += m.ttft_ms;
+                    pass_throughput += m.throughput_tok_s;
+                    total_tokens += m.tokens_generated;
+                    pass_ok += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("smid request failed: {e}");
+                }
             }
-            Err(e) => {
-                tracing::warn!("smid request failed: {e}");
-            }
+        }
+        if pass_ok > 0 {
+            let n = pass_ok as f64;
+            run_ttfts.push(pass_ttft / n);
+            run_throughputs.push(pass_throughput / n);
         }
     }
 
-    let n = workload.prompts.len().max(1) as f64;
+    let ttft_ms = p50(&mut run_ttfts);
+    let throughput_tok_s = p50(&mut run_throughputs);
 
     let mmlu_score = match run_mmlu_over_http(&base_url, model_name, 10).await {
         Ok(s) => s,
@@ -431,8 +486,8 @@ pub async fn run_smid_benchmark(
     Ok(RunResult {
         baseline: "smid".into(),
         workload: workload.name.clone(),
-        ttft_ms: total_ttft / n,
-        throughput_tok_s: total_throughput / n,
+        ttft_ms,
+        throughput_tok_s,
         mmlu_score,
         error_budget: 0.0,
         speedup: 0.0, // computed later against baseline
@@ -464,6 +519,30 @@ mod tests {
     fn docker_available_returns_bool() {
         // Should not panic regardless of Docker presence.
         let _ = docker_available();
+    }
+
+    #[test]
+    fn p50_odd_count_picks_middle() {
+        let mut v = vec![30.0, 10.0, 20.0];
+        assert_eq!(p50(&mut v), 20.0);
+    }
+
+    #[test]
+    fn p50_even_count_averages_two_middle() {
+        let mut v = vec![40.0, 10.0, 30.0, 20.0];
+        assert_eq!(p50(&mut v), 25.0);
+    }
+
+    #[test]
+    fn p50_single_sample() {
+        let mut v = vec![7.0];
+        assert_eq!(p50(&mut v), 7.0);
+    }
+
+    #[test]
+    fn p50_empty_returns_zero() {
+        let mut v: Vec<f64> = vec![];
+        assert_eq!(p50(&mut v), 0.0);
     }
 
     #[test]
