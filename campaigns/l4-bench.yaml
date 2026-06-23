@@ -1,0 +1,87 @@
+name: l4-bench
+# =============================================================================
+# DRAFT — L4 production-benchmark campaign (Phase-1 headline number).
+#
+# THIS CAMPAIGN IS NOT YET RELEASE-GATED FOR RUNNING.
+#   * Bright line #4 (CLAUDE.md): "Never run L4 in an iteration loop. L4 is a
+#     release-gate command. Ask before triggering it."
+#   * `smid orchestrate --campaign campaigns/l4-bench.yaml --confirm-spend`
+#     MUST NOT be invoked without explicit operator approval. A `--dry-run`
+#     is the only permitted invocation of this file today.
+#   * The `smid_binary_key` and `smid_model_key` placeholders below MUST be
+#     filled in with real content-addressed object-store keys (from
+#     `smid storage upload-binary` and the model-compile pipeline) before
+#     any run is scheduled.
+#
+# Purpose: smid vs vLLM / SGLang / TensorRT-LLM on an H100 SXM 80GB, on the
+# `chat-mixed` and `long-context-decode` workloads. This is the exit-bar
+# benchmark for Phase 1 (see docs/roadmap/phase-1-exact-spec.md): throughput
+# on `chat-mixed` >= 1.5x TRT-LLM / >= 1.7x vLLM / >= 1.5x SGLang, and on
+# `long-context-decode` >= 2x the same baselines, at exact quality
+# (MMLU drop < 0.1%).
+#
+# Baseline set: { vLLM, SGLang, TensorRT-LLM }. The `Campaign` schema has no
+# `baselines` field — the baseline set is implied by the L4 layer and is
+# hard-wired in the bench runner as `Baseline::vllm()` / `Baseline::sglang()`
+# / `Baseline::trt_llm()` (crates/smid-bench/src/harness.rs). Pinned tags:
+#   vLLM        -> vllm/vllm-openai:v0.6.3
+#   SGLang      -> lmsysorg/sglang:v0.4.1
+#   TensorRT-LLM-> nvcr.io/nvidia/tensorrt:24.10-py3
+# We surface this set in `component_tags` as `bench:docker_baselines` so
+# triage can slice L4 runs by baseline harness involvement.
+#
+# GPU SKU: `h100-sxm-80gb`. The orchestrator's `Campaign.gpus` field is a
+# freeform `Vec<String>` (no SKU allowlist in campaign.rs); the doc comment
+# on the field lists `h100-sxm-80gb` as the canonical example, and
+# l3-serve.yaml uses the same `<gpu>-sxm-<vram>gb` convention
+# (`a100-sxm-40gb`). The provider passes the string through to vast.ai as a
+# search filter.
+#
+# Cost ceilings — HIGHER than L1/L2/L3 (justification):
+#   * max_cost_per_job_usd = 5.00
+#       An H100 SXM 80GB spot is ~$2-4/hr; a single baseline or smid
+#       benchmark run fits in well under $5. The L4 layer budget caps the
+#       effective per-job ceiling at min(5.00, L4.budget_usd()=10.0) = $5.00
+#       (campaign.rs jobs() applies the layer clamp). L1/L2/L3 run at
+#       $0.30/$0.30/$0.50 per job; $5.00 is ~10-16x those, reflecting that
+#       L4 is the expensive, long, headline benchmark.
+#   * max_cost_per_session_usd = 40.00
+#       The matrix is 1 model x 1 GPU x 2 workloads x 1 layer = 2 campaign
+#       cells, but each cell exercises 4 stacks (smid + 3 baselines), so a
+#       full session is ~8 benchmark runs. At $5.00/job that is $40.00.
+#       The Phase-1 default is $20.00 (campaign.rs); L4 needs 2x that.
+#   * max_wall_s = 3600
+#       1 hour per job is enough for warmup + throughput sweep + MMLU
+#       eval. The L4 layer wall cap is 7200 s; the job clamp picks
+#       min(3600, 7200) = 3600.
+# Operator should raise these ceilings (via a campaign-YAML edit, not by
+# bypassing SpendTracker) if the real H100 spot price or a wider model
+# matrix demands it.
+#
+# allow_on_demand: true. H100 SXM spot capacity is scarce and a mid-run
+# spot preemption would waste an entire benchmark pass (and the spend
+# already committed). For a release-gate benchmark, prefer on-demand
+# stability. Operator may flip to false if spot is available and the
+# re-run cost is acceptable.
+# =============================================================================
+
+models:    ["meta-llama/Llama-3.1-8B-Instruct"]
+gpus:      ["h100-sxm-80gb"]
+workloads: ["chat-mixed", "long-context-decode"]
+layers:    ["L4"]
+component_tags: ["bench:harness", "bench:mmlu", "bench:docker_baselines"]
+max_cost_per_job_usd:     5.00
+max_cost_per_session_usd: 40.00
+idle_timeout_s: 600
+max_wall_s:     3600
+allow_on_demand: true
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"
+smid_model_key:  "REPLACE_WITH_OUTPUT_OF_compile-model"
+# Engine opt-ins for the production path (mirror l3-serve.yaml): bf16 weights
+# x f32 activations cuts HBM bytes per decode step. Operator may add
+# `SMID_FUSED_MATMUL=1` / `SMID_DEVICE_ACTIVATIONS=1` once the fused path is
+# the chosen production configuration.
+runtime_env: ["SMID_BF16_MATMUL=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]
