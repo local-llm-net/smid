@@ -65,7 +65,14 @@ name: l4-bench
 # re-run cost is acceptable.
 # =============================================================================
 
-models:    ["meta-llama/Llama-3.1-8B-Instruct"]
+# Model: Qwen2.5-7B-Instruct for this Phase-1 exit-bar pass. It's an open
+# HF repo (no gating, no HF token) and `model_type: qwen2`, which smid's
+# ingest routes to Architecture::Qwen (gated SiLU MLP — same IR path as
+# Llama/Mistral). meta-llama/Llama-3.1-8B-Instruct (the original draft
+# pick) is HF-gated and deferred to a later pass once an HF token + the
+# Meta license are in place. All three baselines (vLLM/SGLang/TRT-LLM)
+# support Qwen2.5, so the comparison is apples-to-apples.
+models:    ["Qwen/Qwen2.5-7B-Instruct"]
 gpus:      ["h100-sxm-80gb"]
 workloads: ["chat-mixed", "long-context-decode"]
 layers:    ["L4"]
@@ -78,8 +85,8 @@ allow_on_demand: true
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"
-smid_model_key:  "REPLACE_WITH_OUTPUT_OF_compile-model"
+smid_binary_key: "artifacts/smid-binary/7e/7eb4057f948d678a92447e261758e9e7ae983a79a31b2dc8c18743e53ae35644"
+smid_model_key:  "artifacts/model-weights/2d/2d47212e2a6078bd8feaee95f24ddbebae7da026e72e16a5c1927436acc277ee"
 # Engine opt-ins for the production path (mirror l3-serve.yaml): bf16 weights
 # x f32 activations cuts HBM bytes per decode step. Operator may add
 # `SMID_FUSED_MATMUL=1` / `SMID_DEVICE_ACTIVATIONS=1` once the fused path is

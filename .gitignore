@@ -80,6 +80,7 @@ dist/
 
 # Local model compile outputs (scripts/compile-model-docker.sh):
 # downloaded HF checkpoint cache + the built model.smid (content-addressed
-# in B2 via upload-binary, like dist/). Never commit — hundreds of MB.
+# in B2 via upload-binary, like dist/). Never commit — up to ~15 GB for a
+# 7B model. Covers build/ and per-model dirs like build-qwen/, build-llama/.
 .hf-cache/
-build/
+build*/
