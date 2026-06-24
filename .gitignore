@@ -77,3 +77,9 @@ dist/
 # Editor backup files.
 *.bak
 .scratch/
+
+# Local model compile outputs (scripts/compile-model-docker.sh):
+# downloaded HF checkpoint cache + the built model.smid (content-addressed
+# in B2 via upload-binary, like dist/). Never commit — hundreds of MB.
+.hf-cache/
+build/
