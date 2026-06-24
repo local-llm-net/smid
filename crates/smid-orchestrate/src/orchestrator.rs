@@ -150,11 +150,18 @@ where
     /// 7. **Clear** the heartbeat and record telemetry + dedup marker.
     pub async fn run_job<R: JobRunner>(
         &mut self,
+        run_id: String,
         job: &CampaignJob,
         identity: &JobIdentity,
         runner: &R,
     ) -> Result<JobReport> {
-        let run_id = uuid::Uuid::new_v4().to_string();
+        // `run_id` is supplied by the caller (cmd_orchestrate) so that the
+        // single id used for `$SMID_RUN_ID` / `.OK` / `.FAIL` / `logs/` on
+        // the box is the SAME id used here for telemetry / report /
+        // onstort-fetch / dedup. A previous version minted a second uuid
+        // here, which split the run's artifacts across two ids and made
+        // the onstart.log success-path fetch 404 ("not captured") and the
+        // telemetry `git_sha` a meaningless uuid.
         let started = Utc::now();
         let dedup = DedupIndex::new(self.storage.clone());
         let job_hash = identity.job_hash(job);
@@ -526,7 +533,7 @@ mod tests {
         let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
 
         let report = orch
-            .run_job(&sample_job(), &sample_identity(), &OkRunner::default())
+            .run_job("test-run-1".to_string(), &sample_job(), &sample_identity(), &OkRunner::default())
             .await
             .unwrap();
         assert_eq!(report.outcome, JobOutcome::Success);
@@ -536,6 +543,12 @@ mod tests {
         let tel = TelemetryStore::new(storage.clone());
         let stored = tel.get(&report.run_id).await.unwrap().unwrap();
         assert_eq!(stored.outcome, RunOutcome::Success);
+        // The record's run_id and git_sha come from distinct sources:
+        // run_id from the caller, git_sha from the identity. A previous
+        // version minted a second uuid inside run_job and put the run_id
+        // in the git_sha field — this locks both against that regression.
+        assert_eq!(stored.run_id, "test-run-1");
+        assert_eq!(stored.smid_git_sha, "deadbeef");
 
         let dedup = DedupIndex::new(storage.clone());
         let job_hash = sample_identity().job_hash(&sample_job());
@@ -571,7 +584,7 @@ mod tests {
         let provider = Arc::new(StubProvider::new());
         let mut orch = Orchestrator::new(storage, provider.clone(), sample_config());
         let report = orch
-            .run_job(&job, &identity, &OkRunner::default())
+            .run_job("test-dedup".to_string(), &job, &identity, &OkRunner::default())
             .await
             .unwrap();
 
@@ -588,7 +601,7 @@ mod tests {
         let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
 
         let report = orch
-            .run_job(&sample_job(), &sample_identity(), &FailingRunner)
+            .run_job("test-fail".to_string(), &sample_job(), &sample_identity(), &FailingRunner)
             .await
             .unwrap();
         assert_eq!(report.outcome, JobOutcome::Failed);
@@ -607,7 +620,7 @@ mod tests {
         let mut orch = Orchestrator::new(storage, provider.clone(), sample_config());
 
         let report = orch
-            .run_job(&sample_job(), &sample_identity(), &FailingRunner)
+            .run_job("test-fail".to_string(), &sample_job(), &sample_identity(), &FailingRunner)
             .await
             .unwrap();
         assert_eq!(report.outcome, JobOutcome::Preempted);

@@ -688,6 +688,23 @@ async fn cmd_replay(
     Ok(())
 }
 
+/// The smid git sha at orchestrate time. The published smid binary is
+/// built from this same commit (the dev loop builds then orchestrates),
+/// so this is the right correlation key for `smid telemetry triage` —
+/// which commit produced a given run. Falls back to `"unknown"` if git
+/// is unavailable or the cwd isn't a repo; never panics.
+fn current_smid_git_sha() -> String {
+    match std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
@@ -861,6 +878,10 @@ async fn cmd_orchestrate(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut total_spend = 0.0f64;
+    // One git sha for all jobs in this invocation — the smid binary is
+    // built from this commit (see current_smid_git_sha). Used as the
+    // telemetry `smid_git_sha` so triage can correlate runs → commits.
+    let smid_git_sha = current_smid_git_sha();
     for (i, job) in jobs.iter().enumerate() {
         use smid_storage::backend::ObjectStore;
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -894,7 +915,7 @@ async fn cmd_orchestrate(
         let identity = smid_orchestrate::orchestrator::JobIdentity {
             smid_binary_hash: blake3::hash(run_id.as_bytes()),
             workload_hash: blake3::hash(job.workload.as_bytes()),
-            smid_git_sha: run_id.clone(),
+            smid_git_sha: smid_git_sha.clone(),
         };
         println!(
             "\n# [{}/{}] {} layer={:?} gpu={} workload={} run_id={}",
@@ -906,7 +927,7 @@ async fn cmd_orchestrate(
             job.workload,
             run_id,
         );
-        match orchestrator.run_job(job, &identity, &runner).await {
+        match orchestrator.run_job(run_id.clone(), job, &identity, &runner).await {
             Ok(report) => {
                 total_spend += report.spend_usd;
                 if matches!(report.outcome, smid_orchestrate::JobOutcome::Success) {

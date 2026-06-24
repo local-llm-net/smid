@@ -134,7 +134,7 @@ pub async fn run_smoke(
         instance_id: None,
     });
 
-    orchestrator.run_job(&job, &identity, &runner).await
+    orchestrator.run_job(token.clone(), &job, &identity, &runner).await
 }
 
 fn smoke_onstart_script(
