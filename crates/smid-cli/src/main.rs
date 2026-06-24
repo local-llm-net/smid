@@ -867,13 +867,6 @@ async fn cmd_orchestrate(
     let mut orchestrator =
         smid_orchestrate::orchestrator::Orchestrator::new(storage.clone(), provider, config);
 
-    let runner = orchestrate_smoke::OrchestrateRunner {
-        storage: storage.clone(),
-        coordinator: coordinator.clone(),
-        poll_interval: std::time::Duration::from_secs(5),
-        max_wait: std::time::Duration::from_secs(campaign.max_wall_s.min(1500)),
-    };
-
     let total = jobs.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -905,6 +898,7 @@ async fn cmd_orchestrate(
             run_id: run_id.clone(),
             layer: job.layer,
             workload: job.workload.clone(),
+            gpu_sku: job.gpu_sku.clone(),
             binary_url,
             model_url,
             ok_key: format!("runs/{run_id}/.OK"),
@@ -927,6 +921,18 @@ async fn cmd_orchestrate(
             job.workload,
             run_id,
         );
+        // Per-job poll budget. `job.max_wall_s` is already clamped to the
+        // layer's wall cap by `Campaign::jobs()` (campaign.rs), so L3 gets
+        // ~1500s and L4 gets its full 3600s. The old `campaign.max_wall_s
+        // .min(1500)` clamped *every* layer to 1500s and killed long L4
+        // runs (15 GB model pull + 3 baseline container pulls + JIT + bench)
+        // before they could finish.
+        let runner = orchestrate_smoke::OrchestrateRunner {
+            storage: storage.clone(),
+            coordinator: coordinator.clone(),
+            poll_interval: std::time::Duration::from_secs(5),
+            max_wait: std::time::Duration::from_secs(job.max_wall_s),
+        };
         match orchestrator.run_job(run_id.clone(), job, &identity, &runner).await {
             Ok(report) => {
                 total_spend += report.spend_usd;
@@ -1042,17 +1048,27 @@ fn orchestrate_onstart_script(
              kill -TERM $SERVE_PID 2>/dev/null || true; \
              true"
         }
-        other => {
-            // Defensive: the orchestrator should refuse non-{L0,L1} for now,
-            // but if it slips through we surface a clear error inside the
-            // container so the FAIL marker tells the operator what happened.
-            return format!(
-                r#"#!/bin/bash
-echo "unsupported layer {other:?} for the current onstart" >&2
-exit 2
-"#
-            );
+        TestLayer::L4 => {
+            // L4 = the Phase-1 headline benchmark. `smid bench` spawns the
+            // smid server, launches the {vLLM, SGLang, TensorRT-LLM} baseline
+            // containers via `docker run --gpus all`, sweeps throughput /
+            // TTFT, and runs the MMLU quality gate. It needs docker on the
+            // box — the Phase-1 provider change mounts the host docker.sock
+            // + --privileged + installs docker-cli in this prelude, and the
+            // bench harness now fails HARD (no synthetic results) when
+            // docker is absent, so a misconfigured box surfaces as a real
+            // `.FAIL` instead of a fake "Success". `$SMID_WORKLOAD` and
+            // `$SMID_TARGET` are exported by the prelude below from the
+            // JobContext. The baseline set is hard-wired here because the
+            // campaign schema has no `baselines:` field (see l4-bench.yaml).
+            "/usr/local/bin/smid bench --binary /tmp/model.smid \
+              --baselines vllm,sglang,trt-llm \
+              --workload \"$SMID_WORKLOAD\" \
+              --target \"$SMID_TARGET\""
         }
+        // No `other =>` / `_` arm: TestLayer is not `#[non_exhaustive]`, so
+        // the compiler enforces full coverage — adding a new variant is a
+        // compile error here, which is better than silently hitting a stub.
     };
     let layer_label = format!("{:?}", ctx.layer);
     format!(
@@ -1071,6 +1087,8 @@ export S3_REGION="{s3_region}"
 export SMID_RUN_ID="{run_id}"
 export SMID_CAMPAIGN="{campaign}"
 export SMID_LAYER="{layer_label}"
+export SMID_WORKLOAD="{workload}"
+export SMID_TARGET="{gpu_sku}"
 # Surface smid's tracing lines (engine target, kernel_count, L2 fp
 # stats) in the onstart log so post-run diagnostics don't require
 # SSH-into-box.
@@ -1189,6 +1207,8 @@ echo "[$(date -u +%FT%TZ)] done"
         model_url = ctx.model_url,
         ok_key = ctx.ok_key,
         fail_key = ctx.fail_key,
+        workload = ctx.workload,
+        gpu_sku = ctx.gpu_sku,
     )
 }
 
@@ -2825,4 +2845,72 @@ async fn cmd_lora() -> Result<()> {
     println!("See docs/roadmap/phase-4-lora-prod.md for the implementation plan.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod onstart_tests {
+    use super::orchestrate_onstart_script;
+    use crate::vastai_provider::JobContext;
+    use smid_orchestrate::TestLayer;
+
+    fn ctx(layer: TestLayer, workload: &str, gpu_sku: &str) -> JobContext {
+        JobContext {
+            run_id: "test-run".into(),
+            layer,
+            workload: workload.into(),
+            gpu_sku: gpu_sku.into(),
+            binary_url: "http://example/binary".into(),
+            model_url: "http://example/model".into(),
+            ok_key: "runs/test-run/.OK".into(),
+            fail_key: "runs/test-run/.FAIL".into(),
+            instance_id: None,
+        }
+    }
+
+    fn script(layer: TestLayer, workload: &str, gpu_sku: &str) -> String {
+        orchestrate_onstart_script(
+            "keyid",
+            "secret",
+            "https://s3.example",
+            "smid-test",
+            "us-west-000",
+            "l4-bench",
+            &["SMID_BF16_MATMUL=1".to_string()],
+            &ctx(layer, workload, gpu_sku),
+        )
+    }
+
+    #[test]
+    fn l4_onstart_invokes_smid_bench_with_baselines_target_and_trap() {
+        let s = script(TestLayer::L4, "chat-mixed", "h100-sxm-80gb");
+        // Must NOT be the bare defensive stub.
+        assert!(
+            !s.contains("unsupported layer"),
+            "L4 fell through to the defensive stub:\n{s}"
+        );
+        assert!(s.contains("smid bench"), "missing `smid bench`:\n{s}");
+        assert!(s.contains("--baselines vllm,sglang,trt-llm"), "missing baselines:\n{s}");
+        assert!(s.contains("--workload \"$SMID_WORKLOAD\""), "missing workload flag:\n{s}");
+        assert!(s.contains("--target \"$SMID_TARGET\""), "missing target flag:\n{s}");
+        // Prelude exports the workload + gpu_sku the bench command reads.
+        assert!(s.contains("export SMID_WORKLOAD=\"chat-mixed\""), "missing SMID_WORKLOAD export:\n{s}");
+        assert!(s.contains("export SMID_TARGET=\"h100-sxm-80gb\""), "missing SMID_TARGET export:\n{s}");
+        // Reuses the existing fail_capture / EXIT trap (the whole point of
+        // NOT early-returning like the old `other` arm).
+        assert!(s.contains("fail_capture"), "missing fail_capture:\n{s}");
+        assert!(s.contains("trap fail_capture EXIT"), "missing EXIT trap:\n{s}");
+        // The model the bench reads is curled into /tmp/model.smid by the prelude.
+        assert!(s.contains("/tmp/model.smid"), "missing model fetch target:\n{s}");
+    }
+
+    #[test]
+    fn l3_onstart_still_serves_and_probes() {
+        // Regression guard: the L4 arm was inserted into the same match as
+        // L3 — ensure the L3 serve+probe arm is intact.
+        let s = script(TestLayer::L3, "chat-mixed", "a100-sxm-40gb");
+        assert!(s.contains("smid serve"), "L3 lost its serve command:\n{s}");
+        assert!(s.contains("/v1/chat/completions"), "L3 lost its chat probe:\n{s}");
+        assert!(s.contains("fail_capture"), "L3 lost its fail_capture trap:\n{s}");
+        assert!(!s.contains("unsupported layer"), "L3 hit the defensive stub:\n{s}");
+    }
 }

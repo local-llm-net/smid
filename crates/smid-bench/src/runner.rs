@@ -307,13 +307,32 @@ fn p50(samples: &mut [f64]) -> f64 {
 ///
 /// If Docker is available, starts the baseline container, warms up,
 /// collects metrics across the workload prompts, and cleans up.
-/// Falls back to synthetic metrics if Docker is unavailable.
+///
+/// **Integrity contract.** When `require_real` is `true` (the L4 / Phase-1
+/// result path via `harness::run_with_smid`), a missing Docker daemon, a
+/// container that won't start, or a server that never becomes healthy are
+/// all HARD errors — this function returns `Err` rather than emitting a
+/// synthetic `RunResult`. Synthetic results report `success: true` with
+/// zeroed metrics, which on the L4 path would masquerade as a real
+/// benchmark number and burn an H100 run on a fake "Success". When
+/// `require_real` is `false` (the Phase-3 `run_cpu` path, where real CPU
+/// baselines aren't implemented yet), the synthetic dose-response fallback
+/// is preserved so that path keeps working without Docker.
 pub async fn run_benchmark(
     baseline: &Baseline,
     workload: &Workload,
     protocol: &ReproProtocol,
+    require_real: bool,
 ) -> Result<RunResult> {
     if !docker_available() {
+        if require_real {
+            anyhow::bail!(
+                "docker unavailable — cannot run baseline '{}' for a real benchmark; \
+                 refusing to emit synthetic results (set SMID_BENCH_ALLOW_SYNTHETIC=1 \
+                 only for local non-L4 iteration)",
+                baseline.name
+            );
+        }
         tracing::warn!("docker not available; using synthetic metrics for {}", baseline.name);
         return Ok(synthetic_result(baseline, workload, protocol));
     }
@@ -322,6 +341,13 @@ pub async fn run_benchmark(
     let container = match start_container(baseline, port) {
         Ok(c) => c,
         Err(e) => {
+            if require_real {
+                anyhow::bail!(
+                    "failed to start container for baseline '{}': {e} — refusing to \
+                     emit synthetic results on the real-benchmark path",
+                    baseline.name
+                );
+            }
             tracing::warn!("failed to start container for {}: {e}; using synthetic metrics", baseline.name);
             return Ok(synthetic_result(baseline, workload, protocol));
         }
@@ -329,8 +355,15 @@ pub async fn run_benchmark(
 
     // Wait for server to be ready.
     if let Err(e) = wait_for_health(port, Duration::from_secs(120)).await {
-        tracing::warn!("baseline {} health check failed: {e}", baseline.name);
         stop_container(&container);
+        if require_real {
+            anyhow::bail!(
+                "baseline '{}' health check failed: {e} — refusing to emit synthetic \
+                 results on the real-benchmark path",
+                baseline.name
+            );
+        }
+        tracing::warn!("baseline {} health check failed: {e}", baseline.name);
         return Ok(synthetic_result(baseline, workload, protocol));
     }
 
@@ -519,6 +552,34 @@ mod tests {
     fn docker_available_returns_bool() {
         // Should not panic regardless of Docker presence.
         let _ = docker_available();
+    }
+
+    #[tokio::test]
+    async fn run_benchmark_fails_hard_when_docker_absent() {
+        // Force `docker_available()` to false by clearing PATH so the
+        // `docker` binary can't be spawned. The require_real=true path must
+        // return Err (not a synthetic Ok) — that's the integrity contract
+        // that keeps L4 from reporting a fake "Success". The PATH window is
+        // tiny: docker_available() is sync and the bail happens before any
+        // await, so we restore PATH immediately after the call returns.
+        let saved = std::env::var("PATH").ok();
+        std::env::set_var("PATH", "");
+        let r = run_benchmark(
+            &Baseline::vllm(),
+            &Workload::chat_mixed(),
+            &ReproProtocol::default(),
+            true,
+        )
+        .await;
+        match saved {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
+        let err = r.expect_err("require_real=true must Err when docker is absent");
+        assert!(
+            err.to_string().contains("docker unavailable"),
+            "expected docker-unavailable error, got: {err}"
+        );
     }
 
     #[test]

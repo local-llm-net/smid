@@ -299,6 +299,12 @@ pub async fn run(
 /// running Smid HTTP server at `localhost:port` instead of synthesised. The
 /// row's `speedup_vs_baseline` is computed against the first baseline result
 /// via `runner::compute_speedup`.
+///
+/// Baselines are run with `require_real = true`: if Docker is unavailable or a
+/// baseline container won't come up, this returns `Err` rather than emitting
+/// synthetic results — L4 is a release-gate benchmark and a fake "Success"
+/// would burn an H100 run on fabricated metrics. (The Phase-3 `run_cpu` path
+/// keeps the synthetic dose-response fallback.)
 pub async fn run_with_smid(
     baselines: &[Baseline],
     workload: &Workload,
@@ -311,7 +317,7 @@ pub async fn run_with_smid(
 
     // Run baselines (real Docker if available, synthetic otherwise).
     for baseline in baselines {
-        let result = crate::runner::run_benchmark(baseline, workload, protocol).await?;
+        let result = crate::runner::run_benchmark(baseline, workload, protocol, true).await?;
         baseline_results.push(result.clone());
         rows.push(Row {
             stack: baseline.name.clone(),
@@ -391,7 +397,7 @@ pub async fn run_cpu(
 
     // Run baselines (real Docker if available, synthetic otherwise).
     for baseline in baselines {
-        let result = crate::runner::run_benchmark(baseline, workload, protocol).await?;
+        let result = crate::runner::run_benchmark(baseline, workload, protocol, false).await?;
         rows.push(Row {
             stack: baseline.name.clone(),
             ttft_p50_ms: result.ttft_ms,

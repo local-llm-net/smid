@@ -42,6 +42,10 @@ pub struct JobContext {
     /// Workload tag — currently only echoed; future use for selecting
     /// L3/L4 input shapes.
     pub workload: String,
+    /// GPU SKU the job was scheduled on (e.g. `h100-sxm-80gb`). Exported
+    /// to the onstart as `SMID_TARGET` so the L4 `smid bench` arm picks
+    /// the right repro-protocol / baseline target.
+    pub gpu_sku: String,
     /// Presigned GET URL for the smid binary artifact. Empty for the
     /// pure-B2 smoke (which doesn't curl any binary).
     pub binary_url: String,
