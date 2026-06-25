@@ -1076,12 +1076,19 @@ fn orchestrate_onstart_script(
             // via apt (`--no-install-recommends` keeps the image lean); the
             // devel image already has build-essential / the CUDA toolkit for
             // the runtime JIT PTX path.
+            //
+            // SGLang's `srt` extra pins `flashinfer==0.1.6`, which is NOT on
+            // PyPI (flashinfer ships only its own wheel index). Pass
+            // `--find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/`
+            // so pip can resolve it; sglang 0.4.1's srt extra also pulls
+            // vllm>=0.6.3.post1 → torch 2.4 / cu121, matching the
+            // cu121torch2.4 flashinfer wheel (cp310, linux_x86_64).
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
              /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.3 && \
              python3 -m venv /opt/sglang-venv && \
-             /opt/sglang-venv/bin/pip install --quiet --no-cache-dir \"sglang[all]==0.4.1\" && \
+             /opt/sglang-venv/bin/pip install --quiet --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm,sglang \
                --model-id \"$SMID_MODEL_ID\" \
@@ -2949,6 +2956,15 @@ mod onstart_tests {
         assert!(s.contains("vllm==0.6.3"), "missing vllm==0.6.3 install:\n{s}");
         assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
         assert!(s.contains("sglang[all]==0.4.1"), "missing sglang install:\n{s}");
+        // flashinfer isn't on PyPI — sglang[srt] pins flashinfer==0.1.6,
+        // which lives only at flashinfer's own cu121/torch2.4 wheel index
+        // (sglang 0.4.1's srt extra pulls vllm>=0.6.3.post1 → torch 2.4/
+        // cu121, matching that wheel). Without --find-links pip fails with
+        // "No matching distribution found for flashinfer==0.1.6".
+        assert!(
+            s.contains("--find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/"),
+            "missing flashinfer --find-links for sglang:\n{s}"
+        );
         // Prelude exports the workload + gpu_sku + model_id the bench reads.
         assert!(s.contains("export SMID_WORKLOAD=\"chat-mixed\""), "missing SMID_WORKLOAD export:\n{s}");
         assert!(s.contains("export SMID_TARGET=\"h100-sxm-80gb\""), "missing SMID_TARGET export:\n{s}");
