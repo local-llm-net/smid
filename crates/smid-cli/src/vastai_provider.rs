@@ -392,9 +392,13 @@ impl Provider for VastAiProvider {
             onstart,
             // L4 pip-installs two ~7 GB venvs (vLLM + SGLang) and lets the
             // baselines cache the ~15 GB HF model on disk alongside the
-            // ~15 GB model.smid + JIT PTX. 16 GB is plenty for the L0–L2
-            // component-test boxes but would OOM the L4 install chain.
-            disk_gb: if ctx.layer == TestLayer::L4 { 200 } else { 16 },
+            // ~15 GB model.smid + JIT PTX — ~55 GB, so 16 (the L0–L2
+            // default) won't fit the install chain. 80 GB gives margin
+            // without exceeding typical H100-host disk caps: an earlier
+            // attempt at 200 GB had vast.ai allocate the contract but
+            // leave the instance `stopped` (the host couldn't provision
+            // 200 GB), while 16 GB booted fine on the same SKU.
+            disk_gb: if ctx.layer == TestLayer::L4 { 80 } else { 16 },
             price_bid: effective_bid,
             env: BTreeMap::new(),
             label: Some(format!("smid-{}", ctx.run_id)),

@@ -105,15 +105,7 @@ impl VastAiClient {
 
         let parsed: CreateInstanceResponse =
             serde_json::from_str(&body).context("failed to parse create response")?;
-        if !parsed.success {
-            anyhow::bail!(
-                "vast.ai create_instance returned success=false: {}",
-                parsed.msg.unwrap_or_default()
-            );
-        }
-        parsed
-            .new_contract
-            .context("vast.ai create_instance: response missing new_contract")
+        interpret_create_response(&parsed).map_err(anyhow::Error::msg)
     }
 
     // ----------------------------------------------------------------
@@ -465,6 +457,37 @@ struct CreateInstanceResponse {
     new_contract: Option<i64>,
     #[serde(default)]
     msg: Option<String>,
+    // vast.ai also mints a per-instance `instance_api_key` on create; we
+    // never need it (we drive instances via the account key), so it's
+    // deliberately not deserialised — and must never be logged.
+}
+
+/// Interpret a `PUT /asks/{id}/` response into the new contract id or an
+/// error string. Pure so it can be unit-tested without HTTP.
+///
+/// vast.ai's `success` flag is **unreliable**: it can return
+/// `{"success": false, "new_contract": <id>, "instance_api_key": "..."}` for
+/// a real, billable contract (observed 2026-06-25: every L4 create returned
+/// `success=false` with a live `new_contract`). Bailing on the `success` flag
+/// in that case abandons the contract and **leaks a billing instance**.
+/// `new_contract` is the source of truth — if present, the instance exists,
+/// so return it (with a warning when the flag disagrees). Only bail when no
+/// contract was allocated at all.
+fn interpret_create_response(parsed: &CreateInstanceResponse) -> std::result::Result<i64, String> {
+    if let Some(contract) = parsed.new_contract {
+        if !parsed.success {
+            tracing::warn!(
+                "vast.ai create_instance returned success=false but allocated new_contract={} (msg={:?}); treating the contract as live",
+                contract,
+                parsed.msg
+            );
+        }
+        return Ok(contract);
+    }
+    Err(format!(
+        "vast.ai create_instance allocated no new_contract (success={}, msg={:?})",
+        parsed.success, parsed.msg
+    ))
 }
 
 /// Wrapper for `GET /instances/{id}/` — vast.ai returns the row under
@@ -595,6 +618,34 @@ mod tests {
         let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
         assert!(!parsed.success);
         assert_eq!(parsed.msg.as_deref(), Some("no capacity"));
+    }
+
+    #[test]
+    fn create_response_success_false_with_contract_is_treated_as_live() {
+        // The vast.ai quirk observed 2026-06-25: `success=false` BUT a real,
+        // billable `new_contract` is present. Bailing on the `success` flag
+        // here would leak the instance — interpret_create_response must
+        // return the contract id instead.
+        let raw = r#"{"success": false, "new_contract": 42499048, "instance_api_key": "secret"}"#;
+        let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
+        assert!(!parsed.success);
+        assert_eq!(interpret_create_response(&parsed).unwrap(), 42499048);
+    }
+
+    #[test]
+    fn create_response_success_true_with_contract_is_live() {
+        let raw = r#"{"success": true, "new_contract": 99887766}"#;
+        let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(interpret_create_response(&parsed).unwrap(), 99887766);
+    }
+
+    #[test]
+    fn create_response_no_contract_bails_with_msg() {
+        let raw = r#"{"success": false, "msg": "no capacity"}"#;
+        let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
+        let err = interpret_create_response(&parsed).unwrap_err();
+        assert!(err.contains("no new_contract"), "err should mention no new_contract: {err}");
+        assert!(err.contains("no capacity"), "err should carry the server msg: {err}");
     }
 
     #[test]
