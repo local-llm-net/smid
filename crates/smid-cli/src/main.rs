@@ -1092,12 +1092,28 @@ fn orchestrate_onstart_script(
             // landed in vLLM 0.6.4+; 0.6.6 is the safe pin. vLLM 0.6.6 pulls
             // torch 2.5 / cu124 — fine in its OWN venv (/opt/vllm-venv),
             // isolated from SGLang's cu121 venv (the reason for two venvs).
+            //
+            // transformers<5.0 cap on BOTH venvs: transformers v5 (mid-2025,
+            // PR huggingface/transformers#40936) removed the
+            // `all_special_tokens_extended` tokenizer attribute that vLLM
+            // 0.6.6 + SGLang 0.4.1 (both Dec-2024 era) still reference in
+            // get_cached_tokenizer → `AttributeError: Qwen2Tokenizer has no
+            // attribute all_special_tokens_extended` at engine init (L4 run
+            // 27fd1cb5, 2026-06-25). `pip install vllm==0.6.6` with no cap
+            // pulls the latest transformers (5.x), which crashes one step
+            // AFTER the rope_scaling fix succeeded (engine config loaded
+            // fine). Both baselines only require transformers>=4.45.0, so a
+            // `<5.0` cap lets pip resolve each to its highest compatible 4.x
+            // (which still has the attribute) without hard-pinning a single
+            // version that might fight either baseline's own deps. Fixed in
+            // vLLM proper only via PR #29686 (merged 2025-11-28, post-0.11.0)
+            // — not backported to 0.6.6, so the cap is the local fix.
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
-             /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.6 && \
+             /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.6 \"transformers<5.0\" && \
              python3 -m venv /opt/sglang-venv && \
-             /opt/sglang-venv/bin/pip install --quiet --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" && \
+             /opt/sglang-venv/bin/pip install --quiet --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" \"transformers<5.0\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm,sglang \
                --model-id \"$SMID_MODEL_ID\" \
@@ -3010,8 +3026,14 @@ mod onstart_tests {
         assert!(s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"), "missing apt-get venv/pip install:\n{s}");
         assert!(s.contains("venv /opt/vllm-venv"), "missing vllm venv setup:\n{s}");
         assert!(s.contains("vllm==0.6.6"), "missing vllm==0.6.6 install (0.6.3 crashes on Qwen2.5 rope_scaling):\n{s}");
+        // transformers<5.0 cap on both venvs: transformers v5 removed
+        // all_special_tokens_extended, which vLLM 0.6.6 + SGLang 0.4.1
+        // reference at engine init (crashed L4 run 27fd1cb5 one step after
+        // the rope_scaling fix).
+        assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0""#), "missing transformers<5.0 cap on vllm venv:\n{s}");
         assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
         assert!(s.contains("sglang[all]==0.4.1"), "missing sglang install:\n{s}");
+        assert!(s.contains(r#""sglang[all]==0.4.1" "transformers<5.0""#), "missing transformers<5.0 cap on sglang venv:\n{s}");
         // flashinfer isn't on PyPI — sglang[srt] pins flashinfer==0.1.6,
         // which lives only at flashinfer's own cu121/torch2.4 wheel index
         // (sglang 0.4.1's srt extra pulls vllm>=0.6.3.post1 → torch 2.4/
