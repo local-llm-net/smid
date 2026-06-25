@@ -1206,8 +1206,25 @@ if [ -n "{model_url}" ]; then
 fi
 
 echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
+
+# Background periodic log uploader. A hung layer_cmd (a long pip source
+# build, a stuck HF download, a bench that never returns) never reaches
+# the post-layer_cmd upload OR the EXIT trap, so the operator gets
+# "onstart.log: absent" with zero clue where it stuck (this is exactly
+# what the 2026-06-25 L4 run did — 60 min wall, no log). awscli is
+# already installed above, so tail the log to B2 every 30s; the host can
+# presign + curl runs/$SMID_RUN_ID/logs/onstart.log to watch live and
+# kill early once the hang point is visible. Killed after the layer_cmd.
+( while true; do
+    aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
+      "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" >/dev/null 2>&1 || true
+    sleep 30
+  done ) &
+_smid_log_tail_pid=$!
+
 {runtime_env_exports}{layer_cmd}
 rc=$?
+kill "$_smid_log_tail_pid" 2>/dev/null || true
 
 if [ "$rc" -ne 0 ]; then
   # Exit with the real rc so the EXIT trap (fail_capture) writes `.FAIL`
@@ -2976,6 +2993,10 @@ mod onstart_tests {
         // NOT early-returning like the old `other` arm).
         assert!(s.contains("fail_capture"), "missing fail_capture:\n{s}");
         assert!(s.contains("trap fail_capture EXIT"), "missing EXIT trap:\n{s}");
+        // Background periodic log uploader — a hung layer_cmd never reaches
+        // the EXIT trap, so this tails /var/log/smid-onstart.log to B2 every
+        // 30s for live diagnosis (presign + curl from the host).
+        assert!(s.contains("_smid_log_tail_pid"), "missing periodic log uploader:\n{s}");
         // The model the bench reads is curled into /tmp/model.smid by the prelude.
         assert!(s.contains("/tmp/model.smid"), "missing model fetch target:\n{s}");
     }
