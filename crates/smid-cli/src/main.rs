@@ -1179,8 +1179,27 @@ pip install --quiet --no-cache-dir awscli
 echo "started $(date -u +%FT%TZ)" | aws --endpoint-url "{s3_endpoint}" s3 cp - \
   "s3://{s3_bucket}/runs/$SMID_RUN_ID/.STARTED" || true
 
+# Background periodic log uploader — started IMMEDIATELY after awscli is
+# available (before the binary/model fetch) so a hang anywhere downstream
+# (binary fetch, --version glibc check, 15 GB model curl, the layer_cmd pip
+# install / bench) still surfaces the onstart log to B2 every 30s. A hung
+# process never reaches the EXIT trap, so without this the operator gets
+# "onstart.log: absent" with zero clue where it stuck (the 2026-06-25 L4
+# runs hung 60 min at the wall with no log because this uploader was placed
+# AFTER the model fetch). Killed after the layer_cmd.
+( while true; do
+    aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
+      "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" >/dev/null 2>&1 || true
+    sleep 30
+  done ) &
+_smid_log_tail_pid=$!
+
 echo "[$(date -u +%FT%TZ)] fetching smid binary via presigned URL"
-curl -fsSL "{binary_url}" -o /usr/local/bin/smid
+# --max-time bounds a stalled connection so a dead binary fetch errors out
+# → fail_capture → .FAIL + uploaded log, instead of hanging to the 60-min
+# wall. --retry covers a transient B2 hiccup. The binary is small (~30 MB),
+# 120s is generous.
+curl -fsSL --max-time 120 --retry 3 --retry-delay 5 "{binary_url}" -o /usr/local/bin/smid
 chmod +x /usr/local/bin/smid
 echo "[$(date -u +%FT%TZ)] smid --version: $(/usr/local/bin/smid --version 2>&1 || true)"
 # Binary health check: if smid can't even print --version, the host's
@@ -1201,27 +1220,19 @@ if ! /usr/local/bin/smid --version >/dev/null 2>&1; then
 fi
 if [ -n "{model_url}" ]; then
   echo "[$(date -u +%FT%TZ)] fetching .smid model via presigned URL"
-  curl -fsSL "{model_url}" -o /tmp/model.smid
+  # The model is ~15 GB. --max-time 1500 (25 min) bounds a stalled
+  # download → fail_capture → .FAIL + uploaded log, instead of a 60-min
+  # blind hang (the 2026-06-25 L4 failure mode). 25 min sits inside the
+  # 30-min presigned-URL TTL with margin; a healthy host pulls 15 GB in a
+  # few minutes, so hitting the cap means a real stall. --retry resumes
+  # across transient B2 drops. Progress goes to the log so the periodic
+  # uploader surfaces where it stalled.
+  curl -fL --max-time 1500 --retry 3 --retry-delay 5 --progress-bar \
+    "{model_url}" -o /tmp/model.smid
   echo "[$(date -u +%FT%TZ)] model size: $(wc -c < /tmp/model.smid) bytes"
 fi
 
 echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
-
-# Background periodic log uploader. A hung layer_cmd (a long pip source
-# build, a stuck HF download, a bench that never returns) never reaches
-# the post-layer_cmd upload OR the EXIT trap, so the operator gets
-# "onstart.log: absent" with zero clue where it stuck (this is exactly
-# what the 2026-06-25 L4 run did — 60 min wall, no log). awscli is
-# already installed above, so tail the log to B2 every 30s; the host can
-# presign + curl runs/$SMID_RUN_ID/logs/onstart.log to watch live and
-# kill early once the hang point is visible. Killed after the layer_cmd.
-( while true; do
-    aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
-      "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" >/dev/null 2>&1 || true
-    sleep 30
-  done ) &
-_smid_log_tail_pid=$!
-
 {runtime_env_exports}{layer_cmd}
 rc=$?
 kill "$_smid_log_tail_pid" 2>/dev/null || true
