@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::harness::{Baseline, RunResult, ReproProtocol};
+use crate::harness::{Baseline, LaunchSpec, ReproProtocol, RunResult};
 use crate::workload::Workload;
 
 // ------------------------------------------------------------------
@@ -34,6 +34,15 @@ pub fn docker_available() -> bool {
 
 /// Start a baseline container. Returns the container handle.
 fn start_container(baseline: &Baseline, port: u16) -> Result<Container> {
+    let (image, docker_args) = match &baseline.launch {
+        LaunchSpec::Docker { image, docker_args } => (image.clone(), docker_args.clone()),
+        LaunchSpec::Process { .. } => {
+            anyhow::bail!(
+                "start_container called for a Process baseline '{}' (should launch as a process)",
+                baseline.name
+            );
+        }
+    };
     let mut args = vec![
         "run".to_string(),
         "-d".to_string(),
@@ -41,14 +50,10 @@ fn start_container(baseline: &Baseline, port: u16) -> Result<Container> {
         "-p".to_string(),
         format!("{port}:8000"),
     ];
-    args.extend(baseline.docker_args.clone());
-    args.push(baseline.image.clone());
+    args.extend(docker_args);
+    args.push(image);
     // Per-baseline server args.
     match baseline.name.as_str() {
-        "vllm" | "sglang" => {
-            args.push("--model".into());
-            args.push(baseline.model_name.clone());
-        }
         "llama.cpp" | "llama.cpp-cpu" => {
             args.push("-m".into());
             args.push(format!("/models/{}", baseline.model_name));
@@ -72,6 +77,45 @@ fn start_container(baseline: &Baseline, port: u16) -> Result<Container> {
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
     tracing::info!("started container {id} for baseline {} on port {port}", baseline.name);
     Ok(Container { id, _port: port })
+}
+
+/// Start a `Process` baseline (L4 vLLM / SGLang) as a background process from
+/// its pip-installed venv. Returns the child handle + the port it serves on.
+/// stdout/stderr go to `/tmp/smid-bench-<name>.log` for post-run diagnosis.
+fn start_baseline_process(baseline: &Baseline) -> Result<(std::process::Child, u16)> {
+    let (venv, cmd, port) = match &baseline.launch {
+        LaunchSpec::Process { venv, cmd, port } => (venv.as_str(), cmd.clone(), *port),
+        LaunchSpec::Docker { .. } => {
+            anyhow::bail!(
+                "start_baseline_process called for a Docker baseline '{}' (should use docker run)",
+                baseline.name
+            );
+        }
+    };
+    let python = format!("{venv}/bin/python");
+    let log_path = format!("/tmp/smid-bench-{}.log", baseline.name);
+    let log = std::fs::File::create(&log_path)
+        .with_context(|| format!("failed to open baseline log {log_path}"))?;
+    let stderr = log
+        .try_clone()
+        .with_context(|| format!("failed to dup baseline log {log_path}"))?;
+    let mut command = std::process::Command::new(&python);
+    command
+        .args(&cmd)
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(stderr));
+    for (k, v) in &baseline.env {
+        command.env(k, v);
+    }
+    let child = command
+        .spawn()
+        .with_context(|| format!("failed to spawn baseline '{}' via {python}", baseline.name))?;
+    tracing::info!(
+        "spawned baseline {} (pid={}) on port {port}; logs -> {log_path}",
+        baseline.name,
+        child.id()
+    );
+    Ok((child, port))
 }
 
 /// Poll the container's `/health` endpoint until it responds 200.
@@ -103,6 +147,16 @@ fn stop_container(container: &Container) {
         .stderr(std::process::Stdio::null())
         .status();
     tracing::info!("stopped container {}", container.id);
+}
+
+/// Stop a running `Process` baseline by killing the child and reaping it.
+fn stop_baseline_process(mut child: std::process::Child) {
+    let pid = child.id();
+    let _ = child.kill();
+    // Reap so the process doesn't linger as a zombie; ignore errors (it may
+    // already be gone).
+    let _ = child.wait();
+    tracing::info!("stopped baseline process pid={pid}");
 }
 
 // ------------------------------------------------------------------
@@ -305,57 +359,96 @@ fn p50(samples: &mut [f64]) -> f64 {
 
 /// Run a real benchmark against a baseline server.
 ///
-/// If Docker is available, starts the baseline container, warms up,
-/// collects metrics across the workload prompts, and cleans up.
+/// Launches the baseline per its `LaunchSpec` (Docker container for Phase-3
+/// CPU baselines, pip-installed background process for L4 vLLM/SGLang), waits
+/// for `/health`, warms up, collects metrics across the workload prompts, and
+/// cleans up.
 ///
 /// **Integrity contract.** When `require_real` is `true` (the L4 / Phase-1
 /// result path via `harness::run_with_smid`), a missing Docker daemon, a
-/// container that won't start, or a server that never becomes healthy are
-/// all HARD errors — this function returns `Err` rather than emitting a
+/// container/process that won't start, or a server that never becomes healthy
+/// are all HARD errors — this function returns `Err` rather than emitting a
 /// synthetic `RunResult`. Synthetic results report `success: true` with
-/// zeroed metrics, which on the L4 path would masquerade as a real
-/// benchmark number and burn an H100 run on a fake "Success". When
-/// `require_real` is `false` (the Phase-3 `run_cpu` path, where real CPU
-/// baselines aren't implemented yet), the synthetic dose-response fallback
-/// is preserved so that path keeps working without Docker.
+/// zeroed metrics, which on the L4 path would masquerade as a real benchmark
+/// number and burn an H100 run on a fake "Success". When `require_real` is
+/// `false` (the Phase-3 `run_cpu` path, where real CPU baselines aren't
+/// implemented yet), the synthetic dose-response fallback is preserved so that
+/// path keeps working without Docker.
+/// A running baseline server + how to tear it down.
+enum Handle {
+    Docker(Container),
+    Process(std::process::Child),
+}
+
+impl Handle {
+    /// Stop the baseline server (kill container / process) and reap it.
+    fn stop(self) {
+        match self {
+            Handle::Docker(c) => stop_container(&c),
+            Handle::Process(child) => stop_baseline_process(child),
+        }
+    }
+}
+
 pub async fn run_benchmark(
     baseline: &Baseline,
     workload: &Workload,
     protocol: &ReproProtocol,
     require_real: bool,
 ) -> Result<RunResult> {
-    if !docker_available() {
-        if require_real {
-            anyhow::bail!(
-                "docker unavailable — cannot run baseline '{}' for a real benchmark; \
-                 refusing to emit synthetic results (set SMID_BENCH_ALLOW_SYNTHETIC=1 \
-                 only for local non-L4 iteration)",
-                baseline.name
-            );
-        }
-        tracing::warn!("docker not available; using synthetic metrics for {}", baseline.name);
-        return Ok(synthetic_result(baseline, workload, protocol));
-    }
-
-    let port: u16 = 9800;
-    let container = match start_container(baseline, port) {
-        Ok(c) => c,
-        Err(e) => {
-            if require_real {
-                anyhow::bail!(
-                    "failed to start container for baseline '{}': {e} — refusing to \
-                     emit synthetic results on the real-benchmark path",
-                    baseline.name
-                );
+    // Launch the baseline server. Dispatches on LaunchSpec; each arm applies
+    // the require_real integrity gate on its own failure modes.
+    let (base_url, port, handle) = match &baseline.launch {
+        LaunchSpec::Docker { .. } => {
+            if !docker_available() {
+                if require_real {
+                    anyhow::bail!(
+                        "docker unavailable — cannot run Docker baseline '{}' for a real \
+                         benchmark; refusing to emit synthetic results",
+                        baseline.name
+                    );
+                }
+                tracing::warn!("docker not available; using synthetic metrics for {}", baseline.name);
+                return Ok(synthetic_result(baseline, workload, protocol));
             }
-            tracing::warn!("failed to start container for {}: {e}; using synthetic metrics", baseline.name);
-            return Ok(synthetic_result(baseline, workload, protocol));
+            let port: u16 = 9800;
+            match start_container(baseline, port) {
+                Ok(c) => (format!("http://localhost:{port}"), port, Handle::Docker(c)),
+                Err(e) => {
+                    if require_real {
+                        anyhow::bail!(
+                            "failed to start container for baseline '{}': {e} — refusing to \
+                             emit synthetic results on the real-benchmark path",
+                            baseline.name
+                        );
+                    }
+                    tracing::warn!("failed to start container for {}: {e}; using synthetic metrics", baseline.name);
+                    return Ok(synthetic_result(baseline, workload, protocol));
+                }
+            }
+        }
+        LaunchSpec::Process { port, .. } => {
+            let port = *port;
+            match start_baseline_process(baseline) {
+                Ok((child, _)) => (format!("http://localhost:{port}"), port, Handle::Process(child)),
+                Err(e) => {
+                    if require_real {
+                        anyhow::bail!(
+                            "failed to spawn baseline '{}': {e} — refusing to emit synthetic \
+                             results on the real-benchmark path",
+                            baseline.name
+                        );
+                    }
+                    tracing::warn!("failed to spawn baseline {}: {e}; using synthetic metrics", baseline.name);
+                    return Ok(synthetic_result(baseline, workload, protocol));
+                }
+            }
         }
     };
 
     // Wait for server to be ready.
     if let Err(e) = wait_for_health(port, Duration::from_secs(120)).await {
-        stop_container(&container);
+        handle.stop();
         if require_real {
             anyhow::bail!(
                 "baseline '{}' health check failed: {e} — refusing to emit synthetic \
@@ -367,60 +460,12 @@ pub async fn run_benchmark(
         return Ok(synthetic_result(baseline, workload, protocol));
     }
 
-    let base_url = format!("http://localhost:{port}");
+    // Warm-up + measured runs + MMLU (shared across launch kinds).
+    let (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score) =
+        measure_workload(&base_url, &baseline.model_name, baseline.name.as_str(), workload, protocol).await;
 
-    // Warm-up runs.
-    for _ in 0..protocol.warm_up_runs {
-        let warm_prompt = &workload.prompts[0];
-        let _ = send_streaming_request(&base_url, &baseline.model_name, warm_prompt, 16).await;
-    }
-    tracing::info!("completed {} warm-up runs for {}", protocol.warm_up_runs, baseline.name);
-
-    // Measured runs: collect per-run mean TTFT / throughput across
-    // `protocol.measured_runs` passes, then report the p50 across runs.
-    let measured = protocol.measured_runs.max(1) as usize;
-    let mut run_ttfts: Vec<f64> = Vec::with_capacity(measured);
-    let mut run_throughputs: Vec<f64> = Vec::with_capacity(measured);
-    let mut total_tokens = 0u32;
-    let run_start = Instant::now();
-
-    for _ in 0..measured {
-        let mut pass_ttft = 0.0f64;
-        let mut pass_throughput = 0.0f64;
-        let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(&base_url, &baseline.model_name, prompt, workload.max_tokens).await {
-                Ok(m) => {
-                    pass_ttft += m.ttft_ms;
-                    pass_throughput += m.throughput_tok_s;
-                    total_tokens += m.tokens_generated;
-                    pass_ok += 1;
-                }
-                Err(e) => {
-                    tracing::warn!("request failed for {}: {e}", baseline.name);
-                }
-            }
-        }
-        if pass_ok > 0 {
-            let n = pass_ok as f64;
-            run_ttfts.push(pass_ttft / n);
-            run_throughputs.push(pass_throughput / n);
-        }
-    }
-
-    let ttft_ms = p50(&mut run_ttfts);
-    let throughput_tok_s = p50(&mut run_throughputs);
-    let duration = run_start.elapsed();
-
-    let mmlu_score = match run_mmlu_over_http(&base_url, &baseline.model_name, 10).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("mmlu eval failed for {}: {e}", baseline.name);
-            0.0
-        }
-    };
-
-    stop_container(&container);
+    // Tear down the server.
+    handle.stop();
 
     Ok(RunResult {
         baseline: baseline.name.clone(),
@@ -435,6 +480,71 @@ pub async fn run_benchmark(
         success: true,
         error: None,
     })
+}
+
+/// Shared measurement loop: warm up, then `measured_runs` passes of per-prompt
+/// streaming requests, reporting p50 TTFT / throughput across runs, plus the
+/// MMLU score over HTTP. Returns `(ttft_ms, throughput_tok_s, total_tokens,
+/// duration, mmlu_score)`.
+async fn measure_workload(
+    base_url: &str,
+    model: &str,
+    baseline_name: &str,
+    workload: &Workload,
+    protocol: &ReproProtocol,
+) -> (f64, f64, u32, Duration, f64) {
+    // Warm-up runs.
+    for _ in 0..protocol.warm_up_runs {
+        let warm_prompt = &workload.prompts[0];
+        let _ = send_streaming_request(base_url, model, warm_prompt, 16).await;
+    }
+    tracing::info!("completed {} warm-up runs for {}", protocol.warm_up_runs, baseline_name);
+
+    // Measured runs: collect per-run mean TTFT / throughput across
+    // `protocol.measured_runs` passes, then report the p50 across runs.
+    let measured = protocol.measured_runs.max(1) as usize;
+    let mut run_ttfts: Vec<f64> = Vec::with_capacity(measured);
+    let mut run_throughputs: Vec<f64> = Vec::with_capacity(measured);
+    let mut total_tokens = 0u32;
+    let run_start = Instant::now();
+
+    for _ in 0..measured {
+        let mut pass_ttft = 0.0f64;
+        let mut pass_throughput = 0.0f64;
+        let mut pass_ok = 0u32;
+        for prompt in &workload.prompts {
+            match send_streaming_request(base_url, model, prompt, workload.max_tokens).await {
+                Ok(m) => {
+                    pass_ttft += m.ttft_ms;
+                    pass_throughput += m.throughput_tok_s;
+                    total_tokens += m.tokens_generated;
+                    pass_ok += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("request failed for {}: {e}", baseline_name);
+                }
+            }
+        }
+        if pass_ok > 0 {
+            let n = pass_ok as f64;
+            run_ttfts.push(pass_ttft / n);
+            run_throughputs.push(pass_throughput / n);
+        }
+    }
+
+    let ttft_ms = p50(&mut run_ttfts);
+    let throughput_tok_s = p50(&mut run_throughputs);
+    let duration = run_start.elapsed();
+
+    let mmlu_score = match run_mmlu_over_http(base_url, model, 10).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("mmlu eval failed for {}: {e}", baseline_name);
+            0.0
+        }
+    };
+
+    (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score)
 }
 
 /// Synthetic fallback result when Docker is unavailable.
@@ -555,17 +665,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_benchmark_fails_hard_when_docker_absent() {
-        // Force `docker_available()` to false by clearing PATH so the
-        // `docker` binary can't be spawned. The require_real=true path must
-        // return Err (not a synthetic Ok) — that's the integrity contract
-        // that keeps L4 from reporting a fake "Success". The PATH window is
-        // tiny: docker_available() is sync and the bail happens before any
-        // await, so we restore PATH immediately after the call returns.
+    async fn run_benchmark_process_arm_fails_hard_on_spawn_error() {
+        // Deterministic Process-arm fail-hard: point at a venv that doesn't
+        // exist so start_baseline_process's spawn fails. require_real=true must
+        // return Err (not a synthetic Ok) — the integrity contract that keeps
+        // L4 from reporting a fake "Success". No PATH/docker dependency.
+        let baseline = Baseline {
+            name: "bogus".into(),
+            model_name: "x".into(),
+            env: vec![],
+            launch: crate::harness::LaunchSpec::Process {
+                venv: "/nonexistent-smid-test-venv".into(),
+                cmd: vec!["-m".into(), "no.such.module".into()],
+                port: 9,
+            },
+        };
+        let r = run_benchmark(&baseline, &Workload::chat_mixed(), &ReproProtocol::default(), true).await;
+        let err = r.expect_err("require_real=true must Err when the baseline process can't spawn");
+        assert!(
+            err.to_string().contains("spawn"),
+            "expected a spawn-failure error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_benchmark_docker_arm_fails_hard_when_docker_absent() {
+        // Docker-arm fail-hard: clear PATH so `docker` can't be spawned, then
+        // run a Docker baseline (llama.cpp-cpu) with require_real=true. Must
+        // Err (not synthesize). PATH window is tiny — docker_available() is
+        // sync and bails before any await; restore immediately after.
         let saved = std::env::var("PATH").ok();
         std::env::set_var("PATH", "");
         let r = run_benchmark(
-            &Baseline::vllm(),
+            &Baseline::llama_cpp_cpu(),
             &Workload::chat_mixed(),
             &ReproProtocol::default(),
             true,
@@ -575,7 +707,7 @@ mod tests {
             Some(p) => std::env::set_var("PATH", p),
             None => std::env::remove_var("PATH"),
         }
-        let err = r.expect_err("require_real=true must Err when docker is absent");
+        let err = r.expect_err("require_real=true must Err when docker is absent for a Docker baseline");
         assert!(
             err.to_string().contains("docker unavailable"),
             "expected docker-unavailable error, got: {err}"
@@ -609,7 +741,7 @@ mod tests {
     #[test]
     fn synthetic_result_has_error_field() {
         let r = synthetic_result(
-            &Baseline::vllm(),
+            &Baseline::vllm("Qwen/Qwen2.5-7B-Instruct"),
             &Workload::chat_mixed(),
             &ReproProtocol::default(),
         );

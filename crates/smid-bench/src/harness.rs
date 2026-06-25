@@ -7,79 +7,132 @@ use anyhow::Result;
 use crate::report::{Report, Row};
 use crate::workload::Workload;
 
+/// How a baseline is launched.
+///
+/// vast.ai disables Docker-in-Docker (only `-e`/`-h`/`-p`; no `--privileged`,
+/// no docker.sock mount — see memory `vastai-disables-docker-in-docker`), so the
+/// L4 baselines (vLLM / SGLang) run as **processes** pip-installed into the
+/// onstart container (`Process`). The Phase-3 `run_cpu` baselines (llama.cpp)
+/// keep the `Docker` form, which still works on CPU-cloud providers that allow
+/// Docker, and stays compilable here even though the L4 path never uses it.
+#[derive(Debug, Clone)]
+pub enum LaunchSpec {
+    /// Launch via `docker run` (Phase-3 / CPU baselines; dead on vast.ai GPU
+    /// boxes because DinD is disabled).
+    Docker {
+        /// Docker image reference (e.g. "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949").
+        image: String,
+        /// `docker run` flag tokens (e.g. `["--gpus","all","-p","8000:8000"]`).
+        docker_args: Vec<String>,
+    },
+    /// Launch as a background process from a pip-installed venv (L4 vLLM /
+    /// SGLang). The venv's `python` is the binary; `cmd` are its argv (module
+    /// form, e.g. `["-m","vllm.entrypoints.openai.api_server","--model",...]`).
+    /// `port` is the localhost port the server listens on and the harness probes.
+    Process {
+        venv: String,
+        cmd: Vec<String>,
+        port: u16,
+    },
+}
+
 /// A pinned baseline configuration.
 ///
-/// Phase 1: Docker-based baselines with pinned upstream tags.
-/// Real execution requires Docker and GPU hardware.
+/// `model_name` is the HF model id the baseline serves (used both as the
+/// `--model` launch arg and as the `model` field in the OpenAI chat request
+/// body, since the server echoes what it was launched with).
 #[derive(Debug, Clone)]
 pub struct Baseline {
     /// Name of the baseline stack (e.g. "vllm", "sglang", "trt-llm").
     pub name: String,
-    /// Docker image reference (e.g. "vllm/vllm-openai:v0.6.3").
-    pub image: String,
-    /// Docker run command template tokens.
-    pub docker_args: Vec<String>,
-    /// Model name inside the container.
+    /// HF model id the baseline serves (e.g. "Qwen/Qwen2.5-7B-Instruct").
     pub model_name: String,
-    /// Extra environment variables.
+    /// Extra environment variables for the launch process/container.
     pub env: Vec<(String, String)>,
+    /// Launch mechanism (Docker for Phase-3 CPU baselines, Process for L4).
+    pub launch: LaunchSpec,
 }
 
 /// Predefined Phase 1 baselines with pinned tags.
 impl Baseline {
-    /// vLLM baseline (pinned to v0.6.3).
+    /// vLLM baseline (pinned to v0.6.3), pip-installed into `/opt/vllm-venv`.
     ///
-    /// Reproducibility: tag `v0.6.3` is immutable.
-    /// Launch: `docker run --gpus all -p 8000:8000 vllm/vllm-openai:v0.6.3 --model ...`
-    pub fn vllm() -> Self {
+    /// Reproducibility: `vllm==0.6.3` is an immutable PyPI pin. Served via the
+    /// OpenAI-compatible `vllm.entrypoints.openai.api_server` module on
+    /// localhost:9801 (module form avoids `vllm serve` subcommand-version drift).
+    /// The model id (e.g. "Qwen/Qwen2.5-7B-Instruct") is downloaded to the HF
+    /// cache on first launch — no HF token needed for open models.
+    pub fn vllm(model_id: &str) -> Self {
+        let port: u16 = 9801;
         Self {
             name: "vllm".into(),
-            image: "vllm/vllm-openai:v0.6.3".into(),
-            docker_args: vec![
-                "--gpus".into(),
-                "all".into(),
-                "-p".into(),
-                "8000:8000".into(),
-            ],
-            model_name: "meta-llama/Llama-3.1-8B-Instruct".into(),
+            model_name: model_id.into(),
             env: vec![],
+            launch: LaunchSpec::Process {
+                venv: "/opt/vllm-venv".into(),
+                cmd: vec![
+                    "-m".into(),
+                    "vllm.entrypoints.openai.api_server".into(),
+                    "--model".into(),
+                    model_id.into(),
+                    "--host".into(),
+                    "127.0.0.1".into(),
+                    "--port".into(),
+                    port.to_string(),
+                ],
+                port,
+            },
         }
     }
 
-    /// SGLang baseline (pinned to v0.4.1).
+    /// SGLang baseline (pinned to v0.4.1), pip-installed into `/opt/sglang-venv`.
     ///
-    /// Reproducibility: tag `v0.4.1` is immutable.
-    pub fn sglang() -> Self {
+    /// Reproducibility: `sglang[all]==0.4.1` is an immutable PyPI pin. vLLM and
+    /// SGLang pin incompatible torch/CUDA wheels, so each gets its own isolated
+    /// venv. Served via `sglang.launch_server` on localhost:9802.
+    pub fn sglang(model_id: &str) -> Self {
+        let port: u16 = 9802;
         Self {
             name: "sglang".into(),
-            image: "lmsysorg/sglang:v0.4.1".into(),
-            docker_args: vec![
-                "--gpus".into(),
-                "all".into(),
-                "-p".into(),
-                "8000:8000".into(),
-            ],
-            model_name: "meta-llama/Llama-3.1-8B-Instruct".into(),
+            model_name: model_id.into(),
             env: vec![],
+            launch: LaunchSpec::Process {
+                venv: "/opt/sglang-venv".into(),
+                cmd: vec![
+                    "-m".into(),
+                    "sglang.launch_server".into(),
+                    "--model".into(),
+                    model_id.into(),
+                    "--host".into(),
+                    "127.0.0.1".into(),
+                    "--port".into(),
+                    port.to_string(),
+                ],
+                port,
+            },
         }
     }
 
-    /// TensorRT-LLM baseline (pinned to v0.14.0).
+    /// TensorRT-LLM baseline (pinned to nvcr 24.10).
     ///
-    /// Reproducibility: tag `v0.14.0` is immutable.
-    /// Note: TRT-LLM requires engine build step before serving.
+    /// DEFERRED under pivot A: not pip-installable (needs the nvidia container
+    /// + `trtllm-build` engine step), and the Docker form can't run on vast.ai
+    /// (DinD disabled). Retained as a `Docker` spec only so the Phase-3 / CPU
+    /// path keeps compiling; the L4 arm never requests trt-llm.
     pub fn trt_llm() -> Self {
         Self {
             name: "trt-llm".into(),
-            image: "nvcr.io/nvidia/tensorrt:24.10-py3".into(),
-            docker_args: vec![
-                "--gpus".into(),
-                "all".into(),
-                "-v".into(),
-                "/tmp/trt-engines:/engines".into(),
-            ],
             model_name: "llama-3.1-8b".into(),
             env: vec![],
+            launch: LaunchSpec::Docker {
+                image: "nvcr.io/nvidia/tensorrt:24.10-py3".into(),
+                docker_args: vec![
+                    "--gpus".into(),
+                    "all".into(),
+                    "-v".into(),
+                    "/tmp/trt-engines:/engines".into(),
+                ],
+            },
         }
     }
 
@@ -89,17 +142,19 @@ impl Baseline {
     pub fn llama_cpp() -> Self {
         Self {
             name: "llama.cpp".into(),
-            image: "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949".into(),
-            docker_args: vec![
-                "--gpus".into(),
-                "all".into(),
-                "-p".into(),
-                "8000:8000".into(),
-            ],
             model_name: "meta-llama/Llama-3.1-8B-Instruct-GGUF".into(),
             env: vec![
                 ("LLAMA_ARGS".into(), "-ngl 99".into()),
             ],
+            launch: LaunchSpec::Docker {
+                image: "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949".into(),
+                docker_args: vec![
+                    "--gpus".into(),
+                    "all".into(),
+                    "-p".into(),
+                    "8000:8000".into(),
+                ],
+            },
         }
     }
 
@@ -110,15 +165,17 @@ impl Baseline {
     pub fn llama_cpp_cpu() -> Self {
         Self {
             name: "llama.cpp-cpu".into(),
-            image: "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949".into(),
-            docker_args: vec![
-                "-p".into(),
-                "8000:8000".into(),
-            ],
             model_name: "meta-llama/Llama-3.1-8B-Instruct-GGUF".into(),
             env: vec![
                 ("LLAMA_ARGS".into(), "-ngl 0 -t $(nproc)".into()),
             ],
+            launch: LaunchSpec::Docker {
+                image: "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949".into(),
+                docker_args: vec![
+                    "-p".into(),
+                    "8000:8000".into(),
+                ],
+            },
         }
     }
 }
@@ -235,44 +292,52 @@ impl Default for ReproProtocol {
     }
 }
 
-/// Validate that a baseline image can be pulled (dry-run check).
+/// Validate that a baseline can be launched (dry-run check).
 ///
-/// Phase 1: returns Ok if Docker CLI is available, Err otherwise.
-/// Real pull + engine build is a pre-benchmark step.
+/// For `Docker` baselines: returns Ok if Docker CLI is available (real pull +
+/// engine build is a pre-benchmark step). For `Process` baselines (L4 vLLM /
+/// SGLang): the real validation is the launch itself in `runner::run_benchmark`,
+/// so this is a no-op Ok here.
 pub fn validate_baseline(baseline: &Baseline) -> Result<()> {
+    let image = match &baseline.launch {
+        LaunchSpec::Process { .. } => {
+            // Process baselines are validated by actually launching them in
+            // run_benchmark (fail-hard on launch/health failure). Nothing to
+            // pre-check here.
+            return Ok(());
+        }
+        LaunchSpec::Docker { image, .. } => image,
+    };
     let output = std::process::Command::new("docker")
         .args([&"images",
             "--format",
             "{{.Repository}}:{{.Tag}}",
-            &baseline.image,
+            image,
         ])
         .output();
 
     match output {
         Ok(o) if o.status.success() => {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            if stdout.trim() == baseline.image {
-                tracing::info!("baseline image {} found locally", baseline.image);
+            if stdout.trim() == image {
+                tracing::info!("baseline image {image} found locally");
                 Ok(())
             } else {
                 tracing::warn!(
-                    "baseline image {} not found locally. run: docker pull {}",
-                    baseline.image,
-                    baseline.image
+                    "baseline image {image} not found locally. run: docker pull {image}"
                 );
                 Ok(())
             }
         }
         Ok(o) => {
             tracing::warn!(
-                "docker check failed for {}: {}",
-                baseline.image,
+                "docker check failed for {image}: {}",
                 String::from_utf8_lossy(&o.stderr)
             );
             Ok(())
         }
         Err(e) => {
-            tracing::warn!("docker not available: {}. skipping baseline validation.", e);
+            tracing::warn!("docker not available: {e}. skipping baseline validation.");
             Ok(())
         }
     }
@@ -463,8 +528,43 @@ mod tests {
     fn llama_cpp_cpu_baseline_no_gpu() {
         let b = Baseline::llama_cpp_cpu();
         assert_eq!(b.name, "llama.cpp-cpu");
-        assert!(!b.docker_args.contains(&"--gpus".into()));
+        let docker_args = match &b.launch {
+            LaunchSpec::Docker { docker_args, .. } => docker_args.clone(),
+            _ => vec![],
+        };
+        assert!(!docker_args.contains(&"--gpus".into()));
         assert!(b.env.iter().any(|(k, v)| k == "LLAMA_ARGS" && v.contains("-ngl 0")));
+    }
+
+    #[test]
+    fn vllm_sglang_baselines_are_process_launched_with_model_id() {
+        let model_id = "Qwen/Qwen2.5-7B-Instruct";
+        let v = Baseline::vllm(model_id);
+        assert_eq!(v.name, "vllm");
+        assert_eq!(v.model_name, model_id);
+        match &v.launch {
+            LaunchSpec::Process { venv, cmd, port } => {
+                assert_eq!(venv, "/opt/vllm-venv");
+                assert_eq!(*port, 9801);
+                assert!(cmd.contains(&"-m".to_string()));
+                assert!(cmd.contains(&"vllm.entrypoints.openai.api_server".to_string()));
+                assert!(cmd.contains(&"--model".to_string()));
+                assert!(cmd.contains(&model_id.to_string()));
+                assert!(cmd.contains(&"--port".to_string()) && cmd.contains(&"9801".to_string()));
+            }
+            other => panic!("vllm must be Process-launched, got {other:?}"),
+        }
+        let s = Baseline::sglang(model_id);
+        assert_eq!(s.name, "sglang");
+        match &s.launch {
+            LaunchSpec::Process { venv, cmd, port } => {
+                assert_eq!(venv, "/opt/sglang-venv");
+                assert_eq!(*port, 9802);
+                assert!(cmd.contains(&"sglang.launch_server".to_string()));
+                assert!(cmd.contains(&model_id.to_string()));
+            }
+            other => panic!("sglang must be Process-launched, got {other:?}"),
+        }
     }
 
     #[tokio::test]

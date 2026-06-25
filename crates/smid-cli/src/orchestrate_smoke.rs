@@ -128,6 +128,7 @@ pub async fn run_smoke(
         layer: TestLayer::L0,
         workload: "b2-roundtrip".into(),
         gpu_sku: "smoke".into(),
+        model_id: "smoke/model".into(),
         binary_url: String::new(),
         model_url: String::new(),
         ok_key: format!("_smoke/orch-{token}.OK"),

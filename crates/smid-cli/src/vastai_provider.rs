@@ -46,6 +46,12 @@ pub struct JobContext {
     /// to the onstart as `SMID_TARGET` so the L4 `smid bench` arm picks
     /// the right repro-protocol / baseline target.
     pub gpu_sku: String,
+    /// HF model id the job benchmarks (e.g. `Qwen/Qwen2.5-7B-Instruct`) —
+    /// the campaign's `models:` entry. Exported to the onstart as
+    /// `SMID_MODEL_ID` so the L4 `smid bench` arm passes it to the vLLM /
+    /// SGLang baselines (they serve `--model <hf_id>` and download it from
+    /// HF on first launch).
+    pub model_id: String,
     /// Presigned GET URL for the smid binary artifact. Empty for the
     /// pure-B2 smoke (which doesn't curl any binary).
     pub binary_url: String,
@@ -384,7 +390,11 @@ impl Provider for VastAiProvider {
         let params = CreateParams {
             image: request.image.clone(),
             onstart,
-            disk_gb: 16,
+            // L4 pip-installs two ~7 GB venvs (vLLM + SGLang) and lets the
+            // baselines cache the ~15 GB HF model on disk alongside the
+            // ~15 GB model.smid + JIT PTX. 16 GB is plenty for the L0–L2
+            // component-test boxes but would OOM the L4 install chain.
+            disk_gb: if ctx.layer == TestLayer::L4 { 200 } else { 16 },
             price_bid: effective_bid,
             env: BTreeMap::new(),
             label: Some(format!("smid-{}", ctx.run_id)),

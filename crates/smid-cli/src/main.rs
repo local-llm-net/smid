@@ -101,6 +101,11 @@ enum Commands {
         /// Target GPU SKU for reproducibility protocol
         #[arg(long, default_value = "h100-sxm-80gb")]
         target: String,
+        /// HuggingFace model id the baselines serve (e.g.
+        /// `Qwen/Qwen2.5-7B-Instruct`). vLLM/SGLang download it from HF on
+        /// first launch. Defaults to the .smid's embedded model name.
+        #[arg(long)]
+        model_id: Option<String>,
     },
     /// Run quality evaluation suites
     Eval {
@@ -412,8 +417,8 @@ async fn main() -> Result<()> {
             experimental_approx,
         } => cmd_compile(checkpoint, target, out, name, experimental_approx).await,
         Commands::Serve { binary, addr } => cmd_serve(binary, addr).await,
-        Commands::Bench { binary, baselines, workload, target } => {
-            cmd_bench(binary, baselines, workload, target).await
+        Commands::Bench { binary, baselines, workload, target, model_id } => {
+            cmd_bench(binary, baselines, workload, target, model_id).await
         }
         Commands::Eval { binary, suite, count, via_server } => {
             cmd_eval(binary, suite, count, via_server).await
@@ -899,6 +904,7 @@ async fn cmd_orchestrate(
             layer: job.layer,
             workload: job.workload.clone(),
             gpu_sku: job.gpu_sku.clone(),
+            model_id: job.model.clone(),
             binary_url,
             model_url,
             ok_key: format!("runs/{run_id}/.OK"),
@@ -1049,22 +1055,28 @@ fn orchestrate_onstart_script(
              true"
         }
         TestLayer::L4 => {
-            // L4 = the Phase-1 headline benchmark. `smid bench` spawns the
-            // smid server, launches the {vLLM, SGLang, TensorRT-LLM} baseline
-            // containers via `docker run --gpus all`, sweeps throughput /
-            // TTFT, and runs the MMLU quality gate. It needs docker on the
-            // box — the Phase-1 provider change mounts the host docker.sock
-            // + --privileged + installs docker-cli in this prelude, and the
-            // bench harness now fails HARD (no synthetic results) when
-            // docker is absent, so a misconfigured box surfaces as a real
-            // `.FAIL` instead of a fake "Success". `$SMID_WORKLOAD` and
-            // `$SMID_TARGET` are exported by the prelude below from the
-            // JobContext. The baseline set is hard-wired here because the
-            // campaign schema has no `baselines:` field (see l4-bench.yaml).
-            "/usr/local/bin/smid bench --binary /tmp/model.smid \
-              --baselines vllm,sglang,trt-llm \
-              --workload \"$SMID_WORKLOAD\" \
-              --target \"$SMID_TARGET\""
+            // L4 = the Phase-1 headline benchmark. vast.ai disables
+            // Docker-in-Docker (only -e/-h/-p; no --privileged, no
+            // docker.sock mount — see memory vastai-disables-docker-in-docker),
+            // so the vLLM / SGLang baselines are pip-installed into TWO
+            // ISOLATED venvs (vLLM 0.6.3 pins torch 2.4/cu121, SGLang 0.4.1
+            // pins torch 2.5/cu124 — incompatible, hence separate venvs) and
+            // launched as processes sharing the H100 with smid. TRT-LLM is
+            // deferred (not pip-installable; needs the nvidia container +
+            // trtllm-build). `&&`-chained so a venv/install failure aborts
+            // before the bench -> non-zero rc -> the prelude's fail_capture
+            // writes `.FAIL`. The baselines download `$SMID_MODEL_ID` from HF
+            // on first launch (~15 GB, no token — Qwen is open). `$SMID_*`
+            // are exported by the prelude below from the JobContext.
+            "python3 -m venv /opt/vllm-venv && \
+             /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.3 && \
+             python3 -m venv /opt/sglang-venv && \
+             /opt/sglang-venv/bin/pip install --quiet --no-cache-dir \"sglang[all]==0.4.1\" && \
+             /usr/local/bin/smid bench --binary /tmp/model.smid \
+               --baselines vllm,sglang \
+               --model-id \"$SMID_MODEL_ID\" \
+               --workload \"$SMID_WORKLOAD\" \
+               --target \"$SMID_TARGET\""
         }
         // No `other =>` / `_` arm: TestLayer is not `#[non_exhaustive]`, so
         // the compiler enforces full coverage — adding a new variant is a
@@ -1089,6 +1101,7 @@ export SMID_CAMPAIGN="{campaign}"
 export SMID_LAYER="{layer_label}"
 export SMID_WORKLOAD="{workload}"
 export SMID_TARGET="{gpu_sku}"
+export SMID_MODEL_ID="{model_id}"
 # Surface smid's tracing lines (engine target, kernel_count, L2 fp
 # stats) in the onstart log so post-run diagnostics don't require
 # SSH-into-box.
@@ -1209,6 +1222,7 @@ echo "[$(date -u +%FT%TZ)] done"
         fail_key = ctx.fail_key,
         workload = ctx.workload,
         gpu_sku = ctx.gpu_sku,
+        model_id = ctx.model_id,
     )
 }
 
@@ -2540,7 +2554,13 @@ async fn cmd_serve(binary: PathBuf, addr: String) -> Result<()> {
     smid_runtime::server::serve(&addr, Some(archive)).await
 }
 
-async fn cmd_bench(binary: PathBuf, baselines: String, workload: String, target: String) -> Result<()> {
+async fn cmd_bench(
+    binary: PathBuf,
+    baselines: String,
+    workload: String,
+    target: String,
+    model_id: Option<String>,
+) -> Result<()> {
     tracing::info!("benchmarking binary: {} with baselines: {}", binary.display(), baselines);
 
     // Load and parse the .smid binary so the spawned server can use it.
@@ -2549,17 +2569,23 @@ async fn cmd_bench(binary: PathBuf, baselines: String, workload: String, target:
     let archive = smid_ir::binary::SmidBinaryArchive::parse(&bytes)?;
     let model_name = archive.metadata().model_name.to_string();
 
+    // The baselines serve `--model <hf_id>` and download the model from HF on
+    // first launch, so they need the HF id (e.g. `Qwen/Qwen2.5-7B-Instruct`) —
+    // not the .smid's internal model_name. Fall back to the embedded name when
+    // `--model-id` wasn't passed (local-only; the L4 onstart always exports it).
+    let model_id = model_id.unwrap_or_else(|| model_name.clone());
+
     let baseline_list: Vec<smid_bench::Baseline> = baselines
         .split(',')
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|name| match name {
-            "vllm" => smid_bench::Baseline::vllm(),
-            "sglang" => smid_bench::Baseline::sglang(),
+            "vllm" => smid_bench::Baseline::vllm(&model_id),
+            "sglang" => smid_bench::Baseline::sglang(&model_id),
             "trt-llm" => smid_bench::Baseline::trt_llm(),
             other => {
                 tracing::warn!("unknown baseline '{}', using vllm as fallback", other);
-                smid_bench::Baseline::vllm()
+                smid_bench::Baseline::vllm(&model_id)
             }
         })
         .collect();
@@ -2854,11 +2880,16 @@ mod onstart_tests {
     use smid_orchestrate::TestLayer;
 
     fn ctx(layer: TestLayer, workload: &str, gpu_sku: &str) -> JobContext {
+        ctx_with_model(layer, workload, gpu_sku, "Qwen/Qwen2.5-7B-Instruct")
+    }
+
+    fn ctx_with_model(layer: TestLayer, workload: &str, gpu_sku: &str, model_id: &str) -> JobContext {
         JobContext {
             run_id: "test-run".into(),
             layer,
             workload: workload.into(),
             gpu_sku: gpu_sku.into(),
+            model_id: model_id.into(),
             binary_url: "http://example/binary".into(),
             model_url: "http://example/model".into(),
             ok_key: "runs/test-run/.OK".into(),
@@ -2889,12 +2920,29 @@ mod onstart_tests {
             "L4 fell through to the defensive stub:\n{s}"
         );
         assert!(s.contains("smid bench"), "missing `smid bench`:\n{s}");
-        assert!(s.contains("--baselines vllm,sglang,trt-llm"), "missing baselines:\n{s}");
+        // Pivot A: vLLM + SGLang only (TRT-LLM deferred — not pip-installable
+        // and vast.ai disables Docker-in-Docker).
+        assert!(s.contains("--baselines vllm,sglang"), "missing baselines:\n{s}");
+        assert!(!s.contains("trt-llm"), "L4 must not request the deferred trt-llm baseline:\n{s}");
+        // HF model id threaded through so the pip-installed baselines can
+        // `--model <hf_id>` and download from HF.
+        assert!(s.contains("--model-id \"$SMID_MODEL_ID\""), "missing model-id flag:\n{s}");
         assert!(s.contains("--workload \"$SMID_WORKLOAD\""), "missing workload flag:\n{s}");
         assert!(s.contains("--target \"$SMID_TARGET\""), "missing target flag:\n{s}");
-        // Prelude exports the workload + gpu_sku the bench command reads.
+        // Two isolated venvs (vLLM 0.6.3 + SGLang 0.4.1 pin incompatible
+        // torch/CUDA, so separate venvs are mandatory), `&&`-chained so an
+        // install failure aborts before the bench → .FAIL via the trap.
+        assert!(s.contains("venv /opt/vllm-venv"), "missing vllm venv setup:\n{s}");
+        assert!(s.contains("vllm==0.6.3"), "missing vllm==0.6.3 install:\n{s}");
+        assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
+        assert!(s.contains("sglang[all]==0.4.1"), "missing sglang install:\n{s}");
+        // Prelude exports the workload + gpu_sku + model_id the bench reads.
         assert!(s.contains("export SMID_WORKLOAD=\"chat-mixed\""), "missing SMID_WORKLOAD export:\n{s}");
         assert!(s.contains("export SMID_TARGET=\"h100-sxm-80gb\""), "missing SMID_TARGET export:\n{s}");
+        assert!(
+            s.contains("export SMID_MODEL_ID=\"Qwen/Qwen2.5-7B-Instruct\""),
+            "missing SMID_MODEL_ID export:\n{s}"
+        );
         // Reuses the existing fail_capture / EXIT trap (the whole point of
         // NOT early-returning like the old `other` arm).
         assert!(s.contains("fail_capture"), "missing fail_capture:\n{s}");
