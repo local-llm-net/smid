@@ -1080,10 +1080,22 @@ fn orchestrate_onstart_script(
             // so pip can resolve it; sglang 0.4.1's srt extra also pulls
             // vllm>=0.6.3.post1 → torch 2.4 / cu121, matching the
             // cu121torch2.4 flashinfer wheel (cp310, linux_x86_64).
+            //
+            // vLLM is pinned to 0.6.6 (NOT 0.6.3): Qwen2.5-7B-Instruct's
+            // config.json uses a YaRN `rope_scaling` format that vLLM 0.6.3
+            // can't parse — it crashed at startup with
+            // `assert "factor" in rope_scaling` (AssertionError in
+            // config.py:_get_and_verify_max_len), never reaching /health →
+            // the 600s health-timeout fired on every run (2026-06-25 L4
+            // runs 4ee02db2/7aa7a4bc/d938cece, root-caused via the
+            // /tmp/smid-bench-vllm.log capture). Qwen2.5 rope_scaling support
+            // landed in vLLM 0.6.4+; 0.6.6 is the safe pin. vLLM 0.6.6 pulls
+            // torch 2.5 / cu124 — fine in its OWN venv (/opt/vllm-venv),
+            // isolated from SGLang's cu121 venv (the reason for two venvs).
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
-             /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.3 && \
+             /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.6 && \
              python3 -m venv /opt/sglang-venv && \
              /opt/sglang-venv/bin/pip install --quiet --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
@@ -2997,7 +3009,7 @@ mod onstart_tests {
         // python3-venv/pip, so the onstart apt-installs them first.
         assert!(s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"), "missing apt-get venv/pip install:\n{s}");
         assert!(s.contains("venv /opt/vllm-venv"), "missing vllm venv setup:\n{s}");
-        assert!(s.contains("vllm==0.6.3"), "missing vllm==0.6.3 install:\n{s}");
+        assert!(s.contains("vllm==0.6.6"), "missing vllm==0.6.6 install (0.6.3 crashes on Qwen2.5 rope_scaling):\n{s}");
         assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
         assert!(s.contains("sglang[all]==0.4.1"), "missing sglang install:\n{s}");
         // flashinfer isn't on PyPI — sglang[srt] pins flashinfer==0.1.6,
