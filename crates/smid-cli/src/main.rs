@@ -1153,6 +1153,17 @@ fail_capture() {{
   if command -v aws >/dev/null 2>&1; then
     aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
       "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
+    # Gobble the per-baseline process logs (`smid bench` writes
+    # /tmp/smid-bench-<name>.log per baseline — vLLM/SGLang stdout/stderr).
+    # Without these a baseline health-timeout tells the operator NOTHING
+    # about why (slow HF download? CUDA OOM? wrong /health path? port
+    # conflict?) — only the runner's "timed out after Ns" line reaches B2.
+    # This closed the diagnosis gap for the 2026-06-25 L4 vLLM hang.
+    for _f in /tmp/smid-bench-*.log; do
+      [ -e "$_f" ] || continue
+      aws --endpoint-url "{s3_endpoint}" s3 cp "$_f" \
+        "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/baselines/$(basename "$_f")" || true
+    done
     if [ "${{_smid_uploaded_ok}}" != "1" ] && [ "$rc" -ne 0 ]; then
       echo "rc=$rc on $(hostname) at $(date -u +%FT%TZ)" | \
         aws --endpoint-url "{s3_endpoint}" s3 cp - \
@@ -1251,6 +1262,13 @@ fi
 # took. Cheap diagnostic insurance.
 aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
   "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
+# And the per-baseline process logs (same glob as fail_capture) so a
+# clean run still surfaces vLLM/SGLang startup confirmation.
+for _f in /tmp/smid-bench-*.log; do
+  [ -e "$_f" ] || continue
+  aws --endpoint-url "{s3_endpoint}" s3 cp "$_f" \
+    "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/baselines/$(basename "$_f")" || true
+done
 
 echo "[$(date -u +%FT%TZ)] writing OK marker"
 echo "ok $(date -u +%FT%TZ)" | \
@@ -3015,6 +3033,14 @@ mod onstart_tests {
             "missing aws s3 cp model fetch:\n{s}"
         );
         assert!(s.contains("timeout 1500"), "missing model-fetch timeout bound:\n{s}");
+        // Per-baseline process logs (/tmp/smid-bench-<name>.log) are
+        // uploaded to B2 in fail_capture AND on success — without them a
+        // baseline health-timeout tells the operator nothing about WHY
+        // (slow HF download? CUDA OOM? wrong /health path?).
+        assert!(
+            s.contains("/tmp/smid-bench-*.log") && s.contains("logs/baselines/"),
+            "missing per-baseline log capture in fail_capture:\n{s}"
+        );
     }
 
     #[test]
