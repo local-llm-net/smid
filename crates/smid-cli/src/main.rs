@@ -1068,7 +1068,17 @@ fn orchestrate_onstart_script(
             // writes `.FAIL`. The baselines download `$SMID_MODEL_ID` from HF
             // on first launch (~15 GB, no token — Qwen is open). `$SMID_*`
             // are exported by the prelude below from the JobContext.
-            "python3 -m venv /opt/vllm-venv && \
+            //
+            // The `nvidia/cuda:12.6.0-devel-ubuntu22.04` image is
+            // Ubuntu-22.04-based and ships python3 but NOT the `python3-venv`
+            // (ensurepip) or `python3-pip` packages, so `python3 -m venv`
+            // would fail with "ensurepip not available". Install them first
+            // via apt (`--no-install-recommends` keeps the image lean); the
+            // devel image already has build-essential / the CUDA toolkit for
+            // the runtime JIT PTX path.
+            "apt-get update && \
+             apt-get install -y --no-install-recommends python3-venv python3-pip && \
+             python3 -m venv /opt/vllm-venv && \
              /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.3 && \
              python3 -m venv /opt/sglang-venv && \
              /opt/sglang-venv/bin/pip install --quiet --no-cache-dir \"sglang[all]==0.4.1\" && \
@@ -2932,6 +2942,9 @@ mod onstart_tests {
         // Two isolated venvs (vLLM 0.6.3 + SGLang 0.4.1 pin incompatible
         // torch/CUDA, so separate venvs are mandatory), `&&`-chained so an
         // install failure aborts before the bench → .FAIL via the trap.
+        // The Ubuntu-22.04-based cuda devel image ships python3 but not
+        // python3-venv/pip, so the onstart apt-installs them first.
+        assert!(s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"), "missing apt-get venv/pip install:\n{s}");
         assert!(s.contains("venv /opt/vllm-venv"), "missing vllm venv setup:\n{s}");
         assert!(s.contains("vllm==0.6.3"), "missing vllm==0.6.3 install:\n{s}");
         assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
