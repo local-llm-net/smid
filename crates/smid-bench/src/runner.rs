@@ -118,6 +118,19 @@ fn start_baseline_process(baseline: &Baseline) -> Result<(std::process::Child, u
     Ok((child, port))
 }
 
+/// Health-check window for a freshly launched baseline server.
+///
+/// vLLM/SGLang on a *first* launch (cold HF cache) must download the model
+/// from HuggingFace (~15 GB for Qwen2.5-7B) AND load it onto the GPU before
+/// `/health` responds. On a spot box that's routinely 3-6 min; the previous
+/// 120s cap failed every cold launch (2026-06-25 L4 run 4ee02db2: vLLM timed
+/// out at 120s mid-HF-download). 600s (10 min) covers a slow HF egress +
+/// GPU load with margin; a baseline that's merely slow passes, one that's
+/// crashed still fails (the bench logs to /tmp/smid-bench-<name>.log).
+/// The two venvs share ~/.cache/huggingface, so only the first baseline pays
+/// the download — the second reuses the cache and is fast.
+const BASELINE_HEALTH_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Poll the container's `/health` endpoint until it responds 200.
 async fn wait_for_health(port: u16, timeout: Duration) -> Result<()> {
     let client = reqwest::Client::new();
@@ -447,7 +460,7 @@ pub async fn run_benchmark(
     };
 
     // Wait for server to be ready.
-    if let Err(e) = wait_for_health(port, Duration::from_secs(120)).await {
+    if let Err(e) = wait_for_health(port, BASELINE_HEALTH_TIMEOUT).await {
         handle.stop();
         if require_real {
             anyhow::bail!(
