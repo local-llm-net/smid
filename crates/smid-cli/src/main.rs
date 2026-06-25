@@ -890,14 +890,11 @@ async fn cmd_orchestrate(
             .presigned_url(&smid_binary_key, std::time::Duration::from_secs(1800))
             .await
             .with_context(|| format!("presign {smid_binary_key}"))?;
-        let model_url = if let Some(k) = smid_model_key.as_deref() {
-            storage
-                .presigned_url(k, std::time::Duration::from_secs(1800))
-                .await
-                .with_context(|| format!("presign {k}"))?
-        } else {
-            String::new()
-        };
+        // The model is fetched on the box via `aws s3 cp` (multipart,
+        // resumable) — not a presigned URL — because the curl path stalled
+        // at 0 bytes on a 15 GB transfer (2026-06-25 L4 runs). The onstart
+        // prelude already exports the AWS creds, so the raw key is enough.
+        let model_key = smid_model_key.clone().unwrap_or_default();
 
         coordinator.begin(vastai_provider::JobContext {
             run_id: run_id.clone(),
@@ -906,7 +903,7 @@ async fn cmd_orchestrate(
             gpu_sku: job.gpu_sku.clone(),
             model_id: job.model.clone(),
             binary_url,
-            model_url,
+            model_key,
             ok_key: format!("runs/{run_id}/.OK"),
             fail_key: format!("runs/{run_id}/.FAIL"),
             instance_id: None,
@@ -1027,7 +1024,7 @@ fn orchestrate_onstart_script(
             // server bound to localhost, polls /health until up, hits
             // /v1/chat/completions to confirm the full request path
             // works on a real GPU box. The model.smid file was curled
-            // into /tmp by the prelude (see `model_url` plumbing).
+            // into /tmp by the prelude (see `model_key` plumbing).
             "nohup /usr/local/bin/smid serve --binary /tmp/model.smid --addr 127.0.0.1:18080 \
               > /var/log/smid-serve.log 2>&1 & \
              SERVE_PID=$!; \
@@ -1218,17 +1215,18 @@ if ! /usr/local/bin/smid --version >/dev/null 2>&1; then
   fail_capture 71
   exit 71
 fi
-if [ -n "{model_url}" ]; then
-  echo "[$(date -u +%FT%TZ)] fetching .smid model via presigned URL"
-  # The model is ~15 GB. --max-time 1500 (25 min) bounds a stalled
-  # download → fail_capture → .FAIL + uploaded log, instead of a 60-min
-  # blind hang (the 2026-06-25 L4 failure mode). 25 min sits inside the
-  # 30-min presigned-URL TTL with margin; a healthy host pulls 15 GB in a
-  # few minutes, so hitting the cap means a real stall. --retry resumes
-  # across transient B2 drops. Progress goes to the log so the periodic
-  # uploader surfaces where it stalled.
-  curl -fL --max-time 1500 --retry 3 --retry-delay 5 --progress-bar \
-    "{model_url}" -o /tmp/model.smid
+if [ -n "{model_key}" ]; then
+  echo "[$(date -u +%FT%TZ)] fetching .smid model via aws s3 cp (multipart, resumable)"
+  # The model is ~15 GB. The previous presigned-URL `curl` stalled at 0
+  # bytes on the 2026-06-25 L4 runs (single TCP connection, no range/retry
+  # on a large object) → 60-min blind hangs. `aws s3 cp` uses the AWS
+  # creds already exported above, does multipart transfer with per-part
+  # retry, and prints real byte progress to the log so the periodic
+  # uploader surfaces where it stalled. `timeout 1500` bounds a dead
+  # connection → fail_capture → .FAIL + uploaded log (a healthy host
+  # pulls 15 GB in a few minutes, so hitting the cap means a real stall).
+  timeout 1500 aws --endpoint-url "{s3_endpoint}" s3 cp \
+    "s3://{s3_bucket}/{model_key}" /tmp/model.smid
   echo "[$(date -u +%FT%TZ)] model size: $(wc -c < /tmp/model.smid) bytes"
 fi
 
@@ -1262,7 +1260,7 @@ echo "[$(date -u +%FT%TZ)] done"
 "#,
         run_id = ctx.run_id,
         binary_url = ctx.binary_url,
-        model_url = ctx.model_url,
+        model_key = ctx.model_key,
         ok_key = ctx.ok_key,
         fail_key = ctx.fail_key,
         workload = ctx.workload,
@@ -2936,7 +2934,7 @@ mod onstart_tests {
             gpu_sku: gpu_sku.into(),
             model_id: model_id.into(),
             binary_url: "http://example/binary".into(),
-            model_url: "http://example/model".into(),
+            model_key: "artifacts/model-weights/example".into(),
             ok_key: "runs/test-run/.OK".into(),
             fail_key: "runs/test-run/.FAIL".into(),
             instance_id: None,
@@ -3008,8 +3006,15 @@ mod onstart_tests {
         // the EXIT trap, so this tails /var/log/smid-onstart.log to B2 every
         // 30s for live diagnosis (presign + curl from the host).
         assert!(s.contains("_smid_log_tail_pid"), "missing periodic log uploader:\n{s}");
-        // The model the bench reads is curled into /tmp/model.smid by the prelude.
-        assert!(s.contains("/tmp/model.smid"), "missing model fetch target:\n{s}");
+        // The ~15 GB model is fetched via `aws s3 cp` (multipart, resumable)
+        // — NOT a presigned-URL curl, which stalled at 0 bytes on the
+        // 2026-06-25 L4 runs. The raw model key is threaded; the creds are
+        // already exported in the prelude. `timeout 1500` bounds a stall.
+        assert!(
+            s.contains("aws --endpoint-url") && s.contains("s3 cp") && s.contains("/tmp/model.smid"),
+            "missing aws s3 cp model fetch:\n{s}"
+        );
+        assert!(s.contains("timeout 1500"), "missing model-fetch timeout bound:\n{s}");
     }
 
     #[test]

@@ -55,11 +55,14 @@ pub struct JobContext {
     /// Presigned GET URL for the smid binary artifact. Empty for the
     /// pure-B2 smoke (which doesn't curl any binary).
     pub binary_url: String,
-    /// Presigned GET URL for an optional .smid model artifact. Empty
+    /// Raw object-store key for an optional .smid model artifact. Empty
     /// when the layer doesn't need a compiled model (L0/L1/L2 just run
-    /// component-tests synthesised in-binary). L3 uses this to fetch
-    /// the model the box will serve.
-    pub model_url: String,
+    /// component-tests synthesised in-binary). L3/L4 fetch the model via
+    /// `aws s3 cp s3://{bucket}/{model_key}` — the multipart/resumable
+    /// path. The previous presigned-URL `curl` stalled at 0 bytes on a
+    /// 15 GB transfer (single TCP connection, no range/retry); `aws s3
+    /// cp` uses the AWS creds already exported in the onstart prelude.
+    pub model_key: String,
     /// B2 key the onstart writes when the run succeeds.
     pub ok_key: String,
     /// B2 key the onstart writes when the run fails (after fail_capture
