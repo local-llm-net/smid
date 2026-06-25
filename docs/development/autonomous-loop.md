@@ -4,6 +4,8 @@ This is the canonical guide for an agent (Claude Code or otherwise) working on s
 
 If you're picking this up cold, read this doc first, then [vastai-workflow.md](vastai-workflow.md) and [object-storage.md](object-storage.md). The roadmap in [`docs/roadmap/`](../roadmap/) is the long-form context; this doc is the day-to-day reference.
 
+Once you're driving more than one fix in a session — or spawning subagents, or running an unattended batch — read [dev-loop-automation.md](dev-loop-automation.md): the lead/subagent operating model, the decide-vs-ask matrix, semi-autonomous batches, and how the progress journal makes any session resumable. This doc is the *loop*; that one is *who drives it and how far unattended*.
+
 ---
 
 ## 1. What we're optimising
@@ -45,7 +47,7 @@ Every job carries zero or more component tags. A fix tagged `kernel:matmul-tenso
 - `runtime:scheduler`, `runtime:continuous_batching`, `runtime:server_http`
 - `selection:cost_model`, `selection:applicability`
 - `analysis:weight_structure`, `analysis:sensitivity`
-- `bench:harness`, `bench:mmlu`, `bench:docker_baselines`
+- `bench:harness`, `bench:mmlu`, `bench:process_baselines` (the live L4 tag — baselines run as processes, not containers; the `bench:docker_baselines` constant in `layer.rs` predates pivot A and is being retired)
 
 When you add a new component, add a tag constant in the same PR and tag the relevant L1/L2 cases.
 
@@ -221,11 +223,12 @@ $ smid orchestrate --campaign campaigns/regression.yaml --layer L1 --layer L2
 
 ---
 
-## 8. Current status (2026-05-28)
+## 8. Current status (2026-06-25)
 
-- Phase 1 is ~85% complete. The autonomous dev-loop infrastructure listed above is in place and unit-tested (**271 workspace tests pass**).
-- The lone remaining wiring to unblock real-GPU iteration: implement `smid_orchestrate::Provider` against `vastai-client`. Single file, ~150 LOC; `StubProvider` already exercises the state machine.
-- After that, the natural first run is `smid orchestrate --campaign campaigns/dev-loop.yaml --layer L0 --layer L1` to verify the cudarc launch path on real H100.
+- Phase 1 is ~95% complete (**357 workspace tests pass**). The `VastAiProvider` is wired and live; the orchestrator drives real instances on vast.ai + Backblaze B2.
+- **L0–L3 are all validated on real silicon.** L0 smoke, L1 per-kernel, L2 two-layer-MatMul fingerprint, and L3 serve+probe (`smid serve` + `/v1/chat/completions`, three `l3-serve` Successes on SmolLM2-135M) all pass live.
+- **The only open Phase-1 exit-bar is L4** — the headline benchmark (Qwen2.5-7B vs vLLM + SGLang on H100; TRT-LLM deferred). It's in live shake-out: the onstart install+fetch+bench path is hardened against a string of single-bug-per-run failures (model-fetch stall, baseline health-timeout, vLLM/transformers version skew, a vast.ai container restart), but no clean measurement has landed yet. See CLAUDE.md's "Snapshot" for the per-run detail and `progress/runs/` for the journal.
+- **L4 runs on pivot A**: vast.ai disables Docker-in-Docker, so the baselines pip-install into isolated venvs (`/opt/vllm-venv`, `/opt/sglang-venv`) and run as background processes sharing the GPU with smid — `smid bench` launches each via a `Process` `LaunchSpec`, not a sibling container.
 - Phase 2 prep that's already landed: `Context::allow_unvalidated_approx` flag with CLI opt-in (`smid compile --experimental-approx`), `analyze_empirical` for closure-driven sensitivity, `ModuleFingerprint` for per-op divergence diagnosis.
 
 See [phase-1-exact-spec.md](../roadmap/phase-1-exact-spec.md) for the canonical phase status.

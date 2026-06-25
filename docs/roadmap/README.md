@@ -101,7 +101,7 @@ The Mermaid diagram is illustrative — phase dates stay relative ("month 1, mon
 | Phase | Headline metric | Pass bar | Status |
 |---|---|---|---|
 | ✅ 0 | Pipeline compiles end-to-end | All tests pass; e2e round-trip works; stubs validate codegen path. | **MET** — 165+ tests passing. |
-| 🔧 1 | Smid binary on H100 vs TRT-LLM | 1.5–2× at exact quality | **PARTIAL** — multi-layer CPU inference works; scheduler autoregressive loop works; GPU launch wired via cudarc but unverified; **autonomous dev loop in place** (orchestrator, L0–L2 verifiers, replay, triage) and ready to drive instances; the lone remaining wiring is the vast.ai `Provider` impl. |
+| 🔧 1 | Smid binary on H100 vs TRT-LLM | 1.5–2× at exact quality | **PARTIAL (≈95%)** — GPU path **validated live through L3** (L0 smoke, L1 per-kernel, L2 fingerprint, L3 serve+probe all pass on vast.ai); `VastAiProvider` live; p50 bench metrics landed. The only open exit-bar is the **L4 headline benchmark** (Qwen2.5-7B vs vLLM+SGLang on H100; TRT-LLM deferred under pivot A), in live shake-out. |
 | 🔧 2 | Smid vs TRT-LLM at <1% MMLU drop | 3× | **NOT MET** — algorithms registered but 3 of 6 have `can_apply: false`; no empirical validation. |
 | 🔧 3 | Smid vs llama.cpp on Granite Rapids | 5× at matched quality | **PARTIAL** — all codegen paths done; real silicon burn-in pending. |
 | 🔧 4 | Tenant deployment live | 1+ paying customer in production | **NOT STARTED** — LoRA loader, A100/L40S/B200 backends, production backends all scaffold; CLI eval + lora commands done. |

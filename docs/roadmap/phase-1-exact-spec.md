@@ -1,6 +1,6 @@
 # Phase 1 — Exact Specialization (months 4–6, `v0.2`) — **IN PROGRESS**
 
-> **Status (2026-05-28):** IN PROGRESS (begins 2026-05-10). ~85% complete. Runtime + benchmark harness wired end-to-end on CPU; GPU launch path wired via cudarc but unverified pending vast.ai access. Autonomous dev-loop infrastructure (storage, orchestrator, L0–L2 component verifiers, replay, triage) shipped and unit-tested at 271 workspace tests, ready to drive instances the moment the vast.ai provider lands. Object-storage substrate switched to **Hetzner** (S3-compatible).
+> **Status (2026-06-25):** IN PROGRESS (begins 2026-05-10). ~95% complete. Runtime + benchmark harness wired end-to-end; **the GPU path is validated live through L3** (L0 smoke, L1 per-kernel, L2 fingerprint, L3 serve+probe all pass on real vast.ai silicon). The `VastAiProvider` is implemented and driving instances; object-storage substrate is now **Backblaze B2** (`smid-test`, `us-west-000`). Autonomous dev-loop infrastructure (storage, orchestrator, L0–L3 verifiers, replay, triage) is live at **357 workspace tests**. **The only remaining exit-bar is the L4 headline benchmark**, in live shake-out — see "What's blocking" below.
 
 The "free wins" phase. We have not yet introduced approximation; the goal is to capture what knowing the weights and the hardware buys us when we still must produce exact-equivalent output.
 
@@ -70,16 +70,17 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 - ✅ `smid-component-tests` — L0 smoke (compile + one forward), L1 per-kernel verifier (random inputs vs CPU reference, emits `KernelDiffReport` + `Reproducer` on mismatch), L2 per-node fingerprint (`first_divergence` pinpoints the broken layer boundary).
 - ✅ CLI surface: `smid orchestrate --campaign foo.yaml [--layer Lx] [--only-tag ...]`, `smid storage list/heartbeats/volume-layout/volume-inventory`, `smid telemetry summary/triage`, `smid replay --reproducer foo.json`.
 - ✅ Triage report ranks component tags by failure-rate × volume × spend; markdown rendered + optional upload to `reports/{date}/triage.md`.
-- ⚠️ `smid_orchestrate::Provider` — `StubProvider` works; real `VastAiProvider` impl drops in when the API access lands. The orchestrator refuses to provision without it, so cost ceilings can't be bypassed by accident.
-- ⚠️ Reproducibility protocol struct exists; metrics now real, but warm-up/measured-run loops still single-shot.
-- ⚠️ `$/successful-test` dashboard — telemetry already records the value per run; aggregation widget pending vast.ai data.
+- ✅ `smid_orchestrate::Provider` — `VastAiProvider` implemented and live: cheap-spot search, try/destroy-on-error provision, double-DELETE teardown for failed-boot contracts, never touches `/persistent`. The orchestrator still refuses to provision without a provider, so ceilings can't be bypassed by accident.
+- ✅ Reproducibility protocol — TTFT/throughput are now p50 across `protocol.measured_runs` (no longer single-shot).
+- ⚠️ `$/successful-test` dashboard — telemetry records the value per run; the aggregation widget is still pending (L0–L3 cost data now exists).
 
 ### What's blocking the exit criteria
 
-1. **vast.ai provider impl** — wire `smid_orchestrate::Provider` against `vastai-client`. Single file change, ~150 LOC. The `StubProvider` and the orchestrator state machine already exercise the surface area.
-2. **GPU verification on real silicon** — kernel launch path compiles and links via `cudarc` but has only been exercised on the CPU fallback. First instance-on-vast.ai action: `smid orchestrate --campaign dev-loop.yaml --layer L0 --layer L1` runs the smoke + per-kernel verifier; outputs `KernelDiffReport` if anything diverges from the CPU reference.
-3. **Reproducibility protocol fidelity** — warmup + measured-run loop in `runner::run_benchmark` still single-shot; needs the `protocol.warm_up_runs / measured_runs` fields plumbed in so reported TTFT/throughput are p50 across N runs.
-4. **`$/successful-test` dashboard** — depends on vast.ai cost telemetry, not a runtime change. Will surface from the orchestrator's telemetry rollup once instances are running.
+The infrastructure blockers are cleared (provider live, GPU validated through L3, p50 metrics landed). What remains is the **L4 headline benchmark itself**:
+
+1. **A clean L4 measurement.** L4 runs on **pivot A** — vast.ai disables Docker-in-Docker, so vLLM + SGLang pip-install into isolated venvs and run as background processes (`smid bench` launches each via a `Process` `LaunchSpec`); TRT-LLM is deferred (not pip-installable). The onstart path has been hardened through a series of single-bug-per-run failures (model-fetch stall → `aws s3 cp`; baseline health-timeout 120→600s; vLLM 0.6.3 rope_scaling → 0.6.6; transformers v5 `all_special_tokens_extended` → `transformers<5.0` cap; a vast.ai container restart → SIGKILL timeout + idempotent fetch + observable pip). The `transformers<5.0` fix is committed but **not yet validated live** — the next run is the first to exercise it. **L4 is operator-gated (bright line #4).**
+2. **TRT-LLM baseline (deferred).** The exit-bar's "≥1.5× TRT-LLM" claim can't be made under pivot A — only vs vLLM + SGLang. A later pass adds TRT-LLM via a separate instance per baseline or a multi-service image.
+3. **`$/successful-test` dashboard** — depends on the telemetry rollup widget, not a runtime change.
 
 ## Critical path
 
