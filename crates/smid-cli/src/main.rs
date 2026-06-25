@@ -1111,9 +1111,9 @@ fn orchestrate_onstart_script(
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
-             /opt/vllm-venv/bin/pip install --quiet --no-cache-dir vllm==0.6.6 \"transformers<5.0\" && \
+             /opt/vllm-venv/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" && \
              python3 -m venv /opt/sglang-venv && \
-             /opt/sglang-venv/bin/pip install --quiet --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" \"transformers<5.0\" && \
+             /opt/sglang-venv/bin/pip install --progress-bar off --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" \"transformers<5.0\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm,sglang \
                --model-id \"$SMID_MODEL_ID\" \
@@ -1255,18 +1255,33 @@ if ! /usr/local/bin/smid --version >/dev/null 2>&1; then
   exit 71
 fi
 if [ -n "{model_key}" ]; then
-  echo "[$(date -u +%FT%TZ)] fetching .smid model via aws s3 cp (multipart, resumable)"
-  # The model is ~15 GB. The previous presigned-URL `curl` stalled at 0
-  # bytes on the 2026-06-25 L4 runs (single TCP connection, no range/retry
-  # on a large object) → 60-min blind hangs. `aws s3 cp` uses the AWS
-  # creds already exported above, does multipart transfer with per-part
-  # retry, and prints real byte progress to the log so the periodic
-  # uploader surfaces where it stalled. `timeout 1500` bounds a dead
-  # connection → fail_capture → .FAIL + uploaded log (a healthy host
-  # pulls 15 GB in a few minutes, so hitting the cap means a real stall).
-  timeout 1500 aws --endpoint-url "{s3_endpoint}" s3 cp \
-    "s3://{s3_bucket}/{model_key}" /tmp/model.smid
-  echo "[$(date -u +%FT%TZ)] model size: $(wc -c < /tmp/model.smid) bytes"
+  # Idempotent: a vast.ai container RESTART re-runs the whole onstart. On
+  # run b03f2b1f (2026-06-25) the box restarted mid `pip install vllm`
+  # (~11 min in), then re-ran the onstart and each re-fetch of the 15 GB
+  # model STALLED at 2.8 GiB (the box was degraded post-restart) → no
+  # .FAIL, full 3600s hang, $1.76. If the model already downloaded fully
+  # before a restart, skip the re-fetch entirely. The Qwen2.5-7B .smid is
+  # 14.2 GiB / ~15.24 GB — a partial stall leaves a ~2.8 GiB file, well
+  # under the 15 GB threshold, so a corrupt partial is always re-fetched.
+  if [ "$(wc -c < /tmp/model.smid 2>/dev/null || echo 0)" -ge 15000000000 ]; then
+    echo "[$(date -u +%FT%TZ)] model already present ($(wc -c < /tmp/model.smid) bytes), skipping fetch"
+  else
+    rm -f /tmp/model.smid
+    echo "[$(date -u +%FT%TZ)] fetching .smid model via aws s3 cp (multipart, resumable)"
+    # The model is ~15 GB. The previous presigned-URL `curl` stalled at 0
+    # bytes on the 2026-06-25 L4 runs (single TCP connection, no range/retry
+    # on a large object) → 60-min blind hangs. `aws s3 cp` uses the AWS
+    # creds already exported above, does multipart transfer with per-part
+    # retry, and prints real byte progress to the log so the periodic
+    # uploader surfaces where it stalled. `--signal=KILL` (not the default
+    # SIGTERM): botocore can hang in a C-level socket read that never
+    # returns to Python's signal handler, so SIGTERM is ignored and the
+    # process hangs to the 3600s wall (exactly the b03f2b1f failure). SIGKILL
+    # is uncatchable → the stall dies at 1500s → fail_capture → .FAIL + log.
+    timeout --signal=KILL 1500 aws --endpoint-url "{s3_endpoint}" s3 cp \
+      "s3://{s3_bucket}/{model_key}" /tmp/model.smid
+    echo "[$(date -u +%FT%TZ)] model size: $(wc -c < /tmp/model.smid) bytes"
+  fi
 fi
 
 echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
@@ -3066,7 +3081,17 @@ mod onstart_tests {
             s.contains("aws --endpoint-url") && s.contains("s3 cp") && s.contains("/tmp/model.smid"),
             "missing aws s3 cp model fetch:\n{s}"
         );
-        assert!(s.contains("timeout 1500"), "missing model-fetch timeout bound:\n{s}");
+        assert!(s.contains("timeout --signal=KILL 1500"), "missing SIGKILL model-fetch timeout bound (SIGTERM is ignored by a stalled botocore socket read → 3600s hang):\n{s}");
+        // Idempotent fetch: a container restart re-runs the onstart; if the
+        // 15 GB model already downloaded, skip the re-fetch (run b03f2b1f
+        // restarted then re-stalled at 2.8 GiB on every re-fetch).
+        assert!(s.contains("model already present"), "missing idempotent model-fetch skip:\n{s}");
+        // venv pip installs are NOT --quiet: the ~11-min `pip install vllm`
+        // phase is otherwise a blind silent gap (run b03f2b1f restarted here
+        // with zero log trace). --progress-bar off keeps the log clean of \r
+        // spam while still emitting the per-package Download lines.
+        assert!(s.contains("--progress-bar off"), "missing --progress-bar off on venv pip installs (need observability of the install phase):\n{s}");
+        assert!(!s.contains("--quiet --no-cache-dir vllm"), "vllm pip install still --quiet (hides the install phase from diagnostics):\n{s}");
         // Per-baseline process logs (/tmp/smid-bench-<name>.log) are
         // uploaded to B2 in fail_capture AND on success — without them a
         // baseline health-timeout tells the operator nothing about WHY
