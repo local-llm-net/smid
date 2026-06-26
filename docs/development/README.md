@@ -6,6 +6,8 @@ This directory documents the day-to-day workflow of building Smid: how the code 
 |---|---|
 | **[autonomous-loop.md](autonomous-loop.md)** | **Agent playbook: verify → diagnose → fix → re-verify. Test layer cake (L0–L4), component tags, CLI commands, bright lines. Read this first.** |
 | [dev-loop-automation.md](dev-loop-automation.md) | The Claude-driven operating model: lead + fan-out subagents, the decide-vs-ask matrix, semi-autonomous batches, resumability. Read after autonomous-loop.md when driving more than one fix. |
+| [progress-analysis.md](progress-analysis.md) | Research ↔ reality map: thesis vs. what's proven on silicon, the L0–L4 ladder, the throughput-path findings, the cost ledger. The honest state-of-the-project snapshot. |
+| [failure-catalog.md](failure-catalog.md) | Every non-trivial GPU dev-loop failure as a standalone case study (symptom → false leads → root cause → fix → lesson). Five reusable clusters. |
 | [vastai-workflow.md](vastai-workflow.md) | GPU dev/test on vast.ai: orchestrator flow, `/persistent` vs `/scratch`, heartbeats, cost ceilings. |
 | [object-storage.md](object-storage.md) | Hetzner Object Storage key layout, schemas for telemetry/dedup/heartbeats/failure capture. |
 | [local-development.md](local-development.md) | No-GPU dev path; CPU dev mode; what runs where. |

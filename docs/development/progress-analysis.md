@@ -1,0 +1,256 @@
+# Progress Analysis — Research ↔ Reality Map
+
+A deep, honest snapshot of where smid stands: what the research thesis claims,
+what has actually been *proven* on real silicon, what is built-but-unvalidated,
+and what is still scaffold. Written 2026-06-26.
+
+This is the companion to [failure-catalog.md](failure-catalog.md) (the
+*how we got here*) and the day-to-day [autonomous-loop.md](autonomous-loop.md)
+(the *how we work*). Where those are operational, this one is evaluative — it
+exists to keep the gap between the pitch and the proof legible.
+
+> **The one-sentence summary.** The exact-equivalent lane (ingest → IR →
+> weight-specialized fused tensor-core kernels → runtime) is real and validated
+> through L3 on real GPUs; the *moat* the vision designates as the whole point —
+> algorithmic substitution under calibrated error budgets — is built as scaffold
+> with an honesty framework but **zero empirical validation**, and even the
+> modest Phase-1 "1.5–2× at exact quality" claim rests on an L4 benchmark that
+> has **never once produced a clean measurement** across 11 paid attempts.
+
+---
+
+## 1. The thesis, stated plainly
+
+From [`docs/00-vision.md`](../00-vision.md): general-purpose inference engines
+pay a generality tax — "**3–5× more dollars per million tokens than the hardware
+can deliver** for a known-fixed model." For a *deployed* model four things are
+fixed (shapes, weights, hardware) and one is unbounded (compile budget). smid is
+the AOT compiler that takes all four seriously.
+
+The vision names four shifts, and is **emphatic about which is the moat**:
+
+| # | Shift | Vision's framing |
+|---|---|---|
+| 1 | Weights stop being opaque | offline per-tile sensitivity map + error budgets |
+| 2 | **Algorithms stop being unique** | **"Algorithmic substitution under calibrated error budgets is what closes the cost-per-token gap. This is the headline capability — not weight specialization, not megakernel fusion."** |
+| 3 | Kernels stop being separate | megakernel fusion, weights baked in as constants |
+| 4 | The output is a binary | one `.smid` + thin Rust runtime, OpenAI-compatible |
+
+The success ladder (vision §"what done looks like"):
+
+| Version | Month | Bar | Comparator |
+|---|---|---|---|
+| v0.1 | 3 | match TRT-LLM ±10% at exact quality | (Phase 0) |
+| **v0.2** | **6** | **1.5–2× over TRT-LLM at exact quality** | **(Phase 1 — current)** |
+| v0.3 | 9 | 3× over TRT-LLM at <1% MMLU drop | (Phase 2 — the moat) |
+| v0.4 | 12 | 5× over llama.cpp on Granite Rapids | (Phase 3) |
+| v1.0 | 18 | GA | — |
+
+Two honesty notes the vision itself makes, load-bearing for everything below:
+- **TRT-LLM is the *aspirational* comparator.** In practice the benchmark runs
+  against **vLLM + SGLang**, because TRT-LLM's engine-build step is heavyweight.
+  (This is exactly what pivot A enforced — TRT-LLM is deferred.)
+- The moat (#2) is the *only* differentiator vs. a good exact engine. Shifts 1,
+  3, 4 are "free wins" that any sufficiently determined team could match; the
+  approximation composer is "what no one has built productionally."
+
+---
+
+## 2. Technique-by-technique reality
+
+Status is cross-referenced from the phase docs and verified against live code
+where it matters. Legend: ✅ implemented & validated · 🟡 implemented, not
+validated on silicon · 🟠 scaffold / registered-but-disabled · ⚪ catalog only.
+
+### The exact lane (the "free wins" — Phase 1)
+
+| Technique | Status | Note |
+|---|---|---|
+| Ingest → IR (Llama/Mistral/Qwen2.5, RoPE, sliding-window) | ✅ | parsed into IR, L0–L3 exercised |
+| Weight-structure analysis (low-rank/sparse/outlier per tile) | ✅ | content-addressed by weight hash |
+| Constant-folded weight-specialized matmul | ✅ | the core Phase-1 kernel |
+| Megakernel fusion (transformer block → one kernel) | ✅ | validated at L1 |
+| Tensor-core paths (fp16/bf16 WMMA) | ✅ | the **real** throughput path (see §4) |
+| Continuous batching + HTTP server | ✅ | L3 serve+probe passes |
+| Tile-shape autotuner | 🟠 | **telemetry-only — not wired into emitted kernels** (§4) |
+| cuBLASLt backend selection | 🟠 | **dead code — no runtime call site** (§4) |
+
+### The approximation lane (the moat — Phase 2)
+
+Of the ~6 headline *approximate* algorithms that are the actual differentiator,
+**3 are hard-disabled** (`can_apply: false`) pending empirical validation, and the
+rest are scaffold or decode-only-restricted:
+
+| Algorithm | Status | Why |
+|---|---|---|
+| Maddness LUT matmul | 🟠 `can_apply:false` | no published GPU kernel; authors CPU-only |
+| Performer (linear attention) | 🟠 `can_apply:false` | documented causal-LM accuracy degradation |
+| Polynomial softmax (PolySketch) | 🟠 `can_apply:false` | unvalidated in the literature |
+| PQ LUT matmul | 🟠 restricted | applicability capped at `m≤4` decode-only; codegen scaffold |
+| Linformer | ⚪ excluded | cannot handle causal decoding |
+| LSH attention (Reformer) | 🟠 | non-differentiable hashing, no formal error guarantee |
+| Sparse+low-rank fused codegen | 🟠 | decomposition recorded; not fused into megakernel |
+| Approximate top-k / inverse-sqrt | 🟠/⚪ | registered or catalog-only |
+
+The supporting machinery is itself scaffold: `run_calibration()` "produces
+synthetic placeholder outputs," `analyze()` "returns an empty SensitivityMap,"
+and the benchmark harness v2 is "still synthetic formulas. No dose-response
+curves from real measurements." **The moat is a design with an honesty
+framework, not a measured result.**
+
+### The honesty framework (this part *is* real and serious)
+
+The most intellectually serious piece of the design — three layers that keep an
+unvalidated algorithm from silently corrupting output:
+
+1. **`can_apply: false` gating** — an algorithm with no empirical error proof is
+   structurally barred from selection.
+2. **Error-model honesty test** — "an algorithm that lies about its error
+   invalidates the per-tile budget." A CI random-perturbation harness is meant to
+   reject any algorithm whose measured error exceeds its declared error. (The
+   mechanism exists; it has not been run against real data.)
+3. **Opt-in escape hatch** — `Context::allow_unvalidated_approx` /
+   `smid compile --experimental-approx` to deliberately enable gated algorithms,
+   keeping the default safe.
+
+---
+
+## 3. Phase status (with the honest self-diagnosis)
+
+| Phase | Headline | Bar | Status |
+|---|---|---|---|
+| 0 Foundation | pipeline compiles e2e | tests green, round-trip works | **MET** — scaffold delivered |
+| **1 Exact spec** | smid vs TRT-LLM | 1.5–2× at exact quality | **PARTIAL ≈95%** — L0–L3 validated live; **L4 open** |
+| 2 Approximation | smid vs TRT-LLM <1% MMLU | 3× | **NOT MET** — moat scaffold; empty sensitivity map; blocked on Phase 1 |
+| 3 CPU target | smid vs llama.cpp | 5× | **PARTIAL** — codegen done; silicon burn-in pending |
+| 4 LoRA + prod | tenant deployment | 1+ paying customer | **NOT STARTED** — "nearly all scaffolding or `todo!()`" |
+| 5 GA | GA | release + SLA | not started |
+| 6+ | MoE/SSM/new SKUs | coverage | not started |
+
+The roadmap docs are candid to a fault — Phase 2 is labeled "**PREMATURELY
+SEEDED (~25%)**," Phase 4 "**actual code is nearly all scaffolding or
+`todo!()`**." The dependency chain they draw is the crux: **the entire
+approximation lane (the moat) is blocked on Phase 1 producing real forward passes
+from real checkpoints** — "until Phase 1's runtime produces non-placeholder
+tokens from real safetensors, Phase 2's work is structural scaffold without
+empirical grounding."
+
+So Phase 1 is not just "the current phase" — it is the **keystone**. Nothing
+about the differentiating thesis can be measured until it closes, and it closes
+at L4.
+
+---
+
+## 4. What's actually proven about throughput (the load-bearing detail)
+
+This is the single most important technical finding for reading the L4 risk
+correctly, **verified against live code** (not just docs):
+
+- The runtime `KernelEntry` enum (`smid-runtime/src/engine.rs:15`) has only
+  `Cuda` / `Cpu` / `Stub` — **no `CublasLt` variant**. `select_backend` /
+  `MatmulBackend::CublasLt` have **zero references** anywhere in `smid-runtime`
+  or `smid-cli`. The cuBLASLt "backend selection" is dead code.
+- The autotune **tile-shape DB** is consulted at compile time only to emit a
+  `tracing::info!` line + a counter; the returned config is **never passed to the
+  emitter**. A hit vs. miss changes a log line, nothing that runs.
+- The **real** matmul throughput path is the WMMA tensor-core companion kernel
+  (`smid_kernel_<id>_tc`), emitted by the **runtime JIT** when
+  `SMID_BF16_MATMUL=1`. The AOT-compiled cubin embedded in the `.smid` is
+  naive-f32 and **never loaded** — the runtime re-JITs bf16+WMMA from the IR.
+- The JIT arch is **hardcoded `sm_80`** (engine.rs:514) — so on an H100 (sm_90)
+  smid runs forward-compatible Ampere PTX, using no Hopper-specific features.
+
+**Implication.** smid's Phase-1 throughput bet reduces to: *can a basic WMMA
+16×16×16 bf16 GEMM + megakernel fusion, JIT-compiled to sm_80 and run on an H100,
+beat vLLM/SGLang by 1.5–2× at exact quality?* That is a genuine open research
+question, answerable **only by running L4** — it cannot be improved offline by
+adding tile-DB entries or wiring cuBLASLt (the former is a no-op; the latter is
+an architectural engine-API change). Correctness risk is low (the same WMMA path
+passed L3 on SmolLM2), but the *performance* claim is entirely unmeasured.
+
+---
+
+## 5. The cost ledger — where the money went
+
+Every paid GPU run to date, from `progress/runs/`:
+
+| Layer | Runs | Success | Spend | What it proves |
+|---|---|---|---|---|
+| L0 smoke | 1 | 1 | $0.02 | connect, compile, one forward |
+| L1 per-kernel | 10 | 7 | $0.26 | each kernel matches CPU reference |
+| L2 fingerprint | 2 | 1 | $0.01 | node-by-node logits match |
+| L3 serve+probe | 3 | 3 | $0.18 | full deploy loop, `/v1/chat/completions` |
+| **L4 benchmark** | **11** | **0** | **$13.63** | *(nothing yet — see below)* |
+| **Total** | **27** | **12** | **$14.10** | |
+
+**96% of all GPU spend has gone into L4, which has a 0% success rate.** That is
+not waste — it's the cost of shaking out a benchmark harness that had never run
+on real silicon, and *every* L4 dollar bought a captured, root-caused failure
+(see [failure-catalog.md](failure-catalog.md)). But it is the clearest possible
+statement of where the project's risk concentrates: the entire measured-value
+proposition sits behind a gate that has cost $13.63 and produced no number yet.
+
+The L4 failure arc (11 runs, each one bug, each fixed offline):
+onstart-stub → presigned-curl stall → flashinfer-not-on-PyPI → health-timeout
+120→600s → vLLM 0.6.3 rope_scaling → vLLM 0.6.6 transformers-v5 attr →
+container-restart/SIGTERM-ignored. The **next** run (#7, hardened, operator-
+approved) is the first that could plausibly produce the Phase-1 headline number —
+and the `transformers<5.0` fix it depends on is *still unvalidated live*.
+
+---
+
+## 6. Where research mapping is clear vs. murky
+
+**Clear and proven (bankable):**
+- The compiler plumbing end-to-end: ingest → IR → codegen → JIT → runtime.
+- Exact-equivalent correctness through L3 on real GPUs (357 workspace tests).
+- The autonomous dev-loop itself: orchestrator, L0–L3 verifiers, capture,
+  replay, the money-safety invariants hard-won in the failure catalog.
+
+**Built but unproven (the honest "asterisk" list):**
+- Phase-1 *performance* (1.5–2× at exact quality) — pending the first clean L4.
+- Every approximate algorithm — registered, mostly `can_apply: false`.
+- CPU target (Phase 3 "5× llama.cpp") — codegen done, no silicon burn-in.
+
+**Scaffold / not started:**
+- Calibration + sensitivity analysis (synthetic / empty) — the moat's inputs.
+- LoRA + production tenancy (Phase 4) — mostly `todo!()`.
+- TRT-LLM comparison — deferred everywhere in practice.
+
+**The murky middle worth a decision:** the project has invested heavily in the
+*infrastructure* to measure the thesis (orchestrator, harness, dev-loop) and in
+the *exact* lane — both real. It has invested in *scaffolding* the moat (Phase 2
+catalog, honesty framework) ahead of being able to validate it. The open
+strategic question the docs keep surfacing: **push L4 to its first number
+(closing the keystone), or build out gpuemu / local emulation to make L1
+iteration $0** before spending more on the L4 shake-out. That decision is
+deferred and operator-owned (see CLAUDE.md "Open decision").
+
+---
+
+## 7. Reusable content map
+
+Almost none of the hard-won material here is smid-specific. Where it travels:
+
+| Source material | Reusable as |
+|---|---|
+| §4 throughput-path findings | "Your perf code might not be wired into anything" — verifying call sites before optimizing |
+| §5 cost ledger + L4 arc | "What it actually costs to shake out a GPU benchmark" — a candid spend post-mortem |
+| The honesty framework (§2) | "Letting an inference compiler use approximate algorithms *safely*" — error-budget gating as a design pattern |
+| [failure-catalog.md](failure-catalog.md) clusters | five standalone posts: money-safety on spot GPUs, debugging un-SSH-able boxes, pinning an LLM-serving stack, designing around platform `no`s, harness footguns |
+| The candor itself | "Keeping the gap between the pitch and the proof legible" — this very doc as a template |
+
+---
+
+## See also
+
+- [failure-catalog.md](failure-catalog.md) — every failure behind §5, as
+  standalone case studies.
+- [../00-vision.md](../00-vision.md) / [../05-algorithm-library.md](../05-algorithm-library.md)
+  — the thesis and the moat catalog this maps against.
+- [../roadmap/phase-1-exact-spec.md](../roadmap/phase-1-exact-spec.md) — the
+  keystone phase; the L4 exit-bar in detail.
+- [../roadmap/phase-2-approximation.md](../roadmap/phase-2-approximation.md) —
+  the moat lane and its honest self-diagnosis.
+- [autonomous-loop.md](autonomous-loop.md) / [dev-loop-automation.md](dev-loop-automation.md)
+  — the loop and operating model that produced this evidence.
