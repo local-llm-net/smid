@@ -1133,13 +1133,26 @@ fn orchestrate_onstart_script(
             // unbounded `sgl-kernel>=0.0.2.post8` dep resolved to the LATEST
             // (0.3.21, which needs torch>=2.11) and torch floated to 2.5.1+cu124
             // — incompatible with the flashinfer 0.1.6 cu121/torch2.4 wheel and
-            // with SGLang 0.4.1's transformers import surface. Pin the Dec-2024-
-            // era set explicitly: sgl-kernel 0.0.3.post1 (the 0.4.1 companion),
-            // torch 2.4.0+cu121 / torchvision 0.19.0 (matches the flashinfer
-            // wheel), flashinfer 0.1.6, transformers 4.48.3 (has AutoProcessor,
-            // under the v5 attribute removal). vLLM is in its OWN venv and is
-            // unaffected — it stays on the looser `transformers<5.0` cap that
-            // run c6e937a9 PROVED works (vLLM served real traffic that run).
+            // with SGLang 0.4.1's transformers import surface. Pin an explicit
+            // coherent set, all cross-checked against SGLang 0.4.1's
+            // pyproject (raw.githubusercontent v0.4.1) + PyPI:
+            //   - sgl-kernel 0.1.0 — SGLang 0.4.1 floors at >=0.0.2.post8, but
+            //     the ENTIRE 0.0.x line was YANKED from PyPI (earliest now
+            //     published is 0.1.0, 2025-04, cp39-abi3 so it runs on 3.10).
+            //     Run #9 (8f38af1d, $0.13) died because the guessed
+            //     `0.0.3.post1` doesn't exist. 0.1.0 has NO torch constraint —
+            //     the torch>=2.11 requirement only entered the 0.3.x line that
+            //     broke run #8's unbounded resolve.
+            //   - torch 2.4.0+cu121 / torchvision 0.19.0 — matches the
+            //     flashinfer 0.1.6 cu121torch2.4 wheel.
+            //   - flashinfer 0.1.6, vllm-range satisfied by sglang's own pin.
+            //   - transformers 4.48.3 — has AutoProcessor (run #8 crash), under
+            //     the v5 attribute removal.
+            //   - outlines 0.0.46 (sglang needs <0.1.0) + xgrammar 0.1.6
+            //     (sglang floor) — pinned so pip can't grab incompatible latest.
+            // vLLM is in its OWN venv and unaffected — it stays on the looser
+            // `transformers<5.0` cap that run c6e937a9 PROVED works (vLLM
+            // served real traffic that run).
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
@@ -1149,10 +1162,11 @@ fn orchestrate_onstart_script(
                --extra-index-url https://download.pytorch.org/whl/cu121 \
                --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \
                \"sglang[all]==0.4.1\" \
-               \"sgl-kernel==0.0.3.post1\" \
+               \"sgl-kernel==0.1.0\" \
                \"torch==2.4.0\" \"torchvision==0.19.0\" \
                \"flashinfer==0.1.6\" \
-               \"transformers==4.48.3\" && \
+               \"transformers==4.48.3\" \
+               \"outlines==0.0.46\" \"xgrammar==0.1.6\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm,sglang \
                --model-id \"$SMID_MODEL_ID\" \
@@ -3119,7 +3133,7 @@ mod onstart_tests {
         // SGLang 0.4.1 needs a fully-pinned coherent stack (run c6e937a9
         // AutoProcessor / sgl-kernel-too-new crash). Assert the load-bearing
         // pins are present.
-        assert!(s.contains("sgl-kernel==0.0.3.post1"), "missing sgl-kernel pin (unbounded resolved to torch>=2.11 kernel):\n{s}");
+        assert!(s.contains("sgl-kernel==0.1.0"), "missing sgl-kernel==0.1.0 pin (0.0.x yanked from PyPI; 0.3.x needs torch>=2.11):\n{s}");
         assert!(s.contains("torch==2.4.0"), "missing torch 2.4.0 pin (must match flashinfer cu121torch2.4 wheel):\n{s}");
         assert!(s.contains("transformers==4.48.3"), "missing transformers 4.48.3 pin (has AutoProcessor, under v5 removal):\n{s}");
         assert!(s.contains("download.pytorch.org/whl/cu121"), "missing cu121 torch index for the 2.4.0 pin:\n{s}");
