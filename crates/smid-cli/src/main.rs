@@ -1124,12 +1124,35 @@ fn orchestrate_onstart_script(
             // version that might fight either baseline's own deps. Fixed in
             // vLLM proper only via PR #29686 (merged 2025-11-28, post-0.11.0)
             // — not backported to 0.6.6, so the cap is the local fix.
+            //
+            // SGLang 0.4.1 needs a fully-pinned COHERENT stack, not just a
+            // `<5.0` cap: run c6e937a9 (2026-06-26) installed `sglang[all]
+            // ==0.4.1` "transformers<5.0" and crashed at server import with
+            // `ImportError: cannot import name 'AutoProcessor'` + "Skipping
+            // import of cpp extensions ... found torch 2.5.1" because the
+            // unbounded `sgl-kernel>=0.0.2.post8` dep resolved to the LATEST
+            // (0.3.21, which needs torch>=2.11) and torch floated to 2.5.1+cu124
+            // — incompatible with the flashinfer 0.1.6 cu121/torch2.4 wheel and
+            // with SGLang 0.4.1's transformers import surface. Pin the Dec-2024-
+            // era set explicitly: sgl-kernel 0.0.3.post1 (the 0.4.1 companion),
+            // torch 2.4.0+cu121 / torchvision 0.19.0 (matches the flashinfer
+            // wheel), flashinfer 0.1.6, transformers 4.48.3 (has AutoProcessor,
+            // under the v5 attribute removal). vLLM is in its OWN venv and is
+            // unaffected — it stays on the looser `transformers<5.0` cap that
+            // run c6e937a9 PROVED works (vLLM served real traffic that run).
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
              /opt/vllm-venv/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" && \
              python3 -m venv /opt/sglang-venv && \
-             /opt/sglang-venv/bin/pip install --progress-bar off --no-cache-dir --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \"sglang[all]==0.4.1\" \"transformers<5.0\" && \
+             /opt/sglang-venv/bin/pip install --progress-bar off --no-cache-dir \
+               --extra-index-url https://download.pytorch.org/whl/cu121 \
+               --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \
+               \"sglang[all]==0.4.1\" \
+               \"sgl-kernel==0.0.3.post1\" \
+               \"torch==2.4.0\" \"torchvision==0.19.0\" \
+               \"flashinfer==0.1.6\" \
+               \"transformers==4.48.3\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm,sglang \
                --model-id \"$SMID_MODEL_ID\" \
@@ -2759,10 +2782,17 @@ async fn cmd_bench(
         }
     });
 
-    // Wait for /health.
-    let smid_port = match wait_for_smid_health(port, std::time::Duration::from_secs(15)).await {
+    // Wait for /health. The engine compiles EAGERLY inside `serve`
+    // (Engine::from_binary before the listener binds), and the bf16 JIT of a
+    // 7B model is ~60-90s on an H100 — so a 15s window expired before smid was
+    // ever listening, leaving `smid_port=None` (smid never measured) AND, worse,
+    // letting smid's compile race into VRAM a baseline had already taken (L4 run
+    // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
+    // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
+    // baselines (now capped at 0.4 util) then fit alongside the resident engine.
+    let smid_port = match wait_for_smid_health(port, std::time::Duration::from_secs(180)).await {
         Ok(()) => {
-            tracing::info!("smid server healthy on :{port}");
+            tracing::info!("smid server healthy on :{port} (engine compiled, GPU-resident)");
             Some(port)
         }
         Err(e) => {
@@ -3086,7 +3116,13 @@ mod onstart_tests {
         assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0""#), "missing transformers<5.0 cap on vllm venv:\n{s}");
         assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
         assert!(s.contains("sglang[all]==0.4.1"), "missing sglang install:\n{s}");
-        assert!(s.contains(r#""sglang[all]==0.4.1" "transformers<5.0""#), "missing transformers<5.0 cap on sglang venv:\n{s}");
+        // SGLang 0.4.1 needs a fully-pinned coherent stack (run c6e937a9
+        // AutoProcessor / sgl-kernel-too-new crash). Assert the load-bearing
+        // pins are present.
+        assert!(s.contains("sgl-kernel==0.0.3.post1"), "missing sgl-kernel pin (unbounded resolved to torch>=2.11 kernel):\n{s}");
+        assert!(s.contains("torch==2.4.0"), "missing torch 2.4.0 pin (must match flashinfer cu121torch2.4 wheel):\n{s}");
+        assert!(s.contains("transformers==4.48.3"), "missing transformers 4.48.3 pin (has AutoProcessor, under v5 removal):\n{s}");
+        assert!(s.contains("download.pytorch.org/whl/cu121"), "missing cu121 torch index for the 2.4.0 pin:\n{s}");
         // flashinfer isn't on PyPI — sglang[srt] pins flashinfer==0.1.6,
         // which lives only at flashinfer's own cu121/torch2.4 wheel index
         // (sglang 0.4.1's srt extra pulls vllm>=0.6.3.post1 → torch 2.4/
