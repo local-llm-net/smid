@@ -63,6 +63,21 @@ pub trait ObjectStore: Send + Sync {
         key: &str,
         ttl: Duration,
     ) -> impl std::future::Future<Output = Result<String>> + Send;
+
+    /// Mint a short-lived presigned **PUT** URL for `key` — lets a
+    /// consumer that has no AWS credentials and no awscli (e.g. a
+    /// vast.ai box mid-onstart, before `apt-get`/`pip install awscli`
+    /// have run) upload an object with a bare `curl -X PUT --upload-file`.
+    /// This is what makes a pre-awscli `.STARTED` beacon possible: an
+    /// L4 box that hangs in the apt prelude (a dead mirror) otherwise
+    /// writes nothing to B2 and is indistinguishable from "never booted"
+    /// (run bcb3c84a, 2026-06-26, $2.42 zero-capture). Same TTL caveat
+    /// as `presigned_url`.
+    fn presigned_put_url(
+        &self,
+        key: &str,
+        ttl: Duration,
+    ) -> impl std::future::Future<Output = Result<String>> + Send;
 }
 
 /// S3-compatible backend. Works against any S3-compatible endpoint
@@ -359,6 +374,20 @@ impl ObjectStore for S3ObjectStore {
             .map_err(|e| anyhow::anyhow!("s3 presign {key}: {e:#}"))?;
         Ok(req.uri().to_string())
     }
+
+    async fn presigned_put_url(&self, key: &str, ttl: Duration) -> Result<String> {
+        let config = PresigningConfig::expires_in(ttl)
+            .map_err(|e| anyhow::anyhow!("invalid presigning ttl {ttl:?}: {e}"))?;
+        let req = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .presigned(config)
+            .await
+            .map_err(|e| anyhow::anyhow!("s3 presign-put {key}: {e:#}"))?;
+        Ok(req.uri().to_string())
+    }
 }
 
 /// Default Hetzner Object Storage endpoint for a given region code.
@@ -430,6 +459,15 @@ impl ObjectStore for InMemoryObjectStore {
             ttl.as_secs()
         ))
     }
+
+    async fn presigned_put_url(&self, key: &str, ttl: Duration) -> Result<String> {
+        // Deterministic shape, distinct from the GET form so tests can
+        // tell a PUT beacon URL from a GET fetch URL.
+        Ok(format!(
+            "in-memory-put://{key}?ttl={}",
+            ttl.as_secs()
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -457,6 +495,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(url, "in-memory://artifacts/x?ttl=900");
+    }
+
+    #[tokio::test]
+    async fn in_memory_presign_put_is_distinct_from_get() {
+        let s = InMemoryObjectStore::new();
+        let put = s
+            .presigned_put_url("runs/r1/.STARTED", Duration::from_secs(1800))
+            .await
+            .unwrap();
+        let get = s
+            .presigned_url("runs/r1/.STARTED", Duration::from_secs(1800))
+            .await
+            .unwrap();
+        // Same key, different verb → different URL shape, so a caller (or a
+        // test) can never confuse an upload beacon URL with a fetch URL.
+        assert_eq!(put, "in-memory-put://runs/r1/.STARTED?ttl=1800");
+        assert_ne!(put, get);
     }
 
     #[test]

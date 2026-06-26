@@ -896,6 +896,21 @@ async fn cmd_orchestrate(
         // prelude already exports the AWS creds, so the raw key is enough.
         let model_key = smid_model_key.clone().unwrap_or_default();
 
+        // Presigned PUT URL for the `.STARTED` beacon, written by raw `curl
+        // -X PUT` BEFORE `apt-get`/`pip install awscli` run — so a box that
+        // hangs in the apt prelude (a dead mirror) is provably distinct from
+        // one that never booted. Run bcb3c84a (2026-06-26, $2.42) hung the
+        // full 3600s with ZERO B2 capture (no .STARTED, no onstart.log)
+        // because every upload path depended on awscli, which the hung apt
+        // step never installed. 30-min TTL matches binary_url.
+        let started_put_url = storage
+            .presigned_put_url(
+                &format!("runs/{run_id}/.STARTED"),
+                std::time::Duration::from_secs(1800),
+            )
+            .await
+            .with_context(|| format!("presign-put .STARTED for {run_id}"))?;
+
         coordinator.begin(vastai_provider::JobContext {
             run_id: run_id.clone(),
             layer: job.layer,
@@ -903,6 +918,7 @@ async fn cmd_orchestrate(
             gpu_sku: job.gpu_sku.clone(),
             model_id: job.model.clone(),
             binary_url,
+            started_put_url,
             model_key,
             ok_key: format!("runs/{run_id}/.OK"),
             fail_key: format!("runs/{run_id}/.FAIL"),
@@ -1205,14 +1221,34 @@ fail_capture() {{
 # L3 hang into "no marker at all" land.
 trap fail_capture EXIT
 
-# Tooling: awscli (for any inline log uploads) + curl (for binary fetch).
-apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip >/dev/null
-pip install --quiet --no-cache-dir awscli
+# Pre-apt beacon: write `.STARTED` via a raw `curl -X PUT` to a host-minted
+# presigned-PUT URL, BEFORE `apt-get`/`pip install awscli` run. This is the
+# ONLY trace that survives an apt-prelude hang: run bcb3c84a (2026-06-26,
+# $2.42) hung the full 3600s with ZERO B2 capture because every upload path
+# (the .STARTED beacon, onstart.log, fail_capture) depended on awscli, which
+# the hung `apt-get` never installed. Now "no .STARTED at all" provably means
+# "never reached the prelude / curl absent", and ".STARTED present but no
+# onstart.log" means "hung in apt/pip" — a real diagnosis instead of a blind
+# wall. `curl` ships in the nvidia/cuda devel images; `|| true` so a missing
+# curl doesn't abort the run (we just lose this one beacon).
+if command -v curl >/dev/null 2>&1; then
+  printf 'started %s on %s\n' "$(date -u +%FT%TZ)" "$(hostname)" | \
+    curl -fsS --max-time 60 -X PUT --upload-file - "{started_put_url}" >/dev/null 2>&1 || true
+fi
 
-# Beacon: the script reached the post-install milestone. Tells the
-# operator we're past apt+pip. If we hang now, we hang in fetch /
-# serve / chat-completion.
-echo "started $(date -u +%FT%TZ)" | aws --endpoint-url "{s3_endpoint}" s3 cp - \
+# Tooling: awscli (for any inline log uploads) + curl (for binary fetch).
+# Bound apt/pip with `timeout`: a dead/slow apt mirror otherwise hangs
+# indefinitely with no SIGTERM escape, burning the full wall (the bcb3c84a
+# failure mode). 600s is generous for these few packages; on timeout the
+# `&&` chain breaks, the script exits nonzero, and the EXIT trap fires (and
+# now has a curl fallback for .FAIL even without awscli).
+timeout 600 apt-get update -qq && \
+  timeout 600 apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip >/dev/null
+timeout 600 pip install --quiet --no-cache-dir awscli
+
+# Post-install beacon (overwrites the pre-apt one): we're past apt+pip. If we
+# hang now, we hang in fetch / serve / bench — and onstart.log will show it.
+echo "started $(date -u +%FT%TZ) (post-apt)" | aws --endpoint-url "{s3_endpoint}" s3 cp - \
   "s3://{s3_bucket}/runs/$SMID_RUN_ID/.STARTED" || true
 
 # Background periodic log uploader — started IMMEDIATELY after awscli is
@@ -1321,6 +1357,7 @@ echo "[$(date -u +%FT%TZ)] done"
 "#,
         run_id = ctx.run_id,
         binary_url = ctx.binary_url,
+        started_put_url = ctx.started_put_url,
         model_key = ctx.model_key,
         ok_key = ctx.ok_key,
         fail_key = ctx.fail_key,
@@ -2995,6 +3032,7 @@ mod onstart_tests {
             gpu_sku: gpu_sku.into(),
             model_id: model_id.into(),
             binary_url: "http://example/binary".into(),
+            started_put_url: "http://example/started-put".into(),
             model_key: "artifacts/model-weights/example".into(),
             ok_key: "runs/test-run/.OK".into(),
             fail_key: "runs/test-run/.FAIL".into(),
@@ -3069,6 +3107,25 @@ mod onstart_tests {
         // NOT early-returning like the old `other` arm).
         assert!(s.contains("fail_capture"), "missing fail_capture:\n{s}");
         assert!(s.contains("trap fail_capture EXIT"), "missing EXIT trap:\n{s}");
+        // Pre-apt .STARTED beacon via raw `curl -X PUT` to the host-minted
+        // presigned-PUT URL, BEFORE apt installs awscli — the only trace that
+        // survives an apt-prelude hang (run bcb3c84a zero-capture, $2.42).
+        assert!(
+            s.contains("curl -fsS --max-time 60 -X PUT --upload-file - \"{started_put_url}\"")
+                .then_some(())
+                .or_else(|| s.contains("-X PUT --upload-file - \"http://example/started-put\"").then_some(()))
+                .is_some(),
+            "missing pre-apt curl-PUT .STARTED beacon:\n{s}"
+        );
+        // The beacon must come BEFORE the apt-get prelude (else it can't
+        // outlive an apt hang). Assert ordering by byte offset.
+        let beacon_at = s.find("-X PUT --upload-file").expect("beacon present");
+        let apt_at = s.find("apt-get update").expect("apt present");
+        assert!(beacon_at < apt_at, "the curl-PUT beacon must precede apt-get:\n{s}");
+        // apt/pip are timeout-bounded so a dead mirror aborts to the EXIT
+        // trap instead of burning the full wall.
+        assert!(s.contains("timeout 600 apt-get update"), "apt-get not timeout-bounded:\n{s}");
+        assert!(s.contains("timeout 600 pip install"), "pip not timeout-bounded:\n{s}");
         // Background periodic log uploader — a hung layer_cmd never reaches
         // the EXIT trap, so this tails /var/log/smid-onstart.log to B2 every
         // 30s for live diagnosis (presign + curl from the host).

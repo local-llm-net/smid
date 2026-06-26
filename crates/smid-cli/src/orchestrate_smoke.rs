@@ -130,6 +130,7 @@ pub async fn run_smoke(
         gpu_sku: "smoke".into(),
         model_id: "smoke/model".into(),
         binary_url: String::new(),
+        started_put_url: String::new(),
         model_key: String::new(),
         ok_key: format!("_smoke/orch-{token}.OK"),
         fail_key: format!("_smoke/orch-{token}.FAIL"),

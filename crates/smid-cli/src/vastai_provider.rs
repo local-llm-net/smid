@@ -55,6 +55,12 @@ pub struct JobContext {
     /// Presigned GET URL for the smid binary artifact. Empty for the
     /// pure-B2 smoke (which doesn't curl any binary).
     pub binary_url: String,
+    /// Presigned PUT URL for the `runs/<run_id>/.STARTED` beacon. The
+    /// onstart writes it via raw `curl -X PUT` BEFORE installing awscli,
+    /// so a box that hangs in the apt prelude still leaves a B2 trace
+    /// (otherwise a dead apt mirror yields a 3600s zero-capture hang —
+    /// run bcb3c84a, $2.42). Empty for the smoke (which has no prelude).
+    pub started_put_url: String,
     /// Raw object-store key for an optional .smid model artifact. Empty
     /// when the layer doesn't need a compiled model (L0/L1/L2 just run
     /// component-tests synthesised in-binary). L3/L4 fetch the model via
