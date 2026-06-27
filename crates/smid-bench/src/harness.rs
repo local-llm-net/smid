@@ -398,7 +398,31 @@ pub async fn run_with_smid(
     let mut rows = Vec::new();
     let mut baseline_results: Vec<RunResult> = Vec::new();
 
-    // Run baselines (real Docker if available, synthetic otherwise).
+    // Measure smid FIRST, on a pristine GPU, BEFORE any baseline is spawned.
+    // L4 baselines (vLLM/SGLang) and smid co-reside on one H100; a baseline
+    // holding its KV-cache pool starved smid's per-step allocations →
+    // CUDA_ERROR_OUT_OF_MEMORY on nearly every decode step → smid emitted
+    // garbage (run b6e7773a: 10.65 tok/s, MMLU 0.00, an OOM artifact not a
+    // real number). smid's server is already up + GPU-resident here (cmd_bench
+    // waited on /health before calling us), so measuring it now gives it the
+    // full GPU. Each baseline is then spawned/measured/torn down one-at-a-time
+    // (run_benchmark stops the process after measuring), so nothing competes
+    // with anything: every stack is measured alone on the same SKU — same-SKU
+    // sequential, not simultaneous, which is the honest apples-to-apples here.
+    let mut smid_result: Option<RunResult> = None;
+    if let Some(port) = smid_port {
+        match crate::runner::run_smid_benchmark(port, smid_model_name, workload, protocol).await {
+            Ok(smid) => smid_result = Some(smid),
+            Err(e) => {
+                tracing::warn!(
+                    "live smid benchmark on port {port} failed ({e}); falling back to dose-response estimate"
+                );
+            }
+        }
+    }
+
+    // Now run baselines (real Docker if available, synthetic otherwise).
+    // smid has already been measured and is idle; baselines run one-at-a-time.
     for baseline in baselines {
         let result = crate::runner::run_benchmark(baseline, workload, protocol, true).await?;
         baseline_results.push(result.clone());
@@ -414,27 +438,20 @@ pub async fn run_with_smid(
 
     let primary_baseline = baseline_results.first();
 
-    if let Some(port) = smid_port {
-        match crate::runner::run_smid_benchmark(port, smid_model_name, workload, protocol).await {
-            Ok(smid) => {
-                let speedup = primary_baseline
-                    .map(|b| crate::runner::compute_speedup(&smid, b))
-                    .unwrap_or(1.0);
-                rows.push(Row {
-                    stack: "smid".into(),
-                    ttft_p50_ms: smid.ttft_ms,
-                    throughput_tok_s: smid.throughput_tok_s,
-                    mmlu_score: smid.mmlu_score,
-                    error_budget: 0.0,
-                    speedup_vs_baseline: speedup,
-                });
-                return crate::report::generate(&rows, &workload.hash());
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "live smid benchmark on port {port} failed ({e}); falling back to dose-response estimate"
-                );
-            }
+    if smid_port.is_some() {
+        if let Some(smid) = smid_result {
+            let speedup = primary_baseline
+                .map(|b| crate::runner::compute_speedup(&smid, b))
+                .unwrap_or(1.0);
+            rows.push(Row {
+                stack: "smid".into(),
+                ttft_p50_ms: smid.ttft_ms,
+                throughput_tok_s: smid.throughput_tok_s,
+                mmlu_score: smid.mmlu_score,
+                error_budget: 0.0,
+                speedup_vs_baseline: speedup,
+            });
+            return crate::report::generate(&rows, &workload.hash());
         }
     }
 
