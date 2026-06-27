@@ -1157,22 +1157,32 @@ fn orchestrate_onstart_script(
             // vLLM is in its OWN venv and unaffected — it stays on the looser
             // `transformers<5.0` cap that run c6e937a9 PROVED works (vLLM
             // served real traffic that run).
+            //
+            // SGLANG TEMPORARILY DROPPED (2026-06-27). vLLM is the primary
+            // Phase-1 baseline (TRT-LLM already deferred under pivot A); SGLang
+            // was the third. Its 2024-era dependency stack blocked 4 paid runs
+            // (#9 sgl-kernel phantom version; #11/#12 outlines 0.0.46's broken
+            // `from pyairports.airports import AIRPORT_LIST` — the PyPI
+            // `pyairports` 0.0.1 doesn't provide that submodule, a known
+            // outlines packaging bug). smid+vLLM measured cleanly every run.
+            // To unblock the smid-vs-vLLM headline number we run vLLM-only;
+            // SGLang returns as a non-blocking extra once its outlines
+            // packaging is solved offline. The known-good SGLang install
+            // (for when it returns) was:
+            //   python3 -m venv /opt/sglang-venv && \
+            //   /opt/sglang-venv/bin/pip install --progress-bar off --no-cache-dir \
+            //     --extra-index-url https://download.pytorch.org/whl/cu121 \
+            //     --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \
+            //     "sglang[all]==0.4.1" "sgl-kernel==0.1.0" \
+            //     "torch==2.4.0" "torchvision==0.19.0" "flashinfer==0.1.6" \
+            //     "transformers==4.48.3" "outlines==<fixed>" "xgrammar==0.1.6" && \
+            // (then `--baselines vllm,sglang`).
             "apt-get update && \
              apt-get install -y --no-install-recommends python3-venv python3-pip && \
              python3 -m venv /opt/vllm-venv && \
              /opt/vllm-venv/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" && \
-             python3 -m venv /opt/sglang-venv && \
-             /opt/sglang-venv/bin/pip install --progress-bar off --no-cache-dir \
-               --extra-index-url https://download.pytorch.org/whl/cu121 \
-               --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/ \
-               \"sglang[all]==0.4.1\" \
-               \"sgl-kernel==0.1.0\" \
-               \"torch==2.4.0\" \"torchvision==0.19.0\" \
-               \"flashinfer==0.1.6\" \
-               \"transformers==4.48.3\" \
-               \"outlines==0.0.46\" \"xgrammar==0.1.6\" \"pyairports\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
-               --baselines vllm,sglang \
+               --baselines vllm \
                --model-id \"$SMID_MODEL_ID\" \
                --workload \"$SMID_WORKLOAD\" \
                --target \"$SMID_TARGET\""
@@ -3110,47 +3120,30 @@ mod onstart_tests {
             "L4 fell through to the defensive stub:\n{s}"
         );
         assert!(s.contains("smid bench"), "missing `smid bench`:\n{s}");
-        // Pivot A: vLLM + SGLang only (TRT-LLM deferred — not pip-installable
-        // and vast.ai disables Docker-in-Docker).
-        assert!(s.contains("--baselines vllm,sglang"), "missing baselines:\n{s}");
+        // vLLM-only for now (2026-06-27): vLLM is the primary Phase-1 baseline;
+        // TRT-LLM deferred under pivot A; SGLang temporarily dropped after its
+        // outlines/pyairports packaging blocked 4 paid runs. smid+vLLM measure
+        // cleanly — this run yields the smid-vs-vLLM headline number.
+        assert!(s.contains("--baselines vllm"), "missing vllm baseline:\n{s}");
+        assert!(!s.contains("--baselines vllm,sglang"), "sglang should be dropped from the live baseline request:\n{s}");
         assert!(!s.contains("trt-llm"), "L4 must not request the deferred trt-llm baseline:\n{s}");
-        // HF model id threaded through so the pip-installed baselines can
+        // HF model id threaded through so the pip-installed baseline can
         // `--model <hf_id>` and download from HF.
         assert!(s.contains("--model-id \"$SMID_MODEL_ID\""), "missing model-id flag:\n{s}");
         assert!(s.contains("--workload \"$SMID_WORKLOAD\""), "missing workload flag:\n{s}");
         assert!(s.contains("--target \"$SMID_TARGET\""), "missing target flag:\n{s}");
-        // Two isolated venvs (vLLM 0.6.3 + SGLang 0.4.1 pin incompatible
-        // torch/CUDA, so separate venvs are mandatory), `&&`-chained so an
-        // install failure aborts before the bench → .FAIL via the trap.
-        // The Ubuntu-22.04-based cuda devel image ships python3 but not
+        // The Ubuntu-22.04 cuda devel image ships python3 but not
         // python3-venv/pip, so the onstart apt-installs them first.
         assert!(s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"), "missing apt-get venv/pip install:\n{s}");
         assert!(s.contains("venv /opt/vllm-venv"), "missing vllm venv setup:\n{s}");
         assert!(s.contains("vllm==0.6.6"), "missing vllm==0.6.6 install (0.6.3 crashes on Qwen2.5 rope_scaling):\n{s}");
-        // transformers<5.0 cap on both venvs: transformers v5 removed
-        // all_special_tokens_extended, which vLLM 0.6.6 + SGLang 0.4.1
-        // reference at engine init (crashed L4 run 27fd1cb5 one step after
-        // the rope_scaling fix).
+        // transformers<5.0 cap: transformers v5 removed all_special_tokens_extended,
+        // which vLLM 0.6.6 references at engine init (crashed L4 run 27fd1cb5
+        // one step after the rope_scaling fix).
         assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0""#), "missing transformers<5.0 cap on vllm venv:\n{s}");
-        assert!(s.contains("venv /opt/sglang-venv"), "missing sglang venv setup:\n{s}");
-        assert!(s.contains("sglang[all]==0.4.1"), "missing sglang install:\n{s}");
-        // SGLang 0.4.1 needs a fully-pinned coherent stack (run c6e937a9
-        // AutoProcessor / sgl-kernel-too-new crash). Assert the load-bearing
-        // pins are present.
-        assert!(s.contains("sgl-kernel==0.1.0"), "missing sgl-kernel==0.1.0 pin (0.0.x yanked from PyPI; 0.3.x needs torch>=2.11):\n{s}");
-        assert!(s.contains("torch==2.4.0"), "missing torch 2.4.0 pin (must match flashinfer cu121torch2.4 wheel):\n{s}");
-        assert!(s.contains("transformers==4.48.3"), "missing transformers 4.48.3 pin (has AutoProcessor, under v5 removal):\n{s}");
-        assert!(s.contains("download.pytorch.org/whl/cu121"), "missing cu121 torch index for the 2.4.0 pin:\n{s}");
-        assert!(s.contains("pyairports"), "missing pyairports (outlines imports it but doesn't declare it; run #11 ModuleNotFoundError):\n{s}");
-        // flashinfer isn't on PyPI — sglang[srt] pins flashinfer==0.1.6,
-        // which lives only at flashinfer's own cu121/torch2.4 wheel index
-        // (sglang 0.4.1's srt extra pulls vllm>=0.6.3.post1 → torch 2.4/
-        // cu121, matching that wheel). Without --find-links pip fails with
-        // "No matching distribution found for flashinfer==0.1.6".
-        assert!(
-            s.contains("--find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/"),
-            "missing flashinfer --find-links for sglang:\n{s}"
-        );
+        // SGLang venv should NOT be installed while it's dropped (saves ~6 GB +
+        // ~8 min and avoids the outlines packaging trap).
+        assert!(!s.contains("venv /opt/sglang-venv"), "sglang venv should be dropped while sglang is out:\n{s}");
         // Prelude exports the workload + gpu_sku + model_id the bench reads.
         assert!(s.contains("export SMID_WORKLOAD=\"chat-mixed\""), "missing SMID_WORKLOAD export:\n{s}");
         assert!(s.contains("export SMID_TARGET=\"h100-sxm-80gb\""), "missing SMID_TARGET export:\n{s}");

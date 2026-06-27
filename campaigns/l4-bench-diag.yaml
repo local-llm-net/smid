@@ -14,16 +14,12 @@ component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines"]
 max_cost_per_job_usd:     5.00
 max_cost_per_session_usd: 40.00
 idle_timeout_s: 900
-# 5400s (90 min): the two isolated venvs pull ~12 GB of CUDA wheels (vLLM
-# torch2.5+cudnn ~6 GB + SGLang torch2.4+flashinfer1.3GB+sgl-kernel+opencv
-# ~6 GB) BEFORE `smid bench` runs. On a SLOW spot host (run eea0dbe1: 15 GB
-# model fetch took 6 min, ~2x normal) that install + bench exceeded the old
-# 3600s wall — the box was still in pip at the wall, $2.21, zero bench. 5400
-# leaves headroom even on a slow host; min(5400, layer L4 cap 7200) = 5400.
-# At ~$2.50/hr H100 spot that's ~$3.75/job, under the $5 per-job ceiling.
-# idle_timeout 600->900: the long single-wheel downloads (flashinfer 1.3 GB)
-# can look idle to the watchdog on a slow link; 900 gives margin.
-max_wall_s:     5400
+# 3900s: vLLM-only now (SGLang dropped 2026-06-27 — outlines packaging),
+# so only ONE ~6 GB venv installs before `smid bench`. The two-venv 5400s
+# headroom is no longer needed, but keep margin over the bare 3600 for slow
+# spot hosts (run eea0dbe1's model fetch took 6 min). min(3900, L4 cap
+# 7200) = 3900; ~$2.7/job at H100 spot, well under the $5 ceiling.
+max_wall_s:     3900
 allow_on_demand: true
 region:          us-west-000
 bucket:          smid-test
