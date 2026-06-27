@@ -13,12 +13,21 @@ layers:    ["L4"]
 component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines"]
 max_cost_per_job_usd:     5.00
 max_cost_per_session_usd: 40.00
-idle_timeout_s: 600
-max_wall_s:     3600
+idle_timeout_s: 900
+# 5400s (90 min): the two isolated venvs pull ~12 GB of CUDA wheels (vLLM
+# torch2.5+cudnn ~6 GB + SGLang torch2.4+flashinfer1.3GB+sgl-kernel+opencv
+# ~6 GB) BEFORE `smid bench` runs. On a SLOW spot host (run eea0dbe1: 15 GB
+# model fetch took 6 min, ~2x normal) that install + bench exceeded the old
+# 3600s wall — the box was still in pip at the wall, $2.21, zero bench. 5400
+# leaves headroom even on a slow host; min(5400, layer L4 cap 7200) = 5400.
+# At ~$2.50/hr H100 spot that's ~$3.75/job, under the $5 per-job ceiling.
+# idle_timeout 600->900: the long single-wheel downloads (flashinfer 1.3 GB)
+# can look idle to the watchdog on a slow link; 900 gives margin.
+max_wall_s:     5400
 allow_on_demand: true
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/cf/cf840dd35e872babec657150d6a1f1f1ae577182104592073eeee37fa9197e74"
+smid_binary_key: "artifacts/smid-binary/80/80189a634d1ed69fc5729e2897eef76324a6dbc0e0be9af0f97c31951f56c462"
 smid_model_key:  "artifacts/model-weights/2d/2d47212e2a6078bd8feaee95f24ddbebae7da026e72e16a5c1927436acc277ee"
 runtime_env: ["SMID_BF16_MATMUL=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]
