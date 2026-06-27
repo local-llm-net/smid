@@ -1150,6 +1150,10 @@ fn orchestrate_onstart_script(
             //     the v5 attribute removal.
             //   - outlines 0.0.46 (sglang needs <0.1.0) + xgrammar 0.1.6
             //     (sglang floor) — pinned so pip can't grab incompatible latest.
+            //   - pyairports — outlines imports it (outlines/types/airports.py)
+            //     but doesn't declare it as a dep; run #11 (cb69c2c8) reached
+            //     `ModuleNotFoundError: No module named 'pyairports'` at SGLang
+            //     server import. A known outlines packaging gap; add explicitly.
             // vLLM is in its OWN venv and unaffected — it stays on the looser
             // `transformers<5.0` cap that run c6e937a9 PROVED works (vLLM
             // served real traffic that run).
@@ -1166,7 +1170,7 @@ fn orchestrate_onstart_script(
                \"torch==2.4.0\" \"torchvision==0.19.0\" \
                \"flashinfer==0.1.6\" \
                \"transformers==4.48.3\" \
-               \"outlines==0.0.46\" \"xgrammar==0.1.6\" && \
+               \"outlines==0.0.46\" \"xgrammar==0.1.6\" \"pyairports\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm,sglang \
                --model-id \"$SMID_MODEL_ID\" \
@@ -3137,6 +3141,7 @@ mod onstart_tests {
         assert!(s.contains("torch==2.4.0"), "missing torch 2.4.0 pin (must match flashinfer cu121torch2.4 wheel):\n{s}");
         assert!(s.contains("transformers==4.48.3"), "missing transformers 4.48.3 pin (has AutoProcessor, under v5 removal):\n{s}");
         assert!(s.contains("download.pytorch.org/whl/cu121"), "missing cu121 torch index for the 2.4.0 pin:\n{s}");
+        assert!(s.contains("pyairports"), "missing pyairports (outlines imports it but doesn't declare it; run #11 ModuleNotFoundError):\n{s}");
         // flashinfer isn't on PyPI — sglang[srt] pins flashinfer==0.1.6,
         // which lives only at flashinfer's own cu121/torch2.4 wheel index
         // (sglang 0.4.1's srt extra pulls vllm>=0.6.3.post1 → torch 2.4/
