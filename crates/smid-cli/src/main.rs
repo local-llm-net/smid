@@ -2818,28 +2818,62 @@ async fn cmd_bench(
     // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
     // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
     // baselines (now capped at 0.4 util) then fit alongside the resident engine.
-    let smid_port = match wait_for_smid_health(port, std::time::Duration::from_secs(180)).await {
+    let smid_healthy = match wait_for_smid_health(port, std::time::Duration::from_secs(180)).await {
         Ok(()) => {
             tracing::info!("smid server healthy on :{port} (engine compiled, GPU-resident)");
-            Some(port)
+            true
         }
         Err(e) => {
             tracing::warn!("smid server health check failed: {e}; running without live smid row");
-            None
+            false
         }
+    };
+
+    // Measure smid ALONE on the pristine GPU, then TEAR THE SERVER DOWN before
+    // any baseline spawns. smid's runtime holds ~67 GiB resident for a 7B model
+    // (run 6ebcf563: that left vLLM only 24 MiB free → vLLM OOM'd at load; the
+    // mirror of run b6e7773a where a co-resident vLLM starved smid's decode).
+    // smid and a baseline simply cannot share one 80 GiB H100, so the only way
+    // to a clean head-to-head is: measure smid → free smid's VRAM → measure
+    // baselines on a smid-free card → assemble the report from smid's saved
+    // RunResult. Same-SKU sequential, fully isolated.
+    let smid_pre_measured = if smid_healthy {
+        let measured =
+            smid_bench::run_smid_benchmark(port, &model_name, &workload, &protocol).await;
+        // Free smid's GPU memory NOW, regardless of measurement outcome: abort
+        // the server task and give the driver a moment to reclaim the ~67 GiB
+        // before a baseline tries to allocate.
+        server_handle.abort();
+        let _ = server_handle.await;
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        match measured {
+            Ok(smid) => {
+                tracing::info!(
+                    "smid measured alone (throughput={:.2} tok/s, mmlu={:.2}); server torn down, GPU freed for baselines",
+                    smid.throughput_tok_s, smid.mmlu_score
+                );
+                Some(smid)
+            }
+            Err(e) => {
+                tracing::warn!("smid measurement failed ({e}); reporting baselines only");
+                None
+            }
+        }
+    } else {
+        server_handle.abort();
+        None
     };
 
     let report = smid_bench::run_with_smid(
         &baseline_list,
         &workload,
         &protocol,
-        smid_port,
+        smid_pre_measured,
         &model_name,
     )
     .await?;
 
     println!("{}", report.markdown);
-    server_handle.abort();
     Ok(())
 }
 

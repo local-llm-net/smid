@@ -376,53 +376,40 @@ pub async fn run(
     run_with_smid(baselines, workload, protocol, None, "smid-model").await
 }
 
-/// Run a benchmark comparison with an optional live Smid server.
+/// Run a benchmark comparison, given Smid's ALREADY-MEASURED result.
 ///
-/// When `smid_port` is `Some(port)`, the Smid row is measured against the
-/// running Smid HTTP server at `localhost:port` instead of synthesised. The
-/// row's `speedup_vs_baseline` is computed against the first baseline result
-/// via `runner::compute_speedup`.
+/// `smid_pre_measured` is `Some(result)` when the caller measured Smid against
+/// its live server BEFORE calling this — and, critically, has since TORN THE
+/// SMID SERVER DOWN to free its GPU memory. This ordering is mandatory on one
+/// shared H100: Smid's runtime holds ~67 GiB resident for a 7B model (~4.5x the
+/// ~15 GiB of weights), so it cannot co-reside with a baseline — run #13
+/// (b6e7773a) starved Smid's decode → OOM garbage; run #14 (6ebcf563) measured
+/// Smid cleanly first but then Smid's 67 GiB left vLLM only 24 MiB free → vLLM
+/// OOM'd at load. So the caller's contract is: measure Smid alone → stop the
+/// Smid server (free the GPU) → call this with the saved result → baselines run
+/// one-at-a-time on a Smid-free card. Every stack is measured alone on the same
+/// SKU (same-SKU sequential), the honest comparison here.
 ///
 /// Baselines are run with `require_real = true`: if Docker is unavailable or a
-/// baseline container won't come up, this returns `Err` rather than emitting
-/// synthetic results — L4 is a release-gate benchmark and a fake "Success"
-/// would burn an H100 run on fabricated metrics. (The Phase-3 `run_cpu` path
-/// keeps the synthetic dose-response fallback.)
+/// baseline won't come up, this returns `Err` rather than emitting synthetic
+/// results — L4 is a release-gate benchmark and a fake "Success" would burn an
+/// H100 run on fabricated metrics. (The Phase-3 `run_cpu` path keeps the
+/// synthetic dose-response fallback.)
 pub async fn run_with_smid(
     baselines: &[Baseline],
     workload: &Workload,
     protocol: &ReproProtocol,
-    smid_port: Option<u16>,
-    smid_model_name: &str,
+    smid_pre_measured: Option<RunResult>,
+    _smid_model_name: &str,
 ) -> Result<Report> {
     let mut rows = Vec::new();
     let mut baseline_results: Vec<RunResult> = Vec::new();
 
-    // Measure smid FIRST, on a pristine GPU, BEFORE any baseline is spawned.
-    // L4 baselines (vLLM/SGLang) and smid co-reside on one H100; a baseline
-    // holding its KV-cache pool starved smid's per-step allocations →
-    // CUDA_ERROR_OUT_OF_MEMORY on nearly every decode step → smid emitted
-    // garbage (run b6e7773a: 10.65 tok/s, MMLU 0.00, an OOM artifact not a
-    // real number). smid's server is already up + GPU-resident here (cmd_bench
-    // waited on /health before calling us), so measuring it now gives it the
-    // full GPU. Each baseline is then spawned/measured/torn down one-at-a-time
-    // (run_benchmark stops the process after measuring), so nothing competes
-    // with anything: every stack is measured alone on the same SKU — same-SKU
-    // sequential, not simultaneous, which is the honest apples-to-apples here.
-    let mut smid_result: Option<RunResult> = None;
-    if let Some(port) = smid_port {
-        match crate::runner::run_smid_benchmark(port, smid_model_name, workload, protocol).await {
-            Ok(smid) => smid_result = Some(smid),
-            Err(e) => {
-                tracing::warn!(
-                    "live smid benchmark on port {port} failed ({e}); falling back to dose-response estimate"
-                );
-            }
-        }
-    }
+    let have_smid = smid_pre_measured.is_some();
 
-    // Now run baselines (real Docker if available, synthetic otherwise).
-    // smid has already been measured and is idle; baselines run one-at-a-time.
+    // Run baselines (real Docker if available, synthetic otherwise). Smid has
+    // already been measured AND torn down by the caller, so the card is free;
+    // baselines run one-at-a-time (run_benchmark stops each after measuring).
     for baseline in baselines {
         let result = crate::runner::run_benchmark(baseline, workload, protocol, true).await?;
         baseline_results.push(result.clone());
@@ -438,22 +425,21 @@ pub async fn run_with_smid(
 
     let primary_baseline = baseline_results.first();
 
-    if smid_port.is_some() {
-        if let Some(smid) = smid_result {
-            let speedup = primary_baseline
-                .map(|b| crate::runner::compute_speedup(&smid, b))
-                .unwrap_or(1.0);
-            rows.push(Row {
-                stack: "smid".into(),
-                ttft_p50_ms: smid.ttft_ms,
-                throughput_tok_s: smid.throughput_tok_s,
-                mmlu_score: smid.mmlu_score,
-                error_budget: 0.0,
-                speedup_vs_baseline: speedup,
-            });
-            return crate::report::generate(&rows, &workload.hash());
-        }
+    if let Some(smid) = smid_pre_measured {
+        let speedup = primary_baseline
+            .map(|b| crate::runner::compute_speedup(&smid, b))
+            .unwrap_or(1.0);
+        rows.push(Row {
+            stack: "smid".into(),
+            ttft_p50_ms: smid.ttft_ms,
+            throughput_tok_s: smid.throughput_tok_s,
+            mmlu_score: smid.mmlu_score,
+            error_budget: 0.0,
+            speedup_vs_baseline: speedup,
+        });
+        return crate::report::generate(&rows, &workload.hash());
     }
+    let _ = have_smid;
 
     // No live Smid server (or it failed): emit the synthetic dose-response curve.
     // Marked with budget > 0 so consumers can distinguish estimates from measurements.
