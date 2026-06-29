@@ -124,6 +124,14 @@ print_runs() {
     title=$(grep -m1 '^# ' "$f" | sed 's/^# //')
     spend=$(grep -m1 '^- spend_usd:' "$f" | sed 's/^- spend_usd: //')
     rid=$(grep -m1 '^- run_id:' "$f" | sed -E 's/^- run_id: `?//; s/`?$//')
+    # `spend` may be a free-text pointer to a log (e.g. "see /tmp/l4.log")
+    # for runs whose cost wasn't recorded; fall back to "?" rather than
+    # tripping `printf`'s `%.2f` on a non-numeric value. The append-only
+    # rule says don't EDIT those entries; the rollup just has to survive
+    # them.
+    case "$spend" in
+      ''|*[!0-9.]*) spend="0" ;;
+    esac
     printf -- '- %s — $%.2f — %s\n' "$title" "${spend:-0}" "${rid:-?}"
   done < <(entries runs)
   # NB: use `if`, not `[ ] && echo` — the latter returns 1 when found!=0, which
