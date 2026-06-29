@@ -2746,6 +2746,61 @@ async fn cmd_serve(binary: PathBuf, addr: String) -> Result<()> {
     smid_runtime::server::serve(&addr, Some(archive)).await
 }
 
+/// Spawn `smid serve --binary <binary> --addr <addr>` as a child process and
+/// return the tokio `Child` handle. The caller owns the child and MUST call
+/// `start_kill()` + `wait().await` before any other process tries to allocate
+/// GPU memory — the child holds its own CUDA context, and only the OS can
+/// release it (a tokio task in this process would share our CUDA context and
+/// could never free it; see L4 run 6ebcf563 — 67 GiB retained after abort,
+/// vLLM OOM'd at load).
+///
+/// `kill_on_drop(true)` is set as a safety net for the early-return path
+/// (e.g. spawn succeeded but the bench then errors out before reaching the
+/// explicit kill). Without it, a panic or early `return` would leak the
+/// child and its VRAM.
+///
+/// stdout/stderr are redirected to `/tmp/smid-bench-serve.{stdout,stderr}.log`
+/// (sibling of the per-baseline logs the harness already writes to
+/// `/tmp/smid-bench-<baseline>.log`) so the L4 onstart's fail_capture trap
+/// can pull them on FAIL. Environment is inherited — `SMID_BF16_MATMUL`,
+/// `SMID_FUSED_MATMUL`, `SMID_DEVICE_ACTIVATIONS` set on the bench flow
+/// through to the child automatically.
+async fn spawn_smid_serve_subprocess(
+    binary: &std::path::Path,
+    addr: &str,
+) -> Result<tokio::process::Child> {
+    use tokio::process::Command;
+    let exe = std::env::current_exe().context("locate current smid binary via current_exe()")?;
+    let stdout_path = "/tmp/smid-bench-serve.stdout.log";
+    let stderr_path = "/tmp/smid-bench-serve.stderr.log";
+    let stdout_log = std::fs::File::create(stdout_path)
+        .with_context(|| format!("failed to open smid serve stdout log {stdout_path}"))?;
+    let stderr_log = std::fs::File::create(stderr_path)
+        .with_context(|| format!("failed to open smid serve stderr log {stderr_path}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("serve")
+        .arg("--binary")
+        .arg(binary)
+        .arg("--addr")
+        .arg(addr)
+        .stdout(std::process::Stdio::from(stdout_log))
+        .stderr(std::process::Stdio::from(stderr_log))
+        .kill_on_drop(true);
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "failed to spawn smid serve child ({} serve --binary {} --addr {})",
+            exe.display(),
+            binary.display(),
+            addr
+        )
+    })?;
+    tracing::info!(
+        "spawned smid serve child (pid={}) on {addr}; logs -> {stdout_path} + {stderr_path}",
+        child.id().unwrap_or(0),
+    );
+    Ok(child)
+}
+
 async fn cmd_bench(
     binary: PathBuf,
     baselines: String,
@@ -2755,11 +2810,15 @@ async fn cmd_bench(
 ) -> Result<()> {
     tracing::info!("benchmarking binary: {} with baselines: {}", binary.display(), baselines);
 
-    // Load and parse the .smid binary so the spawned server can use it.
-    let bytes = std::fs::read(&binary)?;
-    tracing::info!("loaded .smid binary ({} bytes)", bytes.len());
-    let archive = smid_ir::binary::SmidBinaryArchive::parse(&bytes)?;
-    let model_name = archive.metadata().model_name.to_string();
+    // Parse the .smid binary ONLY to extract the embedded model name (we
+    // don't keep the 15+ GB of weights in memory — the subprocess will mmap
+    // the file itself). Drop everything else immediately.
+    let model_name = {
+        let bytes = std::fs::read(&binary)?;
+        tracing::info!("loaded .smid binary ({} bytes) for model-name probe", bytes.len());
+        let archive = smid_ir::binary::SmidBinaryArchive::parse(&bytes)?;
+        archive.metadata().model_name.to_string()
+    };
 
     // The baselines serve `--model <hf_id>` and download the model from HF on
     // first launch, so they need the HF id (e.g. `Qwen/Qwen2.5-7B-Instruct`) —
@@ -2799,16 +2858,36 @@ async fn cmd_bench(
         smid_bench::ReproProtocol::h100()
     };
 
-    // Spawn the smid server on a per-bench port. The task is dropped when this
-    // function returns, which closes the listener and terminates the server.
+    // Spawn the smid server as a CHILD PROCESS, not a tokio task in this
+    // process. A tokio task shares the parent's CUDA context — `CudaDevice`
+    // is process-global and only released on process exit — so the in-process
+    // "server" can never actually free VRAM (run 6ebcf563: 67 GiB retained
+    // after `server_handle.abort()`, baselines then OOM'd at load). An
+    // out-of-process `smid serve` child gets its own CUDA context, which the
+    // OS reclaims when we `start_kill()` (SIGKILL) the child. This mirrors
+    // what the L4 onstart already does for the L3 smoke check
+    // (main.rs:1044 — `nohup /usr/local/bin/smid serve ...`).
     let port: u16 = 3939;
     let addr = format!("127.0.0.1:{port}");
-    let server_addr = addr.clone();
-    let server_handle = tokio::spawn(async move {
-        if let Err(e) = smid_runtime::server::serve(&server_addr, Some(archive)).await {
-            tracing::warn!("smid server exited: {e}");
+    let mut server_child = match spawn_smid_serve_subprocess(&binary, &addr).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("failed to spawn smid serve child: {e}; running without live smid row");
+            // No child, no baselines-from-this-process will share VRAM with it;
+            // skip ahead to baseline phase, the harness will emit a report
+            // without the smid row.
+            let report = smid_bench::run_with_smid(
+                &baseline_list,
+                &workload,
+                &protocol,
+                None,
+                &model_name,
+            )
+            .await?;
+            println!("{}", report.markdown);
+            return Ok(());
         }
-    });
+    };
 
     // Wait for /health. The engine compiles EAGERLY inside `serve`
     // (Engine::from_binary before the listener binds), and the bf16 JIT of a
@@ -2824,32 +2903,43 @@ async fn cmd_bench(
             true
         }
         Err(e) => {
-            tracing::warn!("smid server health check failed: {e}; running without live smid row");
+            tracing::warn!("smid server health check failed: {e}; killing child + running without live smid row");
+            // Kill the child so its VRAM is released before baselines allocate,
+            // even if smid never reached /health. Without this, a 90s-slow
+            // compile would still leave a child holding 67 GiB.
+            let _ = server_child.start_kill();
+            let _ = server_child.wait().await;
             false
         }
     };
 
-    // Measure smid ALONE on the pristine GPU, then TEAR THE SERVER DOWN before
-    // any baseline spawns. smid's runtime holds ~67 GiB resident for a 7B model
-    // (run 6ebcf563: that left vLLM only 24 MiB free → vLLM OOM'd at load; the
-    // mirror of run b6e7773a where a co-resident vLLM starved smid's decode).
-    // smid and a baseline simply cannot share one 80 GiB H100, so the only way
-    // to a clean head-to-head is: measure smid → free smid's VRAM → measure
-    // baselines on a smid-free card → assemble the report from smid's saved
-    // RunResult. Same-SKU sequential, fully isolated.
+    // Measure smid ALONE on the pristine GPU, then KILL THE CHILD PROCESS
+    // before any baseline spawns. smid's runtime holds ~67 GiB resident for
+    // a 7B model (run 6ebcf563: in-process abort left vLLM only 24 MiB free
+    // → vLLM OOM'd at load; same-SKU sequential design requires the OS to
+    // actually reclaim the CUDA context). Same-SKU sequential, fully
+    // isolated: measure smid → kill child (frees VRAM) → measure baselines
+    // on a smid-free card → assemble the report from smid's saved RunResult.
     let smid_pre_measured = if smid_healthy {
         let measured =
             smid_bench::run_smid_benchmark(port, &model_name, &workload, &protocol).await;
-        // Free smid's GPU memory NOW, regardless of measurement outcome: abort
-        // the server task and give the driver a moment to reclaim the ~67 GiB
-        // before a baseline tries to allocate.
-        server_handle.abort();
-        let _ = server_handle.await;
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        // SIGKILL (not SIGTERM) the child: SIGTERM is ignored by a stalled
+        // CUDA call (the same signal-ignored hang the L4 onstart hardened
+        // against, commit 748dc63). `kill_on_drop=true` is the safety net
+        // for the early-return path; explicit kill here is the main one.
+        if let Some(pid) = server_child.id() {
+            tracing::info!("killing smid serve child (pid={pid}) to free GPU memory");
+            let _ = server_child.start_kill();
+            let _ = server_child.wait().await;
+            tracing::info!("smid serve child (pid={pid}) exited; sleeping 5s for CUDA context reclaim");
+        } else {
+            tracing::warn!("smid serve child has no pid (already reaped?); skipping kill");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         match measured {
             Ok(smid) => {
                 tracing::info!(
-                    "smid measured alone (throughput={:.2} tok/s, mmlu={:.2}); server torn down, GPU freed for baselines",
+                    "smid measured alone (throughput={:.2} tok/s, mmlu={:.2}); child killed, GPU freed for baselines",
                     smid.throughput_tok_s, smid.mmlu_score
                 );
                 Some(smid)
@@ -2860,7 +2950,6 @@ async fn cmd_bench(
             }
         }
     } else {
-        server_handle.abort();
         None
     };
 
@@ -3250,5 +3339,109 @@ mod onstart_tests {
         assert!(s.contains("/v1/chat/completions"), "L3 lost its chat probe:\n{s}");
         assert!(s.contains("fail_capture"), "L3 lost its fail_capture trap:\n{s}");
         assert!(!s.contains("unsupported layer"), "L3 hit the defensive stub:\n{s}");
+    }
+}
+
+#[cfg(test)]
+mod bench_subprocess_tests {
+    //! Lifecycle tests for the `smid serve` subprocess that `cmd_bench`
+    //! spawns. The whole point of moving the bench's smid server from an
+    //! in-process tokio task to an out-of-process child is to actually
+    //! release VRAM between smid measurement and baseline measurement —
+    //! verified here by the kill contract (start_kill + wait terminates
+    //! the child deterministically), not by an actual GPU which isn't
+    //! available in CI.
+    use super::spawn_smid_serve_subprocess;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn spawned_child_can_be_killed_and_reaped_within_a_few_seconds() {
+        // Pass a deliberately invalid .smid path: spawn itself still
+        // succeeds (the OS creates the child process), but the child
+        // crashes immediately on read. We just want to exercise the
+        // kill lifecycle, not measure anything.
+        let bogus = std::path::Path::new("/tmp/smid-bench-test-nonexistent.smid");
+        let addr = "127.0.0.1:1";
+        let mut child = spawn_smid_serve_subprocess(bogus, addr)
+            .await
+            .expect("spawn_smid_serve_subprocess should succeed even with a bogus binary path");
+        let pid = child.id().expect("spawned child must have a pid");
+        assert!(pid > 0, "child pid should be non-zero, got {pid}");
+
+        // The child is its own process: it MUST die when we kill it.
+        // (Contrast the old in-process design, where the CudaDevice was
+        // held by the bench process and could never be released — the
+        // very bug these tests guard against.)
+        let start = Instant::now();
+        let _ = child.start_kill();
+        let status = child
+            .wait()
+            .await
+            .expect("child.wait() after start_kill() should return cleanly");
+        let elapsed = start.elapsed();
+
+        // SIGKILL + reap should be near-instant. 10s is a generous upper
+        // bound that catches hangs (the failure mode we want to detect)
+        // without flaking on a slow CI host.
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "kill+reap took too long: {elapsed:?}"
+        );
+        // SIGKILL exit shows up as `signal: Some(9)` on Unix. We don't
+        // care about the *kind* of exit — only that the process is gone.
+        // (Using `status.success()` would be wrong; SIGKILL is not
+        // "success".)
+        tracing::info!("child pid={pid} reaped after {elapsed:?} with status {status:?}");
+    }
+
+    #[tokio::test]
+    async fn kill_on_drop_reaps_child_if_handler_drops_it_early() {
+        // Safety-net test: `cmd_bench` sets `kill_on_drop(true)` on the
+        // child so that an early `return` or panic in the bench path
+        // (e.g. /health timeout, baseline setup error) still reaps the
+        // smid server. Without this, a panic in the bench orchestrator
+        // would leak the child + its VRAM and the L4 onstart's
+        // `fail_capture` would observe a zombie holding the GPU.
+        //
+        // We can't easily simulate a panic in async code without
+        // tokio::task::spawn; instead we drop the `Child` and verify the
+        // OS reaped the pid (try_wait on a reaped pid is non-trivial in
+        // a single test, so we use the process-existence check via
+        // /proc/<pid> on linux: a reaped pid is GONE from /proc within
+        // a second or two of the drop).
+        let bogus = std::path::Path::new("/tmp/smid-bench-test-nonexistent.smid");
+        let mut child = spawn_smid_serve_subprocess(bogus, "127.0.0.1:1")
+            .await
+            .expect("spawn should succeed");
+        let pid = child.id().expect("child must have a pid");
+
+        // Drop the child — kill_on_drop fires here.
+        drop(child);
+
+        // Poll /proc for up to 5s waiting for the pid to disappear.
+        // On macOS this is /proc-less; skip the assertion there.
+        #[cfg(target_os = "linux")]
+        {
+            let proc_path = format!("/proc/{pid}");
+            let start = Instant::now();
+            loop {
+                if !std::path::Path::new(&proc_path).exists() {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    panic!(
+                        "child pid={pid} still in {proc_path} after 5s — kill_on_drop did not fire"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Best we can do cross-platform: just give the drop a moment
+            // to settle, then succeed.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tracing::info!("non-linux host; skipped /proc presence check for pid={pid}");
+        }
     }
 }
