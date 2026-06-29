@@ -30,7 +30,7 @@ pub struct MmluResult {
 
 /// Format an MMLU question as a prompt.
 ///
-/// Uses the standard format:
+/// Uses the standard format with an explicit "letter only" hint:
 /// ```text
 /// The following is a multiple-choice question about {subject}.
 /// {question}
@@ -38,12 +38,23 @@ pub struct MmluResult {
 /// B. {choice_b}
 /// C. {choice_c}
 /// D. {choice_d}
-/// Answer:
+/// Answer (letter only — just A, B, C, or D):
 /// ```
+///
+/// The "letter only" hint is a smid-harness-specific add on top of the
+/// standard MMLU format. Without it, instruction-tuned models (Qwen2.5,
+/// Llama-3, Mistral) commonly answer with the value the question is
+/// asking for ("5", "Joule", "1945") rather than the choice letter,
+/// and the A-D-only scorer then misses every answer — L4 run #16
+/// (ccc9dc0e, 2026-06-29) reported `mmlu=0.00` on Qwen2.5-7B-Instruct
+/// even though the model was reasoning through the questions correctly,
+/// just not in the scorer's expected shape. The score_mmlu +
+/// extract_answer pipeline only matches A-D, so the prompt must coerce
+/// the model into emitting a letter.
 pub fn format_mmlu_prompt(q: &MmluQuestion) -> String {
     let labels = ['A', 'B', 'C', 'D'];
     format!(
-        "The following is a multiple-choice question about {}.\n{}\nA. {}\nB. {}\nC. {}\nD. {}\nAnswer:",
+        "The following is a multiple-choice question about {}.\n{}\nA. {}\nB. {}\nC. {}\nD. {}\nAnswer: (give just the letter — A, B, C, or D)",
         q.subject, q.question, q.choices[0], q.choices[1], q.choices[2], q.choices[3]
     )
 }
@@ -290,7 +301,14 @@ mod tests {
         assert!(prompt.contains("high_school_mathematics"));
         assert!(prompt.contains("A."));
         assert!(prompt.contains("D."));
+        // Standard MMLU tail "Answer:" is preserved; the smid-specific
+        // "letter" hint is appended after it to coerce the model into
+        // emitting A/B/C/D instead of the answer value (which would
+        // miss the A-D-only scorer). L4 run #16 hit 0/10 on
+        // Qwen2.5-7B-Instruct without the suffix; the suffix is the
+        // only difference from the standard MMLU format.
         assert!(prompt.contains("Answer:"));
+        assert!(prompt.contains("just the letter"));
     }
 
     #[test]
