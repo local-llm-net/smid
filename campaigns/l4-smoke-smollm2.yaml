@@ -51,4 +51,4 @@ bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 smid_binary_key: "artifacts/smid-binary/4b/4b58f4943a9b8d61aa8e6ea17329759c74a6fff66bc27028fe62892a242ae640"
 smid_model_key:  "artifacts/model-weights/80/8021a13f2a69851fdc920ea7c5f3b5fd9f92b2c2fee567f4c96246913a1b5280"
-runtime_env: ["SMID_BF16_MATMUL=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]
+runtime_env: ["SMID_BF16_MATMUL=1", "SMID_BF16_MATMUL_ACTIVATIONS=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]

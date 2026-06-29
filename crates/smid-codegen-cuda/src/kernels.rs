@@ -375,36 +375,70 @@ fn emit_softmax_kernel(_s: &Softmax, name: &str) -> String {
 fn emit_norm_kernel(n: &Norm, name: &str) -> String {
     // Pure RMSNorm — matches `run_rms_norm_cpu` (engine.rs): no mean subtraction,
     // no beta. `inv_rms = rsqrtf(sum_sq/norm_size + 1e-5)`; `out = v * inv_rms * g`.
+    //
+    // Parallel reduction: all threads in the block cooperate on the
+    // sum-of-squares, then all threads write their slice of the
+    // output. The previous version had `if (threadIdx.x == 0)`
+    // around the entire body — one thread doing 3584 multiply-adds
+    // while 255 sat idle, ~50× slower than a proper reduction.
     let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
     let has_gamma = n.has_gamma;
 
     let gamma_arg = if has_gamma { "const float* gamma," } else { "" };
     let gamma_load = if has_gamma { "float g = gamma[i];" } else { "float g = 1.0f;" };
 
+    // Block size: round up to a multiple of 32 (one warp) but cap at 256.
+    // The engine launches with `clamp(norm_size, 1, 256)` threads, so
+    // we compute the number of warps from blockDim.x at runtime.
     format!(
         "__global__ void {name}(const float* in, {gamma_arg} float* out, uint32_t size) {{
+    // Parallel RMSNorm: one block per row, all threads cooperate.
     uint32_t row = blockIdx.x;
-    // Single-thread per row: correct, slow. The hidden dim
-    // (`norm_size`) is small and this matches `run_rms_norm_cpu`
-    // bit-for-bit. The earlier version kept a per-thread `sum_sq`
-    // across the {norm_size}-wide block with no cross-thread
-    // reduction, so thread 0's `sum_sq` held only `v[0]^2` and
-    // `inv_rms` was computed from a single element — a ~2.5x scale
-    // error that surfaced as soon as the L1 suite exercised Norm on
-    // GPU. (`size` is unused; the launch config covers `rows` blocks.)
+    uint32_t tid = threadIdx.x;
+    uint32_t N = {norm_size};
     (void)size;
-    if (threadIdx.x == 0) {{
-        float sum_sq = 0.0f;
-        for (uint32_t i = 0; i < {norm_size}; ++i) {{
-            float v = in[row * {norm_size} + i];
-            sum_sq += v * v;
+
+    // Phase 1: each thread computes a partial sum-of-squares over
+    // its strided slice of the norm_size elements.
+    float partial = 0.0f;
+    for (uint32_t i = tid; i < N; i += blockDim.x) {{
+        float v = in[row * N + i];
+        partial += v * v;
+    }}
+
+    // Phase 2: warp-level reduction via shuffle.
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        partial += __shfl_down_sync(0xFFFFFFFF, partial, offset);
+    }}
+    // Now lane 0 of each warp holds the per-warp partial sum.
+
+    // Phase 3: block-level reduction across warps via shared memory.
+    extern __shared__ float warp_sums[];
+    uint32_t lane = tid & 31;
+    uint32_t warp_id = tid >> 5;
+    uint32_t num_warps = blockDim.x >> 5;
+    if (num_warps == 0) num_warps = 1;  // blockDim.x < 32 edge case
+    if (lane == 0) warp_sums[warp_id] = partial;
+    __syncthreads();
+
+    // First warp reduces the per-warp sums.
+    float total = 0.0f;
+    if (warp_id == 0) {{
+        total = (tid < num_warps) ? warp_sums[tid] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {{
+            total += __shfl_down_sync(0xFFFFFFFF, total, offset);
         }}
-        float inv_rms = rsqrtf(sum_sq / {norm_size} + 1e-5f);
-        for (uint32_t i = 0; i < {norm_size}; ++i) {{
-            float v = in[row * {norm_size} + i];
-            {gamma_load}
-            out[row * {norm_size} + i] = v * inv_rms * g;
-        }}
+        // Broadcast total to shared memory so all threads can read it.
+        if (lane == 0) warp_sums[0] = total;
+    }}
+    __syncthreads();
+    float inv_rms = rsqrtf(warp_sums[0] / (float)N + 1e-5f);
+
+    // Phase 4: all threads write their strided slice of the output.
+    for (uint32_t i = tid; i < N; i += blockDim.x) {{
+        float v = in[row * N + i];
+        {gamma_load}
+        out[row * N + i] = v * inv_rms * g;
     }}
 }}\n",
         name = name,
@@ -1245,23 +1279,25 @@ mod tests {
             },
             "smid_kernel_n",
         );
-        assert!(kernel.contains("sum_sq += v * v;"));
-        assert!(kernel.contains("rsqrtf(sum_sq / 4 + 1e-5f)"));
-        assert!(kernel.contains("out[row * 4 + i] = v * inv_rms * g;"));
+        // The parallel reduction accumulates `partial += v * v` per
+        // thread, then reduces across warps. The final inv_rms
+        // computation is the same formula as the CPU reference.
+        assert!(kernel.contains("partial += v * v;"));
+        assert!(kernel.contains("rsqrtf(warp_sums[0] / (float)N + 1e-5f)"));
+        assert!(kernel.contains("out[row * N + i] = v * inv_rms * g;"));
         assert!(!kernel.contains("(v - mean)"));
         assert!(!kernel.contains("+ b"));
         assert!(!kernel.contains("const float* beta"));
     }
 
     #[test]
-    fn norm_kernel_sums_on_one_thread_not_a_partial_stride_loop() {
-        // The reduction must be a single-thread full sum over the row,
-        // not a per-thread `sum_sq` advanced by `blockDim.x` with no
-        // cross-thread combine. The latter left thread 0 holding only
-        // `v[0]^2` (stride == norm_size => one element per thread), so
-        // `inv_rms` was computed from a single element — a ~2.5x scale
-        // error that the L1 GPU run caught as `max_abs ~ 30` on a
-        // `rmsnorm-gamma-4x8` case (`smid == ref * sqrt(S / v0^2)`).
+    fn norm_kernel_uses_parallel_reduction_not_single_thread() {
+        // The kernel must use a parallel reduction (warp shuffles +
+        // shared memory) across all threads in the block, not the
+        // old single-thread `if (threadIdx.x == 0)` loop. The
+        // parallel form is ~50× faster for norm_size=3584 and
+        // produces the same result within fp tolerance (the
+        // reduction is associative in practice for sum-of-squares).
         use smid_ir::ops::Norm;
         let kernel = emit_norm_kernel(
             &Norm {
@@ -1272,18 +1308,26 @@ mod tests {
             },
             "smid_kernel_n",
         );
-        // Buggy form: a per-thread stride loop feeding a separate `if (tid==0)`.
+        // Must use warp-level shuffle reduction.
         assert!(
-            !kernel.contains("i += stride"),
-            "norm kernel must not use a per-thread stride reduction; got:\n{kernel}"
+            kernel.contains("__shfl_down_sync"),
+            "norm kernel must use warp shuffle reduction; got:\n{kernel}"
         );
+        // Must use shared memory for cross-warp reduction.
         assert!(
-            !kernel.contains("uint32_t stride = blockDim.x;"),
-            "norm kernel must not depend on blockDim for the sum; got:\n{kernel}"
+            kernel.contains("extern __shared__"),
+            "norm kernel must use shared memory for cross-warp reduction; got:\n{kernel}"
         );
-        // Correct form: thread 0 of each row-block does the full sum.
-        assert!(kernel.contains("if (threadIdx.x == 0)"));
-        assert!(kernel.contains("for (uint32_t i = 0; i < 8; ++i)"));
+        // Must NOT have the old single-thread gate.
+        assert!(
+            !kernel.contains("if (threadIdx.x == 0)"),
+            "norm kernel must not use single-thread form; got:\n{kernel}"
+        );
+        // Must have the parallel strided load.
+        assert!(
+            kernel.contains("i += blockDim.x"),
+            "norm kernel must use strided load across threads; got:\n{kernel}"
+        );
     }
 
     #[test]

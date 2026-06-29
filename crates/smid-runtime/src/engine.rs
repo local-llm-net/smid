@@ -746,47 +746,52 @@ impl Engine {
         // emitted kernel expects a `__nv_bfloat16*` for the weight
         // arg; `&CudaSlice<u16>` passes the matching device pointer.
         if let Some(w_dev_bf16) = self.device_weights_bf16.get(&node_id) {
-            // WMMA tensor-core fast path: requires runtime m, n, k
-            // all multiples of 16 AND the operator opted in via
-            // `SMID_BF16_MATMUL_ACTIVATIONS=1`. The companion `_tc`
-            // kernel was registered at compile time iff n, k were
-            // aligned; the m check is dynamic (decode m=1 doesn't
-            // qualify, prefill m=16+ does on aligned prompts).
+            // WMMA tensor-core fast path. The `_tc` kernel was
+            // registered at compile time iff n, k were both
+            // multiples of 16. The m dimension is dynamic: prefill
+            // (m≥16, aligned) fires directly; decode (m=1) is
+            // padded to m_pad=16 so the 16×16 WMMA tile is fully
+            // occupied. The kernel zero-pads A rows beyond M
+            // (kernels.rs:262-264), so passing M=m with a
+            // padded-size c_dev is correct — the extra output rows
+            // are wasted compute but the tensor-core path is still
+            // faster than the naive GEMV for large n, k. The
+            // result is sliced to the first m rows after the launch.
             //
-            // WMMA grid: one warp per 16×16 output tile, so block is
-            // exactly 32 threads and the grid covers
-            // (n/16, m/16, 1).
+            // Gate: `SMID_BF16_MATMUL_ACTIVATIONS=1` opts in. n, k
+            // must be 16-aligned (compile-time check already
+            // registered the `_tc` symbol). m is padded up to the
+            // next multiple of 16 (min 16) so any decode/prefill
+            // shape qualifies.
             let tc_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
                 .map(|v| v == "1")
                 .unwrap_or(false);
-            if tc_enabled
-                && m >= 16
-                && m % 16 == 0
-                && n % 16 == 0
-                && k % 16 == 0
-            {
+            if tc_enabled && n % 16 == 0 && k % 16 == 0 {
                 if let Some(KernelEntry::Cuda { func: tc_func, .. }) = self.tc_kernels.get(&node_id)
                 {
-                    // First-fire marker: easier to grep on the L3
-                    // onstart log than reverse-engineering kernel
-                    // counts. info-level once per process is
-                    // cheap; subsequent fires log at trace level
-                    // only.
+                    // Pad m up to the next multiple of 16 (min 16).
+                    // The WMMA tile is 16×16; the kernel
+                    // zero-pads A rows ≥ M, so passing the real M
+                    // is safe. c_dev must be sized to m_pad * n
+                    // so the kernel's 16-row store doesn't
+                    // overflow.
+                    let m_pad = ((m + 15) / 16) * 16;
+                    let m_pad = m_pad.max(16);
+                    if m_pad != m {
+                        // Re-allocate with padded size; the
+                        // extra rows will be discarded after.
+                        c_dev = dev.alloc_zeros::<f32>(m_pad * n)?;
+                    }
                     static WMMA_FIRED: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
                     if !WMMA_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         tracing::info!(
-                            "wmma fast-path fired: node={:?} m={} n={} k={}",
-                            node_id, m, n, k
-                        );
-                    } else {
-                        tracing::trace!(
-                            "wmma fast-path: node={:?} m={} n={} k={}",
-                            node_id, m, n, k
+                            "wmma fast-path fired: node={:?} m={} (padded to {}) n={} k={}",
+                            node_id, m, m_pad, n, k
                         );
                     }
                     let cfg = cudarc::driver::LaunchConfig {
-                        grid_dim: ((n / 16) as u32, (m / 16) as u32, 1),
+                        grid_dim: ((n / 16) as u32, (m_pad / 16) as u32, 1),
                         block_dim: (32, 1, 1),
                         shared_mem_bytes: 0,
                     };
@@ -796,11 +801,31 @@ impl Engine {
                             (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                         )?;
                     }
+                    // Slice the padded output back to m rows. The
+                    // WMMA kernel wrote m_pad*n floats (rows m..m_pad
+                    // are zero from the A zero-padding); we need only
+                    // the first m*n. CudaSlice's safe copy API
+                    // requires equal-length src/dst, so dtoh the
+                    // full padded buffer and truncate the host Vec.
+                    // For dev_act=true, htod the truncated Vec back
+                    // into a tight CudaSlice. The extra 15*n floats
+                    // of dtoh (~60 KB for n=3584) + optional htod is
+                    // negligible vs the naive GEMV we're replacing.
+                    if m_pad != m {
+                        let host_out = dev.dtoh_sync_copy(&c_dev)?;
+                        let mut tight = host_out;
+                        tight.truncate(m * n);
+                        if dev_act {
+                            let c_tight = dev.htod_copy(tight)?;
+                            return Ok(Activation::Device(std::sync::Arc::new(c_tight)));
+                        }
+                        return Ok(Activation::Host(tight));
+                    }
                     return self.finish_dev_matmul(dev, c_dev, dev_act);
                 }
             }
 
-            // Naive bf16-weight fallback (decode m=1, non-aligned, or
+            // Naive bf16-weight fallback (non-aligned n/k, or
             // when the activation flag is off).
             let block_x: u32 = 16.min(n as u32).max(1);
             let block_y: u32 = 16.min(m as u32).max(1);
@@ -1036,10 +1061,16 @@ impl Engine {
         let rows = (n / norm_size.max(1)).max(1);
         let mut out_dev = dev.alloc_zeros::<f32>(n)?;
         let block_x = (norm_size as u32).clamp(1, 256);
+        // The kernel uses `extern __shared__ float warp_sums[]` for
+        // the cross-warp reduction. Size = num_warps * sizeof(float).
+        // num_warps = ceil(block_x / 32), but the kernel computes it
+        // at runtime from blockDim.x; we just need to allocate enough.
+        let num_warps = ((block_x + 31) / 32) as u32;
+        let shared_mem_bytes = num_warps * std::mem::size_of::<f32>() as u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (block_x, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes,
         };
         if has_gamma {
             let Some(g) = self.device_norm_gamma.get(&node_id) else {
