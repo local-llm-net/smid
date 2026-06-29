@@ -870,7 +870,7 @@ async fn cmd_orchestrate(
         volume_id: None,
     };
     let mut orchestrator =
-        smid_orchestrate::orchestrator::Orchestrator::new(storage.clone(), provider, config);
+        smid_orchestrate::orchestrator::Orchestrator::new(storage.clone(), provider.clone(), config);
 
     let total = jobs.len();
     let mut succeeded = 0usize;
@@ -951,6 +951,15 @@ async fn cmd_orchestrate(
             coordinator: coordinator.clone(),
             poll_interval: std::time::Duration::from_secs(5),
             max_wait: std::time::Duration::from_secs(job.max_wall_s),
+            // Pass the provider so the runner can poll the instance's
+            // `cur_state` and bail early if vast.ai reports the host
+            // as `offline`/`exited`/`stopped` for >30s. Without this,
+            // a dead host wastes the full `max_wait` (65 min for L4)
+            // on B2 polls for .OK/.FAIL that will never come — the
+            // failure mode behind L4 runs #16 (ccc9dc0e) and #17
+            // (1be54141) on 2026-06-29.
+            dead_host: Some(provider.clone()),
+            dead_host_grace: std::time::Duration::from_secs(30),
         };
         match orchestrator.run_job(run_id.clone(), job, &identity, &runner).await {
             Ok(report) => {

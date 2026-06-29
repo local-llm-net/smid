@@ -6,8 +6,17 @@ name: l4-bench-diag
 # (~$2.30) instead of two. If this job passes, run the full l4-bench.yaml
 # for the long-context-decode workload too.
 # Operator-approved (bright line #4): single live L4 run for diagnosis.
+#
+# 2026-06-29: switched the GPU SKU from h100-sxm-80gb to a100-sxm-80gb
+# after 3 consecutive H100 spot hosts died mid-bench (#15 glibc, #16
+# host-died 13min, #17 host-died 25min) — the H100 spot pool is in a
+# bad state. A100-80GB has the same BF16/WMMA path (sm_80 PTX, both
+# devices), 75 GB usable HBM (vs 80 GB on H100), and a more available
+# pool. bid_ceiling $1.50/h × ~30min = ~$0.75/run (under the $5 ceiling).
+# The repro protocol (ReproProtocol::h100) is unchanged — the L4
+# protocol is just warm_up + measured_run counts, not GPU-specific.
 models:    ["Qwen/Qwen2.5-7B-Instruct"]
-gpus:      ["h100-sxm-80gb"]
+gpus:      ["a100-sxm-80gb"]
 workloads: ["chat-mixed"]
 layers:    ["L4"]
 component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines"]

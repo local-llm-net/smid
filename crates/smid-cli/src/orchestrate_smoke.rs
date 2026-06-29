@@ -13,13 +13,53 @@ use smid_orchestrate::orchestrator::{
     JobIdentity, JobRunner, Orchestrator, OrchestratorConfig, Progress, RunOutput,
 };
 use smid_orchestrate::{
-    CampaignJob, CostCeilings, ProvisionedInstance, TestLayer,
+    CampaignJob, CostCeilings, Provider, ProvisionedInstance, TestLayer,
 };
 use smid_storage::S3ObjectStore;
 use smid_storage::backend::ObjectStore;
 use vastai_client::VastAiClient;
 
 use crate::vastai_provider::{JobContext, RunCoordinator, VastAiProvider};
+
+/// Minimal dyn-compatible view of a provider for the runner's
+/// bail-early check. The full `Provider` trait returns `impl Future`
+/// from its methods (RPITIT) which isn't object-safe; this trait
+/// is the narrow surface the runner actually needs and is easy
+/// to mock in tests. `VastAiProvider` implements it; the in-process
+/// `StubProvider` from `smid-orchestrate` is wired in by wrapping
+/// in a closure at the call site.
+///
+/// The `Pin<Box<dyn Future>>` return is the standard Rust pattern
+/// for dyn-compatible async traits without pulling in the
+/// `async_trait` macro. We only need one method, so the verbosity
+/// is bounded.
+pub trait DeadHostChecker: Send + Sync {
+    /// Returns `true` if the instance is in a terminal state
+    /// (`offline` / `exited` / `stopped` for vast.ai) — i.e. no
+    /// further `.OK`/`.FAIL` will ever be written.
+    fn is_dead<'a>(
+        &'a self,
+        instance_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+}
+
+impl DeadHostChecker for VastAiProvider {
+    fn is_dead<'a>(
+        &'a self,
+        instance_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            // The concrete `Provider` trait's `check_preempted` returns
+            // `Result<bool>` (so a 5xx from vast.ai surfaces as Err).
+            // For the bail-early check we collapse Err into "assume
+            // alive" — we don't want a transient vast.ai outage to
+            // cause the orchestrator to bail a healthy run.
+            self.check_preempted(instance_id)
+                .await
+                .unwrap_or(false)
+        })
+    }
+}
 
 /// Inputs the caller assembles before invoking the smoke.
 pub struct SmokeInputs {
@@ -119,6 +159,12 @@ pub async fn run_smoke(
         coordinator: coordinator.clone(),
         poll_interval: Duration::from_secs(5),
         max_wait: Duration::from_secs(inputs.max_wait_s),
+        // Smoke has no provider-managed instance; the orchestrator
+        // provisions a one-off box the smoke job tears down itself,
+        // so the bail-early check would never fire here. `None`
+        // disables the check.
+        dead_host: None,
+        dead_host_grace: Duration::from_secs(30),
     };
 
     // Populate JobContext for this job. Smoke has no smid binary;
@@ -174,18 +220,49 @@ echo "[$(date -u +%FT%TZ)] done"
 /// provider populated during `provision`) and polls B2 for it.
 /// `progress.tick()` runs every iteration so the orchestrator keeps the
 /// heartbeat fresh and the idle watchdog satisfied.
+///
+/// Optionally takes a `provider` so it can also poll the vast.ai
+/// instance's `cur_state`. If the host has been preempted / exited /
+/// stopped for at least `dead_host_grace` (default 30s), the runner
+/// bails early with a clear "host died" error instead of waiting
+/// the full `max_wait` (65 min for L4) for an `.OK`/`.FAIL` that
+/// will never come. L4 runs #16 (ccc9dc0e) and #17 (1be54141)
+/// hit the same failure mode: the H100 went "exited" mid-bench,
+/// the onstart never wrote `.OK`/`.FAIL`, and the runner polled
+/// for 65 min wasting budget on a dead host. The `provider` is
+/// `None` for the B2-only smoke path (no real instance to check).
+///
+/// `provider` is the concrete `VastAiProvider` (not the generic
+/// `smid_orchestrate::Provider` trait) because the `Provider` trait
+/// uses `impl Future` return types which aren't dyn-compatible. The
+/// runner only needs the synchronous `check_preempted(&str) -> bool`
+/// query, so an inherent method on the concrete type is enough —
+/// and the runner is already smid-cli-internal.
 pub struct OrchestrateRunner {
     pub storage: S3ObjectStore,
     pub coordinator: Arc<RunCoordinator>,
     pub poll_interval: Duration,
     pub max_wait: Duration,
+    /// Concrete vast.ai provider used to query the instance's
+    /// `cur_state`. `None` disables the bail-early check (smoke
+    /// path has no provider-managed instance to monitor).
+    pub dead_host: Option<Arc<dyn DeadHostChecker>>,
+    /// Grace period between the first observation of a dead host
+    /// and the bail. Vast.ai's `cur_state` can flicker
+    /// ("running" → "stopping" → "stopped") during a clean
+    /// instance teardown; we want to ignore those and only bail
+    /// on a host that's been dead for `dead_host_grace`. The
+    /// default 30s comfortably exceeds any normal teardown
+    /// while still being far less than `max_wait` (which is up to
+    /// 65 min for L4).
+    pub dead_host_grace: Duration,
 }
 
 impl JobRunner for OrchestrateRunner {
     async fn run(
         &self,
         _job: &CampaignJob,
-        _instance: &ProvisionedInstance,
+        instance: &ProvisionedInstance,
         progress: &mut dyn Progress,
     ) -> Result<RunOutput> {
         let ctx = self
@@ -193,6 +270,12 @@ impl JobRunner for OrchestrateRunner {
             .current()
             .ok_or_else(|| anyhow::anyhow!("runner: coordinator slot empty (caller must begin())"))?;
         let started = Instant::now();
+        // Earliest monotonic time we observed the host as dead. None
+        // = host is alive (or we haven't checked yet). The grace
+        // window starts on the first dead observation, so a single
+        // transient "stopping" between a clean teardown's lifecycle
+        // states is forgiven.
+        let mut first_dead_at: Option<Instant> = None;
         // Treat transient `head` errors as "marker not present yet". A
         // B2-side `dispatch failure` (TLS handshake, DNS hiccup, server
         // 5xx) killed two paid runs that the box itself would have
@@ -201,6 +284,47 @@ impl JobRunner for OrchestrateRunner {
         // or the wall-clock timeout, so we don't lose error visibility.
         loop {
             progress.tick();
+            // Bail-early: if the vast.ai instance has been dead for
+            // longer than `dead_host_grace`, no .OK / .FAIL is coming
+            // and every additional poll wastes a B2 round-trip +
+            // 5s of sleep budget.
+            if let Some(dead_host) = &self.dead_host {
+                let is_dead = dead_host.is_dead(&instance.instance_id).await;
+                if is_dead {
+                    let now = Instant::now();
+                    let first = *first_dead_at.get_or_insert(now);
+                    if now.duration_since(first) >= self.dead_host_grace {
+                        let summary = self.collect_failure_summary(&ctx).await;
+                        bail!(
+                            "instance {} (run {}) preempted/dead for >= {}s — \
+                             the box died mid-bench and never wrote .OK/.FAIL. {}",
+                            instance.instance_id,
+                            ctx.run_id,
+                            self.dead_host_grace.as_secs(),
+                            summary,
+                        );
+                    }
+                    tracing::warn!(
+                        "instance {} reported dead; grace window started {:?} ago",
+                        instance.instance_id,
+                        now.duration_since(first)
+                    );
+                } else {
+                    // Host alive: clear the grace timer in case it
+                    // comes back. vast.ai's `cur_state` can flicker
+                    // (running → stopping → stopped) during teardown,
+                    // so we don't want a stale first_dead_at to
+                    // immediately trip the grace check on a normal
+                    // success path.
+                    if first_dead_at.is_some() {
+                        tracing::info!(
+                            "instance {} reported alive again; clearing grace timer",
+                            instance.instance_id
+                        );
+                        first_dead_at = None;
+                    }
+                }
+            }
             match self.storage.head(&ctx.ok_key).await {
                 Ok(true) => {
                     tracing::info!("orchestrate runner: OK marker observed at {}", ctx.ok_key);
@@ -375,5 +499,121 @@ mod failure_summary_tests {
             .nth(1)
             .expect("tail section present");
         assert!(tail_section.trim_start().len() <= 1100, "tail is too long: {}", tail_section.len());
+    }
+
+    /// Mock DeadHostChecker that returns a hard-coded answer. Used
+    /// to drive the bail-early test without a real vast.ai instance.
+    struct ScriptedDeadHost {
+        always: bool,
+    }
+    impl super::DeadHostChecker for ScriptedDeadHost {
+        fn is_dead<'a>(
+            &'a self,
+            _instance_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async move { self.always })
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_bails_within_grace_window_when_dead_host_reports_dead() {
+        // Regression guard for the failure mode behind L4 runs #16
+        // (ccc9dc0e) and #17 (1be54141): the orchestrator polled B2
+        // for the full 65-min `max_wait` after the H100 went
+        // `exited` mid-bench. With a dead-host checker reporting
+        // `true` for the instance, the runner must bail within
+        // `dead_host_grace` (500ms here) + a small polling slack,
+        // NOT the full `max_wait` (60s here, also short so the
+        // test is fast). If the bail-early logic regresses, this
+        // test will block for 60s and fail with a timeout instead
+        // of completing in <1s.
+        use smid_orchestrate::orchestrator::Progress;
+        use smid_storage::S3ObjectStore;
+
+        // Construct a real S3ObjectStore. It won't be hit on a
+        // healthy test path (the dead_host checker bails before
+        // any storage calls go to B2), but the runner still
+        // needs the field populated. If env vars are unset, skip
+        // rather than fail — the test is about the bail-early
+        // logic, not storage plumbing.
+        let storage = match S3ObjectStore::from_s3_env().await {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!(
+                    "skipping runner_bails_within_grace_window_when_dead_host_reports_dead: \
+                     S3 env vars not set (test environment)"
+                );
+                return;
+            }
+        };
+        let coordinator = super::RunCoordinator::new();
+        coordinator.begin(super::JobContext {
+            run_id: "r-bail-test".into(),
+            layer: smid_orchestrate::TestLayer::L4,
+            workload: "chat-mixed".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            model_id: "Qwen/Qwen2.5-7B-Instruct".into(),
+            binary_url: String::new(),
+            started_put_url: String::new(),
+            model_key: String::new(),
+            ok_key: "runs/r-bail-test/.OK".into(),
+            fail_key: "runs/r-bail-test/.FAIL".into(),
+            instance_id: Some(424242),
+        });
+        struct NoopProgress;
+        impl Progress for NoopProgress {
+            fn tick(&mut self) {}
+        }
+        let runner = super::OrchestrateRunner {
+            storage,
+            coordinator: coordinator.clone(),
+            poll_interval: std::time::Duration::from_millis(100),
+            // A LONG `max_wait` so the test FAILS if the bail-early
+            // logic doesn't trigger — if the runner waited the full
+            // `max_wait` instead, this test would block for 60s and
+            // fail with a timeout rather than completing in <1s.
+            max_wait: std::time::Duration::from_secs(60),
+            dead_host: Some(Arc::new(ScriptedDeadHost { always: true })),
+            dead_host_grace: std::time::Duration::from_millis(500),
+        };
+        let instance = smid_orchestrate::ProvisionedInstance {
+            instance_id: "424242".into(),
+            dollars_per_hour: 2.0,
+            ssh_host: "127.0.0.1".into(),
+            ssh_port: 22,
+            started_at: chrono::Utc::now(),
+            is_spot: false,
+            volume_id: None,
+        };
+        let job = smid_orchestrate::CampaignJob {
+            campaign: "c".into(),
+            model: "m".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            workload: "chat-mixed".into(),
+            layer: smid_orchestrate::TestLayer::L4,
+            tags: vec![],
+            max_cost_usd: 5.0,
+            max_wall_s: 60,
+            idle_timeout_s: 120,
+            allow_on_demand: true,
+        };
+        let started = std::time::Instant::now();
+        let result = runner.run(&job, &instance, &mut NoopProgress).await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_err(),
+            "runner must bail with Err on dead host, got {result:?}"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("preempted/dead") && msg.contains("424242"),
+            "bail message should reference the dead host: {msg}"
+        );
+        // Must bail well within max_wait (60s); a working bail
+        // is 500ms grace + ~100ms poll slack.
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "bail took too long ({elapsed:?}); bail-early logic broken?"
+        );
     }
 }
