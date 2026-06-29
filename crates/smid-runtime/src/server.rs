@@ -214,7 +214,7 @@ async fn chat_completions(
     };
 
     if rx.is_some() {
-        stream_response(id.0, rx.unwrap(), tokenizer).await
+        stream_response(id.0, sched_handle, rx.unwrap(), tokenizer).await
     } else {
         blocking_response(id.0, sched_handle, tokenizer).await
     }
@@ -343,20 +343,38 @@ impl Default for IncrementalDecoder {
 }
 
 async fn stream_response(
-    _id: u64,
+    id: u64,
+    sched_handle: SchedulerHandle,
     mut rx: tokio::sync::mpsc::Receiver<StreamEvent>,
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
 ) -> Response {
     let model_id = "smid-model".to_string();
+    // RAII drain: when the stream generator ends (Done event seen) or the
+    // client drops the response early, this guard calls `take_finished(id)`
+    // so the scheduler drops the `ScheduledRequest` (and with it the
+    // per-request `DeviceKvCache` + host KV cache). Without this, every
+    // streaming request parks forever in `self.finished` and leaks its GPU
+    // memory — the bug behind the 67 GiB / 4.5x model size observation
+    // in L4 run 6ebcf563: ~3.75 GiB leaked per streaming request, 14
+    // requests = ~52 GiB on top of the 16.5 GiB bf16 weights.
+    //
+    // `take_finished` is idempotent (returns None if the request was
+    // already drained), so it's safe to call from both the normal-exit
+    // and the early-drop path.
+    let drain = StreamDrainGuard {
+        id: RequestId(id),
+        sched: sched_handle.clone(),
+        drained: std::sync::atomic::AtomicBool::new(false),
+    };
     let stream = async_stream::stream! {
         // See IncrementalDecoder: maintains a running buffer + the
         // last decode's char length so each tick emits the suffix
         // that changed. Standard HF text-generation-inference pattern.
         let mut decoder = IncrementalDecoder::new();
         let mut i = 0u32;
-        while let Some(event) = rx.recv().await {
-            match event {
-                StreamEvent::Done { finish_reason } => {
+        loop {
+            match rx.recv().await {
+                Some(StreamEvent::Done { finish_reason }) => {
                     let chunk = ChatCompletionChunk {
                         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                         object: "chat.completion.chunk".into(),
@@ -373,9 +391,9 @@ async fn stream_response(
                     yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                     break;
                 }
-                StreamEvent::Token { id, fallback_str } => {
+                Some(StreamEvent::Token { id: token_id, fallback_str }) => {
                     let delta_text = decoder.push(
-                        id,
+                        token_id,
                         fallback_str,
                         tokenizer.as_deref(),
                     );
@@ -401,11 +419,74 @@ async fn stream_response(
                     }
                     i += 1;
                 }
+                None => {
+                    // Sender side dropped without sending a Done — typically
+                    // means the scheduler crashed mid-generation. Exit
+                    // cleanly; the RAII drain on the way out will still
+                    // reclaim the request's kv_cache.
+                    break;
+                }
             }
         }
+        // Normal exit (Done seen OR sender closed): explicitly drain
+        // before the RAII guard's drop runs, so the await is awaited
+        // (the guard's drop is sync; awaiting in drop is not possible).
+        drain.drain_now().await;
     };
 
     Sse::new(stream).into_response()
+}
+
+/// RAII guard that drains a finished streaming request from the
+/// scheduler's `finished` map when the response stream is dropped
+/// (normal completion, client disconnect, or handler error). The drop
+/// path is sync, so the actual await lives in [`StreamDrainGuard::drain_now`]
+/// — called from the stream generator's normal-exit branch — and the
+/// `Drop` impl is a no-op safety net for the early-disconnect case.
+struct StreamDrainGuard {
+    id: RequestId,
+    sched: SchedulerHandle,
+    drained: std::sync::atomic::AtomicBool,
+}
+
+impl StreamDrainGuard {
+    async fn drain_now(&self) {
+        if self
+            .drained
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let mut sched = self.sched.lock().await;
+        let _ = sched.take_finished(self.id);
+    }
+}
+
+impl Drop for StreamDrainGuard {
+    fn drop(&mut self) {
+        // The normal-exit path already awaited `drain_now`; this Drop is
+        // a best-effort fallback for the early-disconnect case (client
+        // hangs up before the stream's Done event). The async work
+        // can't be awaited here, but we at least *try*: spawn a one-
+        // shot tokio task that grabs the lock and drains. If the runtime
+        // is shutting down, the task is a no-op.
+        //
+        // We can't `.await` inside Drop, so this is a fire-and-forget
+        // `tokio::spawn`. The `drained` flag prevents double-drain if
+        // both branches race.
+        if self
+            .drained
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let id = self.id;
+        let sched = self.sched.clone();
+        tokio::spawn(async move {
+            let mut s = sched.lock().await;
+            let _ = s.take_finished(id);
+        });
+    }
 }
 
 async fn validate_fingerprint(Json(req): Json<ValidateFingerprintRequest>) -> impl IntoResponse {

@@ -518,6 +518,18 @@ impl Scheduler {
             || self.running.iter().any(|r| r.id == id && r.finished)
     }
 
+    /// Number of requests parked in the `finished` map awaiting
+    /// `take_finished`. Tests + ops introspection: every parked request
+    /// still owns its per-request KV cache (host + device), so a
+    /// monotonically-growing count on a long-lived server is a sign
+    /// the stream/blocking handler isn't draining finished requests
+    /// (the bug behind the 67 GiB / 4.5x-model VRAM observation in
+    /// L4 run 6ebcf563 — `stream_response` used to ignore `_id` and
+    /// never call `take_finished`).
+    pub fn finished_count(&self) -> usize {
+        self.finished.len()
+    }
+
     /// Drain the generated tokens + finish reason for a completed
     /// request. Returns `None` if the request is unknown or not yet
     /// finished. Used by `blocking_response` in the HTTP server.
@@ -737,5 +749,47 @@ mod tests {
             }
             other => panic!("expected Done last, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn finished_count_tracks_drained_requests() {
+        // Regression guard for the 67 GiB / 4.5x-model VRAM leak in
+        // L4 run 6ebcf563: `stream_response` previously ignored `_id`
+        // and never called `take_finished`, so every streaming request
+        // parked forever in `self.finished` holding its `DeviceKvCache`.
+        // The lifecycle below (enqueue → step → finish → drain) is
+        // exactly what `stream_response` is now expected to do.
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 2,
+            num_cache_pages: 1,
+            page_size: 1,
+        });
+        assert_eq!(sched.finished_count(), 0);
+
+        let (id, _rx) = sched.enqueue(dummy_request(true));
+        let _ = sched.step();
+        sched.generate_tokens(&Batch::default(), &None);
+        sched.generate_tokens(&Batch::default(), &None);
+        assert!(sched.running[0].finished);
+
+        // Step parks the finished request in `self.finished`. With the
+        // old stream_response, this is where it would stay FOREVER,
+        // leaking the kv_cache (and on a real GPU, ~3.75 GiB of
+        // device K+V per request at 32K context).
+        let _ = sched.step();
+        assert_eq!(sched.finished_count(), 1, "request should be parked after finish+step");
+        assert!(sched.is_finished(id));
+
+        // Drain it (the contract `stream_response` is now bound to).
+        let drained = sched.take_finished(id);
+        assert!(drained.is_some(), "take_finished must succeed for a parked request");
+        assert_eq!(sched.finished_count(), 0, "drained request must be removed from finished");
+        assert!(!sched.is_finished(id));
+
+        // Idempotent: a second take returns None and does not panic.
+        let drained_again = sched.take_finished(id);
+        assert!(drained_again.is_none());
+        assert_eq!(sched.finished_count(), 0);
     }
 }
