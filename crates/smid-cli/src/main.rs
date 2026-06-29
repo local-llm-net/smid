@@ -1186,10 +1186,10 @@ fn orchestrate_onstart_script(
             //     "torch==2.4.0" "torchvision==0.19.0" "flashinfer==0.1.6" \
             //     "transformers==4.48.3" "outlines==<fixed>" "xgrammar==0.1.6" && \
             // (then `--baselines vllm,sglang`).
-            "apt-get update && \
-             apt-get install -y --no-install-recommends python3-venv python3-pip && \
-             python3 -m venv /opt/vllm-venv && \
-             /opt/vllm-venv/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" && \
+             "apt-get update && \
+              apt-get install -y --no-install-recommends python3-venv python3-pip && \
+              python3 -m venv /opt/vllm-venv && \
+              /opt/vllm-venv/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" \"uvloop<0.20\" && \
              /usr/local/bin/smid bench --binary /tmp/model.smid \
                --baselines vllm \
                --model-id \"$SMID_MODEL_ID\" \
@@ -3273,6 +3273,18 @@ mod onstart_tests {
         // which vLLM 0.6.6 references at engine init (crashed L4 run 27fd1cb5
         // one step after the rope_scaling fix).
         assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0""#), "missing transformers<5.0 cap on vllm venv:\n{s}");
+        // vLLM 0.6.6's MQEngineClient (zmq.asyncio + uvloop) crashes
+        // with `ZMQError: Operation not supported` on uvloop ≥ 0.20
+        // when the API server is launched via `uvloop.run(...)` (vllm
+        // 0.6.6 api_server.py:774). The crash surfaces as
+        // `Engine process failed to start` and the openai-compatible
+        // /health endpoint never responds — a fail-hard bench path
+        // sees the 600s health-timeout fire. Pinning uvloop<0.20
+        // (last pre-rewrite series) is the minimum-diff fix. Hit on
+        // A100-80GB on 2026-06-29 (run 5b9dbf31); H100 path was
+        // unaffected but the pin is benign there too (older uvloop
+        // works on H100).
+        assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0" "uvloop<0.20""#), "missing uvloop<0.20 cap on vllm venv (zqm + uvloop 0.22+ crash on A100):\n{s}");
         // SGLang venv should NOT be installed while it's dropped (saves ~6 GB +
         // ~8 min and avoids the outlines packaging trap).
         assert!(!s.contains("venv /opt/sglang-venv"), "sglang venv should be dropped while sglang is out:\n{s}");
