@@ -582,6 +582,130 @@ pub fn emit_kvwrite_helper() -> String {
     .to_string()
 }
 
+/// Emit a batched flash-attention kernel for N concurrent decode requests.
+///
+/// One kernel launch handles all N requests' attention for one layer.
+/// Grid: `(num_heads, num_requests)`. Block: `head_dim` threads.
+///
+/// Each block (request_idx, q_head) computes attention for that
+/// request's q_head against that request's KV cache history. The
+/// per-request KV cache pointers, seq_lens, and past_lens are passed
+/// as device-side arrays so the kernel can index them without N
+/// separate launches or dtoh+htod round-trips.
+///
+/// The caller (engine) builds the pointer arrays on the host, htods
+/// them as small device buffers (N × sizeof(ptr) + N × sizeof(u32)
+/// × 2), and launches this kernel once per attention layer.
+///
+/// Kernel signature:
+/// ```text
+/// __global__ void batched_attn(
+///     const float* Q,            // (num_requests, num_heads, head_dim)
+///     const float* const* K_ptrs, // [num_requests] device pointers
+///     const float* const* V_ptrs, // [num_requests] device pointers
+///     float* out,                // (num_requests, num_heads, head_dim)
+///     const uint32_t* seq_lens,  // [num_requests]
+///     const uint32_t* past_lens, // [num_requests]
+///     uint32_t num_requests);
+/// ```
+pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
+    const BC: u32 = 16;
+    format!(
+"__global__ void {name}(const float* Q, const float* const* K_ptrs,
+                  const float* const* V_ptrs, float* out,
+                  const uint32_t* seq_lens, const uint32_t* past_lens,
+                  uint32_t num_requests) {{
+    // One block per (request, Q head).
+    uint32_t req = blockIdx.y;
+    uint32_t q_head = blockIdx.x;
+    if (req >= num_requests) return;
+    uint32_t tid = threadIdx.x;
+    const uint32_t head_dim = {head_dim}u;
+    const uint32_t num_heads = {num_heads}u;
+    const uint32_t num_kv_heads = {num_kv_heads}u;
+    const uint32_t Bc = {Bc}u;
+    const uint32_t kv_stride = num_kv_heads * head_dim;
+
+    const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
+    const uint32_t kv_h = q_head / group;
+
+    uint32_t past = past_lens[req];
+    uint32_t slen = seq_lens[req];
+    uint32_t allowed = past + 1u;  // decode: m=1, so past+1
+    if (allowed > slen) allowed = slen;
+
+    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+
+    __shared__ float q_tile[{head_dim}];
+    __shared__ float k_tile[{Bc} * {head_dim}];
+    __shared__ float v_tile[{Bc} * {head_dim}];
+    __shared__ float s_score[{Bc}];
+
+    // Load Q for this request + head.
+    const float* Q_req = Q + req * num_heads * head_dim;
+    if (tid < head_dim) {{
+        q_tile[tid] = Q_req[q_head * head_dim + tid];
+    }}
+    __syncthreads();
+
+    // Get this request's K/V cache base pointers.
+    const float* K_cache = K_ptrs[req];
+    const float* V_cache = V_ptrs[req];
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (uint32_t t0 = 0; t0 < allowed; t0 += Bc) {{
+        uint32_t tile_end = t0 + Bc;
+        if (tile_end > allowed) tile_end = allowed;
+        uint32_t tile_n = tile_end - t0;
+
+        for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
+            uint32_t t = i / head_dim;
+            uint32_t d = i % head_dim;
+            uint32_t base = (t0 + t) * kv_stride + kv_h * head_dim + d;
+            k_tile[i] = K_cache[base];
+            v_tile[i] = V_cache[base];
+        }}
+        __syncthreads();
+
+        for (uint32_t t = tid; t < tile_n; t += blockDim.x) {{
+            float s = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) {{
+                s += q_tile[d] * k_tile[t * head_dim + d];
+            }}
+            s_score[t] = s * inv_sqrt_d;
+        }}
+        __syncthreads();
+
+        for (uint32_t t = 0; t < tile_n; ++t) {{
+            float s = s_score[t];
+            float m_new = fmaxf(m, s);
+            float alpha = expf(m - m_new);
+            float pt = expf(s - m_new);
+            l = l * alpha + pt;
+            if (tid < head_dim) {{
+                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+            }}
+            m = m_new;
+        }}
+        __syncthreads();
+    }}
+
+    if (tid < head_dim) {{
+        out[(req * num_heads + q_head) * head_dim + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+    }}
+}}
+",
+        name = name,
+        head_dim = a.head_dim,
+        num_heads = a.num_heads,
+        num_kv_heads = a.num_kv_heads,
+        Bc = BC,
+    )
+}
+
 fn emit_sample_kernel(_s: &Sample, name: &str) -> String {
     // Greedy argmax sample.
     format!(

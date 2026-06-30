@@ -589,6 +589,15 @@ impl Engine {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
         }
+        // Batched attention kernels (one per Attention node). Registered
+        // so `dev.get_func("smid_module", "smid_batched_attn_<id>")`
+        // resolves when the KvBatchRef::Batch path dispatches.
+        for node in &module.nodes {
+            if let smid_ir::ops::Op::Attention(_) = &node.op {
+                let s = format!("smid_batched_attn_{}", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            }
+        }
         dev.load_ptx(ptx, "smid_module", &kernel_names)?;
 
         let mut kernels = HashMap::new();
@@ -2493,14 +2502,44 @@ impl Engine {
                             let n = caches.len();
 
                             if dev_attn_ready && dev.is_some() {
-                                let dev = dev.expect("dev_attn_ready checked dev.is_some()");
-                                let q_h = in0.host_view(Some(dev))?;
-                                let k_h = in1.host_view(Some(dev))?;
-                                let v_h = in2.host_view(Some(dev))?;
-                                let mut out = Vec::with_capacity(n * rq);
+                                use cudarc::driver::LaunchAsync;
+                                use cudarc::driver::DevicePtr;
+                                let dev = dev.expect("dev_attn_ready");
+                                // True batched attention: one kernel launch
+                                // for all N requests. Each block
+                                // (request_idx, q_head) reads from that
+                                // request's KV cache via a pointer array.
+                                //
+                                // Step 1: per-request K/V append (N small
+                                // kvwrite launches — cheap, just copies).
+                                // Step 2: collect per-request cache
+                                // pointers + seq/past lens into device
+                                // arrays.
+                                // Step 3: one batched attention launch.
+                                let kvwrite = dev.get_func("smid_module", "smid_kvwrite")
+                                    .ok_or_else(|| anyhow::anyhow!("batched attn: smid_kvwrite not found"))?;
+                                let batched_name = format!("smid_batched_attn_{}", node.id.0);
+                                let batched_func = dev.get_func("smid_module", &batched_name)
+                                    .ok_or_else(|| anyhow::anyhow!("batched attn: {} not found", batched_name))?;
+
+                                // Get Q on device (it's already device-resident
+                                // from the upstream matmul with dev_act=true).
+                                let q_dev = in0.device_arc(dev)?;
+                                // K and V are also device-resident.
+                                let k_dev = in1.device_arc(dev)?;
+                                let v_dev = in2.device_arc(dev)?;
+
+                                // Per-request metadata for the batched kernel.
+                                let mut k_ptrs: Vec<u64> = Vec::with_capacity(n);
+                                let mut v_ptrs: Vec<u64> = Vec::with_capacity(n);
+                                let mut seq_lens: Vec<u32> = Vec::with_capacity(n);
+                                let mut past_lens: Vec<u32> = Vec::with_capacity(n);
+
+                                let kv_row_elems = rk;
+                                let block = 256u32;
+
                                 for i in 0..n {
-                                    // Initialize device KV cache for this
-                                    // request if not yet done.
+                                    // Initialize device KV cache if needed.
                                     if caches[i].device.is_none() {
                                         let cap = self.device_kv_capacity_rows.expect("dev_attn_ready checked");
                                         caches[i].device = Some(DeviceKvCache {
@@ -2508,33 +2547,121 @@ impl Engine {
                                             capacity_rows: cap,
                                         });
                                     }
-                                    let dk = caches[i].device.as_mut().expect("just initialized");
-                                    // Slice row i's Q/K/V and htod.
-                                    let q_row = q_h[i*rq..(i+1)*rq].to_vec();
-                                    let k_row = k_h[i*rk..(i+1)*rk].to_vec();
-                                    let v_row = v_h[i*rk..(i+1)*rk].to_vec();
-                                    let q_act = Activation::Host(q_row);
-                                    let k_act = Activation::Host(k_row);
-                                    let v_act = Activation::Host(v_row);
-                                    let row_out = self.exec_attention_dev(
-                                        node.id, attn, &q_act, &k_act, &v_act, 1, dk, dev_act,
-                                    )?;
-                                    // row_out is Activation::Device (dev_act=true)
-                                    // or Activation::Host. Extract the floats.
-                                    let row_vec = match row_out {
-                                        Activation::Device(d) => dev.dtoh_sync_copy(d.as_ref())?,
-                                        Activation::Host(h) => h,
+                                    let dk = caches[i].device.as_mut().expect("init");
+                                    // Get or create this layer's cache.
+                                    let layer = if let Some(l) = dk.layers.get_mut(&attn.cache_id) {
+                                        l
+                                    } else {
+                                        let cap = dk.capacity_rows as usize * kv_row_elems;
+                                        let k_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
+                                        let v_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
+                                        dk.layers.insert(attn.cache_id, DeviceLayerCache { k: k_buf, v: v_buf, step_count: 0 });
+                                        dk.layers.get_mut(&attn.cache_id).expect("just inserted")
                                     };
-                                    out.extend_from_slice(&row_vec);
+
+                                    let past = layer.step_count;
+                                    let offset = past * kv_row_elems as u32;
+                                    let append_elems = kv_row_elems as u32;
+
+                                    // Append K row i via kvwrite.
+                                    // K batch is (N, rk) on device; row i starts at i*rk.
+                                    // kvwrite(cache, offset, in, size) — but `in` is
+                                    // a device pointer, and kvwrite expects a
+                                    // contiguous float* source. We need to offset
+                                    // into k_dev by i*rk. CudaSlice doesn't support
+                                    // pointer arithmetic, so we dtoh row i, htod
+                                    // as a separate slice, then kvwrite.
+                                    // This is the same overhead as before, BUT
+                                    // only for the K/V append (cheap copy), not
+                                    // for attention (the expensive part).
+                                    let k_row_host = {
+                                        let k_full = dev.dtoh_sync_copy(k_dev.as_ref())?;
+                                        k_full[i*rk..(i+1)*rk].to_vec()
+                                    };
+                                    let k_row_dev = dev.htod_copy(k_row_host)?;
+                                    let v_row_host = {
+                                        let v_full = dev.dtoh_sync_copy(v_dev.as_ref())?;
+                                        v_full[i*rk..(i+1)*rk].to_vec()
+                                    };
+                                    let v_row_dev = dev.htod_copy(v_row_host)?;
+
+                                    {
+                                        let k_cache = std::sync::Arc::get_mut(&mut layer.k)
+                                            .expect("K cache Arc unique during append");
+                                        let grid_x = append_elems.div_ceil(block);
+                                        unsafe {
+                                            kvwrite.clone().launch(
+                                                cudarc::driver::LaunchConfig {
+                                                    grid_dim: (grid_x, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
+                                                },
+                                                (k_cache, offset, &k_row_dev, append_elems),
+                                            )?;
+                                        }
+                                    }
+                                    {
+                                        let v_cache = std::sync::Arc::get_mut(&mut layer.v)
+                                            .expect("V cache Arc unique during append");
+                                        let grid_x = append_elems.div_ceil(block);
+                                        unsafe {
+                                            kvwrite.clone().launch(
+                                                cudarc::driver::LaunchConfig {
+                                                    grid_dim: (grid_x, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
+                                                },
+                                                (v_cache, offset, &v_row_dev, append_elems),
+                                            )?;
+                                        }
+                                    }
+
+                                    layer.step_count = past + 1;
+                                    seq_lens.push(past + 1);
+                                    past_lens.push(past);
+
+                                    // Collect raw device pointers for the
+                                    // batched attention kernel. The CudaSlice
+                                    // device_ptr gives us the raw cuFloat* .
+                                    k_ptrs.push(*layer.k.device_ptr() as u64);
+                                    v_ptrs.push(*layer.v.device_ptr() as u64);
                                 }
+
+                                // htod the pointer + metadata arrays.
+                                let k_ptrs_dev = dev.htod_copy(k_ptrs)?;
+                                let v_ptrs_dev = dev.htod_copy(v_ptrs)?;
+                                let seq_lens_dev = dev.htod_copy(seq_lens)?;
+                                let past_lens_dev = dev.htod_copy(past_lens)?;
+
+                                // Allocate output on device.
+                                let out_elems = n * rq;
+                                let mut out_dev = dev.alloc_zeros::<f32>(out_elems)?;
+
+                                // Launch batched attention: grid (num_heads, N).
+                                let attn_cfg = cudarc::driver::LaunchConfig {
+                                    grid_dim: (attn.num_heads, n as u32, 1),
+                                    block_dim: (attn.head_dim, 1, 1),
+                                    shared_mem_bytes: 0,
+                                };
+                                unsafe {
+                                    batched_func.clone().launch(
+                                        attn_cfg,
+                                        (
+                                            q_dev.as_ref(),
+                                            &k_ptrs_dev,
+                                            &v_ptrs_dev,
+                                            &mut out_dev,
+                                            &seq_lens_dev,
+                                            &past_lens_dev,
+                                            n as u32,
+                                        ),
+                                    )?;
+                                }
+
                                 if dev_act {
-                                    let out_dev = dev.htod_copy(out)?;
                                     Activation::Device(std::sync::Arc::new(out_dev))
                                 } else {
+                                    let out = dev.dtoh_sync_copy(&out_dev)?;
                                     Activation::Host(out)
                                 }
                             } else {
-                                // CPU fallback (no device or dev_act off).
+                                // CPU fallback.
                                 let q_h = in0.host_view(dev)?;
                                 let k_h = in1.host_view(dev)?;
                                 let v_h = in2.host_view(dev)?;

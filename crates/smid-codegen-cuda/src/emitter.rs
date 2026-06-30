@@ -94,6 +94,13 @@ pub fn emit_and_compile_with_target(
     // (the `emit_artifacts` / `emit_and_compile_with_weights` path) emits
     // it too; this mirrors it for the auto-detect `Engine::compile` path.
     out.push_str(&kernels::emit_kvwrite_helper());
+    // Batched attention kernels (one per Attention node).
+    for node in &module.nodes {
+        if let smid_ir::ops::Op::Attention(a) = &node.op {
+            let name = format!("smid_batched_attn_{}", node.id.0);
+            out.push_str(&kernels::emit_batched_attention_kernel(a, &name));
+        }
+    }
     out.push_str("} // extern \"C\"\n");
 
     std::fs::write(&cu_path, out)?;
@@ -278,6 +285,16 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
     // Fixed-name helper kernel (device K/V cache append, workstream B).
     // Not tied to an IR node; the engine resolves it by name.
     out.push_str(&kernels::emit_kvwrite_helper());
+    // Batched attention kernels (one per Attention node). The engine
+    // resolves them as `smid_batched_attn_<id>` when dispatching the
+    // KvBatchRef::Batch path — one launch for all N requests instead
+    // of N per-row launches with dtoh+htod.
+    for node in &module.nodes {
+        if let smid_ir::ops::Op::Attention(a) = &node.op {
+            let name = format!("smid_batched_attn_{}", node.id.0);
+            out.push_str(&kernels::emit_batched_attention_kernel(a, &name));
+        }
+    }
     out.push_str("} // extern \"C\"\n");
     out
 }
