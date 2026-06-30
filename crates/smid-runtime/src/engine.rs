@@ -2485,21 +2485,66 @@ impl Engine {
                         && self._cuda_dev.is_some() && self.device_kv_capacity_rows.is_some();
                     match kv_batch.as_mut() {
                         Some(KvBatchRef::Batch(caches)) => {
-                            let q_h = in0.host_view(dev)?;
-                            let k_h = in1.host_view(dev)?;
-                            let v_h = in2.host_view(dev)?;
                             let nh = attn.num_heads as usize;
                             let hd = attn.head_dim as usize;
                             let rq = nh * hd;
                             let nkh = attn.num_kv_heads as usize;
                             let rk = nkh * hd;
                             let n = caches.len();
-                            let mut out = Vec::with_capacity(n * rq);
-                            for i in 0..n {
-                                let r = run_attention_with_cache(attn, &q_h[i*rq..(i+1)*rq], &k_h[i*rk..(i+1)*rk], &v_h[i*rk..(i+1)*rk], &mut caches[i]);
-                                out.extend_from_slice(&r);
+
+                            if dev_attn_ready && dev.is_some() {
+                                let dev = dev.expect("dev_attn_ready checked dev.is_some()");
+                                let q_h = in0.host_view(Some(dev))?;
+                                let k_h = in1.host_view(Some(dev))?;
+                                let v_h = in2.host_view(Some(dev))?;
+                                let mut out = Vec::with_capacity(n * rq);
+                                for i in 0..n {
+                                    // Initialize device KV cache for this
+                                    // request if not yet done.
+                                    if caches[i].device.is_none() {
+                                        let cap = self.device_kv_capacity_rows.expect("dev_attn_ready checked");
+                                        caches[i].device = Some(DeviceKvCache {
+                                            layers: std::collections::HashMap::new(),
+                                            capacity_rows: cap,
+                                        });
+                                    }
+                                    let dk = caches[i].device.as_mut().expect("just initialized");
+                                    // Slice row i's Q/K/V and htod.
+                                    let q_row = q_h[i*rq..(i+1)*rq].to_vec();
+                                    let k_row = k_h[i*rk..(i+1)*rk].to_vec();
+                                    let v_row = v_h[i*rk..(i+1)*rk].to_vec();
+                                    let q_act = Activation::Host(q_row);
+                                    let k_act = Activation::Host(k_row);
+                                    let v_act = Activation::Host(v_row);
+                                    let row_out = self.exec_attention_dev(
+                                        node.id, attn, &q_act, &k_act, &v_act, 1, dk, dev_act,
+                                    )?;
+                                    // row_out is Activation::Device (dev_act=true)
+                                    // or Activation::Host. Extract the floats.
+                                    let row_vec = match row_out {
+                                        Activation::Device(d) => dev.dtoh_sync_copy(d.as_ref())?,
+                                        Activation::Host(h) => h,
+                                    };
+                                    out.extend_from_slice(&row_vec);
+                                }
+                                if dev_act {
+                                    let out_dev = dev.htod_copy(out)?;
+                                    Activation::Device(std::sync::Arc::new(out_dev))
+                                } else {
+                                    Activation::Host(out)
+                                }
+                            } else {
+                                // CPU fallback (no device or dev_act off).
+                                let q_h = in0.host_view(dev)?;
+                                let k_h = in1.host_view(dev)?;
+                                let v_h = in2.host_view(dev)?;
+                                let mut out = Vec::with_capacity(n * rq);
+                                for i in 0..n {
+                                    let r = run_attention_with_cache(attn, &q_h[i*rq..(i+1)*rq], &k_h[i*rk..(i+1)*rk], &v_h[i*rk..(i+1)*rk], &mut caches[i]);
+                                    out.extend_from_slice(&r);
+                                }
+                                Activation::Host(out)
                             }
-                            Activation::Host(out)
                         }
                         Some(KvBatchRef::Single(cache)) => {
                             if dev_attn_ready {
