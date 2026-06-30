@@ -523,18 +523,11 @@ async fn measure_workload(
     let run_start = Instant::now();
 
     for _ in 0..measured {
-        // Fire ALL prompts concurrently — the scheduler now calls
-        // run_batched_decode with m=N, and the batched attention
-        // uses GPU per-row (exec_attention_dev) instead of CPU.
-        let mut futures = FuturesUnordered::new();
-        for prompt in &workload.prompts {
-            futures.push(send_streaming_request(base_url, model, prompt, workload.max_tokens));
-        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        while let Some(result) = futures.next().await {
-            match result {
+        for prompt in &workload.prompts {
+            match send_streaming_request(base_url, model, prompt, workload.max_tokens).await {
                 Ok(m) => {
                     pass_ttft += m.ttft_ms;
                     pass_throughput += m.throughput_tok_s;
@@ -613,15 +606,11 @@ pub async fn run_smid_benchmark(
     let run_start = Instant::now();
 
     for _ in 0..measured {
-        let mut futures = FuturesUnordered::new();
-        for prompt in &workload.prompts {
-            futures.push(send_streaming_request(&base_url, model_name, prompt, workload.max_tokens));
-        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        while let Some(result) = futures.next().await {
-            match result {
+        for prompt in &workload.prompts {
+            match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
                 Ok(m) => {
                     pass_ttft += m.ttft_ms;
                     pass_throughput += m.throughput_tok_s;
