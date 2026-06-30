@@ -523,20 +523,15 @@ async fn measure_workload(
     let run_start = Instant::now();
 
     for _ in 0..measured {
-        // Fire ALL prompts concurrently — with the cache-arena
-        // refactor, the server's scheduler now calls
-        // `run_batched_decode` with m=N (shared weight reads).
-        // Without true batching the server processes them
-        // sequentially, but the client doesn't block per-request.
-        let mut futures = FuturesUnordered::new();
-        for prompt in &workload.prompts {
-            futures.push(send_streaming_request(base_url, model, prompt, workload.max_tokens));
-        }
+        // Sequential requests — the batched decode path runs
+        // attention on CPU (per-row loop), which is slower than
+        // sequential GPU-assisted per-request decode. Revert to
+        // sequential until batched GPU attention is implemented.
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        while let Some(result) = futures.next().await {
-            match result {
+        for prompt in &workload.prompts {
+            match send_streaming_request(base_url, model, prompt, workload.max_tokens).await {
                 Ok(m) => {
                     pass_ttft += m.ttft_ms;
                     pass_throughput += m.throughput_tok_s;
@@ -615,15 +610,11 @@ pub async fn run_smid_benchmark(
     let run_start = Instant::now();
 
     for _ in 0..measured {
-        let mut futures = FuturesUnordered::new();
-        for prompt in &workload.prompts {
-            futures.push(send_streaming_request(&base_url, model_name, prompt, workload.max_tokens));
-        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        while let Some(result) = futures.next().await {
-            match result {
+        for prompt in &workload.prompts {
+            match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
                 Ok(m) => {
                     pass_ttft += m.ttft_ms;
                     pass_throughput += m.throughput_tok_s;
