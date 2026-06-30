@@ -573,6 +573,7 @@ impl Engine {
         // "smid_kvwrite")` resolves when the device-attention path
         // appends RoPE'd K/V rows into the pre-allocated device cache.
         kernel_names.push("smid_kvwrite");
+        kernel_names.push("smid_strided_copy");
 
         // Task #63 — engine-side `smid_fused_<id>` resolver. The
         // codegen's group-based emitter emits `smid_fused_<head>` (and
@@ -1521,6 +1522,7 @@ impl Engine {
         // The symbols are already in PTX for every module; listing them
         // here is what makes `dev.get_func("smid_module", ..)` resolve.
         kernel_names.push("smid_kvwrite");
+        kernel_names.push("smid_strided_copy");
         let fusion_index = build_fusion_index(module);
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
@@ -2538,6 +2540,15 @@ impl Engine {
                                 let kv_row_elems = rk;
                                 let block = 256u32;
 
+                                // dtoh K and V ONCE (outside the loop),
+                                // then slice per row for the kvwrite
+                                // append. Actually — better: use the
+                                // strided_copy kernel to copy each row
+                                // device-to-device without going through
+                                // host at all.
+                                let strided_copy = dev.get_func("smid_module", "smid_strided_copy")
+                                    .ok_or_else(|| anyhow::anyhow!("batched attn: smid_strided_copy not found"))?;
+
                                 for i in 0..n {
                                     // Initialize device KV cache if needed.
                                     if caches[i].device.is_none() {
@@ -2564,50 +2575,36 @@ impl Engine {
                                     let append_elems = kv_row_elems as u32;
 
                                     // Append K row i via kvwrite.
-                                    // K batch is (N, rk) on device; row i starts at i*rk.
-                                    // kvwrite(cache, offset, in, size) — but `in` is
-                                    // a device pointer, and kvwrite expects a
-                                    // contiguous float* source. We need to offset
-                                    // into k_dev by i*rk. CudaSlice doesn't support
-                                    // pointer arithmetic, so we dtoh row i, htod
-                                    // as a separate slice, then kvwrite.
-                                    // This is the same overhead as before, BUT
-                                    // only for the K/V append (cheap copy), not
-                                    // for attention (the expensive part).
-                                    let k_row_host = {
-                                        let k_full = dev.dtoh_sync_copy(k_dev.as_ref())?;
-                                        k_full[i*rk..(i+1)*rk].to_vec()
-                                    };
-                                    let k_row_dev = dev.htod_copy(k_row_host)?;
-                                    let v_row_host = {
-                                        let v_full = dev.dtoh_sync_copy(v_dev.as_ref())?;
-                                        v_full[i*rk..(i+1)*rk].to_vec()
-                                    };
-                                    let v_row_dev = dev.htod_copy(v_row_host)?;
-
+                                    // Copy row i from the batch K/V
+                                    // device tensor directly to the
+                                    // cache via smid_strided_copy — no
+                                    // dtoh+htod round-trip.
+                                    let src_k_offset = (i * rk) as u32;
+                                    let src_v_offset = (i * rk) as u32;
+                                    let dst_offset = offset;
+                                    let copy_size = kv_row_elems as u32;
+                                    let copy_grid = copy_size.div_ceil(block);
                                     {
                                         let k_cache = std::sync::Arc::get_mut(&mut layer.k)
-                                            .expect("K cache Arc unique during append");
-                                        let grid_x = append_elems.div_ceil(block);
+                                            .expect("K cache Arc unique");
                                         unsafe {
-                                            kvwrite.clone().launch(
+                                            strided_copy.clone().launch(
                                                 cudarc::driver::LaunchConfig {
-                                                    grid_dim: (grid_x, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
+                                                    grid_dim: (copy_grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
                                                 },
-                                                (k_cache, offset, &k_row_dev, append_elems),
+                                                (k_cache, dst_offset, k_dev.as_ref(), src_k_offset, copy_size),
                                             )?;
                                         }
                                     }
                                     {
                                         let v_cache = std::sync::Arc::get_mut(&mut layer.v)
-                                            .expect("V cache Arc unique during append");
-                                        let grid_x = append_elems.div_ceil(block);
+                                            .expect("V cache Arc unique");
                                         unsafe {
-                                            kvwrite.clone().launch(
+                                            strided_copy.clone().launch(
                                                 cudarc::driver::LaunchConfig {
-                                                    grid_dim: (grid_x, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
+                                                    grid_dim: (copy_grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
                                                 },
-                                                (v_cache, offset, &v_row_dev, append_elems),
+                                                (v_cache, dst_offset, v_dev.as_ref(), src_v_offset, copy_size),
                                             )?;
                                         }
                                     }

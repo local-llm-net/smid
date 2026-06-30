@@ -578,7 +578,23 @@ pub fn emit_kvwrite_helper() -> String {
     if (i < size) {
         cache[offset + i] = in[i];
     }
-}\n"
+}
+
+// Strided device-to-device copy: copies `size` elements from
+// `src + src_offset` to `dst + dst_offset`. Used by the batched
+// attention path to copy row i from the batch K/V tensor (which
+// is at device offset `i * row_size`) into the per-request KV
+// cache (at device offset `past_len * kv_row_elems`) without
+// going through host.
+__global__ void smid_strided_copy(float* dst, uint32_t dst_offset,
+                                   const float* src, uint32_t src_offset,
+                                   uint32_t size) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        dst[dst_offset + i] = src[src_offset + i];
+    }
+}
+\n"
     .to_string()
 }
 
