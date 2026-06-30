@@ -523,20 +523,20 @@ async fn measure_workload(
     let run_start = Instant::now();
 
     for _ in 0..measured {
-        // Sequential requests — the server processes one at a time.
-        // Concurrent requests (FuturesUnordered) would be the right
-        // pattern IF the server had true continuous batching (m=N
-        // matmul). Without it, concurrency just adds contention
-        // (the scheduler's 10ms tick time-shares between requests,
-        // and each request's throughput drops proportionally).
-        // The batched-decode engine infrastructure is in place
-        // (`run_batched_decode`); once the cache-arena refactor
-        // lands in the scheduler, switch back to concurrent.
+        // Fire ALL prompts concurrently — with the cache-arena
+        // refactor, the server's scheduler now calls
+        // `run_batched_decode` with m=N (shared weight reads).
+        // Without true batching the server processes them
+        // sequentially, but the client doesn't block per-request.
+        let mut futures = FuturesUnordered::new();
+        for prompt in &workload.prompts {
+            futures.push(send_streaming_request(base_url, model, prompt, workload.max_tokens));
+        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(base_url, model, prompt, workload.max_tokens).await {
+        while let Some(result) = futures.next().await {
+            match result {
                 Ok(m) => {
                     pass_ttft += m.ttft_ms;
                     pass_throughput += m.throughput_tok_s;
@@ -615,11 +615,15 @@ pub async fn run_smid_benchmark(
     let run_start = Instant::now();
 
     for _ in 0..measured {
+        let mut futures = FuturesUnordered::new();
+        for prompt in &workload.prompts {
+            futures.push(send_streaming_request(&base_url, model_name, prompt, workload.max_tokens));
+        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
+        while let Some(result) = futures.next().await {
+            match result {
                 Ok(m) => {
                     pass_ttft += m.ttft_ms;
                     pass_throughput += m.throughput_tok_s;

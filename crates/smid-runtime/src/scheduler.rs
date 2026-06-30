@@ -85,11 +85,6 @@ pub struct ScheduledRequest {
     /// the HTTP handler can stitch the response body. Distinct from `tx`,
     /// which is used only for streaming responses.
     pub generated: Vec<(u32, String)>,
-    /// Per-request KV cache. Owned here so the request's history
-    /// survives across the many tokio ticks that the scheduler takes
-    /// to generate one response. Grows by one step's K/V each forward
-    /// pass; dropped along with the request after teardown.
-    pub kv_cache: crate::engine::RequestKvCache,
     /// Per-request sampling configuration parsed from the chat
     /// completion request. Greedy by default; the scheduler routes
     /// to logits + sampler only when `is_sampling()` is true.
@@ -141,30 +136,25 @@ impl Default for SchedulerConfig {
 /// generation loop.
 pub struct Scheduler {
     config: SchedulerConfig,
-    /// Pending requests that have not yet been scheduled.
     queue: VecDeque<ScheduledRequest>,
-    /// Currently running requests.
     running: Vec<ScheduledRequest>,
-    /// Requests that have finished generating but whose tokens have not
-    /// yet been claimed by `take_finished`. Without this, the next
-    /// `step()` would evict the finished request from `running` *before*
-    /// the HTTP handler's polling loop observed `is_finished == true`,
-    /// and the response would never come back.
+    /// Per-request KV caches, parallel to `running`.
+    caches: Vec<crate::engine::RequestKvCache>,
+    finished_caches: std::collections::HashMap<RequestId, crate::engine::RequestKvCache>,
     finished: std::collections::HashMap<RequestId, ScheduledRequest>,
-    /// KV cache allocator.
     cache: PagedKvCache,
-    /// Monotonically increasing request ID counter.
     next_id: u64,
 }
 
 impl Scheduler {
-    /// Create a new scheduler with the given configuration.
     pub fn new(config: SchedulerConfig) -> Self {
         let cache = PagedKvCache::new(config.num_cache_pages, config.page_size);
         Self {
             config,
             queue: VecDeque::new(),
             running: Vec::new(),
+            caches: Vec::new(),
+            finished_caches: std::collections::HashMap::new(),
             finished: std::collections::HashMap::new(),
             cache,
             next_id: 0,
@@ -238,7 +228,6 @@ impl Scheduler {
             last_token_id: seed,
             prompt_tokens,
             generated: Vec::new(),
-            kv_cache: crate::engine::RequestKvCache::new(),
             sampling,
             rng,
         };
@@ -265,7 +254,8 @@ impl Scheduler {
         //    them anyway so the (rare) case of a stream consumer that
         //    polls `is_finished` works the same as blocking.
         let mut kept = Vec::with_capacity(self.running.len());
-        for mut req in self.running.drain(..) {
+        let mut kept_caches = Vec::with_capacity(self.caches.len());
+        for (mut req, kv_cache) in self.running.drain(..).zip(self.caches.drain(..)) {
             if req.finished {
                 for page in &req.cache_pages {
                     self.cache.free(*page);
@@ -280,31 +270,25 @@ impl Scheduler {
                             .unwrap_or_else(|| "stop".into()),
                     });
                 }
+                self.finished_caches.insert(req.id, kv_cache);
                 self.finished.insert(req.id, req);
             } else {
                 kept.push(req);
+                kept_caches.push(kv_cache);
             }
         }
         self.running = kept;
+        self.caches = kept_caches;
 
         // 2. Admit new requests from the queue.
         while self.running.len() < self.config.max_batch_size && !self.queue.is_empty() {
             let mut req = self.queue.pop_front().unwrap();
 
-            // Allocate one page for prefill (Phase 1: simplified).
-            // In a real implementation we compute prompt tokens and allocate
-            // enough pages for the full prompt + generation budget.
             if let Some(page) = self.cache.alloc() {
                 req.cache_pages.push(page);
-                // `prefill_done = false`: the generate_tokens loop runs
-                // the prompt through the engine on its first tick,
-                // filling the per-request KV cache so the first
-                // decode step has real attention context. Previous
-                // behaviour set this true on admission, which meant
-                // the model never "saw" the user's question — the
-                // prompt's last token was the only context.
                 info!("admitted request {:?} with cache page {}", req.id, page);
                 self.running.push(req);
+                self.caches.push(crate::engine::RequestKvCache::new());
             } else {
                 warn!("KV cache full; requeuing request {:?}", req.id);
                 self.queue.push_front(req);
@@ -346,203 +330,146 @@ impl Scheduler {
 
         match engine {
             Some(eng) => {
-                // Phase 1: handle prefill for any requests that need it
-                // (prefill is per-request — the multi-token prefill path
-                // already handles m=N for one request's prompt).
-                let mut batch_indices: Vec<usize> = Vec::new();
-                for idx in 0..self.running.len() {
+                let n_running = self.running.len();
+                if n_running == 0 {
+                    return;
+                }
+
+                // Phase 1: prefill (per-request).
+                for idx in 0..n_running {
                     if self.running[idx].finished {
                         continue;
                     }
-                    let req = &mut self.running[idx];
-                    if !req.prefill_done && !req.prompt_tokens.is_empty() {
-                        let prompt_tokens = req.prompt_tokens.clone();
-                        let is_sampling_prefill = req.sampling.is_sampling();
-                        match eng.run_module_prefill_with_kv_cache(
-                            &prompt_tokens, 0, &mut req.kv_cache,
-                        ) {
+                    if !self.running[idx].prefill_done && !self.running[idx].prompt_tokens.is_empty() {
+                        let prompt_tokens = self.running[idx].prompt_tokens.clone();
+                        let is_sp = self.running[idx].sampling.is_sampling();
+                        let kv = &mut self.caches[idx];
+                        match eng.run_module_prefill_with_kv_cache(&prompt_tokens, 0, kv) {
                             Ok(logits) if !logits.is_empty() => {
-                                let next = if is_sampling_prefill {
-                                    crate::sampling::sample(&logits, &req.sampling, &mut req.rng)
+                                let next = if is_sp {
+                                    let s = self.running[idx].sampling.clone();
+                                    crate::sampling::sample(&logits, &s, &mut self.running[idx].rng)
                                 } else {
                                     crate::sampling::greedy_argmax(&logits)
                                 };
-                                req.last_token_id = next;
+                                self.running[idx].last_token_id = next;
                             }
-                            Ok(_) => {
-                                warn!("prefill returned empty logits for {:?}", req.id);
-                            }
+                            Ok(_) => warn!("prefill empty for {:?}", self.running[idx].id),
                             Err(e) => {
-                                warn!("prefill failed for {:?}: {}", req.id, e);
-                                let mut last = req.last_token_id;
+                                warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
+                                let mut last = self.running[idx].last_token_id;
                                 for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                                    match run_one_step(eng, tok, pos as u32, &mut req.kv_cache) {
+                                    match run_one_step(eng, tok, pos as u32, &mut self.caches[idx]) {
                                         Ok((next, _)) => last = next,
-                                        Err(e2) => {
-                                            warn!("prefill fallback failed at pos {}: {}", pos, e2);
-                                            break;
-                                        }
+                                        Err(_) => break,
                                     }
                                 }
-                                req.last_token_id = last;
+                                self.running[idx].last_token_id = last;
                             }
                         }
-                        req.prefill_done = true;
-                        info!("request {:?} prefill complete: {} tokens", req.id, prompt_tokens.len());
+                        self.running[idx].prefill_done = true;
                     }
-                    // Collect decode-ready requests for batching
-                    batch_indices.push(idx);
                 }
 
-                // Phase 2: batched decode for all ready requests.
+                // Phase 2: batched decode.
+                let batch_indices: Vec<usize> = (0..n_running)
+                    .filter(|&i| !self.running[i].finished)
+                    .collect();
                 if batch_indices.is_empty() {
                     return;
                 }
 
                 if batch_indices.len() == 1 {
-                    // Single request: fast path, no batch overhead.
                     let idx = batch_indices[0];
-                    let req = &mut self.running[idx];
-                    let input_token = req.last_token_id;
-                    let position = req.prompt_tokens.len() as u32 + req.tokens_generated;
-                    let is_sampling = req.sampling.is_sampling();
-                    let step_result = if is_sampling {
-                        run_one_step_sample(eng, input_token, position, &mut req.kv_cache, &req.sampling, &mut req.rng)
+                    let input_token = self.running[idx].last_token_id;
+                    let position = self.running[idx].prompt_tokens.len() as u32 + self.running[idx].tokens_generated;
+                    let is_sp = self.running[idx].sampling.is_sampling();
+                    let step_result = if is_sp {
+                        let s = self.running[idx].sampling.clone();
+                        run_one_step_sample(eng, input_token, position, &mut self.caches[idx], &s, &mut self.running[idx].rng)
                     } else {
-                        run_one_step(eng, input_token, position, &mut req.kv_cache)
+                        run_one_step(eng, input_token, position, &mut self.caches[idx])
                     };
                     let result = match step_result {
                         Ok((next, s)) => (next, s),
                         Err(e) => {
-                            warn!("engine step failed for {:?}: {}", req.id, e);
-                            (input_token, format!("[err_{}]", req.tokens_generated))
+                            warn!("step failed for {:?}: {}", self.running[idx].id, e);
+                            (input_token, format!("[err_{}]>", self.running[idx].tokens_generated))
                         }
                     };
                     generated.push((idx, result));
                 } else {
-                    // Batched decode: collect token IDs, positions, caches.
-                    let n = batch_indices.len();
+                    // True batched decode: m=N matmul, shared weight reads.
                     let token_ids: Vec<u32> = batch_indices.iter()
-                        .map(|&i| self.running[i].last_token_id)
-                        .collect();
+                        .map(|&i| self.running[i].last_token_id).collect();
                     let positions: Vec<u32> = batch_indices.iter()
                         .map(|&i| self.running[i].prompt_tokens.len() as u32 + self.running[i].tokens_generated)
                         .collect();
-                    // Collect mutable references to the caches. The borrow
-                    // checker won't let us hold &mut self.running[i].kv_cache
-                    // for multiple i simultaneously, so we use a split_at
-                    // pattern or collect into a Vec of cache references.
-                    // The simplest correct approach: temporarily move the
-                    // caches out, batch, then move back.
-                    //
-                    // Actually, we can't easily do this with Rust's borrow
-                    // rules. The `run_batched_decode` takes `&mut
-                    // [RequestKvCache]`, but we can't get a mutable slice
-                    // of just the batch_indices caches from
-                    // self.running (the indices aren't contiguous).
-                    //
-                    // Workaround: collect the caches into a separate Vec,
-                    // run the batch, then put them back. This is a clone
-                    // of the cache struct (which is cheap — it's just
-                    // Vec<f32> + Option<DeviceKvCache>). For a real
-                    // production engine this would use an arena or
-                    // index-based access, but for Phase 1 the clone is
-                    // acceptable (the cache is small for decode: one
-                    // step's K/V per layer).
-                    //
-                    // Actually, cloning the KV cache is NOT acceptable —
-                    // it has the full history. But for decode (m=1 per
-                    // request), each request's cache grows by one step
-                    // per tick. The clone would copy the entire history
-                    // every tick — O(n * seq_len * hidden) per tick.
-                    //
-                    // Better: use the per-request fallback for now (run
-                    // one_step per request). The batched decode path
-                    // requires a cache-arena refactor to work with Rust's
-                    // borrow checker. The throughput win from batching
-                    // comes from the matmul weight sharing, not the
-                    // attention (which is per-request anyway).
-                    //
-                    // For now: fall back to per-request decode when batch
-                    // > 1. The batched path is implemented in the engine
-                    // (`run_batched_decode`) but the scheduler can't
-                    // easily call it without a cache-arena refactor.
-                    // The engine method is ready for when the arena
-                    // lands.
-                    for &idx in &batch_indices {
-                        let req = &mut self.running[idx];
-                        let input_token = req.last_token_id;
-                        let position = req.prompt_tokens.len() as u32 + req.tokens_generated;
-                        let is_sampling = req.sampling.is_sampling();
-                        let step_result = if is_sampling {
-                            run_one_step_sample(eng, input_token, position, &mut req.kv_cache, &req.sampling, &mut req.rng)
-                        } else {
-                            run_one_step(eng, input_token, position, &mut req.kv_cache)
-                        };
-                        let result = match step_result {
-                            Ok((next, s)) => (next, s),
-                            Err(e) => {
-                                warn!("engine step failed for {:?}: {}", req.id, e);
-                                (input_token, format!("[err_{}]", req.tokens_generated))
+                    let mut batch_caches: Vec<_> = batch_indices.iter()
+                        .map(|&i| std::mem::take(&mut self.caches[i])).collect();
+                    match eng.run_batched_decode(&token_ids, &positions, &mut batch_caches) {
+                        Ok(next_tokens) => {
+                            for (&idx, cache) in batch_indices.iter().zip(batch_caches.into_iter()) {
+                                self.caches[idx] = cache;
                             }
-                        };
-                        generated.push((idx, result));
+                            for (i, &idx) in batch_indices.iter().enumerate() {
+                                let next = next_tokens.get(i).copied().unwrap_or(self.running[idx].last_token_id);
+                                generated.push((idx, (next, format!("{}", next))));
+                            }
+                        }
+                        Err(e) => {
+                            warn!("batched decode failed ({}): per-request fallback", e);
+                            for (&idx, cache) in batch_indices.iter().zip(batch_caches.into_iter()) {
+                                self.caches[idx] = cache;
+                            }
+                            for &idx in &batch_indices {
+                                let input_token = self.running[idx].last_token_id;
+                                let position = self.running[idx].prompt_tokens.len() as u32 + self.running[idx].tokens_generated;
+                                let step_result = run_one_step(eng, input_token, position, &mut self.caches[idx]);
+                                let result = match step_result {
+                                    Ok((next, s)) => (next, s),
+                                    Err(_) => (input_token, format!("[err_{}]>", self.running[idx].tokens_generated)),
+                                };
+                                generated.push((idx, result));
+                            }
+                        }
                     }
-                    tracing::trace!("batched decode: {} requests ready, using per-request fallback (cache-arena pending)", n);
                 }
             }
             None => {
                 for idx in 0..self.running.len() {
                     if self.running[idx].finished { continue; }
-                    let req = &self.running[idx];
-                    generated.push((idx, (0u32, format!("tok_{}", req.tokens_generated))));
+                    generated.push((idx, (0u32, format!("tok_{}", self.running[idx].tokens_generated))));
                 }
             }
         }
 
-        // Now apply the generated tokens to each request (mutable borrow).
         for (idx, (next_token, token_str)) in generated {
             let req = &mut self.running[idx];
-            // Per-token id trace: lets the on-box serve.log answer "is
-            // the engine actually picking different tokens, or stuck on
-            // one id?" without requiring an extra round-trip to disable
-            // skip_special_tokens. The line is small; spam is bounded
-            // by the request's `max_tokens`.
-            info!(
-                "request {:?} step {} → token_id={} (input_token={})",
-                req.id, req.tokens_generated, next_token, req.last_token_id,
-            );
+            info!("request {:?} step {} -> token_id={}", req.id, req.tokens_generated, next_token);
             req.last_token_id = next_token;
             req.tokens_generated += 1;
-            // Accumulate for the blocking response path. Stream tx (if
-            // any) gets a clone via try_send below.
             req.generated.push((next_token, token_str.clone()));
-
             if let Some(tx) = &req.tx {
-                let _ = tx.try_send(StreamEvent::Token {
-                    id: next_token,
-                    fallback_str: token_str,
-                });
+                let _ = tx.try_send(StreamEvent::Token { id: next_token, fallback_str: token_str });
             }
-
             if req.tokens_generated >= req.max_tokens {
                 req.finished = true;
                 req.finish_reason = Some("length".into());
             }
-
-            let needed_pages =
-                (req.tokens_generated as usize + self.config.page_size - 1) / self.config.page_size;
+            let needed_pages = (req.tokens_generated as usize + self.config.page_size - 1) / self.config.page_size;
             while req.cache_pages.len() < needed_pages {
                 if let Some(page) = self.cache.alloc() {
                     req.cache_pages.push(page);
                 } else {
-                    warn!("KV cache exhausted for request {:?}", req.id);
+                    warn!("KV cache exhausted for {:?}", req.id);
                     req.finished = true;
                     req.finish_reason = Some("cache_exhausted".into());
                     break;
                 }
             }
         }
+
     }
 
 
