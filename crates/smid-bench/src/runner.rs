@@ -523,11 +523,15 @@ async fn measure_workload(
     let run_start = Instant::now();
 
     for _ in 0..measured {
+        let mut futures = FuturesUnordered::new();
+        for prompt in &workload.prompts {
+            futures.push(send_streaming_request(base_url, model, prompt, workload.max_tokens));
+        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(base_url, model, prompt, workload.max_tokens).await {
+        while let Some(result) = futures.next().await {
+            match result {
                 Ok(m) => { pass_ttft += m.ttft_ms; pass_throughput += m.throughput_tok_s; total_tokens += m.tokens_generated; pass_ok += 1; }
                 Err(e) => { tracing::warn!("request failed for {}: {e}", baseline_name); }
             }
@@ -595,11 +599,15 @@ pub async fn run_smid_benchmark(
     let run_start = Instant::now();
 
     for _ in 0..measured {
+        let mut futures = FuturesUnordered::new();
+        for prompt in &workload.prompts {
+            futures.push(send_streaming_request(&base_url, model_name, prompt, workload.max_tokens));
+        }
         let mut pass_ttft = 0.0f64;
         let mut pass_throughput = 0.0f64;
         let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
+        while let Some(result) = futures.next().await {
+            match result {
                 Ok(m) => { pass_ttft += m.ttft_ms; pass_throughput += m.throughput_tok_s; total_tokens += m.tokens_generated; pass_ok += 1; }
                 Err(e) => { tracing::warn!("smid request failed: {e}"); }
             }
