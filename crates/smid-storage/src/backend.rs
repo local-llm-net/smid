@@ -167,67 +167,91 @@ impl S3ObjectStore {
             .ok_or_else(|| anyhow::anyhow!("create_multipart_upload returned no upload_id"))?
             .to_string();
 
-        let mut file = std::fs::File::open(path)?;
-        let mut completed_parts: Vec<CompletedPart> = Vec::new();
-        let mut part_number: i32 = 1;
-        let mut buf = vec![0u8; part_size];
-        loop {
-            let mut filled = 0usize;
-            while filled < part_size {
-                let n = file.read(&mut buf[filled..])?;
-                if n == 0 {
+        let upload_result: Result<()> = async {
+            let mut file = std::fs::File::open(path)?;
+            let mut completed_parts: Vec<CompletedPart> = Vec::new();
+            let mut part_number: i32 = 1;
+            let mut buf = vec![0u8; part_size];
+            loop {
+                let mut filled = 0usize;
+                while filled < part_size {
+                    let n = file.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
                     break;
                 }
-                filled += n;
+                let chunk = buf[..filled].to_vec();
+                let resp = self
+                    .client
+                    .upload_part()
+                    .bucket(&self.bucket)
+                    .key(key)
+                    .upload_id(&upload_id)
+                    .part_number(part_number)
+                    .body(ByteStream::from(chunk))
+                    .send()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("s3 upload_part {key} #{part_number}: {e:#}"))?;
+                let etag = resp
+                    .e_tag()
+                    .ok_or_else(|| anyhow::anyhow!("upload_part returned no ETag"))?
+                    .to_string();
+                completed_parts.push(
+                    CompletedPart::builder()
+                        .part_number(part_number)
+                        .e_tag(etag)
+                        .build(),
+                );
+                tracing::debug!(
+                    "multipart {key}: uploaded part {part_number}/{} ({filled} bytes)",
+                    file_size.div_ceil(part_size as u64)
+                );
+                part_number += 1;
+                if filled < part_size {
+                    break;
+                }
             }
-            if filled == 0 {
-                break;
-            }
-            let chunk = buf[..filled].to_vec();
-            let resp = self
-                .client
-                .upload_part()
+
+            let completed = CompletedMultipartUpload::builder()
+                .set_parts(Some(completed_parts))
+                .build();
+            self.client
+                .complete_multipart_upload()
                 .bucket(&self.bucket)
                 .key(key)
                 .upload_id(&upload_id)
-                .part_number(part_number)
-                .body(ByteStream::from(chunk))
+                .multipart_upload(completed)
                 .send()
                 .await
-                .map_err(|e| anyhow::anyhow!("s3 upload_part {key} #{part_number}: {e:#}"))?;
-            let etag = resp
-                .e_tag()
-                .ok_or_else(|| anyhow::anyhow!("upload_part returned no ETag"))?
-                .to_string();
-            completed_parts.push(
-                CompletedPart::builder()
-                    .part_number(part_number)
-                    .e_tag(etag)
-                    .build(),
-            );
-            tracing::debug!(
-                "multipart {key}: uploaded part {part_number}/{} ({filled} bytes)",
-                file_size.div_ceil(part_size as u64)
-            );
-            part_number += 1;
-            if filled < part_size {
-                break;
+                .map_err(|e| anyhow::anyhow!("s3 complete_multipart {key}: {e:#}"))?;
+            Ok(())
+        }
+        .await;
+
+        match upload_result {
+            Ok(()) => Ok(()),
+            Err(upload_error) => {
+                let abort_result = self
+                    .client
+                    .abort_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await;
+                match abort_result {
+                    Ok(_) => Err(upload_error
+                        .context(format!("multipart upload {key} aborted after failure"))),
+                    Err(abort_error) => Err(upload_error.context(format!(
+                        "multipart upload {key} failed; abort cleanup also failed: {abort_error:#}"
+                    ))),
+                }
             }
         }
-
-        let completed = CompletedMultipartUpload::builder()
-            .set_parts(Some(completed_parts))
-            .build();
-        self.client
-            .complete_multipart_upload()
-            .bucket(&self.bucket)
-            .key(key)
-            .upload_id(&upload_id)
-            .multipart_upload(completed)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("s3 complete_multipart {key}: {e:#}"))?;
-        Ok(())
     }
 }
 
