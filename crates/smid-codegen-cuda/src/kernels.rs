@@ -651,6 +651,8 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     uint32_t slen = seq_lens[req];
     uint32_t allowed = past + 1u;  // decode: m=1, so past+1
     if (allowed > slen) allowed = slen;
+    uint32_t first = 0u;
+    if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
 
     const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
 
@@ -674,7 +676,7 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     float l = 0.0f;
     float acc = 0.0f;
 
-    for (uint32_t t0 = 0; t0 < allowed; t0 += Bc) {{
+    for (uint32_t t0 = first; t0 < allowed; t0 += Bc) {{
         uint32_t tile_end = t0 + Bc;
         if (tile_end > allowed) tile_end = allowed;
         uint32_t tile_n = tile_end - t0;
@@ -720,6 +722,7 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         head_dim = a.head_dim,
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
+        window_size = a.window_size,
         Bc = BC,
     )
 }
@@ -870,7 +873,8 @@ __global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem)
 ///     step's K/V before launching, so `seq_len` is the post-append
 ///     cache length and `past_len` is the pre-append length).
 ///   - Causal mask: query row `r` (absolute position `past_len + r`)
-///     attends to keys `[0, past_len + r]` inclusive.
+///     attends through itself, starting at zero for global attention or
+///     at the configured sliding-window boundary.
 ///   - GQA: Q head `h` maps to KV head `h / (num_heads / num_kv_heads)`.
 ///   - Scaling: `1 / sqrt(head_dim)`.
 ///   - Output: `(num_rows, num_heads * head_dim)` flat, feeding o_proj.
@@ -924,6 +928,8 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     // attends to keys [0, past_len + q_row] inclusive.
     uint32_t allowed = past_len + q_row + 1u;
     if (allowed > seq_len) allowed = seq_len;
+    uint32_t first = 0u;
+    if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
 
     const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
 
@@ -945,7 +951,7 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     float l = 0.0f;
     float acc = 0.0f;
 
-    for (uint32_t t0 = 0; t0 < allowed; t0 += Bc) {{
+    for (uint32_t t0 = first; t0 < allowed; t0 += Bc) {{
         uint32_t tile_end = t0 + Bc;
         if (tile_end > allowed) tile_end = allowed;
         uint32_t tile_n = tile_end - t0;
@@ -997,6 +1003,7 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
         head_dim = a.head_dim,
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
+        window_size = a.window_size,
         Bc = BC,
     )
 }
@@ -1377,6 +1384,7 @@ mod tests {
             num_kv_heads: 8,
             head_dim: 128,
             cache_id: 0,
+            window_size: 4096,
         };
         let kernel = emit_attention_kernel(&a, "smid_kernel_attn");
         // Real __global__ kernel, not the no-op stub.
@@ -1393,8 +1401,11 @@ mod tests {
         assert!(kernel.contains("alpha = expf(m - m_new)"));
         assert!(kernel.contains("l = l * alpha + pt"));
         assert!(kernel.contains("acc = acc * alpha"));
-        // Causal mask: row r attends to keys [0, past_len + r] inclusive.
+        // Causal mask and local-window lower bound.
         assert!(kernel.contains("past_len + q_row + 1u"));
+        assert!(kernel.contains("allowed > 4096u"));
+        assert!(kernel.contains("first = allowed - 4096u"));
+        assert!(kernel.contains("for (uint32_t t0 = first;"));
         // GQA repeat: Q head -> KV head mapping.
         assert!(kernel.contains("group = num_heads /"));
         assert!(kernel.contains("kv_h = q_head / group"));
@@ -1403,6 +1414,22 @@ mod tests {
         assert!(kernel.contains("sqrtf((float)head_dim)"));
         // Output layout: (num_rows, num_heads, head_dim) flat.
         assert!(kernel.contains("(q_row * num_heads + q_head) * head_dim + tid"));
+    }
+
+    #[test]
+    fn batched_attention_kernel_bounds_decode_to_local_window() {
+        use smid_ir::ops::Attention;
+        let attention = Attention {
+            num_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            cache_id: 0,
+            window_size: 4096,
+        };
+        let kernel = emit_batched_attention_kernel(&attention, "smid_kernel_batched_attn");
+        assert!(kernel.contains("allowed > 4096u"));
+        assert!(kernel.contains("first = allowed - 4096u"));
+        assert!(kernel.contains("for (uint32_t t0 = first;"));
     }
 
     #[test]

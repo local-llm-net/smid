@@ -53,7 +53,7 @@ pub fn select_backend(
 ///
 /// Phase 1: returns the config struct; real execution is in the runtime.
 #[cfg(feature = "runtime")]
-pub fn build_cudarc_config(matmul: &MatMul, tile: &TileConfig) -> cudarc::cublaslt::MatmulConfig {
+pub fn build_cudarc_config(matmul: &MatMul, _tile: &TileConfig) -> cudarc::cublaslt::MatmulConfig {
     cudarc::cublaslt::MatmulConfig {
         transa: false,
         transb: false,

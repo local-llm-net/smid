@@ -201,6 +201,12 @@ pub struct Attention {
     /// cache buffer. Unique per (layer, request); the IR builder
     /// numbers them sequentially across layers.
     pub cache_id: u32,
+    /// Maximum number of most-recent keys visible to each query.
+    ///
+    /// `0` means full causal attention. A non-zero value implements local
+    /// sliding-window attention as used by Mistral: query position `p`
+    /// attends to `[max(0, p + 1 - window_size), p]`.
+    pub window_size: u32,
 }
 
 /// KV cache read.

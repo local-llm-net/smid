@@ -3357,9 +3357,13 @@ impl RequestKvCache {
 ///
 /// Math: for each Q-head `h` (groups of `num_heads / num_kv_heads`
 /// share a KV head):
-///   scores_h = Q_h · K_hist^T / sqrt(head_dim)        // (seq_len,)
+///   scores_h = Q_h · K_visible^T / sqrt(head_dim)
 ///   weights_h = softmax(scores_h)
-///   out_h = sum_t weights_h[t] · V_hist[t]            // (head_dim,)
+///   out_h = sum_t weights_h[t] · V_visible[t]
+///
+/// `visible` is the full causal history when `window_size == 0`, or
+/// the most recent `window_size` positions otherwise. The cache retains
+/// full history so later layers with global attention can share it.
 ///
 /// Output: `(num_heads * head_dim)` flat → feeds the o_proj MatMul.
 fn run_attention_with_cache(
@@ -3378,6 +3382,7 @@ fn run_attention_with_cache(
     layer.v.extend_from_slice(v_now);
     layer.step_count += 1;
     let seq_len = layer.step_count as usize;
+    let first = attention_window_start(seq_len, attn.window_size);
     let kv_per_step = num_kv_heads * head_dim;
     let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
     let group = num_heads / num_kv_heads.max(1);
@@ -3386,8 +3391,8 @@ fn run_attention_with_cache(
         let kv_h = h / group.max(1);
         let q_off = h * head_dim;
         // 1. scores over the cached sequence.
-        let mut scores = Vec::with_capacity(seq_len);
-        for t in 0..seq_len {
+        let mut scores = Vec::with_capacity(seq_len - first);
+        for t in first..seq_len {
             let k_off = t * kv_per_step + kv_h * head_dim;
             let mut dot = 0.0f32;
             for d in 0..head_dim {
@@ -3413,7 +3418,8 @@ fn run_attention_with_cache(
         }
         // 3. weighted sum of V_hist.
         let out_off = h * head_dim;
-        for (t, &weight) in scores.iter().enumerate() {
+        for (offset, &weight) in scores.iter().enumerate() {
+            let t = first + offset;
             let v_off = t * kv_per_step + kv_h * head_dim;
             for d in 0..head_dim {
                 out[out_off + d] += weight * layer.v[v_off + d];
@@ -3432,8 +3438,8 @@ fn run_attention_with_cache(
 /// - `v_now`: `(num_rows, num_kv_heads * head_dim)` flat.
 ///
 /// Appends all `num_rows` rows of K/V to the cache, then for each
-/// query row `r` computes attention over cached steps
-/// `0..=(prev_step + r)` — the causal mask. Output is
+/// query row `r` computes attention over its causal history, bounded
+/// to the most recent `window_size` positions when configured. Output is
 /// `(num_rows, num_heads * head_dim)` flat. The o_proj MatMul (called
 /// next) sees the multi-row activation and naturally produces
 /// `(num_rows, hidden)`.
@@ -3462,15 +3468,15 @@ fn run_attention_multi_token_with_cache(
     let mut out = vec![0.0f32; num_rows * q_per_row];
 
     for r in 0..num_rows {
-        // Causal mask: query at position (prev_step + r) attends to
-        // keys 0..=(prev_step + r), i.e. itself and all earlier
-        // tokens.
+        // Causal mask: query at position (prev_step + r) attends through
+        // itself, optionally bounded by the architecture's local window.
         let allowed = prev_step + r + 1;
+        let first = attention_window_start(allowed, attn.window_size);
         for h in 0..num_heads {
             let kv_h = h / group.max(1);
             let q_off = r * q_per_row + h * head_dim;
-            let mut scores = Vec::with_capacity(allowed);
-            for t in 0..allowed {
+            let mut scores = Vec::with_capacity(allowed - first);
+            for t in first..allowed {
                 let k_off = t * kv_per_row + kv_h * head_dim;
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
@@ -3494,7 +3500,8 @@ fn run_attention_multi_token_with_cache(
                 *s *= inv_sum;
             }
             let out_off = r * q_per_row + h * head_dim;
-            for (t, &weight) in scores.iter().enumerate() {
+            for (offset, &weight) in scores.iter().enumerate() {
+                let t = first + offset;
                 let v_off = t * kv_per_row + kv_h * head_dim;
                 for d in 0..head_dim {
                     out[out_off + d] += weight * layer.v[v_off + d];
@@ -3503,6 +3510,15 @@ fn run_attention_multi_token_with_cache(
         }
     }
     out
+}
+
+#[inline]
+fn attention_window_start(allowed: usize, window_size: u32) -> usize {
+    if window_size == 0 {
+        0
+    } else {
+        allowed.saturating_sub(window_size as usize)
+    }
 }
 
 /// Cacheless fallback used by tests / synthetic IR. Equivalent to
@@ -3537,9 +3553,58 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{Node, NodeId},
-        ops::{DType, Elementwise, ElementwiseExpr, MatMul, Op},
+        ops::{Attention, DType, Elementwise, ElementwiseExpr, MatMul, Op},
         IrModule, TensorId,
     };
+
+    #[test]
+    fn sliding_window_decode_excludes_old_values() {
+        let attention = Attention {
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            cache_id: 0,
+            window_size: 2,
+        };
+        let mut cache = RequestKvCache::default();
+
+        let first = run_attention_with_cache(&attention, &[0.0], &[0.0], &[1.0], &mut cache);
+        let second = run_attention_with_cache(&attention, &[0.0], &[0.0], &[3.0], &mut cache);
+        let third = run_attention_with_cache(&attention, &[0.0], &[0.0], &[5.0], &mut cache);
+
+        assert_eq!(first, vec![1.0]);
+        assert_eq!(second, vec![2.0]);
+        assert_eq!(third, vec![4.0]);
+        assert_eq!(cache.layers[&0].step_count, 3);
+    }
+
+    #[test]
+    fn sliding_window_prefill_is_causal_and_bounded() {
+        let attention = Attention {
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            cache_id: 0,
+            window_size: 2,
+        };
+        let mut cache = RequestKvCache::default();
+        let output = run_attention_multi_token_with_cache(
+            &attention,
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[1.0, 3.0, 5.0],
+            &mut cache,
+            3,
+        );
+        assert_eq!(output, vec![1.0, 2.0, 4.0]);
+    }
+
+    #[test]
+    fn zero_attention_window_keeps_full_history() {
+        assert_eq!(attention_window_start(8192, 0), 0);
+        assert_eq!(attention_window_start(2, 4096), 0);
+        assert_eq!(attention_window_start(8192, 4096), 4096);
+    }
 
     /// `build_fusion_index` (task #63 resolver) folds an
     /// `(Elementwise, Elementwise)` chain into one multi-node group

@@ -625,6 +625,7 @@ impl KernelCase {
                     num_kv_heads: num_kv_heads as u32,
                     head_dim: head_dim as u32,
                     cache_id: 0,
+                    window_size: 0,
                 }),
                 inputs: vec![TensorId(1), TensorId(2), TensorId(3)],
                 outputs: vec![TensorId(4)],

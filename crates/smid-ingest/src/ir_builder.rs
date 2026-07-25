@@ -431,6 +431,14 @@ fn build_transformer_block(
             num_kv_heads: config.num_kv_heads,
             head_dim,
             cache_id: layer,
+            // Mistral applies the configured local window uniformly. Other
+            // families either use full attention or need a richer per-layer
+            // policy (for example Gemma 2 alternates local/global layers).
+            window_size: if config.architecture == Architecture::Mistral {
+                config.sliding_window
+            } else {
+                0
+            },
         }),
         vec![q_rope, k_rope, v_out],
         vec![attn_out],
@@ -995,5 +1003,45 @@ mod tests {
                 kv_dim, m.n
             );
         }
+        let attention = module
+            .nodes
+            .iter()
+            .find_map(|node| match &node.op {
+                Op::Attention(attention) => Some(attention),
+                _ => None,
+            })
+            .expect("attention op");
+        assert_eq!(
+            attention.window_size, 4096,
+            "Mistral must carry its local-attention window into executable IR"
+        );
+    }
+
+    #[test]
+    fn llama_does_not_inherit_sliding_window_config() {
+        let config = ModelConfig {
+            architecture: Architecture::Llama,
+            vocab_size: 100,
+            hidden_size: 64,
+            num_layers: 1,
+            num_heads: 8,
+            num_kv_heads: 2,
+            intermediate_size: 128,
+            max_position_embeddings: 128,
+            rms_norm_eps: 1e-5,
+            sliding_window: 4096,
+            rope_theta: 10000.0,
+            tie_word_embeddings: false,
+        };
+        let module = build_model_ir(&config, &[]);
+        let attention = module
+            .nodes
+            .iter()
+            .find_map(|node| match &node.op {
+                Op::Attention(attention) => Some(attention),
+                _ => None,
+            })
+            .expect("attention op");
+        assert_eq!(attention.window_size, 0);
     }
 }

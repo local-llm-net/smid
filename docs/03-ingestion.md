@@ -23,14 +23,15 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 
 **Decoder-only LLMs only.** The recognised architectures map to a single canonical IR pattern (transformer block = QKV-projection + attention + output-projection + MLP-up + MLP-down + RMSNorm).
 
-| Family | Arch hint | Status |
+| Family | Arch hint | Executable status |
 |---|---|---|
-| Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Phase 0 primary (8B + 70B Instruct) |
-| Mistral 7B (dense layers only — MoE deferred) | `mistral` | Phase 1 |
-| Qwen 2 / 2.5 | `qwen` | Phase 1 |
-| Phi 3 / 3.5 | `phi` | Phase 2 |
-| Gemma 2 | `gemma` | Phase 2 |
-| DeepSeek V2 / V3 (dense layers; MoE post-GA) | `deepseek` | Phase 2 (dense path) |
+| Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Core dense path implemented |
+| Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
+| Qwen 2 / 2.5 | `qwen` | Dense Llama-layout path implemented; family checkpoint validation remains |
+| Phi 3 / 3.5 | `phi` | Partial: Phi MLP naming is supported; fused QKV checkpoint layouts remain |
+| Gemma 2 | `gemma` | Partial: dense gated path only; alternating local/global attention and Gemma-specific scaling remain |
+| DeepSeek V2 / V3 | `deepseek` | Partial: dense Llama-shaped layers only; MLA and MoE remain |
+| Mixtral | — | Not supported yet; MoE routing is required |
 
 Out of scope for v1:
 
@@ -105,11 +106,11 @@ Same checkpoint bytes → same `module.smid-ir` bytes → same content-addressed
 ## Edge cases worth calling out
 
 - **Tied embeddings.** Many models share `token_table` and `lm_head_proj.weight`. The IR represents this as two weight refs to the same hash; the algorithm library's analysis runs once.
-- **Sliding-window attention.** Llama-3.1+ has interleaved full + sliding heads. The IR encodes per-head attention type; per-head algorithm selection (in [05-algorithm-library.md](05-algorithm-library.md)) takes it from there.
+- **Sliding-window attention.** Mistral's configured window is stored on each attention op and enforced in CPU execution and generated CUDA. The KV cache currently retains full history, while attention compute and reads are bounded to the visible window. Architectures with alternating per-layer policies (for example Gemma 2) need a richer layer policy before they can use this path.
 - **GQA / MQA.** Reflected as different head counts on Q vs. KV; the IR's QKV projection ops carry separate output dims.
 - **RoPE precomputation.** Sin/cos tables are computed at ingest time and stored as weight refs (precomputed, not at runtime).
 - **Custom fine-tunes.** If the config doesn't match a known architecture, ingestion fails with `architecture unrecognised; pass --arch <hint>`. We do not attempt automatic architecture discovery in v1.
 
 ## Future hooks
 
-The architecture matching layer is the natural extension point for MoE / SSM. We carry an `arch: ArchKind` enum in the manifest; v1.1+ adds variants without breaking v1 archives (rkyv schema versioning handles backward read).
+The architecture matching layer is the natural extension point for MoE / SSM. Schema changes are explicit: readers reject an older archive with an actionable version mismatch, and the checkpoint must be recompiled.
