@@ -41,6 +41,8 @@ pub enum Op {
     Norm(Norm),
     /// Elementwise expression.
     Elementwise(Elementwise),
+    /// Add a learned checkpoint bias across the last tensor dimension.
+    BiasAdd(BiasAdd),
     /// Embedding-table gather.
     Gather(Gather),
     /// Tensor reduction.
@@ -134,6 +136,16 @@ pub struct Norm {
 pub struct Elementwise {
     /// Scalar expression applied by the operation.
     pub expr: ElementwiseExpr,
+}
+
+/// Broadcast addition of a learned one-dimensional checkpoint bias.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct BiasAdd {
+    /// Width of the last dimension and bias vector.
+    pub dim: u32,
+    /// Exact checkpoint tensor name of the learned bias.
+    pub bias_name: String,
 }
 
 /// Elementwise expression DSL.

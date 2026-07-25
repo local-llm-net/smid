@@ -14,6 +14,13 @@ pub fn emit_apple_kernel(op: &Op, name: &str, _target: &CpuTarget) -> String {
         Op::Softmax(_) => emit_apple_softmax_kernel(name),
         Op::Norm(n) => emit_apple_norm_kernel(n, name),
         Op::Elementwise(e) => emit_apple_elementwise_kernel(&e.expr, name),
+        Op::BiasAdd(b) => format!(
+            "void {name}(const float* input, const float* bias, float* output, uint32_t nelem) {{\n\
+    for (uint32_t i = 0; i < nelem; ++i) output[i] = input[i] + bias[i % {dim}u];\n\
+}}\n",
+            name = name,
+            dim = b.dim
+        ),
         Op::Gather(g) => emit_apple_gather_kernel(g, name),
         Op::Reduce(r) => emit_apple_reduce_kernel(&r.op, name),
         Op::RotaryPositionEmbedding(_)

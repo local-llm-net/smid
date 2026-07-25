@@ -27,6 +27,9 @@ pub struct ExactNorm;
 /// Exact elementwise (SILU, GELU, etc.).
 pub struct ExactElementwise;
 
+/// Exact learned broadcast bias addition.
+pub struct ExactBiasAdd;
+
 /// Exact embedding gather.
 pub struct ExactGather;
 
@@ -83,6 +86,7 @@ exact_stub!(ExactContract, OpKind::Contract, "exact-contract");
 exact_stub!(ExactSoftmax, OpKind::Softmax, "exact-softmax");
 exact_stub!(ExactNorm, OpKind::Norm, "exact-norm");
 exact_stub!(ExactElementwise, OpKind::Elementwise, "exact-elementwise");
+exact_stub!(ExactBiasAdd, OpKind::BiasAdd, "exact-bias-add");
 exact_stub!(ExactGather, OpKind::Gather, "exact-gather");
 exact_stub!(ExactReduce, OpKind::Reduce, "exact-reduce");
 exact_stub!(ExactKvRead, OpKind::KvRead, "exact-kv-read");

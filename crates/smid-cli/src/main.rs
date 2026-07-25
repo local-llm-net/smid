@@ -2852,6 +2852,16 @@ async fn cmd_compile(
                     );
                 }
             }
+            Op::BiasAdd(b) => {
+                record_entry(
+                    &b.bias_name,
+                    vec![b.dim],
+                    (b.dim as u64) * 2,
+                    &mut smid_binary,
+                    &mut weight_offset,
+                    &mut packed_names,
+                );
+            }
             Op::Gather(g) => {
                 let bytes = (g.vocab_size as u64) * (g.embedding_dim as u64) * 2;
                 record_entry(
@@ -2996,6 +3006,14 @@ async fn cmd_compile(
                     let dim = *n.normalized_shape.last().unwrap_or(&1) as usize;
                     write_weight(gn, dim, &mut written_names, &mut out_writer)?;
                 }
+            }
+            Op::BiasAdd(b) => {
+                write_weight(
+                    &b.bias_name,
+                    b.dim as usize,
+                    &mut written_names,
+                    &mut out_writer,
+                )?;
             }
             Op::Gather(g) => {
                 let vocab = g.vocab_size as usize;

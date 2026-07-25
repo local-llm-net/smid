@@ -27,7 +27,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 |---|---|---|
 | Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Core dense path implemented |
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
-| Qwen 2 / 2.5 | `qwen` | Partial: dense bias-free layout lowers; common bias-bearing checkpoints fail closed until bias-aware linear lowering lands |
+| Qwen 2 / 2.5 | `qwen` | Dense path including Q/K/V projection biases implemented in IR, CPU execution, emitted CUDA, and binary packaging; checkpoint/silicon validation remains |
 | Phi 3 / 3.5 | `phi` | Partial: Phi MLP naming is supported; fused QKV checkpoint layouts remain |
 | Gemma 2 | `gemma` | Partial: dense gated path only; alternating local/global attention and Gemma-specific scaling remain |
 | DeepSeek V2 / V3 | `deepseek` | Partial: dense Llama-shaped layers only; MLA and MoE remain |
@@ -79,7 +79,7 @@ Each box is one or more IR ops; the algorithm library will pattern-match against
 
 ### 5. Validation
 
-Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, linear/norm biases, and MoE expert tensors fail closed with the exact model type or tensor name. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
+Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, unsupported biases, and MoE expert tensors fail closed with the exact model type or tensor name. Qwen Q/K/V biases are explicit broadcast ops and their vector sizes are validated. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
 
 ## What the user sees
 

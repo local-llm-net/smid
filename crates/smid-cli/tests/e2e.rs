@@ -28,6 +28,7 @@ fn e2e_pipeline_smoke() {
         max_position_embeddings: 128,
         rms_norm_eps: 1e-5,
         sliding_window: 0,
+        attention_bias: false,
         rope_theta: 10000.0,
         tie_word_embeddings: false,
     };

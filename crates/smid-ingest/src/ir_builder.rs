@@ -3,8 +3,8 @@
 use smid_ir::{
     ir::{IrModule, Node, NodeId},
     ops::{
-        Attention, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
-        RotaryPositionEmbedding,
+        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce,
+        ReduceOp, RotaryPositionEmbedding,
     },
     TensorId,
 };
@@ -51,6 +51,8 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     /// Mistral: sliding window attention size (0 = full attention).
     pub sliding_window: u32,
+    /// Whether Q/K/V linear projections include learned bias vectors.
+    pub attention_bias: bool,
     /// Qwen: RoPE theta base.
     pub rope_theta: f32,
     /// When true, the LM head shares weights with the token embedding
@@ -97,6 +99,16 @@ pub enum ModelConfigError {
         feature: &'static str,
         /// Tensor that proves the capability is present.
         tensor: String,
+    },
+    /// A required tensor exists but has an incompatible element count.
+    #[error("tensor `{name}` has {found} elements, expected {expected}")]
+    TensorSize {
+        /// Exact checkpoint tensor name.
+        name: String,
+        /// Required element count.
+        expected: u64,
+        /// Observed element count.
+        found: u64,
     },
 }
 
@@ -219,6 +231,16 @@ impl ModelConfig {
             .map(|v| v as u32)
             .unwrap_or(0);
 
+        let attention_bias = architecture == Architecture::Qwen
+            && config_json
+                .and_then(|c| c.get("attention_bias"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    metas
+                        .iter()
+                        .any(|meta| meta.name.ends_with("self_attn.q_proj.bias"))
+                });
+
         let rope_theta = config_json
             .and_then(|c| c.get("rope_theta"))
             .and_then(|v| v.as_f64())
@@ -258,6 +280,7 @@ impl ModelConfig {
             max_position_embeddings,
             rms_norm_eps,
             sliding_window,
+            attention_bias,
             rope_theta,
             tie_word_embeddings,
         })
@@ -276,7 +299,13 @@ pub fn validate_model_weights(
         .map(|meta| meta.name.as_str())
         .collect::<std::collections::HashSet<_>>();
 
-    if let Some(meta) = metas.iter().find(|meta| meta.name.ends_with(".bias")) {
+    if let Some(meta) = metas.iter().find(|meta| {
+        meta.name.ends_with(".bias")
+            && !(config.attention_bias
+                && (meta.name.ends_with("self_attn.q_proj.bias")
+                    || meta.name.ends_with("self_attn.k_proj.bias")
+                    || meta.name.ends_with("self_attn.v_proj.bias")))
+    }) {
         return Err(ModelConfigError::UnsupportedFeature {
             feature: "linear/norm bias (bias-aware lowering is not implemented)",
             tensor: meta.name.clone(),
@@ -310,6 +339,13 @@ pub fn validate_model_weights(
             format!("{prefix}.self_attn.o_proj.weight"),
             format!("{prefix}.post_attention_layernorm.weight"),
         ]);
+        if config.attention_bias {
+            required.extend([
+                format!("{prefix}.self_attn.q_proj.bias"),
+                format!("{prefix}.self_attn.k_proj.bias"),
+                format!("{prefix}.self_attn.v_proj.bias"),
+            ]);
+        }
         if config.architecture == Architecture::Phi {
             required.extend([
                 format!("{prefix}.mlp.fc1.weight"),
@@ -329,6 +365,30 @@ pub fn validate_model_weights(
         .find(|name| !names.contains(name.as_str()))
     {
         return Err(ModelConfigError::MissingTensor { name });
+    }
+    if config.attention_bias {
+        let head_dim = config.hidden_size / config.num_heads;
+        for (suffix, expected) in [
+            ("q_proj.bias", config.hidden_size),
+            ("k_proj.bias", config.num_kv_heads * head_dim),
+            ("v_proj.bias", config.num_kv_heads * head_dim),
+        ] {
+            for layer in 0..config.num_layers {
+                let name = format!("model.layers.{layer}.self_attn.{suffix}");
+                let meta = metas
+                    .iter()
+                    .find(|meta| meta.name == name)
+                    .expect("required bias existence checked above");
+                let found = meta.shape.iter().map(|&dim| dim as u64).product();
+                if found != expected as u64 {
+                    return Err(ModelConfigError::TensorSize {
+                        name,
+                        expected: expected as u64,
+                        found,
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -475,7 +535,7 @@ fn build_transformer_block(
     );
 
     // Q projection
-    let q_out = make_tensor();
+    let q_projected = make_tensor();
     make_node(
         Op::MatMul(MatMul {
             m: 1,
@@ -488,11 +548,25 @@ fn build_transformer_block(
             weight_name: Some(format!("model.layers.{}.self_attn.q_proj.weight", layer)),
         }),
         vec![norm1_out],
-        vec![q_out],
+        vec![q_projected],
     );
+    let q_out = if config.attention_bias {
+        let biased = make_tensor();
+        make_node(
+            Op::BiasAdd(BiasAdd {
+                dim: config.hidden_size,
+                bias_name: format!("model.layers.{layer}.self_attn.q_proj.bias"),
+            }),
+            vec![q_projected],
+            vec![biased],
+        );
+        biased
+    } else {
+        q_projected
+    };
 
     // K projection
-    let k_out = make_tensor();
+    let k_projected = make_tensor();
     make_node(
         Op::MatMul(MatMul {
             m: 1,
@@ -505,11 +579,26 @@ fn build_transformer_block(
             weight_name: Some(format!("model.layers.{}.self_attn.k_proj.weight", layer)),
         }),
         vec![norm1_out],
-        vec![k_out],
+        vec![k_projected],
     );
+    let k_dim = config.num_kv_heads * head_dim;
+    let k_out = if config.attention_bias {
+        let biased = make_tensor();
+        make_node(
+            Op::BiasAdd(BiasAdd {
+                dim: k_dim,
+                bias_name: format!("model.layers.{layer}.self_attn.k_proj.bias"),
+            }),
+            vec![k_projected],
+            vec![biased],
+        );
+        biased
+    } else {
+        k_projected
+    };
 
     // V projection
-    let v_out = make_tensor();
+    let v_projected = make_tensor();
     make_node(
         Op::MatMul(MatMul {
             m: 1,
@@ -522,8 +611,23 @@ fn build_transformer_block(
             weight_name: Some(format!("model.layers.{}.self_attn.v_proj.weight", layer)),
         }),
         vec![norm1_out],
-        vec![v_out],
+        vec![v_projected],
     );
+    let v_dim = config.num_kv_heads * head_dim;
+    let v_out = if config.attention_bias {
+        let biased = make_tensor();
+        make_node(
+            Op::BiasAdd(BiasAdd {
+                dim: v_dim,
+                bias_name: format!("model.layers.{layer}.self_attn.v_proj.bias"),
+            }),
+            vec![v_projected],
+            vec![biased],
+        );
+        biased
+    } else {
+        v_projected
+    };
 
     // RoPE on Q
     let q_rope = make_tensor();
@@ -808,6 +912,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
@@ -829,6 +934,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
@@ -934,6 +1040,46 @@ mod tests {
         assert!(error.to_string().contains("mixture-of-experts routing"));
     }
 
+    #[test]
+    fn qwen_attention_biases_are_executable_ir_operands() {
+        let mut metas = complete_llama_metas();
+        metas.extend([
+            mock_meta("model.layers.0.self_attn.q_proj.bias", vec![64]),
+            mock_meta("model.layers.0.self_attn.k_proj.bias", vec![64]),
+            mock_meta("model.layers.0.self_attn.v_proj.bias", vec![64]),
+        ]);
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "qwen2",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "intermediate_size": 128,
+                "attention_bias": true,
+                "tie_word_embeddings": false
+            })),
+        )
+        .unwrap();
+        assert!(config.attention_bias);
+        let module = build_model_ir(&config, &metas).unwrap();
+        let bias_nodes = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::BiasAdd(bias) => Some((bias.bias_name.as_str(), bias.dim)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bias_nodes,
+            vec![
+                ("model.layers.0.self_attn.q_proj.bias", 64),
+                ("model.layers.0.self_attn.k_proj.bias", 64),
+                ("model.layers.0.self_attn.v_proj.bias", 64),
+            ]
+        );
+    }
+
     /// `model_type` strings in config.json must route to the right
     /// `Architecture` enum variant. Smoke-tests every supported family so
     /// a future rename can't silently drop one.
@@ -1035,6 +1181,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
@@ -1086,6 +1233,7 @@ mod tests {
                 max_position_embeddings: 128,
                 rms_norm_eps: 1e-5,
                 sliding_window: 0,
+                attention_bias: false,
                 rope_theta: 10000.0,
                 tie_word_embeddings: false,
             };
@@ -1131,6 +1279,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: true,
         };
@@ -1200,6 +1349,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 4096,
+            attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
@@ -1253,6 +1403,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 4096,
+            attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };

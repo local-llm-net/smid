@@ -5,8 +5,8 @@
 //! codegen → nvcc → cubin → runtime pipeline end-to-end.
 
 use smid_ir::ops::{
-    Attention, DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, MatMul, Norm, Op,
-    Reduce, ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
+    Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, MatMul, Norm,
+    Op, Reduce, ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
 };
 
 /// Map a `DType` to its CUDA C type name.
@@ -45,6 +45,7 @@ pub fn emit_kernel_body_with_weights(op: &Op, name: &str, weight_data: Option<&[
         Op::Softmax(s) => emit_softmax_kernel(s, name),
         Op::Norm(n) => emit_norm_kernel(n, name),
         Op::Elementwise(e) => emit_elementwise_kernel(e, name),
+        Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
         Op::Gather(g) => emit_gather_kernel(g, name),
         Op::Reduce(r) => emit_reduce_kernel(r, name),
         Op::KvRead(k) => emit_kv_read_kernel(k, name),
@@ -54,6 +55,17 @@ pub fn emit_kernel_body_with_weights(op: &Op, name: &str, weight_data: Option<&[
         Op::RotaryPositionEmbedding(r) => emit_rope_kernel(r, name),
         Op::Attention(a) => emit_attention_kernel(a, name),
     }
+}
+
+fn emit_bias_add_kernel(bias: &BiasAdd, name: &str) -> String {
+    format!(
+        "__global__ void {name}(const float* input, const float* bias, float* output, uint32_t nelem) {{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nelem) output[i] = input[i] + bias[i % {dim}u];
+}}\n",
+        name = name,
+        dim = bias.dim
+    )
 }
 
 /// Minimum dimension for WMMA tensor cores.
@@ -1430,6 +1442,19 @@ mod tests {
         assert!(kernel.contains("allowed > 4096u"));
         assert!(kernel.contains("first = allowed - 4096u"));
         assert!(kernel.contains("for (uint32_t t0 = first;"));
+    }
+
+    #[test]
+    fn bias_add_kernel_broadcasts_last_dimension() {
+        let kernel = emit_bias_add_kernel(
+            &BiasAdd {
+                dim: 128,
+                bias_name: "q_proj.bias".into(),
+            },
+            "smid_kernel_bias",
+        );
+        assert!(kernel.contains("input[i] + bias[i % 128u]"));
+        assert!(kernel.contains("if (i < nelem)"));
     }
 
     #[test]

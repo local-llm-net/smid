@@ -312,6 +312,8 @@ pub struct Engine {
     /// compile time so the device Norm kernel never re-copies it per step.
     /// Empty unless a CUDA device is present. Tiny (hidden_dim floats).
     device_norm_gamma: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>>,
+    /// Per-BiasAdd-node learned vector, uploaded once for device execution.
+    device_bias: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>>,
     /// Max KV-cache row capacity for the device-resident cache (one value
     /// for all layers), sized from the module's
     /// `RotaryPositionEmbedding.max_position_embeddings` at compile time.
@@ -617,6 +619,8 @@ impl Engine {
         // `self.kernels` for non-MatMul ops when the flag is on.
         let mut device_norm_gamma: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>> =
             HashMap::new();
+        let mut device_bias: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<f32>> =
+            HashMap::new();
         // One capacity for all layers, taken from the module's RoPE op.
         let mut device_kv_capacity_rows: Option<u32> = None;
         for node in &module.nodes {
@@ -687,6 +691,12 @@ impl Engine {
                             }
                         }
                     }
+                    Op::BiasAdd(b) => {
+                        kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
+                        if let Some(host) = weights.get(&b.bias_name) {
+                            device_bias.insert(node.id, dev.htod_copy(host.clone())?);
+                        }
+                    }
                     Op::RotaryPositionEmbedding(r) => {
                         kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                         if device_kv_capacity_rows.is_none() {
@@ -712,6 +722,7 @@ impl Engine {
             device_weights_bf16,
             tc_kernels,
             device_norm_gamma,
+            device_bias,
             device_kv_capacity_rows,
         })
     }
@@ -1206,6 +1217,40 @@ impl Engine {
         self.finish_dev_matmul(dev, out_dev, dev_act)
     }
 
+    /// Device learned-bias broadcast. Kernel signature:
+    /// `(const float* input, const float* bias, float* output, uint32_t nelem)`.
+    fn exec_bias_add_dev(
+        &self,
+        node_id: NodeId,
+        input: &Activation,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_bias_add_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_bias_add_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        let Some(bias) = self.device_bias.get(&node_id) else {
+            anyhow::bail!("exec_bias_add_dev: no device bias for node {:?}", node_id);
+        };
+        let input_dev = input.device_arc(dev)?;
+        let nelem = input.len();
+        let mut output = dev.alloc_zeros::<f32>(nelem)?;
+        let block = 256u32;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((nelem as u32).div_ceil(block), 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.clone()
+                .launch(cfg, (input_dev.as_ref(), bias, &mut output, nelem as u32))?;
+        }
+        self.finish_dev_matmul(dev, output, dev_act)
+    }
+
     /// Device RoPE. Kernel signature:
     /// `(const float* x, float* out, uint32_t pos, uint32_t nelem)`. The
     /// per-head `head_dim` is baked into the kernel as a literal, so the
@@ -1413,6 +1458,7 @@ impl Engine {
                 device_weights_bf16: HashMap::new(),
                 tc_kernels: HashMap::new(),
                 device_norm_gamma: HashMap::new(),
+                device_bias: HashMap::new(),
                 device_kv_capacity_rows: None,
             });
         };
@@ -1451,6 +1497,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
+                    device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
                 })
             }
@@ -1467,6 +1514,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
+                    device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
                 })
             }
@@ -1511,6 +1559,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
+                    device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
                 });
             }
@@ -1537,6 +1586,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
+                    device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
                 });
             }
@@ -1589,6 +1639,7 @@ impl Engine {
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
             device_norm_gamma: HashMap::new(),
+            device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
         })
     }
@@ -1657,6 +1708,15 @@ impl Engine {
                         let g_dev = dev.htod_copy(g_host)?;
                         self.device_norm_gamma.insert(node.id, g_dev);
                     }
+                }
+                Op::BiasAdd(b) => {
+                    if self.device_bias.contains_key(&node.id) {
+                        continue;
+                    }
+                    let Some(host) = self.weights.get(&b.bias_name).cloned() else {
+                        continue;
+                    };
+                    self.device_bias.insert(node.id, dev.htod_copy(host)?);
                 }
                 Op::RotaryPositionEmbedding(r) => {
                     self.device_kv_capacity_rows
@@ -1752,6 +1812,7 @@ impl Engine {
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
             device_norm_gamma: HashMap::new(),
+            device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
         })
     }
@@ -2425,6 +2486,33 @@ impl Engine {
                         Activation::Host(run_elementwise_unary_cpu(&h, &ew.expr))
                     }
                 }
+                Op::BiasAdd(bias_add) => {
+                    let bias = weights.get(&bias_add.bias_name).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing bias weight {} for node {:?}",
+                            bias_add.bias_name,
+                            node.id
+                        )
+                    })?;
+                    let dim = bias_add.dim as usize;
+                    if bias.len() != dim {
+                        anyhow::bail!(
+                            "bias {} has {} values, expected {}",
+                            bias_add.bias_name,
+                            bias.len(),
+                            dim
+                        );
+                    }
+                    if dev_act
+                        && has_cuda_kernel(node.id)
+                        && self.device_bias.contains_key(&node.id)
+                    {
+                        self.exec_bias_add_dev(node.id, in0, dev_act)?
+                    } else {
+                        let input = in0.host_view(dev)?;
+                        Activation::Host(run_bias_add_cpu(&input, bias, dim))
+                    }
+                }
                 Op::Gather(g) => {
                     // Embedding lookup — stays on the host. The IR
                     // builder doesn't tag the Gather node with a
@@ -2805,6 +2893,7 @@ impl Engine {
                 Op::Softmax(_) => "Softmax",
                 Op::Norm(_) => "Norm",
                 Op::Elementwise(_) => "Elementwise",
+                Op::BiasAdd(_) => "BiasAdd",
                 Op::Gather(_) => "Gather",
                 Op::Reduce(_) => "Reduce",
                 Op::RotaryPositionEmbedding(_) => "RotaryPositionEmbedding",
@@ -3005,6 +3094,14 @@ fn run_matmul_cpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32
         }
     }
     c
+}
+
+fn run_bias_add_cpu(input: &[f32], bias: &[f32], dim: usize) -> Vec<f32> {
+    input
+        .iter()
+        .enumerate()
+        .map(|(index, value)| value + bias[index % dim])
+        .collect()
 }
 
 /// CPU reference: `C = A @ W^T`, where `W` has the HuggingFace
@@ -3604,6 +3701,59 @@ mod tests {
         assert_eq!(attention_window_start(8192, 0), 0);
         assert_eq!(attention_window_start(2, 4096), 0);
         assert_eq!(attention_window_start(8192, 4096), 4096);
+    }
+
+    #[test]
+    fn bias_add_broadcasts_over_prefill_rows() {
+        assert_eq!(
+            run_bias_add_cpu(&[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0], 2),
+            vec![11.0, 22.0, 13.0, 24.0]
+        );
+    }
+
+    #[test]
+    fn bias_add_executes_from_binary_weight() {
+        use smid_ir::binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry};
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::BiasAdd(smid_ir::ops::BiasAdd {
+                    dim: 2,
+                    bias_name: "q_proj.bias".into(),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let ir = smid_ir::archive::serialize(&module).unwrap();
+        let bias = [10.0f32, 20.0];
+        let mut raw = ir.clone();
+        let offset = raw.len() as u64;
+        for value in bias {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut binary = SmidBinary::new("bias-test");
+        binary.ir_offset = 0;
+        binary.ir_size = ir.len() as u64;
+        binary.weight_data_offset = offset;
+        binary.weight_data_size = 8;
+        binary.weight_entries.push(WeightEntry {
+            name: "q_proj.bias".into(),
+            hash: [0; 32],
+            shape: vec![2],
+            dtype: DType::F32,
+            offset,
+            size: 8,
+        });
+        let bytes = serialize_binary(&binary, &raw).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let engine = Engine::from_binary(&archive).unwrap();
+        let output = engine
+            .run_module(&HashMap::from([(TensorId(0), vec![1.0, 2.0, 3.0, 4.0])]))
+            .unwrap();
+        assert_eq!(output, vec![11.0, 22.0, 13.0, 24.0]);
     }
 
     /// `build_fusion_index` (task #63 resolver) folds an

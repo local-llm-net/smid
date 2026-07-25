@@ -17,6 +17,8 @@ pub enum OpKind {
     Norm,
     /// Elementwise scalar expression.
     Elementwise,
+    /// Learned broadcast bias addition.
+    BiasAdd,
     /// Embedding-table gather.
     Gather,
     /// Tensor reduction.

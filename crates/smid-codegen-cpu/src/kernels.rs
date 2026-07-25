@@ -8,8 +8,8 @@
 //! Phase 3: templates are naive but correct.  Optimisation is Phase 3.5+.
 
 use smid_ir::ops::{
-    DType, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding,
-    Softmax,
+    BiasAdd, DType, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
+    RotaryPositionEmbedding, Softmax,
 };
 
 use crate::target::{CpuArch, CpuTarget};
@@ -60,6 +60,7 @@ fn emit_amx_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::Softmax(s) => emit_amx_softmax_kernel(s, name),
         Op::Norm(n) => emit_amx_norm_kernel(n, name),
         Op::Elementwise(e) => emit_amx_elementwise_kernel(e, name),
+        Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
         Op::Gather(g) => emit_amx_gather_kernel(g, name),
         Op::Reduce(r) => emit_amx_reduce_kernel(r, name),
         Op::RotaryPositionEmbedding(r) => emit_amx_rope_kernel(r, name),
@@ -415,6 +416,7 @@ fn emit_avx512_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::Softmax(s) => emit_avx512_softmax_kernel(s, name, elements_per_vec),
         Op::Norm(n) => emit_avx512_norm_kernel(n, name, elements_per_vec),
         Op::Elementwise(e) => emit_avx512_elementwise_kernel(e, name),
+        Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
         Op::Gather(g) => emit_avx512_gather_kernel(g, name),
         Op::Reduce(r) => emit_avx512_reduce_kernel(r, name),
         Op::RotaryPositionEmbedding(r) => emit_amx_rope_kernel(r, name),
@@ -561,6 +563,7 @@ fn emit_sve2_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::Softmax(s) => emit_sve2_softmax_kernel(s, name),
         Op::Norm(n) => emit_sve2_norm_kernel(n, name),
         Op::Elementwise(e) => emit_sve2_elementwise_kernel(e, name),
+        Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
         Op::Gather(g) => emit_sve2_gather_kernel(g, name),
         Op::Reduce(r) => emit_sve2_reduce_kernel(r, name),
         Op::RotaryPositionEmbedding(r) => emit_sve2_rope_kernel(r, name),
@@ -878,12 +881,25 @@ void {name}(const float* in, const float* gamma, const float* beta, float* out, 
                 body = body
             )
         }
+        Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
         _ => format!(
             "#include <Accelerate/Accelerate.h>\n\
 void {name}(void) {{ /* Apple Accelerate stub — Phase 3 */ }}\n",
             name = name
         ),
     }
+}
+
+fn emit_bias_add_kernel(bias: &BiasAdd, name: &str) -> String {
+    format!(
+        "void {name}(const float* input, const float* bias, float* output, uint32_t nelem) {{\n\
+    for (uint32_t i = 0; i < nelem; ++i) {{\n\
+        output[i] = input[i] + bias[i % {dim}u];\n\
+    }}\n\
+}}\n",
+        name = name,
+        dim = bias.dim
+    )
 }
 
 #[cfg(test)]

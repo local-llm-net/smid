@@ -52,6 +52,7 @@ pub fn op_cost(op: &Op, target: &Target) -> f64 {
             // Bandwidth-bound: ~1 FLOP/element.
             0.001 // very cheap relative to matmul
         }
+        Op::BiasAdd(_) => 0.001,
         Op::Gather(g) => {
             let bytes = (g.vocab_size * g.embedding_dim) as f64 * 4.0 / 1e9;
             (bytes / bw).max(0.001)
