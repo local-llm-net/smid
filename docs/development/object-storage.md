@@ -90,6 +90,21 @@ The S3 client reads five env vars. `smid_storage::S3ObjectStore::from_s3_env()` 
 
 The AWS SDK requires the region string for sigv4. For B2 the region in the endpoint URL must match the `S3_REGION` value or signatures fail; for Hetzner the value is signed but ignored by the server.
 
+For local use, copy the checked-in template to the repository root, fill it
+without committing it, and export its values into the current shell:
+
+```sh
+cp scripts/.env.example .env.local
+$EDITOR .env.local
+set -a
+source .env.local
+set +a
+```
+
+The raw smoke script auto-loads root `.env.local`; the `smid` CLI intentionally
+uses only its process environment. Never paste secrets into progress entries,
+campaign YAML, shell history, or command arguments.
+
 ### Default: Backblaze B2 `smid-test` (`us-west-000`)
 
 The smoke phase uses a single B2 bucket named `smid-test` in region `us-west-000` (B2 regions are pinned per account — the operator's account happens to be in `us-west-000`, not `us-west-004`). Helpers:

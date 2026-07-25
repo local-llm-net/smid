@@ -15,6 +15,7 @@ dist/
 .scratch/
 hf-reference/
 .hf-cache/
+build*/
 
 # Local secrets & smoke artefacts
 .aws-credentials.local
