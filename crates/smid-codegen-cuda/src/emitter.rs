@@ -547,6 +547,8 @@ mod tests {
                         has_gamma: true,
                         has_beta: false,
                         gamma_name: None,
+                        epsilon: 1e-5,
+                        gamma_offset: 0.0,
                     }),
                     inputs: vec![TensorId(2)],
                     outputs: vec![TensorId(3)],

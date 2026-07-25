@@ -116,6 +116,8 @@ pub fn elementwise_unary_f32(a: &[f32], expr: &smid_ir::ops::ElementwiseExpr) ->
                 }
             }
             smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
+            smid_ir::ops::ElementwiseExpr::Scale(scale) => v * scale,
+            smid_ir::ops::ElementwiseExpr::SoftCap(cap) => cap * (v / cap).tanh(),
             _ => v,
         })
         .collect()

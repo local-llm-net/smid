@@ -111,6 +111,8 @@ impl ModuleCase {
                     has_gamma: false,
                     has_beta: false,
                     gamma_name: None,
+                    epsilon: 1e-5,
+                    gamma_offset: 0.0,
                 }),
                 inputs: vec![TensorId(0)],
                 outputs: vec![TensorId(1)],

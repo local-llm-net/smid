@@ -172,9 +172,9 @@ fn emit_amx_softmax_kernel(_s: &Softmax, name: &str) -> String {
 fn emit_amx_norm_kernel(n: &Norm, name: &str) -> String {
     let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
     let gamma_load = if n.has_gamma {
-        "float g = gamma[i];"
+        format!("float g = gamma[i] + {:e}f;", n.gamma_offset)
     } else {
-        "float g = 1.0f;"
+        "float g = 1.0f;".to_owned()
     };
     let beta_load = if n.has_beta {
         "float b = beta[i];"
@@ -184,21 +184,17 @@ fn emit_amx_norm_kernel(n: &Norm, name: &str) -> String {
     format!(
         "void {name}(const float* in, const float* gamma, const float* beta, float* out, uint32_t size) {{\n\
     for (uint32_t row = 0; row < size; ++row) {{\n\
-        float sum = 0.0f;\n\
         float sum_sq = 0.0f;\n\
         for (uint32_t i = 0; i < {norm_size}; ++i) {{\n\
             float v = in[row * {norm_size} + i];\n\
-            sum += v;\n\
             sum_sq += v * v;\n\
         }}\n\
-        float mean = sum / {norm_size};\n\
-        float var = sum_sq / {norm_size} - mean * mean;\n\
-        float inv_rms = 1.0f / sqrtf(var + 1e-5f);\n\
+        float inv_rms = 1.0f / sqrtf(sum_sq / {norm_size} + {epsilon:e}f);\n\
         for (uint32_t i = 0; i < {norm_size}; ++i) {{\n\
             float v = in[row * {norm_size} + i];\n\
             {gamma_load}\n\
             {beta_load}\n\
-            out[row * {norm_size} + i] = (v - mean) * inv_rms * g + b;\n\
+            out[row * {norm_size} + i] = v * inv_rms * g + b;\n\
         }}\n\
     }}\n\
 }}\n",
@@ -206,20 +202,25 @@ fn emit_amx_norm_kernel(n: &Norm, name: &str) -> String {
         norm_size = norm_size,
         gamma_load = gamma_load,
         beta_load = beta_load,
+        epsilon = n.epsilon,
     )
 }
 
 fn emit_amx_elementwise_kernel(e: &smid_ir::ops::Elementwise, name: &str) -> String {
-    let body = match e.expr {
-        ElementwiseExpr::Silu => "float v = a[i]; out[i] = v / (1.0f + expf(-v));",
-        ElementwiseExpr::Gelu => "float v = a[i]; float cdf = 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); out[i] = v * cdf;",
-        ElementwiseExpr::Relu => "float v = a[i]; out[i] = v > 0.0f ? v : 0.0f;",
-        ElementwiseExpr::Add => "out[i] = a[i] + b[i];",
-        ElementwiseExpr::Mul => "out[i] = a[i] * b[i];",
-        ElementwiseExpr::Rsqrt => "out[i] = 1.0f / sqrtf(a[i]);",
+    let body = match &e.expr {
+        ElementwiseExpr::Silu => "float v = a[i]; out[i] = v / (1.0f + expf(-v));".to_owned(),
+        ElementwiseExpr::Gelu => "float v = a[i]; float cdf = 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); out[i] = v * cdf;".to_owned(),
+        ElementwiseExpr::Relu => "float v = a[i]; out[i] = v > 0.0f ? v : 0.0f;".to_owned(),
+        ElementwiseExpr::Add => "out[i] = a[i] + b[i];".to_owned(),
+        ElementwiseExpr::Mul => "out[i] = a[i] * b[i];".to_owned(),
+        ElementwiseExpr::Rsqrt => "out[i] = 1.0f / sqrtf(a[i]);".to_owned(),
+        ElementwiseExpr::Scale(scale) => format!("out[i] = a[i] * {scale:e}f;"),
+        ElementwiseExpr::SoftCap(cap) => {
+            format!("out[i] = {cap:e}f * tanhf(a[i] / {cap:e}f);")
+        }
     };
 
-    let sig = match e.expr {
+    let sig = match &e.expr {
         ElementwiseExpr::Add | ElementwiseExpr::Mul => {
             format!("void {name}(const float* a, const float* b, float* out, uint32_t n)")
         }
@@ -834,48 +835,61 @@ void {name}(const float* in, float* out, uint32_t dim) {{\n\
         ),
         Op::Norm(n) => {
             let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
+            let gamma_offset = n.gamma_offset;
+            let epsilon = n.epsilon;
             format!(
                 "#include <Accelerate/Accelerate.h>\n\
 void {name}(const float* in, const float* gamma, const float* beta, float* out, uint32_t size) {{\n\
     for (uint32_t row = 0; row < size; ++row) {{\n\
-        float mean, var;\n\
-        vDSP_normalize(in + row * {norm_size}, 1, NULL, 1, &mean, &var, ({norm_size}));\n\
+        float sum_sq = 0.0f;\n\
+        for (uint32_t i = 0; i < {norm_size}; ++i) {{ float v = in[row * {norm_size} + i]; sum_sq += v * v; }}\n\
+        float inv_rms = 1.0f / sqrtf(sum_sq / {norm_size} + {epsilon:e}f);\n\
         for (uint32_t i = 0; i < {norm_size}; ++i) {{\n\
-            float g = gamma ? gamma[i] : 1.0f;\n\
+            float g = gamma ? gamma[i] + {gamma_offset:e}f : 1.0f;\n\
             float b = beta ? beta[i] : 0.0f;\n\
-            out[row * {norm_size} + i] = (in[row * {norm_size} + i] - mean) / var * g + b;\n\
+            out[row * {norm_size} + i] = in[row * {norm_size} + i] * inv_rms * g + b;\n\
         }}\n\
     }}\n\
 }}\n",
                 name = name,
-                norm_size = norm_size
+                norm_size = norm_size,
+                epsilon = epsilon,
+                gamma_offset = gamma_offset,
             )
         }
         Op::Elementwise(e) => {
-            let (sig, body) = match e.expr {
+            let (sig, body) = match &e.expr {
                 smid_ir::ops::ElementwiseExpr::Silu => (
                     format!("void {name}(const float* a, float* out, uint32_t n)"),
-                    "for (uint32_t i = 0; i < n; ++i) { float v = a[i]; out[i] = v / (1.0f + expf(-v)); }",
+                    "for (uint32_t i = 0; i < n; ++i) { float v = a[i]; out[i] = v / (1.0f + expf(-v)); }".to_owned(),
                 ),
                 smid_ir::ops::ElementwiseExpr::Gelu => (
                     format!("void {name}(const float* a, float* out, uint32_t n)"),
-                    "for (uint32_t i = 0; i < n; ++i) { float v = a[i]; out[i] = v * 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); }",
+                    "for (uint32_t i = 0; i < n; ++i) { float v = a[i]; out[i] = v * 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); }".to_owned(),
                 ),
                 smid_ir::ops::ElementwiseExpr::Relu => (
                     format!("void {name}(const float* a, float* out, uint32_t n)"),
-                    "float thresh = 0.0f; vDSP_vthr(a, 1, &thresh, out, 1, n);",
+                    "float thresh = 0.0f; vDSP_vthr(a, 1, &thresh, out, 1, n);".to_owned(),
                 ),
                 smid_ir::ops::ElementwiseExpr::Add => (
                     format!("void {name}(const float* a, const float* b, float* out, uint32_t n)"),
-                    "vDSP_vadd(a, 1, b, 1, out, 1, n);",
+                    "vDSP_vadd(a, 1, b, 1, out, 1, n);".to_owned(),
                 ),
                 smid_ir::ops::ElementwiseExpr::Mul => (
                     format!("void {name}(const float* a, const float* b, float* out, uint32_t n)"),
-                    "vDSP_vmul(a, 1, b, 1, out, 1, n);",
+                    "vDSP_vmul(a, 1, b, 1, out, 1, n);".to_owned(),
                 ),
                 smid_ir::ops::ElementwiseExpr::Rsqrt => (
                     format!("void {name}(const float* a, float* out, uint32_t n)"),
-                    "vDSP_vrsqrt(a, 1, out, 1, n);",
+                    "vDSP_vrsqrt(a, 1, out, 1, n);".to_owned(),
+                ),
+                smid_ir::ops::ElementwiseExpr::Scale(scale) => (
+                    format!("void {name}(const float* a, float* out, uint32_t n)"),
+                    format!("for (uint32_t i = 0; i < n; ++i) {{ out[i] = a[i] * {scale:e}f; }}"),
+                ),
+                smid_ir::ops::ElementwiseExpr::SoftCap(cap) => (
+                    format!("void {name}(const float* a, float* out, uint32_t n)"),
+                    format!("for (uint32_t i = 0; i < n; ++i) {{ out[i] = {cap:e}f * tanhf(a[i] / {cap:e}f); }}"),
                 ),
             };
             format!(
@@ -1021,6 +1035,8 @@ mod tests {
             has_gamma: true,
             has_beta: false,
             gamma_name: None,
+            epsilon: 1e-5,
+            gamma_offset: 0.0,
         });
         let kernel = emit_cpu_kernel(&op, "test_norm", &target);
         assert!(kernel.contains("inv_rms"));

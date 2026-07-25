@@ -2490,7 +2490,14 @@ impl Engine {
                             .and_then(|name| weights.get(name))
                             .map(|v| v.as_slice());
                         let h = in0.host_view(dev)?;
-                        Activation::Host(run_rms_norm_cpu(&h, norm_size, gamma, norm.has_beta))
+                        Activation::Host(run_rms_norm_cpu(
+                            &h,
+                            norm_size,
+                            gamma,
+                            norm.has_beta,
+                            norm.epsilon,
+                            norm.gamma_offset,
+                        ))
                     }
                 }
                 Op::Elementwise(ew) => {
@@ -3287,11 +3294,18 @@ fn run_softmax_cpu(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
 /// prefill) was a contributor to the eos-token saturation we saw on
 /// the L3 box. Beta is unused on RMSNorm; it's a hook for future
 /// LayerNorm support.
-fn run_rms_norm_cpu(x: &[f32], norm_size: usize, gamma: Option<&[f32]>, _beta: bool) -> Vec<f32> {
+fn run_rms_norm_cpu(
+    x: &[f32],
+    norm_size: usize,
+    gamma: Option<&[f32]>,
+    _beta: bool,
+    epsilon: f32,
+    gamma_offset: f32,
+) -> Vec<f32> {
     let mut out = x.to_vec();
     for row in out.chunks_exact_mut(norm_size) {
         let sum_sq: f32 = row.iter().map(|v| v * v).sum();
-        let rms = (sum_sq / norm_size as f32 + 1e-5f32).sqrt();
+        let rms = (sum_sq / norm_size as f32 + epsilon).sqrt();
         let inv_rms = 1.0 / rms;
         for value in row.iter_mut() {
             *value *= inv_rms;
@@ -3300,7 +3314,7 @@ fn run_rms_norm_cpu(x: &[f32], norm_size: usize, gamma: Option<&[f32]>, _beta: b
             // gamma length should match norm_size; clamp defensively in
             // case the IR / weight pair was constructed inconsistently.
             for (value, scale) in row.iter_mut().zip(g) {
-                *value *= scale;
+                *value *= scale + gamma_offset;
             }
         }
     }
@@ -3344,6 +3358,8 @@ fn run_elementwise_unary_cpu(a: &[f32], expr: &smid_ir::ops::ElementwiseExpr) ->
                 }
             }
             smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
+            smid_ir::ops::ElementwiseExpr::Scale(scale) => v * scale,
+            smid_ir::ops::ElementwiseExpr::SoftCap(cap) => cap * (v / cap).tanh(),
             _ => v,
         })
         .collect()
@@ -3527,7 +3543,7 @@ impl RequestKvCache {
 ///
 /// Math: for each Q-head `h` (groups of `num_heads / num_kv_heads`
 /// share a KV head):
-///   scores_h = Q_h · K_visible^T / sqrt(head_dim)
+///   scores_h = softcap((Q_h · K_visible^T) * score_scale)
 ///   weights_h = softmax(scores_h)
 ///   out_h = sum_t weights_h[t] · V_visible[t]
 ///
@@ -3554,7 +3570,7 @@ fn run_attention_with_cache(
     let seq_len = layer.step_count as usize;
     let first = attention_window_start(seq_len, attn.window_size);
     let kv_per_step = num_kv_heads * head_dim;
-    let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
+    let score_scale = attn.score_scale;
     let group = num_heads / num_kv_heads.max(1);
     let mut out = vec![0.0f32; num_heads * head_dim];
     for h in 0..num_heads {
@@ -3568,7 +3584,11 @@ fn run_attention_with_cache(
             for d in 0..head_dim {
                 dot += q_now[q_off + d] * layer.k[k_off + d];
             }
-            scores.push(dot * inv_sqrt_d);
+            let mut score = dot * score_scale;
+            if attn.score_softcap > 0.0 {
+                score = attn.score_softcap * (score / attn.score_softcap).tanh();
+            }
+            scores.push(score);
         }
         // 2. softmax.
         let mut max_s = f32::NEG_INFINITY;
@@ -3633,7 +3653,7 @@ fn run_attention_multi_token_with_cache(
     layer.v.extend_from_slice(v_now);
     layer.step_count += num_rows as u32;
 
-    let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
+    let score_scale = attn.score_scale;
     let group = num_heads / num_kv_heads.max(1);
     let mut out = vec![0.0f32; num_rows * q_per_row];
 
@@ -3652,7 +3672,11 @@ fn run_attention_multi_token_with_cache(
                 for d in 0..head_dim {
                     dot += q_now[q_off + d] * layer.k[k_off + d];
                 }
-                scores.push(dot * inv_sqrt_d);
+                let mut score = dot * score_scale;
+                if attn.score_softcap > 0.0 {
+                    score = attn.score_softcap * (score / attn.score_softcap).tanh();
+                }
+                scores.push(score);
             }
             let mut max_s = f32::NEG_INFINITY;
             for &s in &scores {
@@ -3735,6 +3759,8 @@ mod tests {
             head_dim: 1,
             cache_id: 0,
             window_size: 2,
+            score_scale: 1.0,
+            score_softcap: 0.0,
         };
         let mut cache = RequestKvCache::default();
 
@@ -3756,6 +3782,8 @@ mod tests {
             head_dim: 1,
             cache_id: 0,
             window_size: 2,
+            score_scale: 1.0,
+            score_softcap: 0.0,
         };
         let mut cache = RequestKvCache::default();
         let output = run_attention_multi_token_with_cache(
@@ -3767,6 +3795,35 @@ mod tests {
             3,
         );
         assert_eq!(output, vec![1.0, 2.0, 4.0]);
+    }
+
+    #[test]
+    fn attention_applies_checkpoint_scale_and_softcap_before_softmax() {
+        let attention = Attention {
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            cache_id: 0,
+            window_size: 0,
+            score_scale: 1.0,
+            score_softcap: 1.0,
+        };
+        let mut cache = RequestKvCache::default();
+        let _ = run_attention_with_cache(&attention, &[1.0], &[1.0], &[1.0], &mut cache);
+        let output = run_attention_with_cache(&attention, &[10.0], &[2.0], &[3.0], &mut cache);
+        assert!(
+            (output[0] - 2.0).abs() < 1e-4,
+            "soft-capped scores should be nearly equal, got {:?}",
+            output
+        );
+    }
+
+    #[test]
+    fn rms_norm_honors_epsilon_and_gemma_gamma_offset() {
+        let output = run_rms_norm_cpu(&[3.0, 4.0], 2, Some(&[0.0, 1.0]), false, 0.0, 1.0);
+        let inv_rms = (12.5f32).sqrt().recip();
+        assert!((output[0] - 3.0 * inv_rms).abs() < 1e-6);
+        assert!((output[1] - 8.0 * inv_rms).abs() < 1e-6);
     }
 
     #[test]
@@ -4385,6 +4442,8 @@ mod tests {
                 has_gamma: false,
                 has_beta: false,
                 gamma_name: None,
+                epsilon: 1e-5,
+                gamma_offset: 0.0,
             }),
             inputs: vec![t_up],
             outputs: vec![t_normed],

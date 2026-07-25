@@ -60,7 +60,7 @@ pub enum Op {
     /// Multi-head attention with an external KV cache. Inputs are
     /// `(Q, K, V)` projections of the current step's token; the op
     /// appends K and V to the layer's cache (keyed by `cache_id`) and
-    /// computes `softmax(Q · K_history^T / sqrt(head_dim)) · V_history`,
+    /// computes `softmax(softcap((Q · K_history^T) * score_scale)) · V_history`,
     /// outputting a flat `(num_heads * head_dim)` tensor that feeds
     /// the o_proj MatMul.
     ///
@@ -130,6 +130,17 @@ pub struct Norm {
     /// for synthetic IR built without a checkpoint, in which case the
     /// engine treats gamma as 1 (the historical behaviour).
     pub gamma_name: Option<String>,
+    /// Epsilon added to the per-row mean square before reciprocal square
+    /// root. This is checkpoint-defined (`1e-5` for many Llama-family
+    /// models, `1e-6` for Gemma 2) and therefore must not be hard-coded by
+    /// a backend.
+    pub epsilon: f32,
+    /// Constant added to each learned gamma element before multiplication.
+    ///
+    /// Most RMSNorm checkpoints use `0.0`. Gemma 2 initializes its stored
+    /// weights around zero and evaluates with `(1 + weight)`, so it uses
+    /// `1.0`.
+    pub gamma_offset: f32,
 }
 
 /// Elementwise operation parameterized by a small DSL.
@@ -178,6 +189,10 @@ pub enum ElementwiseExpr {
     Mul,
     /// Reciprocal square root.
     Rsqrt,
+    /// Multiply every element by a compile-time scalar.
+    Scale(f32),
+    /// Symmetric tanh soft-cap: `cap * tanh(x / cap)`.
+    SoftCap(f32),
 }
 
 /// Embedding / gather lookup.
@@ -233,6 +248,13 @@ pub struct Attention {
     /// sliding-window attention as used by Mistral: query position `p`
     /// attends to `[max(0, p + 1 - window_size), p]`.
     pub window_size: u32,
+    /// Multiplicative scale applied to each Q·K score before softmax.
+    /// Standard attention uses `head_dim^-0.5`; Gemma 2 uses
+    /// `query_pre_attn_scalar^-0.5`.
+    pub score_scale: f32,
+    /// Symmetric tanh soft-cap applied after score scaling and before
+    /// softmax. `0.0` disables soft-capping.
+    pub score_softcap: f32,
 }
 
 /// KV cache read.

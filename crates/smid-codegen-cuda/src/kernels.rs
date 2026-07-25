@@ -415,9 +415,9 @@ fn emit_norm_kernel(n: &Norm, name: &str) -> String {
 
     let gamma_arg = if has_gamma { "const float* gamma," } else { "" };
     let gamma_load = if has_gamma {
-        "float g = gamma[i];"
+        format!("float g = gamma[i] + {:e}f;", n.gamma_offset)
     } else {
-        "float g = 1.0f;"
+        "float g = 1.0f;".to_owned()
     };
 
     // Block size: round up to a multiple of 32 (one warp) but cap at 256.
@@ -465,7 +465,7 @@ fn emit_norm_kernel(n: &Norm, name: &str) -> String {
         if (lane == 0) warp_sums[0] = total;
     }}
     __syncthreads();
-    float inv_rms = rsqrtf(warp_sums[0] / (float)N + 1e-5f);
+    float inv_rms = rsqrtf(warp_sums[0] / (float)N + {epsilon:e}f);
 
     // Phase 4: all threads write their strided slice of the output.
     for (uint32_t i = tid; i < N; i += blockDim.x) {{
@@ -477,21 +477,26 @@ fn emit_norm_kernel(n: &Norm, name: &str) -> String {
         name = name,
         norm_size = norm_size,
         gamma_arg = gamma_arg,
-        gamma_load = gamma_load
+        gamma_load = gamma_load,
+        epsilon = n.epsilon,
     )
 }
 
 fn emit_elementwise_kernel(e: &Elementwise, name: &str) -> String {
-    let body = match e.expr {
-        ElementwiseExpr::Silu => "float v = a[i]; out[i] = v / (1.0f + expf(-v));",
-        ElementwiseExpr::Gelu => "float v = a[i]; float cdf = 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); out[i] = v * cdf;",
-        ElementwiseExpr::Relu => "float v = a[i]; out[i] = v > 0.0f ? v : 0.0f;",
-        ElementwiseExpr::Add => "out[i] = a[i] + b[i];",
-        ElementwiseExpr::Mul => "out[i] = a[i] * b[i];",
-        ElementwiseExpr::Rsqrt => "out[i] = rsqrtf(a[i]);",
+    let body = match &e.expr {
+        ElementwiseExpr::Silu => "float v = a[i]; out[i] = v / (1.0f + expf(-v));".to_owned(),
+        ElementwiseExpr::Gelu => "float v = a[i]; float cdf = 0.5f * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))); out[i] = v * cdf;".to_owned(),
+        ElementwiseExpr::Relu => "float v = a[i]; out[i] = v > 0.0f ? v : 0.0f;".to_owned(),
+        ElementwiseExpr::Add => "out[i] = a[i] + b[i];".to_owned(),
+        ElementwiseExpr::Mul => "out[i] = a[i] * b[i];".to_owned(),
+        ElementwiseExpr::Rsqrt => "out[i] = rsqrtf(a[i]);".to_owned(),
+        ElementwiseExpr::Scale(scale) => format!("out[i] = a[i] * {scale:e}f;"),
+        ElementwiseExpr::SoftCap(cap) => {
+            format!("out[i] = {cap:e}f * tanhf(a[i] / {cap:e}f);")
+        }
     };
 
-    let sig = match e.expr {
+    let sig = match &e.expr {
         ElementwiseExpr::Add | ElementwiseExpr::Mul => {
             format!(
                 "__global__ void {name}(const float* a, const float* b, float* out, uint32_t n)"
@@ -685,7 +690,8 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     uint32_t first = 0u;
     if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
 
-    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+    const float score_scale = {score_scale:e}f;
+    const float score_softcap = {score_softcap:e}f;
 
     __shared__ float q_tile[{head_dim}];
     __shared__ float k_tile[{Bc} * {head_dim}];
@@ -726,7 +732,9 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
             for (uint32_t d = 0; d < head_dim; ++d) {{
                 s += q_tile[d] * k_tile[t * head_dim + d];
             }}
-            s_score[t] = s * inv_sqrt_d;
+            s *= score_scale;
+            if (score_softcap > 0.0f) s = score_softcap * tanhf(s / score_softcap);
+            s_score[t] = s;
         }}
         __syncthreads();
 
@@ -754,6 +762,8 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
         window_size = a.window_size,
+        score_scale = a.score_scale,
+        score_softcap = a.score_softcap,
         Bc = BC,
     )
 }
@@ -907,7 +917,7 @@ __global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem)
 ///     attends through itself, starting at zero for global attention or
 ///     at the configured sliding-window boundary.
 ///   - GQA: Q head `h` maps to KV head `h / (num_heads / num_kv_heads)`.
-///   - Scaling: `1 / sqrt(head_dim)`.
+///   - Scaling and optional tanh softcap are baked from the attention op.
 ///   - Output: `(num_rows, num_heads * head_dim)` flat, feeding o_proj.
 ///
 /// Kernel signature (the engine dispatch — registering + launching
@@ -962,7 +972,8 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     uint32_t first = 0u;
     if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
 
-    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+    const float score_scale = {score_scale:e}f;
+    const float score_softcap = {score_softcap:e}f;
 
     // Q tile in shared memory (this block owns one Q row, one Q head).
     // K/V tiles loaded once per K-tile from global memory.
@@ -1004,7 +1015,9 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
             for (uint32_t d = 0; d < head_dim; ++d) {{
                 s += q_tile[d] * k_tile[t * head_dim + d];
             }}
-            s_score[t] = s * inv_sqrt_d;
+            s *= score_scale;
+            if (score_softcap > 0.0f) s = score_softcap * tanhf(s / score_softcap);
+            s_score[t] = s;
         }}
         __syncthreads();
 
@@ -1035,6 +1048,8 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
         window_size = a.window_size,
+        score_scale = a.score_scale,
+        score_softcap = a.score_softcap,
         Bc = BC,
     )
 }
@@ -1416,6 +1431,8 @@ mod tests {
             head_dim: 128,
             cache_id: 0,
             window_size: 4096,
+            score_scale: 128.0f32.sqrt().recip(),
+            score_softcap: 0.0,
         };
         let kernel = emit_attention_kernel(&a, "smid_kernel_attn");
         // Real __global__ kernel, not the no-op stub.
@@ -1440,9 +1457,8 @@ mod tests {
         // GQA repeat: Q head -> KV head mapping.
         assert!(kernel.contains("group = num_heads /"));
         assert!(kernel.contains("kv_h = q_head / group"));
-        // Attention scaling 1/sqrt(head_dim).
-        assert!(kernel.contains("inv_sqrt_d"));
-        assert!(kernel.contains("sqrtf((float)head_dim)"));
+        // Attention scaling is checkpoint-defined and baked into the kernel.
+        assert!(kernel.contains("const float score_scale"));
         // Output layout: (num_rows, num_heads, head_dim) flat.
         assert!(kernel.contains("(q_row * num_heads + q_head) * head_dim + tid"));
     }
@@ -1456,6 +1472,8 @@ mod tests {
             head_dim: 128,
             cache_id: 0,
             window_size: 4096,
+            score_scale: 128.0f32.sqrt().recip(),
+            score_softcap: 0.0,
         };
         let kernel = emit_batched_attention_kernel(&attention, "smid_kernel_batched_attn");
         assert!(kernel.contains("allowed > 4096u"));
@@ -1536,6 +1554,8 @@ mod tests {
                 has_gamma: true,
                 has_beta: true, // must be ignored
                 gamma_name: Some("g".into()),
+                epsilon: 1e-5,
+                gamma_offset: 0.0,
             },
             "smid_kernel_n",
         );
@@ -1565,6 +1585,8 @@ mod tests {
                 has_gamma: true,
                 has_beta: false,
                 gamma_name: Some("g".into()),
+                epsilon: 1e-5,
+                gamma_offset: 0.0,
             },
             "smid_kernel_n",
         );

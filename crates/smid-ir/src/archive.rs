@@ -29,7 +29,7 @@ pub const RKYV_MAJOR: u32 = 0;
 ///
 /// Old `.smid` binaries below the current version won't parse;
 /// recompile from the checkpoint.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.

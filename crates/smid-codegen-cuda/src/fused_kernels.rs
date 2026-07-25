@@ -269,6 +269,10 @@ fn emit_fused_elementwise_inline(
         ElementwiseExpr::Add => format!("{} = {} + {};", reg, a, inputs[1]),
         ElementwiseExpr::Mul => format!("{} = {} * {};", reg, a, inputs[1]),
         ElementwiseExpr::Rsqrt => format!("{} = rsqrtf({});", reg, a),
+        ElementwiseExpr::Scale(scale) => format!("{} = {} * {:e}f;", reg, a, scale),
+        ElementwiseExpr::SoftCap(cap) => {
+            format!("{} = {:e}f * tanhf({} / {:e}f);", reg, cap, a, cap)
+        }
     };
 
     let mut out = format!("    float {};\n    {};\n", reg, body);

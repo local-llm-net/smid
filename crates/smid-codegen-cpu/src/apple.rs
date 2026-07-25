@@ -90,9 +90,9 @@ void {name}(const float* in, float* out, uint32_t dim) {{\n\
 fn emit_apple_norm_kernel(n: &Norm, name: &str) -> String {
     let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
     let gamma_load = if n.has_gamma {
-        "float g = gamma[i];"
+        format!("float g = gamma[i] + {:e}f;", n.gamma_offset)
     } else {
-        "float g = 1.0f;"
+        "float g = 1.0f;".to_owned()
     };
     let beta_load = if n.has_beta {
         "float b = beta[i];"
@@ -103,21 +103,17 @@ fn emit_apple_norm_kernel(n: &Norm, name: &str) -> String {
         "#include <Accelerate/Accelerate.h>\n\
 void {name}(const float* in, const float* gamma, const float* beta, float* out, uint32_t size) {{\n\
     for (uint32_t row = 0; row < size; ++row) {{\n\
-        float sum = 0.0f;\n\
         float sum_sq = 0.0f;\n\
         for (uint32_t i = 0; i < {norm_size}; ++i) {{\n\
             float v = in[row * {norm_size} + i];\n\
-            sum += v;\n\
             sum_sq += v * v;\n\
         }}\n\
-        float mean = sum / {norm_size};\n\
-        float var = sum_sq / {norm_size} - mean * mean;\n\
-        float inv_rms = 1.0f / sqrtf(var + 1e-5f);\n\
+        float inv_rms = 1.0f / sqrtf(sum_sq / {norm_size} + {epsilon:e}f);\n\
         for (uint32_t i = 0; i < {norm_size}; ++i) {{\n\
             float v = in[row * {norm_size} + i];\n\
             {gamma_load}\n\
             {beta_load}\n\
-            out[row * {norm_size} + i] = (v - mean) * inv_rms * g + b;\n\
+            out[row * {norm_size} + i] = v * inv_rms * g + b;\n\
         }}\n\
     }}\n\
 }}\n",
@@ -125,6 +121,7 @@ void {name}(const float* in, const float* gamma, const float* beta, float* out, 
         norm_size = norm_size,
         gamma_load = gamma_load,
         beta_load = beta_load,
+        epsilon = n.epsilon,
     )
 }
 
@@ -189,6 +186,24 @@ void {name}(const float* a, float* out, uint32_t n) {{\n\
     vvrsqrtf(out, a, &n);\n\
 }}\n",
                 name = name
+            )
+        }
+        ElementwiseExpr::Scale(scale) => {
+            format!(
+                "void {name}(const float* a, float* out, uint32_t n) {{\n\
+    for (uint32_t i = 0; i < n; ++i) out[i] = a[i] * {scale:e}f;\n\
+}}\n",
+                name = name,
+                scale = scale,
+            )
+        }
+        ElementwiseExpr::SoftCap(cap) => {
+            format!(
+                "void {name}(const float* a, float* out, uint32_t n) {{\n\
+    for (uint32_t i = 0; i < n; ++i) out[i] = {cap:e}f * tanhf(a[i] / {cap:e}f);\n\
+}}\n",
+                name = name,
+                cap = cap,
             )
         }
     };

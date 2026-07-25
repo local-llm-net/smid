@@ -43,6 +43,9 @@ pub struct ModelConfig {
     pub num_heads: u32,
     /// Number of key/value attention heads.
     pub num_kv_heads: u32,
+    /// Width of each attention head. This is explicit because Gemma 2's
+    /// `head_dim` is not `hidden_size / num_heads`.
+    pub head_dim: u32,
     /// Width of the gated MLP projection.
     pub intermediate_size: u32,
     /// Maximum sequence length declared by the checkpoint.
@@ -51,6 +54,12 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     /// Mistral: sliding window attention size (0 = full attention).
     pub sliding_window: u32,
+    /// Scale applied to Q·K attention scores before softmax.
+    pub attention_score_scale: f32,
+    /// Optional tanh cap applied to scaled attention logits (`0` = disabled).
+    pub attention_score_softcap: f32,
+    /// Optional tanh cap applied to final vocabulary logits (`0` = disabled).
+    pub final_logit_softcap: f32,
     /// Whether Q/K/V linear projections include learned bias vectors.
     pub attention_bias: bool,
     /// Qwen: RoPE theta base.
@@ -134,7 +143,7 @@ impl ModelConfig {
             Some("qwen2" | "qwen2_5") => Architecture::Qwen,
             Some("llama") => Architecture::Llama,
             Some("phi3") => Architecture::Phi,
-            Some("gemma2" | "gemma") => Architecture::Gemma,
+            Some("gemma2") => Architecture::Gemma,
             Some("deepseek") => Architecture::DeepSeek,
             Some(model_type) => {
                 return Err(ModelConfigError::UnsupportedModelType {
@@ -248,21 +257,116 @@ impl ModelConfig {
             .map(|v| v as u32)
             .unwrap_or(num_heads);
 
+        if num_heads == 0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "num_attention_heads must be greater than zero".into(),
+            });
+        }
+        let head_dim = config_json
+            .and_then(|c| c.get("head_dim"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(hidden_size / num_heads);
+        if head_dim == 0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "head_dim must be greater than zero".into(),
+            });
+        }
+
         let sliding_window = config_json
             .and_then(|c| c.get("sliding_window"))
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
             .unwrap_or(0);
 
-        let attention_bias = architecture == Architecture::Qwen
-            && config_json
-                .and_then(|c| c.get("attention_bias"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| {
-                    metas
-                        .iter()
-                        .any(|meta| meta.name.ends_with("self_attn.q_proj.bias"))
+        let query_pre_attn_scalar = config_json
+            .and_then(|c| c.get("query_pre_attn_scalar"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(head_dim as f32);
+        if !query_pre_attn_scalar.is_finite() || query_pre_attn_scalar <= 0.0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "query_pre_attn_scalar must be finite and greater than zero".into(),
+            });
+        }
+        let attention_score_scale = query_pre_attn_scalar.sqrt().recip();
+        let attention_score_softcap = config_json
+            .and_then(|c| c.get("attn_logit_softcapping"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(0.0);
+        let final_logit_softcap = config_json
+            .and_then(|c| c.get("final_logit_softcapping"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(0.0);
+        for (name, value) in [
+            ("attn_logit_softcapping", attention_score_softcap),
+            ("final_logit_softcapping", final_logit_softcap),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: format!("{name} must be finite and non-negative"),
                 });
+            }
+        }
+
+        if architecture == Architecture::Gemma {
+            let activation = config_json
+                .and_then(|c| c.get("hidden_activation").or_else(|| c.get("hidden_act")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("gelu_pytorch_tanh");
+            if activation != "gelu_pytorch_tanh" {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: format!(
+                        "Gemma 2 hidden activation `{activation}` (expected gelu_pytorch_tanh)"
+                    ),
+                });
+            }
+            if config_json
+                .and_then(|c| c.get("use_bidirectional_attention"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Gemma 2 bidirectional attention".into(),
+                });
+            }
+            if let Some(layer_types) = config_json
+                .and_then(|c| c.get("layer_types"))
+                .and_then(|v| v.as_array())
+            {
+                let canonical = layer_types.len() == num_layers as usize
+                    && layer_types.iter().enumerate().all(|(index, value)| {
+                        value.as_str()
+                            == Some(if index % 2 == 0 {
+                                "sliding_attention"
+                            } else {
+                                "full_attention"
+                            })
+                    });
+                if !canonical {
+                    return Err(ModelConfigError::UnsupportedConfig {
+                        feature: "non-canonical Gemma 2 layer_types policy".into(),
+                    });
+                }
+            }
+        }
+
+        let declared_attention_bias = config_json
+            .and_then(|c| c.get("attention_bias"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                metas
+                    .iter()
+                    .any(|meta| meta.name.ends_with("self_attn.q_proj.bias"))
+            });
+        if declared_attention_bias && architecture != Architecture::Qwen {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "attention projection bias outside the verified Qwen lowering".into(),
+            });
+        }
+        let attention_bias = architecture == Architecture::Qwen && declared_attention_bias;
 
         let rope_theta = config_json
             .and_then(|c| c.get("rope_theta"))
@@ -299,10 +403,14 @@ impl ModelConfig {
             num_layers,
             num_heads,
             num_kv_heads,
+            head_dim,
             intermediate_size,
             max_position_embeddings,
             rms_norm_eps,
             sliding_window,
+            attention_score_scale,
+            attention_score_softcap,
+            final_logit_softcap,
             attention_bias,
             rope_theta,
             tie_word_embeddings,
@@ -359,6 +467,12 @@ pub fn validate_model_weights(
             format!("{prefix}.self_attn.o_proj.weight"),
             format!("{prefix}.post_attention_layernorm.weight"),
         ]);
+        if config.architecture == Architecture::Gemma {
+            required.extend([
+                format!("{prefix}.pre_feedforward_layernorm.weight"),
+                format!("{prefix}.post_feedforward_layernorm.weight"),
+            ]);
+        }
         if config.architecture == Architecture::Phi {
             required.extend([
                 format!("{prefix}.self_attn.qkv_proj.weight"),
@@ -391,8 +505,8 @@ pub fn validate_model_weights(
         return Err(ModelConfigError::MissingTensor { name });
     }
     if config.architecture == Architecture::Phi {
-        let head_dim = config.hidden_size / config.num_heads;
-        let qkv_dim = config.hidden_size + 2 * config.num_kv_heads * head_dim;
+        let q_dim = config.num_heads * config.head_dim;
+        let qkv_dim = q_dim + 2 * config.num_kv_heads * config.head_dim;
         for layer in 0..config.num_layers {
             for (name, expected) in [
                 (
@@ -423,12 +537,48 @@ pub fn validate_model_weights(
             }
         }
     }
+    if config.architecture == Architecture::Gemma {
+        let q_dim = config.num_heads as u64 * config.head_dim as u64;
+        let kv_dim = config.num_kv_heads as u64 * config.head_dim as u64;
+        for layer in 0..config.num_layers {
+            for (name, expected) in [
+                (
+                    format!("model.layers.{layer}.self_attn.q_proj.weight"),
+                    q_dim * config.hidden_size as u64,
+                ),
+                (
+                    format!("model.layers.{layer}.self_attn.k_proj.weight"),
+                    kv_dim * config.hidden_size as u64,
+                ),
+                (
+                    format!("model.layers.{layer}.self_attn.v_proj.weight"),
+                    kv_dim * config.hidden_size as u64,
+                ),
+                (
+                    format!("model.layers.{layer}.self_attn.o_proj.weight"),
+                    config.hidden_size as u64 * q_dim,
+                ),
+            ] {
+                let meta = metas
+                    .iter()
+                    .find(|meta| meta.name == name)
+                    .expect("required Gemma 2 tensor existence checked above");
+                let found = meta.shape.iter().map(|&dim| dim as u64).product();
+                if found != expected {
+                    return Err(ModelConfigError::TensorSize {
+                        name,
+                        expected,
+                        found,
+                    });
+                }
+            }
+        }
+    }
     if config.attention_bias {
-        let head_dim = config.hidden_size / config.num_heads;
         for (suffix, expected) in [
-            ("q_proj.bias", config.hidden_size),
-            ("k_proj.bias", config.num_kv_heads * head_dim),
-            ("v_proj.bias", config.num_kv_heads * head_dim),
+            ("q_proj.bias", config.num_heads * config.head_dim),
+            ("k_proj.bias", config.num_kv_heads * config.head_dim),
+            ("v_proj.bias", config.num_kv_heads * config.head_dim),
         ] {
             for layer in 0..config.num_layers {
                 let name = format!("model.layers.{layer}.self_attn.{suffix}");
@@ -504,6 +654,17 @@ pub fn build_model_ir(
     );
 
     let mut current = embed_out;
+    if config.architecture == Architecture::Gemma {
+        let scaled = make_tensor();
+        make_node(
+            Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::Scale((config.hidden_size as f32).sqrt()),
+            }),
+            vec![current],
+            vec![scaled],
+        );
+        current = scaled;
+    }
 
     // Transformer blocks
     for layer in 0..config.num_layers {
@@ -520,6 +681,12 @@ pub fn build_model_ir(
             has_gamma: true,
             has_beta: false,
             gamma_name: Some("model.norm.weight".into()),
+            epsilon: config.rms_norm_eps,
+            gamma_offset: if config.architecture == Architecture::Gemma {
+                1.0
+            } else {
+                0.0
+            },
         }),
         vec![current],
         vec![norm_out],
@@ -548,6 +715,19 @@ pub fn build_model_ir(
         vec![norm_out],
         vec![logits],
     );
+    let logits_for_sampling = if config.final_logit_softcap > 0.0 {
+        let capped = make_tensor();
+        make_node(
+            Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::SoftCap(config.final_logit_softcap),
+            }),
+            vec![logits],
+            vec![capped],
+        );
+        capped
+    } else {
+        logits
+    };
 
     // Argmax for greedy sampling
     let sample_out = make_tensor();
@@ -556,7 +736,7 @@ pub fn build_model_ir(
             dim: 1,
             op: ReduceOp::Argmax,
         }),
-        vec![logits],
+        vec![logits_for_sampling],
         vec![sample_out],
     );
 
@@ -576,7 +756,8 @@ fn build_transformer_block(
     make_node: &mut dyn FnMut(Op, Vec<TensorId>, Vec<TensorId>),
     input: TensorId,
 ) -> TensorId {
-    let head_dim = config.hidden_size / config.num_heads;
+    let head_dim = config.head_dim;
+    let q_dim = config.num_heads * head_dim;
 
     // Pre-attention RMSNorm
     let norm1_out = make_tensor();
@@ -586,6 +767,12 @@ fn build_transformer_block(
             has_gamma: true,
             has_beta: false,
             gamma_name: Some(format!("model.layers.{}.input_layernorm.weight", layer)),
+            epsilon: config.rms_norm_eps,
+            gamma_offset: if config.architecture == Architecture::Gemma {
+                1.0
+            } else {
+                0.0
+            },
         }),
         vec![input],
         vec![norm1_out],
@@ -593,7 +780,7 @@ fn build_transformer_block(
 
     let k_dim = config.num_kv_heads * head_dim;
     let (q_out, k_out, v_out) = if config.architecture == Architecture::Phi {
-        let qkv_dim = config.hidden_size + 2 * k_dim;
+        let qkv_dim = q_dim + 2 * k_dim;
         let fused = make_tensor();
         make_node(
             Op::MatMul(MatMul {
@@ -623,9 +810,9 @@ fn build_transformer_block(
             output
         };
         (
-            slice(0, config.hidden_size),
-            slice(config.hidden_size, k_dim),
-            slice(config.hidden_size + k_dim, k_dim),
+            slice(0, q_dim),
+            slice(q_dim, k_dim),
+            slice(q_dim + k_dim, k_dim),
         )
     } else {
         let mut project = |name: &str, dim: u32| {
@@ -660,7 +847,7 @@ fn build_transformer_block(
             }
         };
         (
-            project("q", config.hidden_size),
+            project("q", q_dim),
             project("k", k_dim),
             project("v", k_dim),
         )
@@ -699,7 +886,8 @@ fn build_transformer_block(
     // and K as `(num_kv_heads, head_dim)` and produced a
     // `(num_heads, num_kv_heads)` score matrix. The runtime now handles
     // attention internally: appends the current step's K,V to the
-    // layer cache, computes per-head Q · K_history^T / sqrt(head_dim),
+    // layer cache, computes scaled (and optionally soft-capped) per-head
+    // Q · K_history^T scores,
     // softmaxes over the sequence axis, and multiplies by V_history.
     let attn_out = make_tensor();
     make_node(
@@ -711,11 +899,15 @@ fn build_transformer_block(
             // Mistral applies the configured local window uniformly. Other
             // families either use full attention or need a richer per-layer
             // policy (for example Gemma 2 alternates local/global layers).
-            window_size: if config.architecture == Architecture::Mistral {
+            window_size: if config.architecture == Architecture::Mistral
+                || (config.architecture == Architecture::Gemma && layer % 2 == 0)
+            {
                 config.sliding_window
             } else {
                 0
             },
+            score_scale: config.attention_score_scale,
+            score_softcap: config.attention_score_softcap,
         }),
         vec![q_rope, k_rope, v_out],
         vec![attn_out],
@@ -727,7 +919,7 @@ fn build_transformer_block(
         Op::MatMul(MatMul {
             m: 1,
             n: config.hidden_size,
-            k: config.hidden_size,
+            k: q_dim,
             a_dtype: DType::F32,
             b_dtype: DType::F32,
             c_dtype: DType::F32,
@@ -738,27 +930,57 @@ fn build_transformer_block(
         vec![o_out],
     );
 
+    // Gemma 2 post-normalizes the attention branch before the residual add.
+    let attention_branch = if config.architecture == Architecture::Gemma {
+        let normalized = make_tensor();
+        make_node(
+            Op::Norm(Norm {
+                normalized_shape: vec![config.hidden_size],
+                has_gamma: true,
+                has_beta: false,
+                gamma_name: Some(format!(
+                    "model.layers.{layer}.post_attention_layernorm.weight"
+                )),
+                epsilon: config.rms_norm_eps,
+                gamma_offset: 1.0,
+            }),
+            vec![o_out],
+            vec![normalized],
+        );
+        normalized
+    } else {
+        o_out
+    };
+
     // Residual 1
     let res1 = make_tensor();
     make_node(
         Op::Elementwise(Elementwise {
             expr: ElementwiseExpr::Add,
         }),
-        vec![input, o_out],
+        vec![input, attention_branch],
         vec![res1],
     );
 
-    // Pre-MLP RMSNorm
+    // Pre-MLP RMSNorm. Gemma 2 uses a distinct pre-feedforward weight;
+    // other supported families use post_attention_layernorm here.
     let norm2_out = make_tensor();
     make_node(
         Op::Norm(Norm {
             normalized_shape: vec![config.hidden_size],
             has_gamma: true,
             has_beta: false,
-            gamma_name: Some(format!(
-                "model.layers.{}.post_attention_layernorm.weight",
-                layer
-            )),
+            gamma_name: Some(if config.architecture == Architecture::Gemma {
+                format!("model.layers.{layer}.pre_feedforward_layernorm.weight")
+            } else {
+                format!("model.layers.{layer}.post_attention_layernorm.weight")
+            }),
+            epsilon: config.rms_norm_eps,
+            gamma_offset: if config.architecture == Architecture::Gemma {
+                1.0
+            } else {
+                0.0
+            },
         }),
         vec![res1],
         vec![norm2_out],
@@ -766,6 +988,26 @@ fn build_transformer_block(
 
     // MLP block: architecture-specific.
     let down = build_mlp_block(config, layer, make_tensor, make_node, norm2_out);
+    let mlp_branch = if config.architecture == Architecture::Gemma {
+        let normalized = make_tensor();
+        make_node(
+            Op::Norm(Norm {
+                normalized_shape: vec![config.hidden_size],
+                has_gamma: true,
+                has_beta: false,
+                gamma_name: Some(format!(
+                    "model.layers.{layer}.post_feedforward_layernorm.weight"
+                )),
+                epsilon: config.rms_norm_eps,
+                gamma_offset: 1.0,
+            }),
+            vec![down],
+            vec![normalized],
+        );
+        normalized
+    } else {
+        down
+    };
 
     // Residual 2
     let res2 = make_tensor();
@@ -773,7 +1015,7 @@ fn build_transformer_block(
         Op::Elementwise(Elementwise {
             expr: ElementwiseExpr::Add,
         }),
-        vec![res1, down],
+        vec![res1, mlp_branch],
         vec![res2],
     );
 
@@ -896,7 +1138,11 @@ fn build_mlp_block(
             let silu_out = make_tensor();
             make_node(
                 Op::Elementwise(Elementwise {
-                    expr: ElementwiseExpr::Silu,
+                    expr: if config.architecture == Architecture::Gemma {
+                        ElementwiseExpr::Gelu
+                    } else {
+                        ElementwiseExpr::Silu
+                    },
                 }),
                 vec![gate_out],
                 vec![silu_out],
@@ -970,10 +1216,14 @@ mod tests {
             num_layers: 2,
             num_heads: 4,
             num_kv_heads: 4,
+            head_dim: 8,
             intermediate_size: 64,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_score_scale: 8.0f32.sqrt().recip(),
+            attention_score_softcap: 0.0,
+            final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
@@ -992,10 +1242,14 @@ mod tests {
             num_layers: 3,
             num_heads: 4,
             num_kv_heads: 4,
+            head_dim: 8,
             intermediate_size: 64,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_score_scale: 8.0f32.sqrt().recip(),
+            attention_score_softcap: 0.0,
+            final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
@@ -1154,7 +1408,6 @@ mod tests {
             ("qwen2", Architecture::Qwen),
             ("qwen2_5", Architecture::Qwen),
             ("phi3", Architecture::Phi),
-            ("gemma", Architecture::Gemma),
             ("gemma2", Architecture::Gemma),
             ("deepseek", Architecture::DeepSeek),
         ] {
@@ -1181,7 +1434,7 @@ mod tests {
         let config = ModelConfig::from_meta(&metas, None).unwrap();
         assert_eq!(config.architecture, Architecture::Llama);
 
-        for model_type in ["nonsense", "mixtral", "deepseek_v3", "phi"] {
+        for model_type in ["nonsense", "mixtral", "deepseek_v3", "phi", "gemma"] {
             let cfg_json = serde_json::json!({"model_type": model_type});
             let error = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap_err();
             assert!(
@@ -1236,10 +1489,14 @@ mod tests {
             num_layers: 1,
             num_heads: 4,
             num_kv_heads: 4,
+            head_dim: 8,
             intermediate_size: 64,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_score_scale: 8.0f32.sqrt().recip(),
+            attention_score_softcap: 0.0,
+            final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
@@ -1326,6 +1583,146 @@ mod tests {
         assert!(error.to_string().contains("LongRoPE"));
     }
 
+    #[test]
+    fn gemma2_executes_explicit_heads_softcaps_norms_and_layer_policy() {
+        let mut metas = vec![
+            mock_meta("model.embed_tokens.weight", vec![20, 12]),
+            mock_meta("model.norm.weight", vec![12]),
+        ];
+        for layer in 0..2 {
+            let prefix = format!("model.layers.{layer}");
+            metas.extend([
+                mock_meta(&format!("{prefix}.input_layernorm.weight"), vec![12]),
+                mock_meta(&format!("{prefix}.self_attn.q_proj.weight"), vec![8, 12]),
+                mock_meta(&format!("{prefix}.self_attn.k_proj.weight"), vec![4, 12]),
+                mock_meta(&format!("{prefix}.self_attn.v_proj.weight"), vec![4, 12]),
+                mock_meta(&format!("{prefix}.self_attn.o_proj.weight"), vec![12, 8]),
+                mock_meta(
+                    &format!("{prefix}.post_attention_layernorm.weight"),
+                    vec![12],
+                ),
+                mock_meta(
+                    &format!("{prefix}.pre_feedforward_layernorm.weight"),
+                    vec![12],
+                ),
+                mock_meta(&format!("{prefix}.mlp.gate_proj.weight"), vec![16, 12]),
+                mock_meta(&format!("{prefix}.mlp.up_proj.weight"), vec![16, 12]),
+                mock_meta(&format!("{prefix}.mlp.down_proj.weight"), vec![12, 16]),
+                mock_meta(
+                    &format!("{prefix}.post_feedforward_layernorm.weight"),
+                    vec![12],
+                ),
+            ]);
+        }
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "gemma2",
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "intermediate_size": 16,
+                "hidden_activation": "gelu_pytorch_tanh",
+                "sliding_window": 4,
+                "query_pre_attn_scalar": 16,
+                "attn_logit_softcapping": 50.0,
+                "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": true,
+                "layer_types": ["sliding_attention", "full_attention"]
+            })),
+        )
+        .unwrap();
+        assert_eq!(config.head_dim, 4);
+        assert_eq!(config.attention_score_scale, 0.25);
+
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        let attention = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Attention(attention) => Some(attention),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attention.len(), 2);
+        assert_eq!(attention[0].window_size, 4);
+        assert_eq!(attention[1].window_size, 0);
+        assert!(attention
+            .iter()
+            .all(|op| op.head_dim == 4 && op.score_scale == 0.25 && op.score_softcap == 50.0));
+
+        let q_projection = module
+            .nodes
+            .iter()
+            .find_map(|node| match &node.op {
+                Op::MatMul(matmul)
+                    if matmul
+                        .weight_name
+                        .as_deref()
+                        .is_some_and(|name| name.ends_with("self_attn.q_proj.weight")) =>
+                {
+                    Some(matmul)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((q_projection.n, q_projection.k), (8, 12));
+        let norms = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Norm(norm) => Some(norm),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(norms.len(), 9);
+        assert!(norms
+            .iter()
+            .all(|norm| norm.gamma_offset == 1.0 && norm.epsilon == 1e-6));
+        for suffix in [
+            "post_attention_layernorm.weight",
+            "pre_feedforward_layernorm.weight",
+            "post_feedforward_layernorm.weight",
+        ] {
+            assert!(norms.iter().any(|norm| {
+                norm.gamma_name
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with(suffix))
+            }));
+        }
+        assert!(module.nodes.iter().any(|node| {
+            matches!(
+                node.op,
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Scale(_)
+                })
+            )
+        }));
+        assert!(module.nodes.iter().any(|node| {
+            matches!(
+                node.op,
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::SoftCap(30.0)
+                })
+            )
+        }));
+        assert_eq!(
+            module
+                .nodes
+                .iter()
+                .filter(|node| matches!(
+                    node.op,
+                    Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Gelu
+                    })
+                ))
+                .count(),
+            2
+        );
+    }
+
     /// Llama / Mistral / Qwen / Gemma share the gated MLP path. Verify
     /// each emits gate_proj + up_proj + down_proj.
     #[test]
@@ -1343,10 +1740,14 @@ mod tests {
                 num_layers: 1,
                 num_heads: 4,
                 num_kv_heads: 4,
+                head_dim: 8,
                 intermediate_size: 64,
                 max_position_embeddings: 128,
                 rms_norm_eps: 1e-5,
                 sliding_window: 0,
+                attention_score_scale: 8.0f32.sqrt().recip(),
+                attention_score_softcap: 0.0,
+                final_logit_softcap: 0.0,
                 attention_bias: false,
                 rope_theta: 10000.0,
                 tie_word_embeddings: false,
@@ -1389,10 +1790,14 @@ mod tests {
             num_layers: 1,
             num_heads: 4,
             num_kv_heads: 4,
+            head_dim: 8,
             intermediate_size: 64,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            attention_score_scale: 8.0f32.sqrt().recip(),
+            attention_score_softcap: 0.0,
+            final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: true,
@@ -1459,10 +1864,14 @@ mod tests {
             num_layers: 1,
             num_heads: 8,
             num_kv_heads: 2,
+            head_dim: 8,
             intermediate_size: 128,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 4096,
+            attention_score_scale: 8.0f32.sqrt().recip(),
+            attention_score_softcap: 0.0,
+            final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,
@@ -1513,10 +1922,14 @@ mod tests {
             num_layers: 1,
             num_heads: 8,
             num_kv_heads: 2,
+            head_dim: 8,
             intermediate_size: 128,
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 4096,
+            attention_score_scale: 8.0f32.sqrt().recip(),
+            attention_score_softcap: 0.0,
+            final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
             tie_word_embeddings: false,

@@ -29,7 +29,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
 | Qwen 2 / 2.5 | `qwen` | Dense path including Q/K/V projection biases implemented in IR, CPU execution, emitted CUDA, and binary packaging; checkpoint/silicon validation remains |
 | Phi 3 / 3.5 | `phi3` | Fused QKV and gate/up checkpoint layouts execute via exact final-dimension slices on CPU/emitted CUDA; LongRoPE configs fail closed pending scaling support |
-| Gemma 2 | `gemma` | Partial: dense gated path only; alternating local/global attention and Gemma-specific scaling remain |
+| Gemma 2 | `gemma2` | Executable lowering implements explicit head dimensions, alternating sliding/full attention, checkpoint-defined score scaling and softcaps, GELU-tanh MLPs, scaled embeddings, four-norm residual blocks, `1 + gamma` RMSNorm, and final-logit softcapping; checkpoint/silicon validation remains |
 | DeepSeek V2 / V3 | `deepseek` | Partial: dense Llama-shaped layers only; MLA and MoE remain |
 | Mixtral | — | Not supported yet; MoE routing is required |
 
@@ -79,7 +79,7 @@ Each box is one or more IR ops; the algorithm library will pattern-match against
 
 ### 5. Validation
 
-Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, unsupported biases, and MoE expert tensors fail closed with the exact model type or tensor name. Qwen Q/K/V biases are explicit broadcast ops and their vector sizes are validated. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
+Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, unsupported biases, and MoE expert tensors fail closed with the exact model type or tensor name. Qwen Q/K/V biases are explicit broadcast ops and their vector sizes are validated. Gemma 2 validates its non-standard projection dimensions, four norm operands, activation, and canonical layer policy. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
 
 ## What the user sees
 
@@ -106,7 +106,7 @@ Same checkpoint bytes → same `module.smid-ir` bytes → same content-addressed
 ## Edge cases worth calling out
 
 - **Tied embeddings.** Many models share `token_table` and `lm_head_proj.weight`. The IR represents this as two weight refs to the same hash; the algorithm library's analysis runs once.
-- **Sliding-window attention.** Mistral's configured window is stored on each attention op and enforced in CPU execution and generated CUDA. The KV cache currently retains full history, while attention compute and reads are bounded to the visible window. Architectures with alternating per-layer policies (for example Gemma 2) need a richer layer policy before they can use this path.
+- **Sliding-window attention.** Mistral's configured window is stored on every attention op; Gemma 2 applies it to even-numbered layers and emits full attention for odd-numbered layers. CPU execution and generated CUDA enforce both policies. The KV cache currently retains full history, while attention compute and reads are bounded to the visible window.
 - **GQA / MQA.** Reflected as different head counts on Q vs. KV; the IR's QKV projection ops carry separate output dims.
 - **RoPE precomputation.** Sin/cos tables are computed at ingest time and stored as weight refs (precomputed, not at runtime).
 - **Custom fine-tunes.** If `config.json` has no known `model_type`, ingestion fails instead of guessing Llama. Only metadata-only legacy checkpoints retain the canonical Llama-layout fallback.
