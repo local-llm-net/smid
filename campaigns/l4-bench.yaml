@@ -1,45 +1,31 @@
 name: l4-bench
 # =============================================================================
-# DRAFT — L4 production-benchmark campaign (Phase-1 headline number).
+# APPROVED SNAPSHOT — L4 production-benchmark campaign (Phase-1 headline).
 #
-# THIS CAMPAIGN IS NOT YET RELEASE-GATED FOR RUNNING.
+# APPROVAL SCOPE (2026-07-25):
 #   * Bright line #4 (CLAUDE.md): "Never run L4 in an iteration loop. L4 is a
 #     release-gate command. Ask before triggering it."
-#   * `smid orchestrate --campaign campaigns/l4-bench.yaml --confirm-spend`
-#     MUST NOT be invoked without explicit operator approval. A `--dry-run`
-#     is the only permitted invocation of this file today.
-#   * The `smid_binary_key` and `smid_model_key` placeholders below MUST be
-#     filled in with real content-addressed object-store keys (from
-#     `smid storage upload-binary` and the model-compile pipeline) before
-#     any run is scheduled.
+#   * The operator explicitly approved one invocation of the exact two-job
+#     H100 L4 plan pinned below, under a hard $20 session ceiling.
+#   * Changing artifacts, GPU/model/workload matrix, cost guards, or retrying
+#     after this invocation requires fresh operator approval.
+#   * Read-only dry-run and preflight remain safe at any time. The paid
+#     invocation still requires `--confirm-spend`.
 #
-# Purpose: smid vs vLLM / SGLang / TensorRT-LLM on an H100 SXM 80GB, on the
-# `chat-mixed` and `long-context-decode` workloads. This is the exit-bar
-# benchmark for Phase 1 (see docs/roadmap/phase-1-exact-spec.md): throughput
-# on `chat-mixed` >= 1.5x TRT-LLM / >= 1.7x vLLM / >= 1.5x SGLang, and on
-# `long-context-decode` >= 2x the same baselines, at exact quality
-# (MMLU drop < 0.1%).
+# Purpose: smid vs vLLM on an H100 SXM 80GB, on the `chat-mixed` and
+# `long-context-decode` workloads. This measures the vLLM portion of the Phase-1
+# exit bar (see docs/roadmap/phase-1-exact-spec.md): throughput >= 1.7x vLLM on
+# `chat-mixed` and >= 2x on `long-context-decode`, at exact quality
+# (MMLU drop < 0.1%). It does not establish SGLang or TensorRT-LLM ratios.
 #
-# Baseline set: { vLLM, SGLang }. TRT-LLM is DEFERRED — it is not pip-
-# installable (needs the nvidia container + `trtllm-build`) and vast.ai
-# disables Docker-in-Docker (only -e/-h/-p; no --privileged, no docker.sock
-# mount — see memory vastai-disables-docker-in-docker), so the original
-# `docker run --gpus all` baseline launch can't work on a vast.ai box. Pivot
-# A: vLLM + SGLang are pip-installed into TWO ISOLATED venvs (vLLM 0.6.3 pins
-# torch 2.4/cu121, SGLang 0.4.1 pins torch 2.5/cu124 — incompatible, hence
-# separate venvs) and launched as background processes sharing the H100 with
-# smid. The `Campaign` schema has no `baselines` field — the set is implied
-# by the L4 layer and built in `cmd_bench` (crates/smid-cli/src/main.rs) as
-# `Baseline::vllm(&model_id)` / `Baseline::sglang(&model_id)` (Process launch,
-# crates/smid-bench/src/{harness,runner}.rs). Pinned versions:
-#   vLLM   -> vllm==0.6.3      (venv /opt/vllm-venv, port 9801)
-#   SGLang -> sglang[all]==0.4.1 (venv /opt/sglang-venv, port 9802)
-# We surface this set in `component_tags` as `bench:process_baselines` so
-# triage can slice L4 runs by baseline harness involvement.
-# NOTE: the Phase-1 exit bar's ">= 1.5x TRT-LLM" claim CANNOT be made from a
-# run of this campaign alone (TRT-LLM is deferred); only the vLLM + SGLang
-# ratios are measurable here. A later pass can add TRT-LLM via a separate
-# per-baseline instance or a multi-service image.
+# Baseline set: { vLLM 0.6.6 } in `/opt/vllm-venv` on port 9801. SGLang 0.4.1
+# is temporarily excluded after its historical dependency set failed in four
+# paid provisioning attempts; TensorRT-LLM is deferred because it needs an
+# NVIDIA build/container path unavailable inside Vast's unprivileged
+# containers. The L4 onstart and its tests enforce `--baselines vllm`.
+# `bench:process_baselines` keeps these jobs discoverable in triage. Later
+# separately-approved campaigns must measure SGLang and TensorRT-LLM before
+# claiming the complete multi-baseline exit bar.
 #
 # GPU SKU: `h100-sxm-80gb`. The orchestrator's `Campaign.gpus` field is a
 # freeform `Vec<String>` (no SKU allowlist in campaign.rs); the doc comment
@@ -57,12 +43,11 @@ name: l4-bench
 #       (campaign.rs jobs() applies the layer clamp). L1/L2/L3 run at
 #       $0.30/$0.30/$0.50 per job; $10.00 is ~20-33x those, reflecting that
 #       L4 is the expensive, long, headline benchmark.
-#   * max_cost_per_session_usd = 60.00
+#   * max_cost_per_session_usd = 20.00
 #       The matrix is 1 model x 1 GPU x 2 workloads x 1 layer = 2 campaign
 #       cells. Each cell exercises smid plus its baseline inside one rented
-#       instance, so this exact plan still has a hard aggregate job ceiling
-#       of $20. The $60 session guard leaves room for explicitly approved
-#       retries or a later widened matrix without bypassing SpendTracker.
+#       instance. The approved campaign has an exact $20 aggregate ceiling;
+#       retries require a fresh operator-approved invocation.
 #   * max_wall_s = 3600
 #       1 hour per job is enough for warmup + throughput sweep + MMLU
 #       eval. The L4 layer wall cap is 7200 s; the job clamp picks
@@ -91,7 +76,7 @@ workloads: ["chat-mixed", "long-context-decode"]
 layers:    ["L4"]
 component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines"]
 max_cost_per_job_usd:     10.00
-max_cost_per_session_usd: 60.00
+max_cost_per_session_usd: 20.00
 idle_timeout_s: 600
 max_wall_s:     3600
 allow_on_demand: true
@@ -104,10 +89,12 @@ bucket:          smid-test
 # continues to incur volume storage charges between runs.
 # volume_id: "12345"
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/7e/7eb4057f948d678a92447e261758e9e7ae983a79a31b2dc8c18743e53ae35644"
-smid_model_key:  "artifacts/model-weights/2d/2d47212e2a6078bd8feaee95f24ddbebae7da026e72e16a5c1927436acc277ee"
-# Engine opt-ins for the production path (mirror l3-serve.yaml): bf16 weights
-# x f32 activations cuts HBM bytes per decode step. Operator may add
-# `SMID_FUSED_MATMUL=1` / `SMID_DEVICE_ACTIVATIONS=1` once the fused path is
-# the chosen production configuration.
-runtime_env: ["SMID_BF16_MATMUL=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]
+# Both content-addressed artifacts were rebuilt from git b63be5d with IR
+# schema v7 immediately before this approved campaign. Keep them paired.
+smid_binary_key: "artifacts/smid-binary/6e/6e215e1139380f65d2985352dacd4fc19b89b9c4a9505aed625a83dab329dd9e"
+smid_git_sha:    "b63be5d"
+smid_model_key:  "artifacts/model-weights/a0/a0526090f4123f3e9c4bd5c6c5ad149db9c7a6cef9b5f89c8bec0057c740d24e"
+# Engine opt-ins for the selected production path: bf16 weights and activation
+# staging reduce HBM traffic; device residency and validated fusion are enabled
+# together. These settings are part of the approved immutable campaign plan.
+runtime_env: ["SMID_BF16_MATMUL=1", "SMID_BF16_MATMUL_ACTIVATIONS=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]

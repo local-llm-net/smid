@@ -72,6 +72,13 @@ pub struct Campaign {
     /// for the legacy B2-roundtrip onstart used during wire-up.
     #[serde(default)]
     pub smid_binary_key: Option<String>,
+    /// Git commit that produced `smid_binary_key`.
+    ///
+    /// Live campaigns should pin this alongside the content-addressed binary
+    /// so control-plane commits made after artifact publication cannot be
+    /// misreported as the code that ran on the GPU.
+    #[serde(default)]
+    pub smid_git_sha: Option<String>,
     /// Optional object-store key for a compiled `.smid` model binary.
     /// L3+ campaigns (serve / bench) need it; L0–L2 ignore it.
     #[serde(default)]
@@ -115,7 +122,14 @@ fn default_region() -> String {
 impl Campaign {
     /// Parse a YAML document.
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        Ok(serde_yaml::from_str(yaml)?)
+        let campaign: Self = serde_yaml::from_str(yaml)?;
+        if let Some(sha) = campaign.smid_git_sha.as_deref() {
+            anyhow::ensure!(
+                (7..=40).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "smid_git_sha must be a 7-40 character hexadecimal git commit"
+            );
+        }
+        Ok(campaign)
     }
 
     /// Expand the matrix into individual jobs. One job per
@@ -210,6 +224,26 @@ workloads: ["chat-mixed"]
         assert_eq!(c.idle_timeout_s, 300);
         assert_eq!(c.region, "fsn1");
         assert!(!c.allow_on_demand);
+        assert!(c.smid_git_sha.is_none());
+    }
+
+    #[test]
+    fn validates_pinned_binary_git_sha() {
+        let valid = r#"
+name: pinned
+models: ["m"]
+gpus: ["g"]
+workloads: ["w"]
+smid_git_sha: "b63be5d"
+"#;
+        assert_eq!(
+            Campaign::from_yaml(valid).unwrap().smid_git_sha.as_deref(),
+            Some("b63be5d")
+        );
+
+        let invalid = valid.replace("b63be5d", "not-a-commit");
+        let err = Campaign::from_yaml(&invalid).unwrap_err().to_string();
+        assert!(err.contains("smid_git_sha must be"));
     }
 
     #[test]

@@ -729,6 +729,19 @@ fn current_smid_git_sha() -> String {
     }
 }
 
+fn runtime_env_with_git_sha(runtime_env: &[String], smid_git_sha: &str) -> Vec<String> {
+    let mut resolved: Vec<String> = runtime_env
+        .iter()
+        .filter(|entry| !entry.starts_with("SMID_GIT_SHA="))
+        .cloned()
+        .collect();
+    // The typed campaign field is authoritative. Do not permit an unvalidated
+    // runtime_env entry to make remote telemetry disagree with the
+    // orchestrator's immutable job identity.
+    resolved.push(format!("SMID_GIT_SHA={smid_git_sha}"));
+    resolved
+}
+
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
@@ -900,6 +913,10 @@ async fn cmd_orchestrate(
     let b2_application_key = std::env::var("B2_APPLICATION_KEY")
         .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
         .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?;
+    let smid_git_sha = campaign
+        .smid_git_sha
+        .clone()
+        .unwrap_or_else(current_smid_git_sha);
     let factory = {
         let b2_key_id = b2_key_id.clone();
         let b2_application_key = b2_application_key.clone();
@@ -907,7 +924,7 @@ async fn cmd_orchestrate(
         let s3_bucket = s3_bucket.clone();
         let s3_region = s3_region.clone();
         let campaign_name = campaign.name.clone();
-        let runtime_env = campaign.runtime_env.clone();
+        let runtime_env = runtime_env_with_git_sha(&campaign.runtime_env, &smid_git_sha);
         let persistent = campaign.volume_id.is_some();
         std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> String {
             orchestrate_onstart_script(
@@ -949,10 +966,9 @@ async fn cmd_orchestrate(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut total_spend = 0.0f64;
-    // One git sha for all jobs in this invocation — the smid binary is
-    // built from this commit (see current_smid_git_sha). Used as the
-    // telemetry `smid_git_sha` so triage can correlate runs → commits.
-    let smid_git_sha = current_smid_git_sha();
+    // One artifact-source git SHA for all jobs in this invocation. A live
+    // campaign pins it next to the content-addressed binary; ad-hoc campaigns
+    // fall back to the control-plane checkout for backward compatibility.
     for (i, job) in jobs.iter().enumerate() {
         use smid_storage::backend::ObjectStore;
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -3576,7 +3592,7 @@ async fn cmd_lora() -> Result<()> {
 mod onstart_tests {
     use super::{
         orchestrate_onstart_script, preflight_campaign_artifacts, projected_job_cost,
-        OnstartStorage,
+        runtime_env_with_git_sha, OnstartStorage,
     };
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
@@ -3681,6 +3697,24 @@ mod onstart_tests {
             &["SMID_BF16_MATMUL=1".to_string()],
             &ctx(layer, workload, gpu_sku),
         )
+    }
+
+    #[test]
+    fn pinned_git_sha_is_authoritative_in_remote_environment() {
+        let env = runtime_env_with_git_sha(
+            &[
+                "SMID_BF16_MATMUL=1".to_string(),
+                "SMID_GIT_SHA=deadbeef".to_string(),
+            ],
+            "b63be5d",
+        );
+        assert_eq!(
+            env,
+            vec![
+                "SMID_BF16_MATMUL=1".to_string(),
+                "SMID_GIT_SHA=b63be5d".to_string()
+            ]
+        );
     }
 
     #[test]
