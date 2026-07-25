@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{self, StreamExt};
 use serde::Serialize;
 
 use crate::harness::{Baseline, LaunchSpec, ReproProtocol, RunResult};
@@ -76,7 +76,10 @@ fn start_container(baseline: &Baseline, port: u16) -> Result<Container> {
         anyhow::bail!("docker run failed: {stderr}");
     }
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    tracing::info!("started container {id} for baseline {} on port {port}", baseline.name);
+    tracing::info!(
+        "started container {id} for baseline {} on port {port}",
+        baseline.name
+    );
     Ok(Container { id, _port: port })
 }
 
@@ -141,7 +144,12 @@ async fn wait_for_health(port: u16, timeout: Duration) -> Result<()> {
         if start.elapsed() > timeout {
             anyhow::bail!("health check timed out after {:?}", timeout);
         }
-        match client.get(&url).timeout(Duration::from_secs(2)).send().await {
+        match client
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => {
                 tracing::info!("container on port {port} is healthy");
                 return Ok(());
@@ -196,10 +204,106 @@ struct ChatMessage {
 #[derive(Debug, Clone)]
 struct StreamMetrics {
     ttft_ms: f64,
-    throughput_tok_s: f64,
     tokens_generated: u32,
-    _total_time_ms: f64,
 }
+
+#[derive(Debug, Default)]
+struct SseTokenCounter {
+    pending: Vec<u8>,
+    content_events: u32,
+    usage_tokens: Option<u32>,
+    saw_done: bool,
+}
+
+impl SseTokenCounter {
+    /// Feed an arbitrary HTTP body chunk. Returns `true` if it contained the
+    /// first or a subsequent non-empty content event.
+    fn push(&mut self, chunk: &[u8]) -> Result<bool> {
+        self.pending.extend_from_slice(chunk);
+        let before = self.content_events;
+
+        while let Some(newline) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=newline).collect();
+            self.process_line(&line)?;
+        }
+
+        Ok(self.content_events > before)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            self.process_line(&line)?;
+        }
+        Ok(())
+    }
+
+    fn process_line(&mut self, line: &[u8]) -> Result<()> {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(mut payload) = line.strip_prefix(b"data:") else {
+            return Ok(());
+        };
+        while payload.first() == Some(&b' ') {
+            payload = &payload[1..];
+        }
+        if payload == b"[DONE]" {
+            self.saw_done = true;
+            return Ok(());
+        }
+        if payload.is_empty() {
+            return Ok(());
+        }
+
+        let event: serde_json::Value =
+            serde_json::from_slice(payload).context("invalid JSON in SSE data event")?;
+        if let Some(tokens) = event
+            .get("usage")
+            .and_then(|usage| usage.get("completion_tokens"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.usage_tokens =
+                Some(u32::try_from(tokens).context("SSE completion token count exceeds u32")?);
+        }
+
+        let has_content = event
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|choice| {
+                choice
+                    .get("delta")
+                    .and_then(|delta| delta.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|content| !content.is_empty())
+                    || choice
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+            });
+        if has_content {
+            self.content_events = self
+                .content_events
+                .checked_add(1)
+                .context("SSE content event count overflow")?;
+        }
+        Ok(())
+    }
+
+    fn tokens_generated(&self) -> u32 {
+        self.usage_tokens.unwrap_or(self.content_events)
+    }
+}
+
+/// Hard bound for a single performance request, including its streamed body.
+///
+/// A server that cannot finish the repository's current longest response
+/// (256 tokens) in ten minutes is not producing a useful release-gate
+/// measurement. Bounding each request also leaves enough campaign wall time
+/// for failure capture and teardown instead of letting a dead stream consume
+/// the entire instance lease.
+const PERFORMANCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Send a streaming chat completion request and collect metrics.
 async fn send_streaming_request(
@@ -223,6 +327,7 @@ async fn send_streaming_request(
     let mut resp = client
         .post(format!("{base_url}/v1/chat/completions"))
         .json(&req)
+        .timeout(PERFORMANCE_REQUEST_TIMEOUT)
         .send()
         .await
         .context("failed to send chat completion request")?;
@@ -233,35 +338,27 @@ async fn send_streaming_request(
         anyhow::bail!("chat completions returned {status}: {body}");
     }
 
-    let mut ttft_ms = 0.0f64;
-    let mut tokens_generated = 0u32;
-    let mut first_token = true;
+    let mut ttft_ms = None;
+    let mut counter = SseTokenCounter::default();
 
     while let Some(chunk) = resp.chunk().await.transpose() {
         let chunk = chunk.context("stream read error")?;
-        if first_token {
-            ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
-            first_token = false;
+        if counter.push(&chunk)? && ttft_ms.is_none() {
+            ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
-        // Count SSE "data: " lines as token events.
-        tokens_generated += chunk
-            .windows(6)
-            .filter(|w| w == b"data: ")
-            .count() as u32;
+    }
+    counter.finish()?;
+    if !counter.saw_done {
+        anyhow::bail!("stream ended before the [DONE] event");
+    }
+    let tokens_generated = counter.tokens_generated();
+    if tokens_generated == 0 {
+        anyhow::bail!("stream completed without a generated content token");
     }
 
-    let total_time_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let throughput_tok_s = if total_time_ms > 0.0 {
-        tokens_generated as f64 / (total_time_ms / 1000.0)
-    } else {
-        0.0
-    };
-
     Ok(StreamMetrics {
-        ttft_ms,
-        throughput_tok_s,
+        ttft_ms: ttft_ms.context("stream completed without a content TTFT event")?,
         tokens_generated,
-        _total_time_ms: total_time_ms,
     })
 }
 
@@ -315,11 +412,7 @@ async fn send_chat_completion(
 /// Returns accuracy as a percentage (0–100). Individual request failures are
 /// logged and counted as incorrect rather than aborting the whole eval — the
 /// goal is to produce a baseline number even when the server is flaky.
-pub async fn run_mmlu_over_http(
-    base_url: &str,
-    model: &str,
-    num_questions: usize,
-) -> Result<f64> {
+pub async fn run_mmlu_over_http(base_url: &str, model: &str, num_questions: usize) -> Result<f64> {
     let questions = smid_eval::suites::builtin_questions();
     let n = num_questions.min(questions.len());
     let mut correct = 0usize;
@@ -337,7 +430,11 @@ pub async fn run_mmlu_over_http(
             correct += 1;
         }
     }
-    let accuracy = if n == 0 { 0.0 } else { correct as f64 / n as f64 };
+    let accuracy = if n == 0 {
+        0.0
+    } else {
+        correct as f64 / n as f64
+    };
     Ok(accuracy * 100.0)
 }
 
@@ -365,6 +462,134 @@ fn p50(samples: &mut [f64]) -> f64 {
     } else {
         (samples[n / 2 - 1] + samples[n / 2]) / 2.0
     }
+}
+
+#[derive(Debug)]
+struct PassMetrics {
+    ttft_p50_ms: f64,
+    throughput_tok_s: f64,
+    tokens_generated: u32,
+}
+
+/// Summarize one measured pass according to the reproducibility protocol:
+/// p50 request TTFT and aggregate output tokens divided by pass wall time.
+fn summarize_pass(metrics: &[StreamMetrics], elapsed: Duration) -> Result<PassMetrics> {
+    if metrics.is_empty() {
+        anyhow::bail!("benchmark pass completed without a successful request");
+    }
+
+    let mut ttfts: Vec<f64> = metrics.iter().map(|m| m.ttft_ms).collect();
+    let tokens_generated = metrics
+        .iter()
+        .try_fold(0u32, |total, m| total.checked_add(m.tokens_generated))
+        .context("benchmark token count overflow")?;
+    let elapsed_s = elapsed.as_secs_f64();
+    if elapsed_s <= 0.0 {
+        anyhow::bail!("benchmark pass has zero wall-clock duration");
+    }
+
+    Ok(PassMetrics {
+        ttft_p50_ms: p50(&mut ttfts),
+        throughput_tok_s: f64::from(tokens_generated) / elapsed_s,
+        tokens_generated,
+    })
+}
+
+/// Run every prompt once with concurrency bounded by `batch_size`.
+///
+/// Performance runs fail hard if any request fails. Accepting a partial batch
+/// would change the declared workload and can make an overloaded server look
+/// artificially fast.
+async fn measure_pass(
+    base_url: &str,
+    model: &str,
+    workload: &Workload,
+    max_tokens: u32,
+) -> Result<PassMetrics> {
+    if workload.prompts.is_empty() {
+        anyhow::bail!("workload '{}' has no prompts", workload.name);
+    }
+    if workload.batch_size == 0 {
+        anyhow::bail!("workload '{}' has batch_size=0", workload.name);
+    }
+
+    let concurrency = usize::try_from(workload.batch_size)
+        .unwrap_or(usize::MAX)
+        .min(workload.prompts.len());
+    let started = Instant::now();
+    let requests = stream::iter(workload.prompts.iter().enumerate().map(
+        |(index, prompt)| async move {
+            (
+                index,
+                send_streaming_request(base_url, model, prompt, max_tokens).await,
+            )
+        },
+    ))
+    .buffer_unordered(concurrency);
+    futures::pin_mut!(requests);
+
+    let mut metrics = Vec::with_capacity(workload.prompts.len());
+    while let Some((index, result)) = requests.next().await {
+        let metric = result.with_context(|| {
+            format!(
+                "workload '{}' request {index}/{} failed",
+                workload.name,
+                workload.prompts.len()
+            )
+        })?;
+        metrics.push(metric);
+    }
+
+    summarize_pass(&metrics, started.elapsed())
+}
+
+/// Warm the declared concurrency path, then collect p50 metrics across passes.
+async fn collect_performance(
+    base_url: &str,
+    model: &str,
+    label: &str,
+    workload: &Workload,
+    protocol: &ReproProtocol,
+) -> Result<(f64, f64, u32, Duration)> {
+    for _ in 0..protocol.warm_up_runs {
+        // A short response exercises the same scheduler/batch path without
+        // spending a full measured response on warm-up.
+        measure_pass(base_url, model, workload, 16)
+            .await
+            .with_context(|| format!("warm-up failed for {label}"))?;
+    }
+    tracing::info!(
+        "completed {} warm-up runs for {} at batch_size={}",
+        protocol.warm_up_runs,
+        label,
+        workload.batch_size
+    );
+
+    let measured = protocol.measured_runs.max(1) as usize;
+    let mut run_ttfts = Vec::with_capacity(measured);
+    let mut run_throughputs = Vec::with_capacity(measured);
+    let mut total_tokens = 0u32;
+    let run_start = Instant::now();
+
+    for pass in 0..measured {
+        let metric = measure_pass(base_url, model, workload, workload.max_tokens)
+            .await
+            .with_context(|| {
+                format!("measured pass {}/{} failed for {label}", pass + 1, measured)
+            })?;
+        run_ttfts.push(metric.ttft_p50_ms);
+        run_throughputs.push(metric.throughput_tok_s);
+        total_tokens = total_tokens
+            .checked_add(metric.tokens_generated)
+            .context("benchmark token count overflow across measured passes")?;
+    }
+
+    Ok((
+        p50(&mut run_ttfts),
+        p50(&mut run_throughputs),
+        total_tokens,
+        run_start.elapsed(),
+    ))
 }
 
 // ------------------------------------------------------------------
@@ -422,7 +647,10 @@ pub async fn run_benchmark(
                         baseline.name
                     );
                 }
-                tracing::warn!("docker not available; using synthetic metrics for {}", baseline.name);
+                tracing::warn!(
+                    "docker not available; using synthetic metrics for {}",
+                    baseline.name
+                );
                 return Ok(synthetic_result(baseline, workload, protocol));
             }
             let port: u16 = 9800;
@@ -436,7 +664,10 @@ pub async fn run_benchmark(
                             baseline.name
                         );
                     }
-                    tracing::warn!("failed to start container for {}: {e}; using synthetic metrics", baseline.name);
+                    tracing::warn!(
+                        "failed to start container for {}: {e}; using synthetic metrics",
+                        baseline.name
+                    );
                     return Ok(synthetic_result(baseline, workload, protocol));
                 }
             }
@@ -444,7 +675,11 @@ pub async fn run_benchmark(
         LaunchSpec::Process { port, .. } => {
             let port = *port;
             match start_baseline_process(baseline) {
-                Ok((child, _)) => (format!("http://localhost:{port}"), port, Handle::Process(child)),
+                Ok((child, _)) => (
+                    format!("http://localhost:{port}"),
+                    port,
+                    Handle::Process(child),
+                ),
                 Err(e) => {
                     if require_real {
                         anyhow::bail!(
@@ -453,7 +688,10 @@ pub async fn run_benchmark(
                             baseline.name
                         );
                     }
-                    tracing::warn!("failed to spawn baseline {}: {e}; using synthetic metrics", baseline.name);
+                    tracing::warn!(
+                        "failed to spawn baseline {}: {e}; using synthetic metrics",
+                        baseline.name
+                    );
                     return Ok(synthetic_result(baseline, workload, protocol));
                 }
             }
@@ -475,11 +713,18 @@ pub async fn run_benchmark(
     }
 
     // Warm-up + measured runs + MMLU (shared across launch kinds).
-    let (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score) =
-        measure_workload(&base_url, &baseline.model_name, baseline.name.as_str(), workload, protocol).await;
+    let measurement = measure_workload(
+        &base_url,
+        &baseline.model_name,
+        baseline.name.as_str(),
+        workload,
+        protocol,
+    )
+    .await;
 
-    // Tear down the server.
+    // Always tear down the server, including failed/timeout measurements.
     handle.stop();
+    let (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score) = measurement?;
 
     Ok(RunResult {
         baseline: baseline.name.clone(),
@@ -506,38 +751,9 @@ async fn measure_workload(
     baseline_name: &str,
     workload: &Workload,
     protocol: &ReproProtocol,
-) -> (f64, f64, u32, Duration, f64) {
-    // Warm-up runs.
-    for _ in 0..protocol.warm_up_runs {
-        let warm_prompt = &workload.prompts[0];
-        let _ = send_streaming_request(base_url, model, warm_prompt, 16).await;
-    }
-    tracing::info!("completed {} warm-up runs for {}", protocol.warm_up_runs, baseline_name);
-
-    // Measured runs: collect per-run mean TTFT / throughput across
-    // `protocol.measured_runs` passes, then report the p50 across runs.
-    let measured = protocol.measured_runs.max(1) as usize;
-    let mut run_ttfts: Vec<f64> = Vec::with_capacity(measured);
-    let mut run_throughputs: Vec<f64> = Vec::with_capacity(measured);
-    let mut total_tokens = 0u32;
-    let run_start = Instant::now();
-
-    for _ in 0..measured {
-        let mut pass_ttft = 0.0f64;
-        let mut pass_throughput = 0.0f64;
-        let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(base_url, model, prompt, workload.max_tokens).await {
-                Ok(m) => { pass_ttft += m.ttft_ms; pass_throughput += m.throughput_tok_s; total_tokens += m.tokens_generated; pass_ok += 1; }
-                Err(e) => { tracing::warn!("request failed for {}: {e}", baseline_name); }
-            }
-        }
-        if pass_ok > 0 { let n = pass_ok as f64; run_ttfts.push(pass_ttft / n); run_throughputs.push(pass_throughput / n); }
-    }
-
-    let ttft_ms = p50(&mut run_ttfts);
-    let throughput_tok_s = p50(&mut run_throughputs);
-    let duration = run_start.elapsed();
+) -> Result<(f64, f64, u32, Duration, f64)> {
+    let (ttft_ms, throughput_tok_s, total_tokens, duration) =
+        collect_performance(base_url, model, baseline_name, workload, protocol).await?;
 
     let mmlu_score = match run_mmlu_over_http(base_url, model, 10).await {
         Ok(s) => s,
@@ -547,11 +763,21 @@ async fn measure_workload(
         }
     };
 
-    (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score)
+    Ok((
+        ttft_ms,
+        throughput_tok_s,
+        total_tokens,
+        duration,
+        mmlu_score,
+    ))
 }
 
 /// Synthetic fallback result when Docker is unavailable.
-fn synthetic_result(baseline: &Baseline, workload: &Workload, _protocol: &ReproProtocol) -> RunResult {
+fn synthetic_result(
+    baseline: &Baseline,
+    workload: &Workload,
+    _protocol: &ReproProtocol,
+) -> RunResult {
     RunResult {
         baseline: baseline.name.clone(),
         workload: workload.name.clone(),
@@ -580,35 +806,8 @@ pub async fn run_smid_benchmark(
 ) -> Result<RunResult> {
     let base_url = format!("http://localhost:{port}");
 
-    // Warm-up.
-    for _ in 0..protocol.warm_up_runs {
-        let warm_prompt = &workload.prompts[0];
-        let _ = send_streaming_request(&base_url, model_name, warm_prompt, 16).await;
-    }
-
-    // Measured runs: collect per-run mean TTFT / throughput across
-    // `protocol.measured_runs` passes, then report the p50 across runs.
-    let measured = protocol.measured_runs.max(1) as usize;
-    let mut run_ttfts: Vec<f64> = Vec::with_capacity(measured);
-    let mut run_throughputs: Vec<f64> = Vec::with_capacity(measured);
-    let mut total_tokens = 0u32;
-    let run_start = Instant::now();
-
-    for _ in 0..measured {
-        let mut pass_ttft = 0.0f64;
-        let mut pass_throughput = 0.0f64;
-        let mut pass_ok = 0u32;
-        for prompt in &workload.prompts {
-            match send_streaming_request(&base_url, model_name, prompt, workload.max_tokens).await {
-                Ok(m) => { pass_ttft += m.ttft_ms; pass_throughput += m.throughput_tok_s; total_tokens += m.tokens_generated; pass_ok += 1; }
-                Err(e) => { tracing::warn!("smid request failed: {e}"); }
-            }
-        }
-        if pass_ok > 0 { let n = pass_ok as f64; run_ttfts.push(pass_ttft / n); run_throughputs.push(pass_throughput / n); }
-    }
-
-    let ttft_ms = p50(&mut run_ttfts);
-    let throughput_tok_s = p50(&mut run_throughputs);
+    let (ttft_ms, throughput_tok_s, total_tokens, duration) =
+        collect_performance(&base_url, model_name, "smid", workload, protocol).await?;
 
     let mmlu_score = match run_mmlu_over_http(&base_url, model_name, 10).await {
         Ok(s) => s,
@@ -626,7 +825,7 @@ pub async fn run_smid_benchmark(
         mmlu_score,
         error_budget: 0.0,
         speedup: 0.0, // computed later against baseline
-        duration: run_start.elapsed(),
+        duration,
         tokens_generated: total_tokens,
         success: true,
         error: None,
@@ -672,7 +871,13 @@ mod tests {
                 port: 9,
             },
         };
-        let r = run_benchmark(&baseline, &Workload::chat_mixed(), &ReproProtocol::default(), true).await;
+        let r = run_benchmark(
+            &baseline,
+            &Workload::chat_mixed(),
+            &ReproProtocol::default(),
+            true,
+        )
+        .await;
         let err = r.expect_err("require_real=true must Err when the baseline process can't spawn");
         assert!(
             err.to_string().contains("spawn"),
@@ -699,7 +904,8 @@ mod tests {
             Some(p) => std::env::set_var("PATH", p),
             None => std::env::remove_var("PATH"),
         }
-        let err = r.expect_err("require_real=true must Err when docker is absent for a Docker baseline");
+        let err =
+            r.expect_err("require_real=true must Err when docker is absent for a Docker baseline");
         assert!(
             err.to_string().contains("docker unavailable"),
             "expected docker-unavailable error, got: {err}"
@@ -728,6 +934,105 @@ mod tests {
     fn p50_empty_returns_zero() {
         let mut v: Vec<f64> = vec![];
         assert_eq!(p50(&mut v), 0.0);
+    }
+
+    #[test]
+    fn summarize_pass_uses_aggregate_tokens_over_wall_time() {
+        let metrics = vec![
+            StreamMetrics {
+                ttft_ms: 30.0,
+                tokens_generated: 40,
+            },
+            StreamMetrics {
+                ttft_ms: 10.0,
+                tokens_generated: 60,
+            },
+            StreamMetrics {
+                ttft_ms: 20.0,
+                tokens_generated: 50,
+            },
+        ];
+
+        let summary = summarize_pass(&metrics, Duration::from_secs(3)).unwrap();
+        assert_eq!(summary.ttft_p50_ms, 20.0);
+        assert_eq!(summary.tokens_generated, 150);
+        assert!(
+            (summary.throughput_tok_s - 50.0).abs() < f64::EPSILON,
+            "150 aggregate tokens / 3 seconds = 50 tok/s, got {}",
+            summary.throughput_tok_s
+        );
+    }
+
+    #[test]
+    fn summarize_pass_rejects_empty_pass() {
+        let err = summarize_pass(&[], Duration::from_secs(1)).unwrap_err();
+        assert!(err.to_string().contains("without a successful request"));
+    }
+
+    #[test]
+    fn sse_counter_handles_chunk_boundaries_and_ignores_terminal_events() {
+        let mut counter = SseTokenCounter::default();
+        assert!(!counter
+            .push(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+            .unwrap());
+        assert!(!counter
+            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"hel")
+            .unwrap());
+        assert!(counter
+            .push(b"lo\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n")
+            .unwrap());
+        assert!(!counter
+            .push(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+            .unwrap());
+        assert!(!counter.push(b"data: [DONE]\n\n").unwrap());
+        counter.finish().unwrap();
+
+        assert_eq!(counter.tokens_generated(), 2);
+        assert!(counter.saw_done);
+    }
+
+    #[test]
+    fn sse_counter_prefers_server_usage_when_available() {
+        let mut counter = SseTokenCounter::default();
+        counter
+            .push(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"multi-token chunk\"}}]}\n\n\
+                  data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\n\n\
+                  data: [DONE]\n\n",
+            )
+            .unwrap();
+        counter.finish().unwrap();
+
+        assert_eq!(counter.content_events, 1);
+        assert_eq!(counter.tokens_generated(), 7);
+        assert!(counter.saw_done);
+    }
+
+    #[tokio::test]
+    async fn measure_pass_rejects_invalid_workloads_before_http() {
+        let empty = Workload {
+            name: "empty".into(),
+            prompts: vec![],
+            max_tokens: 1,
+            expected_tokens: 1,
+            batch_size: 1,
+        };
+        let err = measure_pass("http://127.0.0.1:9", "model", &empty, 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no prompts"));
+
+        let zero_batch = Workload {
+            name: "zero-batch".into(),
+            prompts: vec!["hello".into()],
+            max_tokens: 1,
+            expected_tokens: 1,
+            batch_size: 0,
+        };
+        let err = measure_pass("http://127.0.0.1:9", "model", &zero_batch, 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("batch_size=0"));
     }
 
     #[test]
@@ -788,6 +1093,9 @@ mod tests {
             ..baseline.clone()
         };
         let speedup = compute_speedup(&smid, &baseline);
-        assert!((speedup - 2.0).abs() < 0.01, "100/50 = 2.0x via ttft, got {speedup}");
+        assert!(
+            (speedup - 2.0).abs() < 0.01,
+            "100/50 = 2.0x via ttft, got {speedup}"
+        );
     }
 }
