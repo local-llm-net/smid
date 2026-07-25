@@ -31,7 +31,7 @@ fn e2e_pipeline_smoke() {
         rope_theta: 10000.0,
         tie_word_embeddings: false,
     };
-    let module = build_model_ir(&config, &[]);
+    let module = build_model_ir(&config, &[]).unwrap();
     module.validate_ssa().expect("IR must be valid SSA");
 
     // 2. Select exact-only algorithms.

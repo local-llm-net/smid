@@ -27,7 +27,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 |---|---|---|
 | Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Core dense path implemented |
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
-| Qwen 2 / 2.5 | `qwen` | Dense Llama-layout path implemented; family checkpoint validation remains |
+| Qwen 2 / 2.5 | `qwen` | Partial: dense bias-free layout lowers; common bias-bearing checkpoints fail closed until bias-aware linear lowering lands |
 | Phi 3 / 3.5 | `phi` | Partial: Phi MLP naming is supported; fused QKV checkpoint layouts remain |
 | Gemma 2 | `gemma` | Partial: dense gated path only; alternating local/global attention and Gemma-specific scaling remain |
 | DeepSeek V2 / V3 | `deepseek` | Partial: dense Llama-shaped layers only; MLA and MoE remain |
@@ -79,7 +79,7 @@ Each box is one or more IR ops; the algorithm library will pattern-match against
 
 ### 5. Validation
 
-Before writing the archive: every weight ref the IR mentions must exist in the CAS, every shape must match, every tokenizer reference must resolve, every config field the IR depends on must be set. Failures here surface as actionable errors (`weight 'model.layers.5.self_attn.q_proj.weight' has shape [4096, 4096] but IR expects [4096, 1024]`).
+Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, linear/norm biases, and MoE expert tensors fail closed with the exact model type or tensor name. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
 
 ## What the user sees
 
@@ -109,7 +109,7 @@ Same checkpoint bytes → same `module.smid-ir` bytes → same content-addressed
 - **Sliding-window attention.** Mistral's configured window is stored on each attention op and enforced in CPU execution and generated CUDA. The KV cache currently retains full history, while attention compute and reads are bounded to the visible window. Architectures with alternating per-layer policies (for example Gemma 2) need a richer layer policy before they can use this path.
 - **GQA / MQA.** Reflected as different head counts on Q vs. KV; the IR's QKV projection ops carry separate output dims.
 - **RoPE precomputation.** Sin/cos tables are computed at ingest time and stored as weight refs (precomputed, not at runtime).
-- **Custom fine-tunes.** If the config doesn't match a known architecture, ingestion fails with `architecture unrecognised; pass --arch <hint>`. We do not attempt automatic architecture discovery in v1.
+- **Custom fine-tunes.** If `config.json` has no known `model_type`, ingestion fails instead of guessing Llama. Only metadata-only legacy checkpoints retain the canonical Llama-layout fallback.
 
 ## Future hooks
 

@@ -30,7 +30,9 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 - ✅ RoPE attention wired into IR builder (Q@K^T now includes rotary position embeddings).
 - 🟡 Mistral 7B sliding window is carried into IR and enforced by CPU execution
   and emitted CUDA; local semantic/codegen tests pass, with checkpoint-level
-  silicon validation still pending. Qwen 2.5 RoPE settings are carried into IR.
+  silicon validation still pending. Qwen 2.5 RoPE settings are carried into IR,
+  but common bias-bearing checkpoints now fail closed until bias-aware linear
+  lowering is implemented.
 - ✅ Weight-structure analysis pipeline: low-rank / sparse / codebook / outlier per tile, content-addressed by weight hash.
 - ✅ Per-tile metadata format (rkyv archive).
 - ✅ Analysis bundle versioning (schema v1; migration path exercised).

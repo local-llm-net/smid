@@ -16,7 +16,7 @@ use crate::checkpoint::TensorMeta;
 pub enum Architecture {
     /// Llama-family (Llama, Llama 2, Llama 3, CodeLlama).
     Llama,
-    /// Mistral-family (Mistral 7B, Mixtral).
+    /// Dense Mistral-family (Mistral 7B).
     Mistral,
     /// Qwen-family (Qwen 2, Qwen 2.5).
     Qwen,
@@ -61,17 +61,96 @@ pub struct ModelConfig {
     pub tie_word_embeddings: bool,
 }
 
+/// Failure to resolve a checkpoint into a supported executable model layout.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelConfigError {
+    /// A required tensor or dimension could not be inferred.
+    #[error("unable to infer required model field `{field}` from checkpoint metadata")]
+    MissingField {
+        /// Name of the field that could not be resolved.
+        field: &'static str,
+    },
+    /// The checkpoint declares a model family without an executable lowering.
+    #[error(
+        "unsupported model_type `{model_type}`: no verified executable lowering exists; \
+         refusing to compile it as Llama"
+    )]
+    UnsupportedModelType {
+        /// Raw Hugging Face `model_type` value.
+        model_type: String,
+    },
+    /// A config file exists but does not declare its architecture.
+    #[error(
+        "config.json is missing string field `model_type`; refusing to guess an executable architecture"
+    )]
+    MissingModelType,
+    /// The lowering references a checkpoint tensor that is absent.
+    #[error("checkpoint is missing required tensor `{name}` for the selected architecture")]
+    MissingTensor {
+        /// Exact checkpoint tensor name required by the lowering.
+        name: String,
+    },
+    /// The checkpoint contains a feature the selected lowering cannot execute.
+    #[error("unsupported checkpoint feature `{feature}` in tensor `{tensor}`")]
+    UnsupportedFeature {
+        /// Capability that requires a different lowering.
+        feature: &'static str,
+        /// Tensor that proves the capability is present.
+        tensor: String,
+    },
+}
+
 impl ModelConfig {
     /// Infer config from checkpoint metadata and optional config.json.
     pub fn from_meta(
         metas: &[TensorMeta],
         config_json: Option<&serde_json::Value>,
-    ) -> Option<Self> {
+    ) -> Result<Self, ModelConfigError> {
+        // Resolve an explicitly declared family before inspecting tensors.
+        // Unknown and MoE families must never silently become Llama-shaped IR.
+        let architecture = match config_json
+            .and_then(|config| config.get("model_type"))
+            .and_then(|value| value.as_str())
+        {
+            Some("mistral") => Architecture::Mistral,
+            Some("qwen2" | "qwen2_5") => Architecture::Qwen,
+            Some("llama") => Architecture::Llama,
+            Some("phi3" | "phi") => Architecture::Phi,
+            Some("gemma2" | "gemma") => Architecture::Gemma,
+            Some("deepseek") => Architecture::DeepSeek,
+            Some(model_type) => {
+                return Err(ModelConfigError::UnsupportedModelType {
+                    model_type: model_type.to_owned(),
+                });
+            }
+            None if config_json.is_none() => {
+                // Metadata-only legacy checkpoints use the canonical separate
+                // Q/K/V + gated-MLP names and remain Llama-compatible.
+                Architecture::Llama
+            }
+            None => return Err(ModelConfigError::MissingModelType),
+        };
+
         let embed = metas
             .iter()
-            .find(|m| m.name.contains("embed_tokens.weight"))?;
-        let hidden_size = embed.shape.last().copied()?;
-        let vocab_size = embed.shape.first().copied()?;
+            .find(|m| m.name.contains("embed_tokens.weight"))
+            .ok_or(ModelConfigError::MissingField {
+                field: "embed_tokens.weight",
+            })?;
+        let hidden_size = embed
+            .shape
+            .last()
+            .copied()
+            .ok_or(ModelConfigError::MissingField {
+                field: "hidden_size",
+            })?;
+        let vocab_size = embed
+            .shape
+            .first()
+            .copied()
+            .ok_or(ModelConfigError::MissingField {
+                field: "vocab_size",
+            })?;
 
         // `intermediate_size` is the MLP expansion dim — not anything you
         // can read off `lm_head` (whose shape is `(vocab_size,
@@ -110,7 +189,10 @@ impl ModelConfig {
 
         let q_proj = metas
             .iter()
-            .find(|m| m.name.contains("self_attn.q_proj.weight"))?;
+            .find(|m| m.name.contains("self_attn.q_proj.weight"))
+            .ok_or(ModelConfigError::MissingField {
+                field: "self_attn.q_proj.weight",
+            })?;
         // Prefer config.json's num_attention_heads when present — it's
         // authoritative. Falls back to shape-division for legacy
         // checkpoints that ship without a config.json.
@@ -124,21 +206,6 @@ impl ModelConfig {
         } else {
             32
         };
-
-        // Detect architecture from config.json if available.
-        let architecture = config_json
-            .and_then(|c| c.get("model_type"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| match s {
-                "mistral" | "mixtral" => Some(Architecture::Mistral),
-                "qwen2" | "qwen2_5" => Some(Architecture::Qwen),
-                "llama" => Some(Architecture::Llama),
-                "phi3" | "phi" => Some(Architecture::Phi),
-                "gemma2" | "gemma" => Some(Architecture::Gemma),
-                "deepseek" => Some(Architecture::DeepSeek),
-                _ => None,
-            })
-            .unwrap_or(Architecture::Llama);
 
         let num_kv_heads = config_json
             .and_then(|c| c.get("num_key_value_heads"))
@@ -180,7 +247,7 @@ impl ModelConfig {
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| !metas.iter().any(|m| m.name.contains("lm_head.weight")));
 
-        Some(ModelConfig {
+        Ok(ModelConfig {
             architecture,
             vocab_size,
             hidden_size,
@@ -197,21 +264,90 @@ impl ModelConfig {
     }
 }
 
+/// Prove that every checkpoint-dependent operand emitted by the current
+/// architecture lowering exists and that no known unsupported feature would be
+/// silently discarded.
+pub fn validate_model_weights(
+    config: &ModelConfig,
+    metas: &[TensorMeta],
+) -> Result<(), ModelConfigError> {
+    let names = metas
+        .iter()
+        .map(|meta| meta.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+
+    if let Some(meta) = metas.iter().find(|meta| meta.name.ends_with(".bias")) {
+        return Err(ModelConfigError::UnsupportedFeature {
+            feature: "linear/norm bias (bias-aware lowering is not implemented)",
+            tensor: meta.name.clone(),
+        });
+    }
+    if let Some(meta) = metas.iter().find(|meta| {
+        meta.name.contains(".experts.")
+            || meta.name.contains(".block_sparse_moe.")
+            || meta.name.contains(".mlp.experts")
+    }) {
+        return Err(ModelConfigError::UnsupportedFeature {
+            feature: "mixture-of-experts routing",
+            tensor: meta.name.clone(),
+        });
+    }
+
+    let mut required = vec![
+        "model.embed_tokens.weight".to_owned(),
+        "model.norm.weight".to_owned(),
+    ];
+    if !config.tie_word_embeddings {
+        required.push("lm_head.weight".to_owned());
+    }
+    for layer in 0..config.num_layers {
+        let prefix = format!("model.layers.{layer}");
+        required.extend([
+            format!("{prefix}.input_layernorm.weight"),
+            format!("{prefix}.self_attn.q_proj.weight"),
+            format!("{prefix}.self_attn.k_proj.weight"),
+            format!("{prefix}.self_attn.v_proj.weight"),
+            format!("{prefix}.self_attn.o_proj.weight"),
+            format!("{prefix}.post_attention_layernorm.weight"),
+        ]);
+        if config.architecture == Architecture::Phi {
+            required.extend([
+                format!("{prefix}.mlp.fc1.weight"),
+                format!("{prefix}.mlp.fc2.weight"),
+            ]);
+        } else {
+            required.extend([
+                format!("{prefix}.mlp.gate_proj.weight"),
+                format!("{prefix}.mlp.up_proj.weight"),
+                format!("{prefix}.mlp.down_proj.weight"),
+            ]);
+        }
+    }
+
+    if let Some(name) = required
+        .into_iter()
+        .find(|name| !names.contains(name.as_str()))
+    {
+        return Err(ModelConfigError::MissingTensor { name });
+    }
+    Ok(())
+}
+
 /// Legacy alias for LlamaConfig.
 #[deprecated(note = "use ModelConfig instead")]
 pub type LlamaConfig = ModelConfig;
 
 /// Build a simplified decoder-only IR module.
-pub fn build_model_ir(config: &ModelConfig, metas: &[TensorMeta]) -> IrModule {
-    // Phase 2: DeepSeek MoE check.
-    if config.architecture == Architecture::DeepSeek {
-        let has_moe = metas.iter().any(|m| m.name.contains("mlp.experts"));
-        if has_moe {
-            panic!(
-                "DeepSeek MoE checkpoints are not supported in Phase 2. \
-                 Use the dense-path variant or wait for Phase 6+."
-            );
-        }
+///
+/// Real checkpoint metadata is validated before graph construction. Passing an
+/// empty metadata slice is reserved for synthetic/tests that only need graph
+/// structure.
+pub fn build_model_ir(
+    config: &ModelConfig,
+    metas: &[TensorMeta],
+) -> Result<IrModule, ModelConfigError> {
+    if !metas.is_empty() {
+        validate_model_weights(config, metas)?;
     }
 
     let mut nodes = Vec::new();
@@ -309,11 +445,11 @@ pub fn build_model_ir(config: &ModelConfig, metas: &[TensorMeta]) -> IrModule {
 
     let outputs = vec![sample_out];
 
-    IrModule {
+    Ok(IrModule {
         nodes,
         inputs,
         outputs,
-    }
+    })
 }
 
 fn build_transformer_block(
@@ -675,7 +811,7 @@ mod tests {
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
-        let module = build_model_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]).unwrap();
         module.validate_ssa().unwrap();
         assert!(!module.nodes.is_empty());
     }
@@ -696,7 +832,7 @@ mod tests {
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
-        let module = build_model_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]).unwrap();
         let matmul_count = module
             .nodes
             .iter()
@@ -725,6 +861,79 @@ mod tests {
         ]
     }
 
+    fn complete_llama_metas() -> Vec<TensorMeta> {
+        [
+            ("model.embed_tokens.weight", vec![1000, 64]),
+            ("model.norm.weight", vec![64]),
+            ("lm_head.weight", vec![1000, 64]),
+            ("model.layers.0.input_layernorm.weight", vec![64]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![64, 64]),
+            ("model.layers.0.self_attn.k_proj.weight", vec![64, 64]),
+            ("model.layers.0.self_attn.v_proj.weight", vec![64, 64]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![64, 64]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![64]),
+            ("model.layers.0.mlp.gate_proj.weight", vec![128, 64]),
+            ("model.layers.0.mlp.up_proj.weight", vec![128, 64]),
+            ("model.layers.0.mlp.down_proj.weight", vec![64, 128]),
+        ]
+        .into_iter()
+        .map(|(name, shape)| mock_meta(name, shape))
+        .collect()
+    }
+
+    #[test]
+    fn executable_layout_requires_every_emitted_weight() {
+        let metas = complete_llama_metas();
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": 4,
+                "intermediate_size": 128,
+                "tie_word_embeddings": false
+            })),
+        )
+        .unwrap();
+        validate_model_weights(&config, &metas).unwrap();
+
+        let incomplete = metas
+            .iter()
+            .filter(|meta| meta.name != "model.layers.0.self_attn.v_proj.weight")
+            .cloned()
+            .collect::<Vec<_>>();
+        let error = validate_model_weights(&config, &incomplete).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("model.layers.0.self_attn.v_proj.weight"));
+    }
+
+    #[test]
+    fn executable_layout_rejects_discarded_bias_and_moe_weights() {
+        let mut metas = complete_llama_metas();
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": 4,
+                "intermediate_size": 128,
+                "tie_word_embeddings": false
+            })),
+        )
+        .unwrap();
+
+        metas.push(mock_meta("model.layers.0.self_attn.q_proj.bias", vec![64]));
+        let error = validate_model_weights(&config, &metas).unwrap_err();
+        assert!(error.to_string().contains("bias-aware lowering"));
+
+        metas.pop();
+        metas.push(mock_meta(
+            "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+            vec![128, 64],
+        ));
+        let error = validate_model_weights(&config, &metas).unwrap_err();
+        assert!(error.to_string().contains("mixture-of-experts routing"));
+    }
+
     /// `model_type` strings in config.json must route to the right
     /// `Architecture` enum variant. Smoke-tests every supported family so
     /// a future rename can't silently drop one.
@@ -734,7 +943,6 @@ mod tests {
         for (model_type, want) in [
             ("llama", Architecture::Llama),
             ("mistral", Architecture::Mistral),
-            ("mixtral", Architecture::Mistral),
             ("qwen2", Architecture::Qwen),
             ("qwen2_5", Architecture::Qwen),
             ("phi", Architecture::Phi),
@@ -749,7 +957,7 @@ mod tests {
                 "num_attention_heads": 4,
             });
             let config = ModelConfig::from_meta(&metas, Some(&cfg_json))
-                .unwrap_or_else(|| panic!("from_meta failed for {model_type}"));
+                .unwrap_or_else(|error| panic!("from_meta failed for {model_type}: {error}"));
             assert_eq!(
                 config.architecture, want,
                 "model_type={model_type} got {:?}",
@@ -758,16 +966,30 @@ mod tests {
         }
     }
 
-    /// Unknown `model_type` (or no config.json) falls back to Llama.
+    /// Metadata-only legacy checkpoints keep the canonical Llama fallback,
+    /// while explicit unknown and MoE model types fail closed.
     #[test]
-    fn architecture_falls_back_to_llama() {
+    fn architecture_resolution_fails_closed_for_explicit_unknowns() {
         let metas = minimal_metas();
         let config = ModelConfig::from_meta(&metas, None).unwrap();
         assert_eq!(config.architecture, Architecture::Llama);
 
-        let cfg_json = serde_json::json!({"model_type": "nonsense"});
-        let config = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap();
-        assert_eq!(config.architecture, Architecture::Llama);
+        for model_type in ["nonsense", "mixtral", "deepseek_v3"] {
+            let cfg_json = serde_json::json!({"model_type": model_type});
+            let error = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap_err();
+            assert!(
+                error.to_string().contains(model_type),
+                "error must identify rejected model_type: {error}"
+            );
+            assert!(error
+                .to_string()
+                .contains("refusing to compile it as Llama"));
+        }
+
+        let error = ModelConfig::from_meta(&metas, Some(&serde_json::json!({}))).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing string field `model_type`"));
     }
 
     /// `intermediate_size` must come from config.json when present, not
@@ -778,6 +1000,7 @@ mod tests {
     fn intermediate_size_prefers_config_over_lm_head() {
         let metas = minimal_metas();
         let cfg_json = serde_json::json!({
+            "model_type": "llama",
             "intermediate_size": 128,
             "num_attention_heads": 4,
         });
@@ -815,7 +1038,7 @@ mod tests {
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
-        let module = build_model_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]).unwrap();
         module.validate_ssa().unwrap();
         let names: Vec<String> = module
             .nodes
@@ -866,7 +1089,7 @@ mod tests {
                 rope_theta: 10000.0,
                 tie_word_embeddings: false,
             };
-            let module = build_model_ir(&config, &[]);
+            let module = build_model_ir(&config, &[]).unwrap();
             module.validate_ssa().unwrap();
             let names: Vec<String> = module
                 .nodes
@@ -911,7 +1134,7 @@ mod tests {
             rope_theta: 10000.0,
             tie_word_embeddings: true,
         };
-        let module = build_model_ir(&cfg_tied, &[]);
+        let module = build_model_ir(&cfg_tied, &[]).unwrap();
         let lm_head_weight = module
             .nodes
             .iter()
@@ -925,7 +1148,7 @@ mod tests {
 
         let mut cfg_untied = cfg_tied.clone();
         cfg_untied.tie_word_embeddings = false;
-        let module = build_model_ir(&cfg_untied, &[]);
+        let module = build_model_ir(&cfg_untied, &[]).unwrap();
         let lm_head_weight = module
             .nodes
             .iter()
@@ -982,7 +1205,7 @@ mod tests {
         };
         let head_dim = config.hidden_size / config.num_heads;
         let kv_dim = config.num_kv_heads * head_dim;
-        let module = build_model_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]).unwrap();
         let kv: Vec<&MatMul> = module
             .nodes
             .iter()
@@ -1033,7 +1256,7 @@ mod tests {
             rope_theta: 10000.0,
             tie_word_embeddings: false,
         };
-        let module = build_model_ir(&config, &[]);
+        let module = build_model_ir(&config, &[]).unwrap();
         let attention = module
             .nodes
             .iter()

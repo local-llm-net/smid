@@ -18,9 +18,8 @@ pub fn ingest(checkpoint_path: &Path) -> Result<IrModule> {
         CheckpointFormat::Safetensors => {
             let metas = load_safetensors_meta(checkpoint_path)?;
             let config_json = read_config_json(checkpoint_path);
-            let config = ModelConfig::from_meta(&metas, config_json.as_ref())
-                .ok_or_else(|| anyhow::anyhow!("unable to infer model config from metadata"))?;
-            let module = build_model_ir(&config, &metas);
+            let config = ModelConfig::from_meta(&metas, config_json.as_ref())?;
+            let module = build_model_ir(&config, &metas)?;
             module
                 .validate_ssa()
                 .map_err(|e| anyhow::anyhow!("IR validation failed: {}", e))?;
