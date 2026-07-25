@@ -753,11 +753,15 @@ async fn cmd_orchestrate(
     println!("- idle timeout: {}s", campaign.idle_timeout_s);
     println!("- max wall/job: {}s", campaign.max_wall_s);
     println!(
-        "- spot only: {}",
+        "- persistent volume: {}",
+        campaign.volume_id.as_deref().unwrap_or("none")
+    );
+    println!(
+        "- instance market: {}",
         if campaign.allow_on_demand {
-            "no (on-demand fallback allowed)"
+            "on-demand"
         } else {
-            "yes"
+            "bid/spot"
         }
     );
     if !parsed_layers.is_empty() {
@@ -843,6 +847,7 @@ async fn cmd_orchestrate(
         let s3_region = s3_region.clone();
         let campaign_name = campaign.name.clone();
         let runtime_env = campaign.runtime_env.clone();
+        let persistent = campaign.volume_id.is_some();
         std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> String {
             orchestrate_onstart_script(
                 OnstartStorage {
@@ -851,6 +856,7 @@ async fn cmd_orchestrate(
                     s3_endpoint: &s3_endpoint,
                     s3_bucket: &s3_bucket,
                     s3_region: &s3_region,
+                    persistent,
                 },
                 &campaign_name,
                 &runtime_env,
@@ -876,7 +882,7 @@ async fn cmd_orchestrate(
         ceilings,
         container_image,
         max_dollars_per_hour: bid_ceiling,
-        volume_id: None,
+        volume_id: campaign.volume_id.clone(),
     };
     let mut orchestrator = smid_orchestrate::orchestrator::Orchestrator::new(
         storage.clone(),
@@ -1032,6 +1038,7 @@ struct OnstartStorage<'a> {
     s3_endpoint: &'a str,
     s3_bucket: &'a str,
     s3_region: &'a str,
+    persistent: bool,
 }
 
 fn orchestrate_onstart_script(
@@ -1047,7 +1054,27 @@ fn orchestrate_onstart_script(
         s3_endpoint,
         s3_bucket,
         s3_region,
+        persistent,
     } = storage;
+    let cache_key = blake3::hash(ctx.model_key.as_bytes()).to_hex();
+    let model_path = if persistent {
+        format!("/workspace/persistent/smid_cache/models/{cache_key}.smid")
+    } else {
+        "/tmp/model.smid".into()
+    };
+    let vllm_venv = if persistent {
+        "/workspace/persistent/toolkit/vllm-0.6.6"
+    } else {
+        "/opt/vllm-venv"
+    };
+    let persistent_prelude = if persistent {
+        "mkdir -p /workspace/persistent/hf_cache /workspace/persistent/toolkit \
+         /workspace/persistent/smid_cache/models\n\
+         export HF_HOME=/workspace/persistent/hf_cache\n\
+         export HUGGINGFACE_HUB_CACHE=/workspace/persistent/hf_cache/hub\n"
+    } else {
+        ""
+    };
     // Bash `export` block emitted just before the layer command.
     // Empty when the campaign sets no `runtime_env:` field. Used for
     // runtime toggles like `SMID_BF16_MATMUL=1` that the engine reads
@@ -1067,16 +1094,16 @@ fn orchestrate_onstart_script(
         s
     };
     let layer_cmd = match ctx.layer {
-        TestLayer::L0 => "/usr/local/bin/smid component-tests smoke",
-        TestLayer::L1 => "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"",
-        TestLayer::L2 => "/usr/local/bin/smid component-tests fingerprint --upload-on-failure --run-id \"$SMID_RUN_ID\"",
+        TestLayer::L0 => "/usr/local/bin/smid component-tests smoke".into(),
+        TestLayer::L1 => "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"".into(),
+        TestLayer::L2 => "/usr/local/bin/smid component-tests fingerprint --upload-on-failure --run-id \"$SMID_RUN_ID\"".into(),
         TestLayer::L3 => {
             // L3 = serve + probe. Starts the runtime as a background
             // server bound to localhost, polls /health until up, hits
             // /v1/chat/completions to confirm the full request path
             // works on a real GPU box. The model.smid file was curled
-            // into /tmp by the prelude (see `model_key` plumbing).
-            "nohup /usr/local/bin/smid serve --binary /tmp/model.smid --addr 127.0.0.1:18080 \
+            // into the content-addressed model cache by the prelude.
+            "nohup /usr/local/bin/smid serve --binary __SMID_MODEL_PATH__ --addr 127.0.0.1:18080 \
               > /var/log/smid-serve.log 2>&1 & \
              SERVE_PID=$!; \
              echo \"L3: serve pid=$SERVE_PID, waiting for /health (up to 120s)\"; \
@@ -1101,6 +1128,7 @@ fn orchestrate_onstart_script(
              tail -60 /var/log/smid-serve.log || true; \
              kill -TERM $SERVE_PID 2>/dev/null || true; \
              true"
+                .replace("__SMID_MODEL_PATH__", &model_path)
         }
         TestLayer::L4 => {
             // L4 = the Phase-1 headline benchmark. vast.ai disables
@@ -1214,13 +1242,19 @@ fn orchestrate_onstart_script(
             // (then `--baselines vllm,sglang`).
              "apt-get update && \
               apt-get install -y --no-install-recommends python3-venv python3-pip && \
-              python3 -m venv /opt/vllm-venv && \
-              /opt/vllm-venv/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" \"uvloop<0.20\" && \
-             /usr/local/bin/smid bench --binary /tmp/model.smid \
+              if [ ! -f __SMID_VLLM_VENV__/.smid-ready-vllm-0.6.6 ]; then \
+                rm -rf __SMID_VLLM_VENV__ && \
+                python3 -m venv __SMID_VLLM_VENV__ && \
+                __SMID_VLLM_VENV__/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" \"uvloop<0.20\" && \
+                touch __SMID_VLLM_VENV__/.smid-ready-vllm-0.6.6; \
+              fi && \
+             /usr/local/bin/smid bench --binary __SMID_MODEL_PATH__ \
                --baselines vllm \
                --model-id \"$SMID_MODEL_ID\" \
                --workload \"$SMID_WORKLOAD\" \
                --target \"$SMID_TARGET\""
+                 .replace("__SMID_VLLM_VENV__", vllm_venv)
+                 .replace("__SMID_MODEL_PATH__", &model_path)
         }
         // No `other =>` / `_` arm: TestLayer is not `#[non_exhaustive]`, so
         // the compiler enforces full coverage — adding a new variant is a
@@ -1246,6 +1280,8 @@ export SMID_LAYER="{layer_label}"
 export SMID_WORKLOAD="{workload}"
 export SMID_TARGET="{gpu_sku}"
 export SMID_MODEL_ID="{model_id}"
+export SMID_VLLM_VENV="{vllm_venv}"
+{persistent_prelude}
 # Surface smid's tracing lines (engine target, kernel_count, L2 fp
 # stats) in the onstart log so post-run diagnostics don't require
 # SSH-into-box.
@@ -1381,14 +1417,15 @@ if [ -n "{model_key}" ]; then
   # run b03f2b1f (2026-06-25) the box restarted mid `pip install vllm`
   # (~11 min in), then re-ran the onstart and each re-fetch of the 15 GB
   # model STALLED at 2.8 GiB (the box was degraded post-restart) → no
-  # .FAIL, full 3600s hang, $1.76. If the model already downloaded fully
-  # before a restart, skip the re-fetch entirely. The Qwen2.5-7B .smid is
-  # 14.2 GiB / ~15.24 GB — a partial stall leaves a ~2.8 GiB file, well
-  # under the 15 GB threshold, so a corrupt partial is always re-fetched.
-  if [ "$(wc -c < /tmp/model.smid 2>/dev/null || echo 0)" -ge 15000000000 ]; then
-    echo "[$(date -u +%FT%TZ)] model already present ($(wc -c < /tmp/model.smid) bytes), skipping fetch"
+  # .FAIL, full 3600s hang, $1.76. Downloads now land at `.partial` and
+  # become visible via atomic rename only after `aws s3 cp` succeeds.
+  # Because artifact keys are content-addressed and immutable, any existing
+  # final path is safe to reuse without a model-specific size threshold.
+  if [ -s "{model_path}" ]; then
+    echo "[$(date -u +%FT%TZ)] content-addressed model already present ($(wc -c < "{model_path}") bytes), skipping fetch"
   else
-    rm -f /tmp/model.smid
+    mkdir -p "$(dirname "{model_path}")"
+    rm -f "{model_path}.partial"
     echo "[$(date -u +%FT%TZ)] fetching .smid model via aws s3 cp (multipart, resumable)"
     # The model is ~15 GB. The previous presigned-URL `curl` stalled at 0
     # bytes on the 2026-06-25 L4 runs (single TCP connection, no range/retry
@@ -1401,8 +1438,9 @@ if [ -n "{model_key}" ]; then
     # process hangs to the 3600s wall (exactly the b03f2b1f failure). SIGKILL
     # is uncatchable → the stall dies at 1500s → fail_capture → .FAIL + log.
     timeout --signal=KILL 1500 aws --endpoint-url "{s3_endpoint}" s3 cp \
-      "s3://{s3_bucket}/{model_key}" /tmp/model.smid
-    echo "[$(date -u +%FT%TZ)] model size: $(wc -c < /tmp/model.smid) bytes"
+      "s3://{s3_bucket}/{model_key}" "{model_path}.partial"
+    mv "{model_path}.partial" "{model_path}"
+    echo "[$(date -u +%FT%TZ)] model size: $(wc -c < "{model_path}") bytes"
   fi
 fi
 
@@ -3349,6 +3387,15 @@ mod onstart_tests {
     }
 
     fn script(layer: TestLayer, workload: &str, gpu_sku: &str) -> String {
+        script_with_persistence(layer, workload, gpu_sku, false)
+    }
+
+    fn script_with_persistence(
+        layer: TestLayer,
+        workload: &str,
+        gpu_sku: &str,
+        persistent: bool,
+    ) -> String {
         orchestrate_onstart_script(
             OnstartStorage {
                 b2_key_id: "keyid",
@@ -3356,11 +3403,24 @@ mod onstart_tests {
                 s3_endpoint: "https://s3.example",
                 s3_bucket: "smid-test",
                 s3_region: "us-west-000",
+                persistent,
             },
             "l4-bench",
             &["SMID_BF16_MATMUL=1".to_string()],
             &ctx(layer, workload, gpu_sku),
         )
+    }
+
+    #[test]
+    fn persistent_onstart_reuses_content_addressed_model_and_tool_caches() {
+        let s = script_with_persistence(TestLayer::L4, "chat-mixed", "h100-sxm-80gb", true);
+        assert!(s.contains("export HF_HOME=/workspace/persistent/hf_cache"));
+        assert!(s.contains("export SMID_VLLM_VENV=\"/workspace/persistent/toolkit/vllm-0.6.6\""));
+        assert!(s.contains("/workspace/persistent/smid_cache/models/"));
+        assert!(s.contains(".smid.partial"));
+        assert!(s.contains("mv \"/workspace/persistent/smid_cache/models/"));
+        assert!(s.contains(".smid-ready-vllm-0.6.6"));
+        assert!(!s.contains("--binary /tmp/model.smid"));
     }
 
     #[test]

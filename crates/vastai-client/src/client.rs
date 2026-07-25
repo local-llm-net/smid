@@ -203,6 +203,35 @@ impl VastAiClient {
 
         Ok(())
     }
+
+    /// List persistent volumes owned by the current account.
+    ///
+    /// Volume metadata includes the physical machine id. Existing volumes
+    /// can only be attached to offers on that same machine, so callers must
+    /// use this before searching for a compatible compute offer.
+    pub async fn list_volumes(&self) -> Result<Vec<Volume>> {
+        let url = format!("{}/volumes/", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .context("vast.ai list_volumes request failed")?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("failed to read volumes response")?;
+        if !status.is_success() {
+            anyhow::bail!("vast.ai list_volumes returned {status}: {body}");
+        }
+
+        let parsed: ListVolumesResponse =
+            serde_json::from_str(&body).context("failed to parse volumes response")?;
+        Ok(parsed.volumes)
+    }
 }
 
 // ------------------------------------------------------------------
@@ -233,6 +262,8 @@ pub struct SearchQuery {
     /// Min internet download speed in Mbps (`inet_down.gt`). Useful
     /// fallback when image layers DO miss the host cache.
     pub min_inet_down: Option<f64>,
+    /// Restrict offers to the physical machine hosting an existing volume.
+    pub machine_id: Option<i64>,
     /// Offer type: "on-demand" or "bid" (interruptible).
     pub offer_type: Option<String>,
     /// Max GPU count.
@@ -285,6 +316,9 @@ impl SearchQuery {
         }
         if let Some(v) = self.min_inet_down {
             obj.insert("inet_down".into(), json!({"gt": v}));
+        }
+        if let Some(v) = self.machine_id {
+            obj.insert("machine_id".into(), json!({"eq": v}));
         }
         // `order` is a list of [field, direction] pairs in the DSL; we
         // accept a comma-separated string for ergonomics, default
@@ -385,7 +419,7 @@ pub struct CreateParams {
     /// Maximum price bid in $/hr. Vast.ai picks the cheapest matching host
     /// at or below this price. Bid high enough to guarantee allocation
     /// without overpaying (vast.ai only charges what the host actually costs).
-    pub price_bid: f64,
+    pub price_bid: Option<f64>,
     /// Environment variables to pass into the container, as a map.
     pub env: BTreeMap<String, String>,
     /// Label for the instance.
@@ -397,6 +431,17 @@ pub struct CreateParams {
     /// marketplace type (`bid` vs `on-demand`) which lives in
     /// `SearchQuery::offer_type`.
     pub runtype: Option<String>,
+    /// Existing persistent volume to mount into the instance.
+    pub volume: Option<VolumeMount>,
+}
+
+/// Existing persistent volume attachment for a new instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeMount {
+    /// Account-owned volume id.
+    pub volume_id: i64,
+    /// Absolute mount path inside the container.
+    pub mount_path: String,
 }
 
 impl Default for CreateParams {
@@ -405,10 +450,11 @@ impl Default for CreateParams {
             image: "nvidia/cuda:12.4.0-devel-ubuntu22.04".into(),
             onstart: "sleep infinity".into(),
             disk_gb: 64,
-            price_bid: 3.0,
+            price_bid: Some(3.0),
             env: BTreeMap::new(),
             label: Some("smid-bench".into()),
             runtype: Some("ssh".into()),
+            volume: None,
         }
     }
 }
@@ -418,11 +464,10 @@ impl CreateParams {
     /// the official vast-cli sends (extras default to null/false so the
     /// server's defaults take effect).
     pub fn to_create_body(&self) -> Value {
-        json!({
+        let mut body = json!({
             "client_id": "me",
             "image": self.image,
             "env": self.env,
-            "price": self.price_bid,
             "disk": self.disk_gb,
             "label": self.label.clone().unwrap_or_else(|| "smid-bench".into()),
             "onstart": self.onstart,
@@ -434,11 +479,44 @@ impl CreateParams {
             "use_jupyter_lab": false,
             "jupyter_dir": "",
             "force": false,
-            "cancel_unavail": false,
+            "cancel_unavail": true,
             "template_hash_id": Value::Null,
             "user": Value::Null,
-        })
+        });
+        let object = body.as_object_mut().expect("create body is an object");
+        if let Some(price) = self.price_bid {
+            object.insert("price".into(), json!(price));
+        }
+        if let Some(volume) = &self.volume {
+            object.insert(
+                "volume_info".into(),
+                json!({
+                    "create_new": false,
+                    "volume_id": volume.volume_id,
+                    "mount_path": volume.mount_path,
+                }),
+            );
+        }
+        body
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListVolumesResponse {
+    #[serde(default)]
+    volumes: Vec<Volume>,
+}
+
+/// Account-owned Vast.ai persistent volume.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Volume {
+    /// Volume identifier used by instance creation.
+    pub id: i64,
+    /// Physical machine that hosts the volume.
+    pub machine_id: i64,
+    /// Provider-reported lifecycle state.
+    #[serde(default)]
+    pub status: String,
 }
 
 /// Response shape for `PUT /asks/{offer_id}/`. The server returns a
@@ -563,6 +641,7 @@ mod tests {
             gpu_name: Some("H100".into()),
             verified: Some(true),
             max_dph: Some(2.0),
+            machine_id: Some(42),
             offer_type: Some("bid".into()),
             ..Default::default()
         };
@@ -570,6 +649,7 @@ mod tests {
         assert_eq!(body["gpu_name"], json!({"eq": "H100"}));
         assert_eq!(body["verified"], json!({"eq": true}));
         assert_eq!(body["dph_total"], json!({"lt": 2.0}));
+        assert_eq!(body["machine_id"], json!({"eq": 42}));
         assert_eq!(body["type"], json!("bid"));
         // Defaults the vast-cli always sends.
         assert_eq!(body["rentable"], json!({"eq": true}));
@@ -588,8 +668,10 @@ mod tests {
     fn create_params_default() {
         let p = CreateParams::default();
         assert_eq!(p.disk_gb, 64);
+        assert_eq!(p.price_bid, Some(3.0));
         assert!(p.onstart.contains("sleep"));
         assert_eq!(p.runtype.as_deref(), Some("ssh"));
+        assert!(p.volume.is_none());
     }
 
     #[test]
@@ -599,6 +681,52 @@ mod tests {
         assert!(body.get("ask_bid_id").is_none());
         assert!(body.get("offer_id").is_none());
         assert_eq!(body["client_id"], json!("me"));
+        assert_eq!(body["cancel_unavail"], json!(true));
+    }
+
+    #[test]
+    fn on_demand_create_body_omits_bid_price() {
+        let params = CreateParams {
+            price_bid: None,
+            ..Default::default()
+        };
+        assert!(params.to_create_body().get("price").is_none());
+    }
+
+    #[test]
+    fn create_body_links_existing_volume_without_creating_one() {
+        let params = CreateParams {
+            volume: Some(VolumeMount {
+                volume_id: 12345,
+                mount_path: "/workspace".into(),
+            }),
+            ..Default::default()
+        };
+        let body = params.to_create_body();
+        assert_eq!(
+            body["volume_info"],
+            json!({
+                "create_new": false,
+                "volume_id": 12345,
+                "mount_path": "/workspace",
+            })
+        );
+    }
+
+    #[test]
+    fn list_volumes_response_retains_machine_affinity() {
+        let parsed: ListVolumesResponse = serde_json::from_str(
+            r#"{"volumes":[{"id":12345,"machine_id":987,"status":"active"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.volumes,
+            vec![Volume {
+                id: 12345,
+                machine_id: 987,
+                status: "active".into(),
+            }]
+        );
     }
 
     #[test]

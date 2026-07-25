@@ -34,7 +34,11 @@ pub struct Campaign {
     #[serde(default = "default_max_wall_s")]
     pub max_wall_s: u64,
 
-    /// Spot-only, or allow on-demand fallback?
+    /// Select on-demand offers instead of interruptible bid offers.
+    ///
+    /// The historical field name says “allow,” but the provider does not
+    /// silently retry across markets: `true` means on-demand and `false`
+    /// means bid/spot.
     #[serde(default)]
     pub allow_on_demand: bool,
     /// Object-store region tag (e.g. `fsn1`). Reported in telemetry.
@@ -44,6 +48,13 @@ pub struct Campaign {
     /// `HETZNER_S3_BUCKET`).
     #[serde(default)]
     pub bucket: Option<String>,
+    /// Existing Vast.ai persistent volume to attach at `/workspace`.
+    ///
+    /// Volumes are never created or deleted by the orchestrator. The provider
+    /// resolves the volume's physical machine and restricts offer search to
+    /// that machine before provisioning.
+    #[serde(default)]
+    pub volume_id: Option<String>,
 
     /// Layers to run for every cell. Defaults to L4 for backward compat.
     /// Order is preserved in the expanded job list.
@@ -167,7 +178,7 @@ pub struct CampaignJob {
     pub max_wall_s: u64,
     /// Idle-timeout, seconds.
     pub idle_timeout_s: u64,
-    /// Allow on-demand fallback.
+    /// Select on-demand instead of bid/spot capacity.
     pub allow_on_demand: bool,
 }
 
@@ -292,6 +303,7 @@ idle_timeout_s: 120
 max_wall_s: 900
 allow_on_demand: true
 region: hel1
+volume_id: "12345"
 "#;
         let c = Campaign::from_yaml(yaml).unwrap();
         assert_eq!(c.max_cost_per_job_usd, 0.25);
@@ -300,6 +312,7 @@ region: hel1
         assert_eq!(c.max_wall_s, 900);
         assert!(c.allow_on_demand);
         assert_eq!(c.region, "hel1");
+        assert_eq!(c.volume_id.as_deref(), Some("12345"));
         let job = &c.jobs()[0];
         assert_eq!(job.max_cost_usd, 0.25);
         assert!(job.allow_on_demand);

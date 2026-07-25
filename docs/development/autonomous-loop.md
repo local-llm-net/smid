@@ -103,6 +103,8 @@ max_cost_per_job_usd: 0.75
 max_cost_per_session_usd: 5.0
 allow_on_demand: false
 region: fsn1
+# Optional existing Vast volume. Never created/deleted by the orchestrator.
+# volume_id: "12345"
 ```
 
 ### 4.2 Read failures

@@ -93,10 +93,11 @@ impl Provider for VastAiProvider {
             image: params.image.clone(),
             onstart: params.onstart.clone(),
             disk_gb: params.disk_gb,
-            price_bid: max_price,
+            price_bid: Some(max_price),
             env,
             label: Some("smid-ci".into()),
             runtype: Some("on-demand".into()),
+            volume: None,
         };
 
         let new_id = self.client.create_instance(offer_id, &create).await?;

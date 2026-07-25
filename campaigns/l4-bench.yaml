@@ -97,6 +97,12 @@ max_wall_s:     3600
 allow_on_demand: true
 region:          us-west-000
 bucket:          smid-test
+# Optional existing Vast.ai volume id. When set, the orchestrator first
+# resolves the volume's physical machine, restricts offer search to that
+# machine, and links (never creates or deletes) the volume at /workspace.
+# This trades marketplace capacity for reusable HF/model/venv caches and
+# continues to incur volume storage charges between runs.
+# volume_id: "12345"
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 smid_binary_key: "artifacts/smid-binary/7e/7eb4057f948d678a92447e261758e9e7ae983a79a31b2dc8c18743e53ae35644"
 smid_model_key:  "artifacts/model-weights/2d/2d47212e2a6078bd8feaee95f24ddbebae7da026e72e16a5c1927436acc277ee"

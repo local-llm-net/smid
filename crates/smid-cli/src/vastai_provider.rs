@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use smid_orchestrate::{Provider, ProvisionRequest, ProvisionedInstance, TestLayer};
-use vastai_client::{CreateParams, SearchQuery, VastAiClient};
+use vastai_client::{CreateParams, SearchQuery, VastAiClient, Volume, VolumeMount};
 
 /// Per-job coordination between the provider and the runner: the
 /// caller (cmd_orchestrate / smoke driver) populates a `JobContext`
@@ -154,6 +154,8 @@ impl VastAiProvider {
         &self,
         instance_id: i64,
         fallback_dph: f64,
+        is_spot: bool,
+        volume_id: Option<String>,
     ) -> Result<ProvisionedInstance> {
         let inner_deadline = Instant::now() + Duration::from_secs(300);
         let mut current = loop {
@@ -177,8 +179,8 @@ impl VastAiProvider {
                     ssh_host: current.ssh_host.clone(),
                     ssh_port: current.ssh_port,
                     started_at: Utc::now(),
-                    is_spot: true,
-                    volume_id: None,
+                    is_spot,
+                    volume_id,
                 });
             }
             if matches!(current.cur_state.as_str(), "offline" | "exited") {
@@ -202,6 +204,21 @@ impl VastAiProvider {
             };
         }
     }
+}
+
+fn resolve_volume_machine(volumes: &[Volume], raw_id: &str) -> Result<(i64, i64)> {
+    let volume_id: i64 = raw_id
+        .parse()
+        .with_context(|| format!("invalid vast.ai volume id {raw_id:?}"))?;
+    let metadata = volumes
+        .iter()
+        .find(|volume| volume.id == volume_id)
+        .with_context(|| {
+            format!(
+                "vast.ai volume {volume_id} is not owned by this account; refusing to provision"
+            )
+        })?;
+    Ok((volume_id, metadata.machine_id))
 }
 
 /// Mapping from an internal SKU label to vast.ai's marketplace shape.
@@ -322,6 +339,12 @@ impl Provider for VastAiProvider {
         let effective_bid = mapping.bid_ceiling_dph.unwrap_or(self.bid_ceiling_dph);
         let min_cuda = mapping.min_cuda;
         let min_inet_down = mapping.min_inet_down;
+        let volume = if let Some(raw_id) = request.volume_id.as_deref() {
+            let volumes = self.client.list_volumes().await?;
+            Some(resolve_volume_machine(&volumes, raw_id)?)
+        } else {
+            None
+        };
 
         let query = SearchQuery {
             gpu_name: gpu_filter,
@@ -330,6 +353,7 @@ impl Provider for VastAiProvider {
             min_gpu_count: Some(1),
             min_cuda,
             min_inet_down,
+            machine_id: volume.map(|(_, machine_id)| machine_id),
             offer_type: Some(if request.allow_on_demand {
                 "on-demand".into()
             } else {
@@ -374,10 +398,14 @@ impl Provider for VastAiProvider {
             // leave the instance `stopped` (the host couldn't provision
             // 200 GB), while 16 GB booted fine on the same SKU.
             disk_gb: if ctx.layer == TestLayer::L4 { 80 } else { 16 },
-            price_bid: effective_bid,
+            price_bid: (!request.allow_on_demand).then_some(effective_bid),
             env: BTreeMap::new(),
             label: Some(format!("smid-{}", ctx.run_id)),
             runtype: Some("ssh".into()),
+            volume: volume.map(|(volume_id, _)| VolumeMount {
+                volume_id,
+                mount_path: "/workspace".into(),
+            }),
         };
 
         let instance_id = self.client.create_instance(offer.id, &params).await?;
@@ -387,7 +415,15 @@ impl Provider for VastAiProvider {
         // Any error past this point must destroy the instance — the
         // orchestrator only calls `terminate_instance` after a
         // *successful* provision returns.
-        match self.wait_for_running(instance_id, offer.dph_total).await {
+        match self
+            .wait_for_running(
+                instance_id,
+                offer.dph_total,
+                !request.allow_on_demand,
+                request.volume_id.clone(),
+            )
+            .await
+        {
             Ok(ready) => Ok(ready),
             Err(e) => {
                 tracing::warn!(
@@ -486,5 +522,20 @@ mod sku_tests {
         let m = sku_to_vastai("RTX 4090");
         assert_eq!(m.gpu_name, Some("RTX 4090"));
         assert!(m.bid_ceiling_dph.is_none());
+    }
+
+    #[test]
+    fn volume_resolution_preserves_machine_affinity() {
+        let volumes = vec![Volume {
+            id: 12345,
+            machine_id: 987,
+            status: "active".into(),
+        }];
+        assert_eq!(
+            resolve_volume_machine(&volumes, "12345").unwrap(),
+            (12345, 987)
+        );
+        assert!(resolve_volume_machine(&volumes, "999").is_err());
+        assert!(resolve_volume_machine(&volumes, "not-a-number").is_err());
     }
 }

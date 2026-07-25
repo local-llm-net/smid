@@ -135,8 +135,47 @@ S3 `PUT` is single-object atomic. We use that as the primitive for every write â
 ## What this store does NOT do
 
 - **No automatic TTL.** Nothing in the orchestrator deletes objects. Cleanup is an explicit operator action via (forthcoming) `smid storage gc-remote`. Telemetry never expires.
-- **No object-store credential propagation to the instance.** The instance gets a short-lived presigned URL for each artifact it needs, minted by the orchestrator. We never put long-lived Hetzner creds on a vast.ai box.
+- **No automatic remote garbage collection.** Immutable artifacts and telemetry
+  remain until an operator-approved retention tool exists.
 - **No backup.** Hetzner replicates objects across the bucket's region; for everything in `artifacts/` the data is reproducible from source. Telemetry is small enough that we'll snapshot it to a separate cold archive once volume warrants.
+
+## Vast persistent-cache lane
+
+Campaigns may name an existing Vast.ai `volume_id`. Smid never creates or
+deletes that volume. Before provisioning, the provider lists account-owned
+volumes, resolves the selected volume's physical `machine_id`, and restricts
+the GPU offer search to that machine. It then links the volume at `/workspace`
+with `create_new: false`. This locality check is mandatory because Vast
+volumes cannot migrate between physical hosts.
+See Vast's
+[instance-creation volume contract](https://docs.vast.ai/api-reference/creating-instances-with-api)
+and [storage-type limitations](https://docs.vast.ai/guides/instances/storage/types).
+
+When a volume is attached, the onstart uses:
+
+- `/workspace/persistent/hf_cache` for Hugging Face downloads;
+- `/workspace/persistent/toolkit/vllm-0.6.6` for the pinned baseline venv;
+- `/workspace/persistent/smid_cache/models/<key-hash>.smid` for immutable
+  model binaries.
+
+Model downloads are written to a `.partial` path and atomically renamed only
+after the multipart copy succeeds, so a restart never mistakes a truncated
+file for a reusable cache hit. The vLLM environment is similarly reusable only
+after its versioned ready marker is written; an interrupted install is removed
+and rebuilt on the next run. Without `volume_id`, all paths retain their
+ephemeral defaults. Volumes are separately billed and reduce offer capacity
+to their host, so they are opt-in and must be inventoried between campaigns.
+
+## Current credential boundary
+
+The host mints presigned URLs for the small smid executable and the early
+`.STARTED` beacon. The current large-model/log path still injects the
+single-bucket B2 application key into the Vast onstart so `aws s3 cp` can use
+multipart transfers and periodically upload diagnostics. This is a known
+security boundary, not a presigned-only design: use a key scoped to the one
+campaign bucket and rotate it after experimental campaigns. Replacing it with
+short-lived per-run credentials or a complete set of presigned read/write URLs
+remains future hardening work.
 
 ## See also
 

@@ -58,9 +58,10 @@ pub struct Baseline {
 
 /// Predefined Phase 1 baselines with pinned tags.
 impl Baseline {
-    /// vLLM baseline (pinned to v0.6.3), pip-installed into `/opt/vllm-venv`.
+    /// vLLM baseline, pip-installed into `SMID_VLLM_VENV` or
+    /// `/opt/vllm-venv` when the variable is unset.
     ///
-    /// Reproducibility: `vllm==0.6.3` is an immutable PyPI pin. Served via the
+    /// Reproducibility: `vllm==0.6.6` is an immutable PyPI pin. Served via the
     /// OpenAI-compatible `vllm.entrypoints.openai.api_server` module on
     /// localhost:9801 (module form avoids `vllm serve` subcommand-version drift).
     /// The model id (e.g. "Qwen/Qwen2.5-7B-Instruct") is downloaded to the HF
@@ -72,7 +73,7 @@ impl Baseline {
             model_name: model_id.into(),
             env: vec![],
             launch: LaunchSpec::Process {
-                venv: "/opt/vllm-venv".into(),
+                venv: std::env::var("SMID_VLLM_VENV").unwrap_or_else(|_| "/opt/vllm-venv".into()),
                 cmd: vec![
                     "-m".into(),
                     "vllm.entrypoints.openai.api_server".into(),
