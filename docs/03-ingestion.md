@@ -28,7 +28,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 | Llama 1 / 2 / 3 / 3.1 / 3.3 | `llama` | Core dense path implemented |
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
 | Qwen 2 / 2.5 | `qwen` | Dense path including Q/K/V projection biases implemented in IR, CPU execution, emitted CUDA, and binary packaging; checkpoint/silicon validation remains |
-| Phi 3 / 3.5 | `phi` | Partial: Phi MLP naming is supported; fused QKV checkpoint layouts remain |
+| Phi 3 / 3.5 | `phi3` | Fused QKV and gate/up checkpoint layouts execute via exact final-dimension slices on CPU/emitted CUDA; LongRoPE configs fail closed pending scaling support |
 | Gemma 2 | `gemma` | Partial: dense gated path only; alternating local/global attention and Gemma-specific scaling remain |
 | DeepSeek V2 / V3 | `deepseek` | Partial: dense Llama-shaped layers only; MLA and MoE remain |
 | Mixtral | — | Not supported yet; MoE routing is required |

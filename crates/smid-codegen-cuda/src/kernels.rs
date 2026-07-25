@@ -5,8 +5,8 @@
 //! codegen → nvcc → cubin → runtime pipeline end-to-end.
 
 use smid_ir::ops::{
-    Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, MatMul, Norm,
-    Op, Reduce, ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
+    Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, LastDimSlice,
+    MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
 };
 
 /// Map a `DType` to its CUDA C type name.
@@ -46,6 +46,7 @@ pub fn emit_kernel_body_with_weights(op: &Op, name: &str, weight_data: Option<&[
         Op::Norm(n) => emit_norm_kernel(n, name),
         Op::Elementwise(e) => emit_elementwise_kernel(e, name),
         Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
+        Op::LastDimSlice(s) => emit_last_dim_slice_kernel(s, name),
         Op::Gather(g) => emit_gather_kernel(g, name),
         Op::Reduce(r) => emit_reduce_kernel(r, name),
         Op::KvRead(k) => emit_kv_read_kernel(k, name),
@@ -65,6 +66,24 @@ fn emit_bias_add_kernel(bias: &BiasAdd, name: &str) -> String {
 }}\n",
         name = name,
         dim = bias.dim
+    )
+}
+
+fn emit_last_dim_slice_kernel(slice: &LastDimSlice, name: &str) -> String {
+    format!(
+        "__global__ void {name}(const float* input, float* output, uint32_t rows) {{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t nelem = rows * {len}u;
+    if (i < nelem) {{
+        uint32_t row = i / {len}u;
+        uint32_t col = i % {len}u;
+        output[i] = input[row * {input_dim}u + {offset}u + col];
+    }}
+}}\n",
+        name = name,
+        len = slice.len,
+        input_dim = slice.input_dim,
+        offset = slice.offset
     )
 }
 
@@ -1455,6 +1474,20 @@ mod tests {
         );
         assert!(kernel.contains("input[i] + bias[i % 128u]"));
         assert!(kernel.contains("if (i < nelem)"));
+    }
+
+    #[test]
+    fn last_dim_slice_kernel_preserves_leading_rows() {
+        let kernel = emit_last_dim_slice_kernel(
+            &LastDimSlice {
+                input_dim: 128,
+                offset: 64,
+                len: 32,
+            },
+            "smid_kernel_slice",
+        );
+        assert!(kernel.contains("row * 128u + 64u + col"));
+        assert!(kernel.contains("rows * 32u"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub fn op_kind_of(op: &Op) -> OpKind {
         Op::Norm(_) => OpKind::Norm,
         Op::Elementwise(_) => OpKind::Elementwise,
         Op::BiasAdd(_) => OpKind::BiasAdd,
+        Op::LastDimSlice(_) => OpKind::LastDimSlice,
         Op::Gather(_) => OpKind::Gather,
         Op::Reduce(_) => OpKind::Reduce,
         Op::KvRead(_) => OpKind::KvRead,

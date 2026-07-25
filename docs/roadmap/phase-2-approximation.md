@@ -10,7 +10,7 @@ Smid produces inference binaries that are 3× the throughput of vendor stacks at
 
 ## Exit criteria
 
-- Llama-3-8B + Llama-3-70B + Mistral 7B + Qwen 2.5 **plus Phi 3 + Gemma 2 + DeepSeek (dense path) newly added** produce binaries that hit ≥ 3× TRT-LLM, ≥ 3.5× vLLM, ≥ 3× SGLang at MMLU drop ≤ 1.0%.
+- Llama-3-8B + Llama-3-70B + Mistral 7B + Qwen 2.5 **plus Phi 3 + Gemma 2 + DeepSeek (dense path) newly added** produce binaries that hit ≥ 3× TRT-LLM, ≥ 3.5× vLLM, ≥ 3× SGLang at MMLU drop ≤ 1.0%. Phi-3 fused QKV/gate-up layouts are implemented; LongRoPE scaling and checkpoint/silicon validation remain before this exit bar is met.
 - Quality regression detector live: any binary whose runtime fingerprint diverges from the compile-time fingerprint by > threshold raises an alert.
 - Calibration-set distribution UX: defaults shipped + production-traffic sampling tool first cut.
 - Selection optimiser handles graphs of ≥ 10⁵ ops in < 60 s.

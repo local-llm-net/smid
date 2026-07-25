@@ -703,7 +703,10 @@ impl Engine {
                             device_kv_capacity_rows = Some(r.max_position_embeddings);
                         }
                     }
-                    Op::Softmax(_) | Op::Elementwise(_) | Op::Attention(_) => {
+                    Op::Softmax(_)
+                    | Op::Elementwise(_)
+                    | Op::LastDimSlice(_)
+                    | Op::Attention(_) => {
                         kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                     }
                     _ => {}
@@ -1247,6 +1250,44 @@ impl Engine {
         unsafe {
             func.clone()
                 .launch(cfg, (input_dev.as_ref(), bias, &mut output, nelem as u32))?;
+        }
+        self.finish_dev_matmul(dev, output, dev_act)
+    }
+
+    fn exec_last_dim_slice_dev(
+        &self,
+        node_id: NodeId,
+        input: &Activation,
+        input_dim: usize,
+        output_dim: usize,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!(
+                "exec_last_dim_slice_dev: no CUDA device for node {:?}",
+                node_id
+            );
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!(
+                "exec_last_dim_slice_dev: no CUDA kernel for node {:?}",
+                node_id
+            );
+        };
+        let rows = input.len() / input_dim;
+        let nelem = rows * output_dim;
+        let input_dev = input.device_arc(dev)?;
+        let mut output = dev.alloc_zeros::<f32>(nelem)?;
+        let block = 256u32;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((nelem as u32).div_ceil(block), 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.clone()
+                .launch(cfg, (input_dev.as_ref(), &mut output, rows as u32))?;
         }
         self.finish_dev_matmul(dev, output, dev_act)
     }
@@ -2513,6 +2554,30 @@ impl Engine {
                         Activation::Host(run_bias_add_cpu(&input, bias, dim))
                     }
                 }
+                Op::LastDimSlice(slice) => {
+                    let input_dim = slice.input_dim as usize;
+                    let offset = slice.offset as usize;
+                    let len = slice.len as usize;
+                    if input_dim == 0
+                        || offset.saturating_add(len) > input_dim
+                        || in0.len() % input_dim != 0
+                    {
+                        anyhow::bail!(
+                            "invalid last-dim slice for node {:?}: input_len={}, input_dim={}, offset={}, len={}",
+                            node.id,
+                            in0.len(),
+                            input_dim,
+                            offset,
+                            len
+                        );
+                    }
+                    if dev_act && has_cuda_kernel(node.id) {
+                        self.exec_last_dim_slice_dev(node.id, in0, input_dim, len, dev_act)?
+                    } else {
+                        let input = in0.host_view(dev)?;
+                        Activation::Host(run_last_dim_slice_cpu(&input, input_dim, offset, len))
+                    }
+                }
                 Op::Gather(g) => {
                     // Embedding lookup — stays on the host. The IR
                     // builder doesn't tag the Gather node with a
@@ -2894,6 +2959,7 @@ impl Engine {
                 Op::Norm(_) => "Norm",
                 Op::Elementwise(_) => "Elementwise",
                 Op::BiasAdd(_) => "BiasAdd",
+                Op::LastDimSlice(_) => "LastDimSlice",
                 Op::Gather(_) => "Gather",
                 Op::Reduce(_) => "Reduce",
                 Op::RotaryPositionEmbedding(_) => "RotaryPositionEmbedding",
@@ -3101,6 +3167,13 @@ fn run_bias_add_cpu(input: &[f32], bias: &[f32], dim: usize) -> Vec<f32> {
         .iter()
         .enumerate()
         .map(|(index, value)| value + bias[index % dim])
+        .collect()
+}
+
+fn run_last_dim_slice_cpu(input: &[f32], input_dim: usize, offset: usize, len: usize) -> Vec<f32> {
+    input
+        .chunks_exact(input_dim)
+        .flat_map(|row| row[offset..offset + len].iter().copied())
         .collect()
 }
 
@@ -3708,6 +3781,14 @@ mod tests {
         assert_eq!(
             run_bias_add_cpu(&[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0], 2),
             vec![11.0, 22.0, 13.0, 24.0]
+        );
+    }
+
+    #[test]
+    fn last_dim_slice_preserves_prefill_rows() {
+        assert_eq!(
+            run_last_dim_slice_cpu(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 4, 1, 2),
+            vec![1.0, 2.0, 5.0, 6.0]
         );
     }
 

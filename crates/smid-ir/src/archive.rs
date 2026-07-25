@@ -25,10 +25,11 @@ pub const RKYV_MAJOR: u32 = 0;
 ///   with a single op that owns the per-request KV cache).
 /// - v4: `Attention.window_size` for architecture-correct local attention.
 /// - v5: `Op::BiasAdd` for learned linear biases used by Qwen-family models.
+/// - v6: `Op::LastDimSlice` for Phi-3 fused checkpoint projections.
 ///
 /// Old `.smid` binaries below the current version won't parse;
 /// recompile from the checkpoint.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.

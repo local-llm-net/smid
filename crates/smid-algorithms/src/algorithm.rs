@@ -19,6 +19,8 @@ pub enum OpKind {
     Elementwise,
     /// Learned broadcast bias addition.
     BiasAdd,
+    /// Contiguous slice of the final tensor dimension.
+    LastDimSlice,
     /// Embedding-table gather.
     Gather,
     /// Tensor reduction.

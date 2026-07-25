@@ -43,6 +43,8 @@ pub enum Op {
     Elementwise(Elementwise),
     /// Add a learned checkpoint bias across the last tensor dimension.
     BiasAdd(BiasAdd),
+    /// Slice a contiguous range from the final tensor dimension.
+    LastDimSlice(LastDimSlice),
     /// Embedding-table gather.
     Gather(Gather),
     /// Tensor reduction.
@@ -146,6 +148,18 @@ pub struct BiasAdd {
     pub dim: u32,
     /// Exact checkpoint tensor name of the learned bias.
     pub bias_name: String,
+}
+
+/// Contiguous slice of the final dimension, preserving all leading rows.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct LastDimSlice {
+    /// Width of the unsliced final input dimension.
+    pub input_dim: u32,
+    /// First column included in the output.
+    pub offset: u32,
+    /// Number of columns included in the output.
+    pub len: u32,
 }
 
 /// Elementwise expression DSL.

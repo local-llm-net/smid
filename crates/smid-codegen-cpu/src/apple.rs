@@ -21,6 +21,16 @@ pub fn emit_apple_kernel(op: &Op, name: &str, _target: &CpuTarget) -> String {
             name = name,
             dim = b.dim
         ),
+        Op::LastDimSlice(s) => format!(
+            "void {name}(const float* input, float* output, uint32_t rows) {{\n\
+    for (uint32_t row = 0; row < rows; ++row)\n\
+        memcpy(output + row * {len}u, input + row * {input_dim}u + {offset}u, {len}u * sizeof(float));\n\
+}}\n",
+            name = name,
+            len = s.len,
+            input_dim = s.input_dim,
+            offset = s.offset
+        ),
         Op::Gather(g) => emit_apple_gather_kernel(g, name),
         Op::Reduce(r) => emit_apple_reduce_kernel(&r.op, name),
         Op::RotaryPositionEmbedding(_)

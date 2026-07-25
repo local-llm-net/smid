@@ -8,7 +8,7 @@
 //! Phase 3: templates are naive but correct.  Optimisation is Phase 3.5+.
 
 use smid_ir::ops::{
-    BiasAdd, DType, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
+    BiasAdd, DType, ElementwiseExpr, Gather, LastDimSlice, MatMul, Norm, Op, Reduce, ReduceOp,
     RotaryPositionEmbedding, Softmax,
 };
 
@@ -61,6 +61,7 @@ fn emit_amx_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::Norm(n) => emit_amx_norm_kernel(n, name),
         Op::Elementwise(e) => emit_amx_elementwise_kernel(e, name),
         Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
+        Op::LastDimSlice(s) => emit_last_dim_slice_kernel(s, name),
         Op::Gather(g) => emit_amx_gather_kernel(g, name),
         Op::Reduce(r) => emit_amx_reduce_kernel(r, name),
         Op::RotaryPositionEmbedding(r) => emit_amx_rope_kernel(r, name),
@@ -417,6 +418,7 @@ fn emit_avx512_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::Norm(n) => emit_avx512_norm_kernel(n, name, elements_per_vec),
         Op::Elementwise(e) => emit_avx512_elementwise_kernel(e, name),
         Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
+        Op::LastDimSlice(s) => emit_last_dim_slice_kernel(s, name),
         Op::Gather(g) => emit_avx512_gather_kernel(g, name),
         Op::Reduce(r) => emit_avx512_reduce_kernel(r, name),
         Op::RotaryPositionEmbedding(r) => emit_amx_rope_kernel(r, name),
@@ -564,6 +566,7 @@ fn emit_sve2_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
         Op::Norm(n) => emit_sve2_norm_kernel(n, name),
         Op::Elementwise(e) => emit_sve2_elementwise_kernel(e, name),
         Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
+        Op::LastDimSlice(s) => emit_last_dim_slice_kernel(s, name),
         Op::Gather(g) => emit_sve2_gather_kernel(g, name),
         Op::Reduce(r) => emit_sve2_reduce_kernel(r, name),
         Op::RotaryPositionEmbedding(r) => emit_sve2_rope_kernel(r, name),
@@ -882,6 +885,7 @@ void {name}(const float* in, const float* gamma, const float* beta, float* out, 
             )
         }
         Op::BiasAdd(b) => emit_bias_add_kernel(b, name),
+        Op::LastDimSlice(s) => emit_last_dim_slice_kernel(s, name),
         _ => format!(
             "#include <Accelerate/Accelerate.h>\n\
 void {name}(void) {{ /* Apple Accelerate stub — Phase 3 */ }}\n",
@@ -899,6 +903,22 @@ fn emit_bias_add_kernel(bias: &BiasAdd, name: &str) -> String {
 }}\n",
         name = name,
         dim = bias.dim
+    )
+}
+
+fn emit_last_dim_slice_kernel(slice: &LastDimSlice, name: &str) -> String {
+    format!(
+        "void {name}(const float* input, float* output, uint32_t rows) {{\n\
+    for (uint32_t row = 0; row < rows; ++row) {{\n\
+        for (uint32_t col = 0; col < {len}u; ++col) {{\n\
+            output[row * {len}u + col] = input[row * {input_dim}u + {offset}u + col];\n\
+        }}\n\
+    }}\n\
+}}\n",
+        name = name,
+        len = slice.len,
+        input_dim = slice.input_dim,
+        offset = slice.offset
     )
 }
 

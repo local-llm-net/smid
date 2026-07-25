@@ -42,6 +42,7 @@ pub fn default_catalog() -> Catalog {
     catalog.register(Arc::new(ExactNorm));
     catalog.register(Arc::new(ExactElementwise));
     catalog.register(Arc::new(ExactBiasAdd));
+    catalog.register(Arc::new(ExactLastDimSlice));
     catalog.register(Arc::new(ExactGather));
     catalog.register(Arc::new(ExactReduce));
     catalog.register(Arc::new(ExactKvRead));

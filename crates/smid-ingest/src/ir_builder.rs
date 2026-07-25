@@ -3,8 +3,8 @@
 use smid_ir::{
     ir::{IrModule, Node, NodeId},
     ops::{
-        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce,
-        ReduceOp, RotaryPositionEmbedding,
+        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, LastDimSlice, MatMul,
+        Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding,
     },
     TensorId,
 };
@@ -110,6 +110,12 @@ pub enum ModelConfigError {
         /// Observed element count.
         found: u64,
     },
+    /// A recognized architecture requests an unimplemented config feature.
+    #[error("unsupported model configuration `{feature}`")]
+    UnsupportedConfig {
+        /// Config capability requiring additional executable semantics.
+        feature: String,
+    },
 }
 
 impl ModelConfig {
@@ -127,7 +133,7 @@ impl ModelConfig {
             Some("mistral") => Architecture::Mistral,
             Some("qwen2" | "qwen2_5") => Architecture::Qwen,
             Some("llama") => Architecture::Llama,
-            Some("phi3" | "phi") => Architecture::Phi,
+            Some("phi3") => Architecture::Phi,
             Some("gemma2" | "gemma") => Architecture::Gemma,
             Some("deepseek") => Architecture::DeepSeek,
             Some(model_type) => {
@@ -142,6 +148,15 @@ impl ModelConfig {
             }
             None => return Err(ModelConfigError::MissingModelType),
         };
+        if architecture == Architecture::Phi
+            && config_json
+                .and_then(|config| config.get("rope_scaling"))
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "Phi-3 LongRoPE scaling".into(),
+            });
+        }
 
         let embed = metas
             .iter()
@@ -201,9 +216,13 @@ impl ModelConfig {
 
         let q_proj = metas
             .iter()
-            .find(|m| m.name.contains("self_attn.q_proj.weight"))
+            .find(|m| {
+                m.name.contains("self_attn.q_proj.weight")
+                    || (architecture == Architecture::Phi
+                        && m.name.contains("self_attn.qkv_proj.weight"))
+            })
             .ok_or(ModelConfigError::MissingField {
-                field: "self_attn.q_proj.weight",
+                field: "self_attn.q_proj.weight or self_attn.qkv_proj.weight",
             })?;
         // Prefer config.json's num_attention_heads when present — it's
         // authoritative. Falls back to shape-division for legacy
@@ -213,6 +232,10 @@ impl ModelConfig {
             .and_then(|v| v.as_u64())
         {
             n as u32
+        } else if architecture == Architecture::Phi {
+            return Err(ModelConfigError::MissingField {
+                field: "num_attention_heads",
+            });
         } else if q_proj.shape.len() >= 2 {
             q_proj.shape[0] / hidden_size
         } else {
@@ -333,30 +356,31 @@ pub fn validate_model_weights(
         let prefix = format!("model.layers.{layer}");
         required.extend([
             format!("{prefix}.input_layernorm.weight"),
-            format!("{prefix}.self_attn.q_proj.weight"),
-            format!("{prefix}.self_attn.k_proj.weight"),
-            format!("{prefix}.self_attn.v_proj.weight"),
             format!("{prefix}.self_attn.o_proj.weight"),
             format!("{prefix}.post_attention_layernorm.weight"),
         ]);
-        if config.attention_bias {
-            required.extend([
-                format!("{prefix}.self_attn.q_proj.bias"),
-                format!("{prefix}.self_attn.k_proj.bias"),
-                format!("{prefix}.self_attn.v_proj.bias"),
-            ]);
-        }
         if config.architecture == Architecture::Phi {
             required.extend([
-                format!("{prefix}.mlp.fc1.weight"),
-                format!("{prefix}.mlp.fc2.weight"),
+                format!("{prefix}.self_attn.qkv_proj.weight"),
+                format!("{prefix}.mlp.gate_up_proj.weight"),
+                format!("{prefix}.mlp.down_proj.weight"),
             ]);
         } else {
             required.extend([
+                format!("{prefix}.self_attn.q_proj.weight"),
+                format!("{prefix}.self_attn.k_proj.weight"),
+                format!("{prefix}.self_attn.v_proj.weight"),
                 format!("{prefix}.mlp.gate_proj.weight"),
                 format!("{prefix}.mlp.up_proj.weight"),
                 format!("{prefix}.mlp.down_proj.weight"),
             ]);
+            if config.attention_bias {
+                required.extend([
+                    format!("{prefix}.self_attn.q_proj.bias"),
+                    format!("{prefix}.self_attn.k_proj.bias"),
+                    format!("{prefix}.self_attn.v_proj.bias"),
+                ]);
+            }
         }
     }
 
@@ -365,6 +389,39 @@ pub fn validate_model_weights(
         .find(|name| !names.contains(name.as_str()))
     {
         return Err(ModelConfigError::MissingTensor { name });
+    }
+    if config.architecture == Architecture::Phi {
+        let head_dim = config.hidden_size / config.num_heads;
+        let qkv_dim = config.hidden_size + 2 * config.num_kv_heads * head_dim;
+        for layer in 0..config.num_layers {
+            for (name, expected) in [
+                (
+                    format!("model.layers.{layer}.self_attn.qkv_proj.weight"),
+                    qkv_dim as u64 * config.hidden_size as u64,
+                ),
+                (
+                    format!("model.layers.{layer}.mlp.gate_up_proj.weight"),
+                    2 * config.intermediate_size as u64 * config.hidden_size as u64,
+                ),
+                (
+                    format!("model.layers.{layer}.mlp.down_proj.weight"),
+                    config.hidden_size as u64 * config.intermediate_size as u64,
+                ),
+            ] {
+                let meta = metas
+                    .iter()
+                    .find(|meta| meta.name == name)
+                    .expect("required Phi tensor existence checked above");
+                let found = meta.shape.iter().map(|&dim| dim as u64).product();
+                if found != expected {
+                    return Err(ModelConfigError::TensorSize {
+                        name,
+                        expected,
+                        found,
+                    });
+                }
+            }
+        }
     }
     if config.attention_bias {
         let head_dim = config.hidden_size / config.num_heads;
@@ -534,99 +591,79 @@ fn build_transformer_block(
         vec![norm1_out],
     );
 
-    // Q projection
-    let q_projected = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: 1,
-            n: config.hidden_size,
-            k: config.hidden_size,
-            a_dtype: DType::F32,
-            b_dtype: DType::F32,
-            c_dtype: DType::F32,
-            b_is_weight: true,
-            weight_name: Some(format!("model.layers.{}.self_attn.q_proj.weight", layer)),
-        }),
-        vec![norm1_out],
-        vec![q_projected],
-    );
-    let q_out = if config.attention_bias {
-        let biased = make_tensor();
-        make_node(
-            Op::BiasAdd(BiasAdd {
-                dim: config.hidden_size,
-                bias_name: format!("model.layers.{layer}.self_attn.q_proj.bias"),
-            }),
-            vec![q_projected],
-            vec![biased],
-        );
-        biased
-    } else {
-        q_projected
-    };
-
-    // K projection
-    let k_projected = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: 1,
-            n: config.num_kv_heads * head_dim,
-            k: config.hidden_size,
-            a_dtype: DType::F32,
-            b_dtype: DType::F32,
-            c_dtype: DType::F32,
-            b_is_weight: true,
-            weight_name: Some(format!("model.layers.{}.self_attn.k_proj.weight", layer)),
-        }),
-        vec![norm1_out],
-        vec![k_projected],
-    );
     let k_dim = config.num_kv_heads * head_dim;
-    let k_out = if config.attention_bias {
-        let biased = make_tensor();
+    let (q_out, k_out, v_out) = if config.architecture == Architecture::Phi {
+        let qkv_dim = config.hidden_size + 2 * k_dim;
+        let fused = make_tensor();
         make_node(
-            Op::BiasAdd(BiasAdd {
-                dim: k_dim,
-                bias_name: format!("model.layers.{layer}.self_attn.k_proj.bias"),
+            Op::MatMul(MatMul {
+                m: 1,
+                n: qkv_dim,
+                k: config.hidden_size,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(format!("model.layers.{layer}.self_attn.qkv_proj.weight")),
             }),
-            vec![k_projected],
-            vec![biased],
+            vec![norm1_out],
+            vec![fused],
         );
-        biased
+        let mut slice = |offset: u32, len: u32| {
+            let output = make_tensor();
+            make_node(
+                Op::LastDimSlice(LastDimSlice {
+                    input_dim: qkv_dim,
+                    offset,
+                    len,
+                }),
+                vec![fused],
+                vec![output],
+            );
+            output
+        };
+        (
+            slice(0, config.hidden_size),
+            slice(config.hidden_size, k_dim),
+            slice(config.hidden_size + k_dim, k_dim),
+        )
     } else {
-        k_projected
-    };
-
-    // V projection
-    let v_projected = make_tensor();
-    make_node(
-        Op::MatMul(MatMul {
-            m: 1,
-            n: config.num_kv_heads * head_dim,
-            k: config.hidden_size,
-            a_dtype: DType::F32,
-            b_dtype: DType::F32,
-            c_dtype: DType::F32,
-            b_is_weight: true,
-            weight_name: Some(format!("model.layers.{}.self_attn.v_proj.weight", layer)),
-        }),
-        vec![norm1_out],
-        vec![v_projected],
-    );
-    let v_dim = config.num_kv_heads * head_dim;
-    let v_out = if config.attention_bias {
-        let biased = make_tensor();
-        make_node(
-            Op::BiasAdd(BiasAdd {
-                dim: v_dim,
-                bias_name: format!("model.layers.{layer}.self_attn.v_proj.bias"),
-            }),
-            vec![v_projected],
-            vec![biased],
-        );
-        biased
-    } else {
-        v_projected
+        let mut project = |name: &str, dim: u32| {
+            let projected = make_tensor();
+            make_node(
+                Op::MatMul(MatMul {
+                    m: 1,
+                    n: dim,
+                    k: config.hidden_size,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some(format!("model.layers.{layer}.self_attn.{name}_proj.weight")),
+                }),
+                vec![norm1_out],
+                vec![projected],
+            );
+            if config.attention_bias {
+                let biased = make_tensor();
+                make_node(
+                    Op::BiasAdd(BiasAdd {
+                        dim,
+                        bias_name: format!("model.layers.{layer}.self_attn.{name}_proj.bias"),
+                    }),
+                    vec![projected],
+                    vec![biased],
+                );
+                biased
+            } else {
+                projected
+            }
+        };
+        (
+            project("q", config.hidden_size),
+            project("k", k_dim),
+            project("v", k_dim),
+        )
     };
 
     // RoPE on Q
@@ -752,33 +789,59 @@ fn build_mlp_block(
 ) -> TensorId {
     match config.architecture {
         Architecture::Phi => {
-            // Phi uses a simple fc1 / fc2 MLP (no gated activation).
-            let fc1_out = make_tensor();
+            let fused_dim = 2 * config.intermediate_size;
+            let gate_up = make_tensor();
             make_node(
                 Op::MatMul(MatMul {
                     m: 1,
-                    n: config.intermediate_size,
+                    n: fused_dim,
                     k: config.hidden_size,
                     a_dtype: DType::F32,
                     b_dtype: DType::F32,
                     c_dtype: DType::F32,
                     b_is_weight: true,
-                    weight_name: Some(format!("model.layers.{}.mlp.fc1.weight", layer)),
+                    weight_name: Some(format!("model.layers.{layer}.mlp.gate_up_proj.weight")),
                 }),
                 vec![input],
-                vec![fc1_out],
+                vec![gate_up],
             );
-
-            let gelu_out = make_tensor();
+            let gate = make_tensor();
+            make_node(
+                Op::LastDimSlice(LastDimSlice {
+                    input_dim: fused_dim,
+                    offset: 0,
+                    len: config.intermediate_size,
+                }),
+                vec![gate_up],
+                vec![gate],
+            );
+            let up = make_tensor();
+            make_node(
+                Op::LastDimSlice(LastDimSlice {
+                    input_dim: fused_dim,
+                    offset: config.intermediate_size,
+                    len: config.intermediate_size,
+                }),
+                vec![gate_up],
+                vec![up],
+            );
+            let activated = make_tensor();
             make_node(
                 Op::Elementwise(Elementwise {
-                    expr: ElementwiseExpr::Gelu,
+                    expr: ElementwiseExpr::Silu,
                 }),
-                vec![fc1_out],
-                vec![gelu_out],
+                vec![gate],
+                vec![activated],
             );
-
-            let fc2_out = make_tensor();
+            let gated = make_tensor();
+            make_node(
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Mul,
+                }),
+                vec![activated, up],
+                vec![gated],
+            );
+            let output = make_tensor();
             make_node(
                 Op::MatMul(MatMul {
                     m: 1,
@@ -788,13 +851,12 @@ fn build_mlp_block(
                     b_dtype: DType::F32,
                     c_dtype: DType::F32,
                     b_is_weight: true,
-                    weight_name: Some(format!("model.layers.{}.mlp.fc2.weight", layer)),
+                    weight_name: Some(format!("model.layers.{layer}.mlp.down_proj.weight")),
                 }),
-                vec![gelu_out],
-                vec![fc2_out],
+                vec![gated],
+                vec![output],
             );
-
-            fc2_out
+            output
         }
         _ => {
             // Gated MLP (Llama / Mistral / Qwen / Gemma / DeepSeek dense).
@@ -1091,7 +1153,6 @@ mod tests {
             ("mistral", Architecture::Mistral),
             ("qwen2", Architecture::Qwen),
             ("qwen2_5", Architecture::Qwen),
-            ("phi", Architecture::Phi),
             ("phi3", Architecture::Phi),
             ("gemma", Architecture::Gemma),
             ("gemma2", Architecture::Gemma),
@@ -1120,7 +1181,7 @@ mod tests {
         let config = ModelConfig::from_meta(&metas, None).unwrap();
         assert_eq!(config.architecture, Architecture::Llama);
 
-        for model_type in ["nonsense", "mixtral", "deepseek_v3"] {
+        for model_type in ["nonsense", "mixtral", "deepseek_v3", "phi"] {
             let cfg_json = serde_json::json!({"model_type": model_type});
             let error = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap_err();
             assert!(
@@ -1165,11 +1226,9 @@ mod tests {
         assert_eq!(config.intermediate_size, 128);
     }
 
-    /// Phi's MLP block diverges (fc1/fc2 instead of gate/up/down). Make
-    /// sure `build_model_ir` actually emits the Phi variant when the
-    /// architecture says so.
+    /// Phi-3 stores both QKV and gate/up projections as fused tensors.
     #[test]
-    fn phi_emits_fc1_fc2_mlp() {
+    fn phi_emits_fused_checkpoint_layout_and_slices() {
         let config = ModelConfig {
             architecture: Architecture::Phi,
             vocab_size: 100,
@@ -1196,20 +1255,75 @@ mod tests {
             })
             .collect();
         assert!(
-            names.iter().any(|n| n.ends_with("mlp.fc1.weight")),
-            "expected fc1 in phi IR, got {:?}",
+            names
+                .iter()
+                .any(|n| n.ends_with("self_attn.qkv_proj.weight")),
+            "expected qkv_proj in phi IR, got {:?}",
             names
         );
         assert!(
-            names.iter().any(|n| n.ends_with("mlp.fc2.weight")),
-            "expected fc2 in phi IR, got {:?}",
+            names.iter().any(|n| n.ends_with("mlp.gate_up_proj.weight")),
+            "expected gate_up_proj in phi IR, got {:?}",
             names
         );
         assert!(
-            !names.iter().any(|n| n.ends_with("mlp.gate_proj.weight")),
-            "phi IR must not emit gate_proj, got {:?}",
+            names.iter().any(|n| n.ends_with("mlp.down_proj.weight")),
+            "expected down_proj in phi IR, got {:?}",
             names
         );
+        assert_eq!(
+            module
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.op, Op::LastDimSlice(_)))
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn phi_checkpoint_fixture_validates_fused_tensor_shapes() {
+        let metas = [
+            ("model.embed_tokens.weight", vec![1000, 64]),
+            ("model.norm.weight", vec![64]),
+            ("model.layers.0.input_layernorm.weight", vec![64]),
+            ("model.layers.0.self_attn.qkv_proj.weight", vec![128, 64]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![64, 64]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![64]),
+            ("model.layers.0.mlp.gate_up_proj.weight", vec![256, 64]),
+            ("model.layers.0.mlp.down_proj.weight", vec![64, 128]),
+        ]
+        .into_iter()
+        .map(|(name, shape)| mock_meta(name, shape))
+        .collect::<Vec<_>>();
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "phi3",
+                "hidden_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "intermediate_size": 128,
+                "tie_word_embeddings": true
+            })),
+        )
+        .unwrap();
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        assert_eq!(config.architecture, Architecture::Phi);
+
+        let error = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "phi3",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "intermediate_size": 128,
+                "rope_scaling": {"type": "longrope"}
+            })),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("LongRoPE"));
     }
 
     /// Llama / Mistral / Qwen / Gemma share the gated MLP path. Verify
