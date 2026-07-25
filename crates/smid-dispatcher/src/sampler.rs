@@ -29,8 +29,11 @@ impl Default for SamplerConfig {
 /// A single PII redaction pattern.
 #[derive(Debug, Clone)]
 pub struct PiiPattern {
+    /// Human-readable pattern name.
     pub name: String,
+    /// Regular expression used to identify sensitive text.
     pub regex: regex::Regex,
+    /// Replacement inserted for each match.
     pub replacement: String,
 }
 
@@ -39,8 +42,7 @@ fn default_pii_patterns() -> Vec<PiiPattern> {
         // Email addresses
         PiiPattern {
             name: "email".into(),
-            regex: regex::Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-                .unwrap(),
+            regex: regex::Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
             replacement: "[EMAIL_REDACTED]".into(),
         },
         // Phone numbers (simple)
@@ -67,8 +69,11 @@ fn default_pii_patterns() -> Vec<PiiPattern> {
 /// A sampled and redacted request.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SampledRequest {
+    /// Request timestamp in Unix epoch milliseconds.
     pub timestamp_ms: u64,
+    /// Prompt after PII redaction.
     pub prompt: String,
+    /// Caller-defined request category.
     pub category: String,
 }
 
@@ -80,6 +85,7 @@ pub struct TrafficSampler {
 }
 
 impl TrafficSampler {
+    /// Create a sampler with the supplied configuration.
     pub fn new(config: SamplerConfig) -> Self {
         Self {
             config,
@@ -126,19 +132,19 @@ impl TrafficSampler {
     }
 
     /// Apply all PII patterns to a prompt.
-    fn redact(&self,
-        prompt: &str,
-    ) -> String {
+    fn redact(&self, prompt: &str) -> String {
         let mut out = prompt.to_string();
         for pattern in &self.config.pii_patterns {
-            out = pattern.regex.replace_all(&out, &pattern.replacement).to_string();
+            out = pattern
+                .regex
+                .replace_all(&out, &pattern.replacement)
+                .to_string();
         }
         out
     }
 
     /// Clear the buffer and return all samples.
-    pub fn flush(&mut self,
-    ) -> Vec<SampledRequest> {
+    pub fn flush(&mut self) -> Vec<SampledRequest> {
         std::mem::take(&mut self.buffer)
     }
 
@@ -147,6 +153,7 @@ impl TrafficSampler {
         self.buffer.len()
     }
 
+    /// Return whether the sample buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
     }

@@ -21,12 +21,7 @@ pub struct ErrorBudget {
 
 impl ErrorBudget {
     /// Check if an algorithm's declared error fits within this budget.
-    pub fn accepts(
-        &self,
-        relative_error: f32,
-        absolute_error: f32,
-    ) -> bool {
-        relative_error <= self.max_relative_error
-            && absolute_error <= self.max_absolute_error
+    pub fn accepts(&self, relative_error: f32, absolute_error: f32) -> bool {
+        relative_error <= self.max_relative_error && absolute_error <= self.max_absolute_error
     }
 }

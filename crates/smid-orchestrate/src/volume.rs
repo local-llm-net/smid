@@ -123,7 +123,10 @@ mod tests {
         let l = VolumeLayout::new("/workspace");
         assert_eq!(l.hf_cache(), Path::new("/workspace/persistent/hf_cache"));
         assert_eq!(l.toolkit(), Path::new("/workspace/persistent/toolkit"));
-        assert_eq!(l.smid_cache(), Path::new("/workspace/persistent/smid_cache"));
+        assert_eq!(
+            l.smid_cache(),
+            Path::new("/workspace/persistent/smid_cache")
+        );
         assert_eq!(l.scratch_root(), Path::new("/workspace/scratch"));
     }
 
@@ -150,7 +153,9 @@ mod tests {
     fn protected_paths_cover_persistent_tree() {
         let l = VolumeLayout::new("/workspace");
         let protected = l.protected_paths();
-        assert!(protected.iter().any(|p| p == &PathBuf::from("/workspace/persistent")));
+        assert!(protected
+            .iter()
+            .any(|p| p == &PathBuf::from("/workspace/persistent")));
         assert!(protected.iter().any(|p| p == &l.hf_cache()));
     }
 }

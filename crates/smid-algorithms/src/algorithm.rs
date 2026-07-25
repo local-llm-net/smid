@@ -7,24 +7,38 @@ use crate::{cost_model::CostEstimate, error_model::ErrorEstimate};
 /// Which IR operation this algorithm targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpKind {
+    /// Dense matrix multiplication.
     MatMul,
+    /// Generalized tensor contraction.
     Contract,
+    /// Softmax normalization.
     Softmax,
+    /// RMSNorm or LayerNorm.
     Norm,
+    /// Elementwise scalar expression.
     Elementwise,
+    /// Embedding-table gather.
     Gather,
+    /// Tensor reduction.
     Reduce,
+    /// Explicit KV-cache read.
     KvRead,
+    /// Explicit KV-cache write.
     KvWrite,
+    /// Token sampling.
     Sample,
+    /// Rotary positional embedding.
     RotaryPositionEmbedding,
+    /// Multi-head attention backed by a per-request KV cache.
     Attention,
 }
 
 /// Hard constraints for algorithm applicability.
 #[derive(Debug, Clone)]
 pub struct Applicability {
+    /// Whether the algorithm satisfies all hard constraints.
     pub can_apply: bool,
+    /// Human-readable rejection reason when the algorithm cannot apply.
     pub reason: Option<String>,
 }
 

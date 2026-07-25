@@ -77,12 +77,22 @@ impl IrModule {
 /// Errors that can occur during SSA validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SsaError {
+    /// A tensor is declared more than once in the module input list.
     #[error("duplicate module input: {0:?}")]
     DuplicateInput(TensorId),
+    /// A node consumes a tensor that is neither a module input nor a
+    /// value produced by an earlier node.
     #[error("undefined tensor {tensor:?} used in node {node:?}")]
-    UndefinedTensor { tensor: TensorId, node: NodeId },
+    UndefinedTensor {
+        /// The undefined tensor identifier.
+        tensor: TensorId,
+        /// The node that attempted to consume the tensor.
+        node: NodeId,
+    },
+    /// More than one node defines the same SSA tensor identifier.
     #[error("duplicate tensor definition: {0:?}")]
     DuplicateOutput(TensorId),
+    /// A declared module output is not defined by the graph.
     #[error("module output references undefined tensor: {0:?}")]
     UndefinedOutput(TensorId),
 }

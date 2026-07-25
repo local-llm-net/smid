@@ -191,7 +191,10 @@ mod tests {
     fn layer_wall_strictly_increasing() {
         let ws: Vec<u64> = TestLayer::ALL.iter().map(|l| l.wall_s()).collect();
         for w in ws.windows(2) {
-            assert!(w[0] < w[1], "wall budgets must be strictly increasing: {ws:?}");
+            assert!(
+                w[0] < w[1],
+                "wall budgets must be strictly increasing: {ws:?}"
+            );
         }
     }
 
@@ -212,7 +215,11 @@ mod tests {
         sorted.sort();
         let len_before = sorted.len();
         sorted.dedup();
-        assert_eq!(sorted.len(), len_before, "tag::ALL must have unique entries");
+        assert_eq!(
+            sorted.len(),
+            len_before,
+            "tag::ALL must have unique entries"
+        );
     }
 
     #[test]

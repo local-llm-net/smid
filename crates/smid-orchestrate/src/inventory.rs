@@ -82,12 +82,7 @@ impl VolumeInventory {
     }
 }
 
-fn walk(
-    dir: &Path,
-    volume_root: &Path,
-    out: &mut Vec<FileEntry>,
-    total: &mut u64,
-) -> Result<()> {
+fn walk(dir: &Path, volume_root: &Path, out: &mut Vec<FileEntry>, total: &mut u64) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -145,7 +140,11 @@ mod tests {
         assert_eq!(inv.volume_id, "vol-1");
         assert_eq!(inv.persistent_files.len(), 3);
 
-        let paths: Vec<String> = inv.persistent_files.iter().map(|f| f.relative_path.clone()).collect();
+        let paths: Vec<String> = inv
+            .persistent_files
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .collect();
         assert!(paths.iter().any(|p| p.ends_with("hf_cache/config.json")));
         assert!(paths.iter().any(|p| p.ends_with("toolkit/README")));
         assert!(paths.iter().any(|p| p.ends_with("smid_cache/model.smid")));

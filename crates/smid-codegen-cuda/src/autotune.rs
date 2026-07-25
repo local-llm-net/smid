@@ -4,7 +4,6 @@
 //! `(M, N, K, dtype, arch)` configuration. Phase 2 will add
 //! empirical autotuning (running micro-benchmarks to discover
 /// the best shape).
-
 use serde::{Deserialize, Serialize};
 use smid_ir::ops::DType;
 use std::collections::HashMap;
@@ -345,14 +344,16 @@ mod tests {
     #[test]
     fn default_database_has_entries() {
         let db = default_tile_database();
-        assert!(db.len() > 0);
+        assert!(!db.is_empty());
     }
 
     #[test]
     fn lookup_square_matmul() {
         let db = default_tile_database();
         let key = MatmulKey::new(4096, 4096, 4096, DType::F16, "sm_90");
-        let cfg = db.lookup(&key).expect("4096x4096x4096 f16 sm_90 must exist");
+        let cfg = db
+            .lookup(&key)
+            .expect("4096x4096x4096 f16 sm_90 must exist");
         assert_eq!(cfg.tile_m, 128);
         assert_eq!(cfg.tile_n, 256);
     }
@@ -385,7 +386,9 @@ mod tests {
         let db = default_tile_database();
         // MLP gate/up: 4096 x 11008 x 4096 — has arch-only entry but no H200 SKU entry.
         let key = MatmulKey::with_sku(4096, 11008, 4096, DType::F16, "sm_90", "h200-sxm-141gb");
-        let cfg = db.lookup(&key).expect("fallback to arch-only entry must work");
+        let cfg = db
+            .lookup(&key)
+            .expect("fallback to arch-only entry must work");
         assert_eq!(cfg.estimated_tflops, 780.0);
     }
 

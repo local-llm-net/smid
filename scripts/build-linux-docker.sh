@@ -2,9 +2,9 @@
 # Cross-compile the smid Linux binary via Docker.
 #
 # Output: ./dist/smid (ELF x86_64-linux-gnu, stripped).
-# First run is ~10–15 min (cold cargo registry). Incremental builds
-# benefit from Docker's layer cache but are still ~2–5 min unless we
-# add a cargo cache mount in a follow-up.
+# First run is ~10–15 min with a cold Cargo cache. BuildKit persists
+# registry, git, and release-target caches across source changes, so
+# subsequent builds reuse both dependencies and unchanged crate outputs.
 #
 # Requires a Docker runtime (Docker Desktop, OrbStack, Colima, etc.)
 # with buildx. The Dockerfile is a multi-stage build with a `scratch`

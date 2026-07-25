@@ -14,8 +14,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use smid_ir::{
     ir::{Node, NodeId},
     ops::{
-        Attention, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op,
-        RotaryPositionEmbedding, Softmax,
+        Attention, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, RotaryPositionEmbedding,
+        Softmax,
     },
     IrModule, TensorId,
 };
@@ -57,7 +57,6 @@ pub struct KernelCase {
     pub rtol: f64,
     // --- Fields added for the per-op L1 expansion (RMSNorm, RoPE,
     //     Elementwise, Softmax, Attention, bf16/tensor-core matmul) ---
-
     /// Checkpoint-name under which `weight_bytes` is inserted into the
     /// engine's weight map. MatMul cases use `"W"` (the historical
     /// default); RMSNorm gamma cases use `"gamma"` (matching the IR's
@@ -84,12 +83,8 @@ impl KernelCase {
     /// Generate a deterministic MatMul case with random inputs.
     pub fn matmul_f32(m: usize, n: usize, k: usize, seed: u64) -> Self {
         let mut rng = fastrand::Rng::with_seed(seed);
-        let a: Vec<f32> = (0..m * k)
-            .map(|_| (rng.f32() - 0.5) * 2.0)
-            .collect();
-        let w: Vec<f32> = (0..k * n)
-            .map(|_| (rng.f32() - 0.5) * 2.0)
-            .collect();
+        let a: Vec<f32> = (0..m * k).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let w: Vec<f32> = (0..k * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(1)],
@@ -266,7 +261,11 @@ impl KernelCase {
                     normalized_shape: vec![norm_size as u32],
                     has_gamma: with_gamma,
                     has_beta: false,
-                    gamma_name: if with_gamma { Some("gamma".into()) } else { None },
+                    gamma_name: if with_gamma {
+                        Some("gamma".into())
+                    } else {
+                        None
+                    },
                 }),
                 inputs: vec![TensorId(0)],
                 outputs: vec![TensorId(1)],
@@ -283,7 +282,11 @@ impl KernelCase {
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
             input_bytes: f32_slice_to_bytes(&x),
-            weight_bytes: if with_gamma { f32_slice_to_bytes(&gamma) } else { Vec::new() },
+            weight_bytes: if with_gamma {
+                f32_slice_to_bytes(&gamma)
+            } else {
+                Vec::new()
+            },
             reference_weight_bytes: None,
             atol: 1e-5,
             rtol: 1e-5,
@@ -310,7 +313,13 @@ impl KernelCase {
     /// RoPE path (`run_rope_cpu`). The real RoPE input (`num_heads *
     /// head_dim` elements) is `inputs[1]`, carried in
     /// `extra_input_bytes[0]`. The RoPE node reads only `inputs[1]`.
-    pub fn rope(num_heads: usize, head_dim: usize, position: u32, rope_theta: f32, seed: u64) -> Self {
+    pub fn rope(
+        num_heads: usize,
+        head_dim: usize,
+        position: u32,
+        rope_theta: f32,
+        seed: u64,
+    ) -> Self {
         let mut rng = fastrand::Rng::with_seed(seed);
         let n = num_heads * head_dim;
         let x: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
@@ -501,7 +510,9 @@ impl KernelCase {
                 },
                 Node {
                     id: NodeId(1),
-                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
                     inputs: vec![TensorId(1)],
                     outputs: vec![TensorId(2)],
                 },
@@ -539,9 +550,7 @@ impl KernelCase {
     /// Softmax case: `rows` rows of width `dim`, row-wise softmax.
     pub fn softmax(rows: usize, dim: usize, seed: u64) -> Self {
         let mut rng = fastrand::Rng::with_seed(seed);
-        let x: Vec<f32> = (0..rows * dim)
-            .map(|_| (rng.f32() - 0.5) * 4.0)
-            .collect();
+        let x: Vec<f32> = (0..rows * dim).map(|_| (rng.f32() - 0.5) * 4.0).collect();
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(1)],
@@ -592,7 +601,9 @@ impl KernelCase {
         seed: u64,
     ) -> Self {
         let mut rng = fastrand::Rng::with_seed(seed);
-        let q = (0..num_heads * head_dim).map(|_| (rng.f32() - 0.5) * 2.0).collect::<Vec<_>>();
+        let q = (0..num_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
         let k = (0..num_kv_heads * head_dim)
             .map(|_| (rng.f32() - 0.5) * 2.0)
             .collect::<Vec<_>>();
@@ -748,17 +759,19 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                         op_kind: case.op_kind.clone(),
                         dtypes: case.dtypes.clone(),
                         shape: case.shape.clone(),
-                        weight_hash: Some(
-                            blake3::hash(&case.weight_bytes).to_hex().to_string(),
-                        ),
+                        weight_hash: Some(blake3::hash(&case.weight_bytes).to_hex().to_string()),
                         input_bytes_b64: Some(B64.encode(&all_input_bytes)),
                         input_object_keys: vec![],
                         input_hash: blake3::hash(&all_input_bytes).to_hex().to_string(),
                         expected_output_hash: Some(
-                            blake3::hash(&f32_slice_to_bytes(&ref_out)).to_hex().to_string(),
+                            blake3::hash(&f32_slice_to_bytes(&ref_out))
+                                .to_hex()
+                                .to_string(),
                         ),
                         smid_output_hash: Some(
-                            blake3::hash(&f32_slice_to_bytes(&smid_out)).to_hex().to_string(),
+                            blake3::hash(&f32_slice_to_bytes(&smid_out))
+                                .to_hex()
+                                .to_string(),
                         ),
                         notes: Some(format!(
                             "{}: max_abs={:.3e} max_rel={:.3e}",
@@ -825,7 +838,9 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     // Insert under the case's weight name (MatMul ⇒ "W", RMSNorm ⇒
     // "gamma"). Cases with no weight ship an empty `weight_bytes` and
     // a placeholder name, so the insert is a harmless empty vec.
-    engine.weights.insert(case.weight_name.clone(), weights.clone());
+    engine
+        .weights
+        .insert(case.weight_name.clone(), weights.clone());
 
     // Workstream B follow-up: when device-resident activations are
     // requested and we actually have a CUDA device, upload the
@@ -1005,7 +1020,13 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             let mut last = Vec::new();
             for _ in 0..steps.max(1) {
                 last = reference::attention_step(
-                    num_heads, num_kv_heads, head_dim, &q, &k, &v, &mut layer,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    &q,
+                    &k,
+                    &v,
+                    &mut layer,
                 );
             }
             last

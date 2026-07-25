@@ -211,8 +211,12 @@ workloads: ["chat", "long"]
         let jobs = c.jobs();
         // 2 models × 2 gpus × 2 workloads × default 1 layer (L4) = 8
         assert_eq!(jobs.len(), 2 * 2 * 2);
-        assert!(jobs.iter().any(|j| j.model == "a" && j.gpu_sku == "h100" && j.workload == "chat"));
-        assert!(jobs.iter().any(|j| j.model == "b" && j.gpu_sku == "h200" && j.workload == "long"));
+        assert!(jobs
+            .iter()
+            .any(|j| j.model == "a" && j.gpu_sku == "h100" && j.workload == "chat"));
+        assert!(jobs
+            .iter()
+            .any(|j| j.model == "b" && j.gpu_sku == "h200" && j.workload == "long"));
         // Default layer is L4.
         assert!(jobs.iter().all(|j| j.layer == TestLayer::L4));
     }
@@ -233,10 +237,7 @@ component_tags: ["kernel:matmul-naive", "engine:run_module"]
         let layers: Vec<TestLayer> = jobs.iter().map(|j| j.layer).collect();
         assert_eq!(layers, vec![TestLayer::L0, TestLayer::L1, TestLayer::L2]);
         // Tags carried verbatim.
-        assert!(jobs[0]
-            .tags
-            .iter()
-            .any(|t| t == "kernel:matmul-naive"));
+        assert!(jobs[0].tags.iter().any(|t| t == "kernel:matmul-naive"));
     }
 
     #[test]

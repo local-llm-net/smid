@@ -5,36 +5,33 @@
 
 use anyhow::Result;
 
-use crate::provider::{BoxHandle, Offer, OfferFilter, ProvisionParams, Provider};
+use crate::provider::{BoxHandle, Offer, OfferFilter, Provider, ProvisionParams};
 
 /// AWS spot provider.
 pub struct AwsSpotProvider {
     /// AWS region (e.g. "us-east-1").
     pub region: String,
     /// EC2 client.
-    client: aws_sdk_ec2::Client,
+    _client: aws_sdk_ec2::Client,
 }
 
 impl AwsSpotProvider {
     /// Create a new AWS spot provider.
     pub async fn new(region: &str) -> Result<Self> {
-        let config = aws_config::from_env()
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_sdk_ec2::config::Region::new(region.to_string()))
             .load()
             .await;
         let client = aws_sdk_ec2::Client::new(&config);
         Ok(Self {
             region: region.into(),
-            client,
+            _client: client,
         })
     }
 }
 
 impl Provider for AwsSpotProvider {
-    async fn list_offers(
-        &self,
-        filter: &OfferFilter,
-    ) -> Result<Vec<Offer>> {
+    async fn list_offers(&self, filter: &OfferFilter) -> Result<Vec<Offer>> {
         let mut out = Vec::new();
 
         // Phase 3: static offer list for supported SKUs.
@@ -105,22 +102,14 @@ impl Provider for AwsSpotProvider {
         Ok(out)
     }
 
-    async fn provision(
-        &self,
-        offer: &Offer,
-        params: &ProvisionParams,
-    ) -> Result<BoxHandle> {
+    async fn provision(&self, offer: &Offer, params: &ProvisionParams) -> Result<BoxHandle> {
         tracing::info!(
             "provisioning AWS spot instance: {} ({}) in {}",
             offer.id,
             offer.sku,
             self.region
         );
-        tracing::info!(
-            "image={}, disk={}GB",
-            params.image,
-            params.disk_gb
-        );
+        tracing::info!("image={}, disk={}GB", params.image, params.disk_gb);
 
         // Phase 3: scaffold — real provisioning uses RunInstances.
         Ok(BoxHandle {

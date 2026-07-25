@@ -47,7 +47,10 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
     let alive_s = record.alive_s();
 
     let mut s = String::new();
-    s.push_str(&format!("# {} · {} · {}\n", layer, record.campaign, outcome));
+    s.push_str(&format!(
+        "# {} · {} · {}\n",
+        layer, record.campaign, outcome
+    ));
     s.push('\n');
     s.push_str(&format!("- run_id: `{}`\n", record.run_id));
     s.push_str(&format!("- instance_id: `{}`\n", record.instance_id));
@@ -76,7 +79,10 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
 
     s.push('\n');
     s.push_str("## Headline\n");
-    s.push_str(&format!("- throughput_tok_s: {:.1}\n", record.throughput_tok_s));
+    s.push_str(&format!(
+        "- throughput_tok_s: {:.1}\n",
+        record.throughput_tok_s
+    ));
     s.push_str(&format!("- ttft_p50_ms: {:.2}\n", record.ttft_p50_ms));
     s.push_str(&format!("- mmlu: {:.2}\n", record.mmlu));
     s.push_str(&format!(
@@ -207,7 +213,10 @@ pub fn render_run_summary(report: &JobReport, position: usize, total: usize) -> 
     let instance = report.instance_id.as_deref().unwrap_or("<none>");
 
     let mut s = String::new();
-    s.push_str(&format!("# {} · {} · {}\n", layer, report.campaign, outcome));
+    s.push_str(&format!(
+        "# {} · {} · {}\n",
+        layer, report.campaign, outcome
+    ));
     s.push('\n');
     s.push_str(&format!("- run_id: `{}`\n", report.run_id));
     s.push_str(&format!("- instance_id: `{}`\n", instance));
@@ -284,10 +293,7 @@ pub fn write_local_entry(dir: &Path, kind: &str, name: &str, bytes: &[u8]) -> Re
 /// readers never observe a half-written file.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("entry");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("entry");
     let tmp = dir.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
@@ -356,7 +362,10 @@ mod tests {
             job_hash: "ab12".into(),
             smid_git_sha: "deadbeef".into(),
             started_at: t(0),
-            finished_at: Some(t(0).checked_add_signed(chrono::Duration::seconds(30)).unwrap()),
+            finished_at: Some(
+                t(0).checked_add_signed(chrono::Duration::seconds(30))
+                    .unwrap(),
+            ),
             provision_wait_s: 12.0,
             image_pull_s: 40.0,
             hf_download_s: 0.0,
@@ -393,7 +402,9 @@ mod tests {
             outcome: JobOutcome::Success,
             spend_usd: 0.12,
             started_at: t(0),
-            finished_at: t(0).checked_add_signed(chrono::Duration::seconds(30)).unwrap(),
+            finished_at: t(0)
+                .checked_add_signed(chrono::Duration::seconds(30))
+                .unwrap(),
             instance_id: Some("vast-1".into()),
             failure_reason: None,
         }
@@ -438,21 +449,13 @@ mod tests {
         let storage = InMemoryObjectStore::new();
         let record = sample_record();
         mirror_report(&storage, &record, None).await.unwrap();
-        let got = storage
-            .get("runs/r-123/report.md")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = storage.get("runs/r-123/report.md").await.unwrap().unwrap();
         let md = String::from_utf8(got.clone()).unwrap();
         assert!(md.contains("# L1 · nightly · Success"));
         assert!(md.contains("r-123"));
         // Idempotent: re-mirror writes the same key, no duplicate.
         mirror_report(&storage, &record, None).await.unwrap();
-        let again = storage
-            .get("runs/r-123/report.md")
-            .await
-            .unwrap()
-            .unwrap();
+        let again = storage.get("runs/r-123/report.md").await.unwrap().unwrap();
         assert_eq!(again, got);
     }
 
@@ -462,15 +465,11 @@ mod tests {
         // The orchestrator fetches the onstart log immediately on Success
         // (before B2-side cleanup removes it) and passes it here.
         let log = b"engine target=Cuda kernels_loaded=1\nfused matmul+epilogue fired: node=NodeId(0)\npassed=12 failed=0\n";
-        mirror_report(&storage, &sample_record(), Some(log)).await.unwrap();
-        let md = String::from_utf8(
-            storage
-                .get("runs/r-123/report.md")
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        mirror_report(&storage, &sample_record(), Some(log))
+            .await
+            .unwrap();
+        let md =
+            String::from_utf8(storage.get("runs/r-123/report.md").await.unwrap().unwrap()).unwrap();
         assert!(md.contains("## Onstart log"));
         // Per-case dispatch evidence survives inside the host-uploaded report.
         assert!(md.contains("engine target=Cuda kernels_loaded=1"));
@@ -482,15 +481,11 @@ mod tests {
     #[tokio::test]
     async fn mirror_report_notes_absent_onstart_log() {
         let storage = InMemoryObjectStore::new();
-        mirror_report(&storage, &sample_record(), None).await.unwrap();
-        let md = String::from_utf8(
-            storage
-                .get("runs/r-123/report.md")
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        mirror_report(&storage, &sample_record(), None)
+            .await
+            .unwrap();
+        let md =
+            String::from_utf8(storage.get("runs/r-123/report.md").await.unwrap().unwrap()).unwrap();
         assert!(md.contains("## Onstart log"));
         assert!(md.contains("onstart.log not captured for this run"));
         // The headline report is still intact.

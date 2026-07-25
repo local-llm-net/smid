@@ -48,10 +48,7 @@ pub struct AppState {
 ///
 /// Phase 1: loads the `.smid` binary, compiles an Engine, starts the
 /// scheduler loop with real forward passes, and serves the OpenAI-compatible API.
-pub async fn serve(
-    addr: &str,
-    binary: Option<smid_ir::binary::SmidBinaryArchive>,
-) -> Result<()> {
+pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive>) -> Result<()> {
     let (archive, model_id, kernel_count, weight_count) = match binary {
         Some(ref b) => {
             let meta = b.metadata();
@@ -98,25 +95,32 @@ pub async fn serve(
             .unwrap_or_default(),
     );
     if chat_format.has_template() {
-        info!("chat template loaded ({} chars)", chat_format.template.len());
+        info!(
+            "chat template loaded ({} chars)",
+            chat_format.template.len()
+        );
     } else {
         warn!("no chat_template; messages will be joined with newlines");
     }
 
     // Build an Engine from the binary (cpu fallback if no GPU).
-    let engine: Option<Arc<Engine>> = match archive.as_ref().and_then(|id| binary.as_ref().map(|b| (id, b))) {
-        Some((_, b)) => {
-            match Engine::from_binary(b) {
-                Ok(e) => {
-                    info!("engine compiled: {} kernels available", e.num_kernels());
-                    Some(Arc::new(e))
-                }
-                Err(e) => {
-                    warn!("failed to compile engine from binary: {}. using stub mode.", e);
-                    None
-                }
+    let engine: Option<Arc<Engine>> = match archive
+        .as_ref()
+        .and_then(|id| binary.as_ref().map(|b| (id, b)))
+    {
+        Some((_, b)) => match Engine::from_binary(b) {
+            Ok(e) => {
+                info!("engine compiled: {} kernels available", e.num_kernels());
+                Some(Arc::new(e))
             }
-        }
+            Err(e) => {
+                warn!(
+                    "failed to compile engine from binary: {}. using stub mode.",
+                    e
+                );
+                None
+            }
+        },
         None => None,
     };
 
@@ -213,8 +217,8 @@ async fn chat_completions(
         sched.enqueue_with_prompt(req, prompt_tokens)
     };
 
-    if rx.is_some() {
-        stream_response(id.0, sched_handle, rx.unwrap(), tokenizer).await
+    if let Some(rx) = rx {
+        stream_response(id.0, sched_handle, rx, tokenizer).await
     } else {
         blocking_response(id.0, sched_handle, tokenizer).await
     }
@@ -253,7 +257,10 @@ async fn blocking_response(
             match tk.decode(&ids, true) {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!("tokenizer.decode failed: {}. falling back to per-token strs.", e);
+                    warn!(
+                        "tokenizer.decode failed: {}. falling back to per-token strs.",
+                        e
+                    );
                     tokens.iter().map(|(_, s)| s.as_str()).collect()
                 }
             }
@@ -301,7 +308,10 @@ pub struct IncrementalDecoder {
 impl IncrementalDecoder {
     /// Empty buffer, no prior decode.
     pub fn new() -> Self {
-        Self { buffer: Vec::new(), last_decoded_len: 0 }
+        Self {
+            buffer: Vec::new(),
+            last_decoded_len: 0,
+        }
     }
 
     /// Feed a token id + the scheduler's fallback rendering. Returns
@@ -451,10 +461,7 @@ struct StreamDrainGuard {
 
 impl StreamDrainGuard {
     async fn drain_now(&self) {
-        if self
-            .drained
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        if self.drained.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
         let mut sched = self.sched.lock().await;
@@ -474,10 +481,7 @@ impl Drop for StreamDrainGuard {
         // We can't `.await` inside Drop, so this is a fire-and-forget
         // `tokio::spawn`. The `drained` flag prevents double-drain if
         // both branches race.
-        if self
-            .drained
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        if self.drained.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
         let id = self.id;
@@ -503,7 +507,9 @@ async fn validate_fingerprint(Json(req): Json<ValidateFingerprintRequest>) -> im
             }
         };
 
-        let actual_hash = blake3::hash(output.output_text.as_bytes()).to_hex().to_string();
+        let actual_hash = blake3::hash(output.output_text.as_bytes())
+            .to_hex()
+            .to_string();
         if &actual_hash != expected {
             mismatch += 1;
         }
@@ -545,7 +551,10 @@ mod tests {
         for (i, c) in alphabet.iter().enumerate() {
             vocab.insert(c.to_string(), i as u32);
         }
-        let bpe = BPE::builder().vocab_and_merges(vocab, Vec::new()).build().unwrap();
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, Vec::new())
+            .build()
+            .unwrap();
         let mut tk = tokenizers::Tokenizer::new(bpe);
         tk.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
         tk.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));

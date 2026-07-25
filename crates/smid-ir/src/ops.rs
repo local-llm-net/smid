@@ -9,13 +9,21 @@ use rkyv::{Archive, Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub enum DType {
+    /// IEEE 754 single-precision floating point.
     F32,
+    /// IEEE 754 half-precision floating point.
     F16,
+    /// Brain floating point with an 8-bit exponent.
     Bf16,
+    /// FP8 with four exponent bits and three mantissa bits.
     F8e4m3,
+    /// FP8 with five exponent bits and two mantissa bits.
     F8e5m2,
+    /// Signed 32-bit integer.
     I32,
+    /// Signed 8-bit integer.
     I8,
+    /// Unsigned 8-bit integer.
     U8,
 }
 
@@ -23,16 +31,27 @@ pub enum DType {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub enum Op {
+    /// Dense matrix multiplication.
     MatMul(MatMul),
+    /// Generalized tensor contraction.
     Contract(Contract),
+    /// Softmax normalization.
     Softmax(Softmax),
+    /// RMSNorm or LayerNorm.
     Norm(Norm),
+    /// Elementwise expression.
     Elementwise(Elementwise),
+    /// Embedding-table gather.
     Gather(Gather),
+    /// Tensor reduction.
     Reduce(Reduce),
+    /// Explicit KV-cache read.
     KvRead(KvRead),
+    /// Explicit KV-cache write.
     KvWrite(KvWrite),
+    /// Token sampling.
     Sample(Sample),
+    /// Rotary positional embedding.
     RotaryPositionEmbedding(RotaryPositionEmbedding),
     /// Multi-head attention with an external KV cache. Inputs are
     /// `(Q, K, V)` projections of the current step's token; the op
@@ -53,12 +72,19 @@ pub enum Op {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct MatMul {
+    /// Number of rows in the left operand and output.
     pub m: u32,
+    /// Number of columns in the right operand and output.
     pub n: u32,
+    /// Contracted inner dimension.
     pub k: u32,
+    /// Element type of the left operand.
     pub a_dtype: DType,
+    /// Element type of the right operand.
     pub b_dtype: DType,
+    /// Element type of the output.
     pub c_dtype: DType,
+    /// Whether the right operand is an immutable checkpoint weight.
     pub b_is_weight: bool,
     /// Checkpoint tensor name for the B weight (if `b_is_weight`).
     pub weight_name: Option<String>,
@@ -68,8 +94,11 @@ pub struct MatMul {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Contract {
+    /// Shape of the left operand.
     pub a_shape: Vec<u32>,
+    /// Shape of the right operand.
     pub b_shape: Vec<u32>,
+    /// Pairs of `(a_dimension, b_dimension)` to contract.
     pub contract_dims: Vec<(usize, usize)>,
 }
 
@@ -77,6 +106,7 @@ pub struct Contract {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Softmax {
+    /// Dimension over which probabilities are normalized.
     pub dim: u32,
 }
 
@@ -84,8 +114,11 @@ pub struct Softmax {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Norm {
+    /// Trailing dimensions covered by normalization.
     pub normalized_shape: Vec<u32>,
+    /// Whether a learned multiplicative scale is present.
     pub has_gamma: bool,
+    /// Whether a learned additive bias is present.
     pub has_beta: bool,
     /// Checkpoint name of the per-feature gamma scale (e.g.
     /// `model.layers.3.input_layernorm.weight`). Set by the IR builder
@@ -99,6 +132,7 @@ pub struct Norm {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Elementwise {
+    /// Scalar expression applied by the operation.
     pub expr: ElementwiseExpr,
 }
 
@@ -106,11 +140,17 @@ pub struct Elementwise {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub enum ElementwiseExpr {
+    /// Sigmoid linear unit activation.
     Silu,
+    /// Gaussian error linear unit activation.
     Gelu,
+    /// Rectified linear unit activation.
     Relu,
+    /// Elementwise addition.
     Add,
+    /// Elementwise multiplication.
     Mul,
+    /// Reciprocal square root.
     Rsqrt,
 }
 
@@ -118,7 +158,9 @@ pub enum ElementwiseExpr {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Gather {
+    /// Number of rows in the embedding table.
     pub vocab_size: u32,
+    /// Width of each embedding vector.
     pub embedding_dim: u32,
 }
 
@@ -126,7 +168,9 @@ pub struct Gather {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Reduce {
+    /// Dimension over which values are reduced.
     pub dim: u32,
+    /// Reduction to perform.
     pub op: ReduceOp,
 }
 
@@ -134,8 +178,11 @@ pub struct Reduce {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub enum ReduceOp {
+    /// Sum all values along the selected dimension.
     Sum,
+    /// Return the maximum value along the selected dimension.
     Max,
+    /// Return the index of the maximum value.
     Argmax,
 }
 
@@ -160,7 +207,9 @@ pub struct Attention {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct KvRead {
+    /// Identifier of the logical per-layer cache.
     pub cache_id: u32,
+    /// Sequence position to read.
     pub position: u32,
 }
 
@@ -168,7 +217,9 @@ pub struct KvRead {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct KvWrite {
+    /// Identifier of the logical per-layer cache.
     pub cache_id: u32,
+    /// Sequence position to write.
     pub position: u32,
 }
 
@@ -176,6 +227,7 @@ pub struct KvWrite {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Sample {
+    /// Number of logits in the model vocabulary.
     pub vocab_size: u32,
 }
 

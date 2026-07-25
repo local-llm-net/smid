@@ -408,7 +408,11 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Ingest { checkpoint, out } => cmd_ingest(checkpoint, out).await,
-        Commands::Analyze { ir, checkpoint, target } => cmd_analyze(ir, checkpoint, target).await,
+        Commands::Analyze {
+            ir,
+            checkpoint,
+            target,
+        } => cmd_analyze(ir, checkpoint, target).await,
         Commands::Select { bundle, target } => cmd_select(bundle, target).await,
         Commands::Compile {
             checkpoint,
@@ -418,12 +422,19 @@ async fn main() -> Result<()> {
             experimental_approx,
         } => cmd_compile(checkpoint, target, out, name, experimental_approx).await,
         Commands::Serve { binary, addr } => cmd_serve(binary, addr).await,
-        Commands::Bench { binary, baselines, workload, target, model_id } => {
-            cmd_bench(binary, baselines, workload, target, model_id).await
-        }
-        Commands::Eval { binary, suite, count, via_server } => {
-            cmd_eval(binary, suite, count, via_server).await
-        }
+        Commands::Bench {
+            binary,
+            baselines,
+            workload,
+            target,
+            model_id,
+        } => cmd_bench(binary, baselines, workload, target, model_id).await,
+        Commands::Eval {
+            binary,
+            suite,
+            count,
+            via_server,
+        } => cmd_eval(binary, suite, count, via_server).await,
         Commands::Calibration { cmd } => match cmd {
             CalibrationCmd::List => cmd_calibration_list().await,
             CalibrationCmd::Build { input, out, model } => {
@@ -455,7 +466,17 @@ async fn main() -> Result<()> {
             binary_key,
             layers,
             only_tags,
-        } => cmd_orchestrate(campaign, dry_run, confirm_spend, binary_key, layers, only_tags).await,
+        } => {
+            cmd_orchestrate(
+                campaign,
+                dry_run,
+                confirm_spend,
+                binary_key,
+                layers,
+                only_tags,
+            )
+            .await
+        }
         Commands::Storage { cmd } => match cmd {
             StorageCmd::Ping { prefix } => cmd_storage_ping(prefix).await,
             StorageCmd::Presign { key, ttl_s, fetch } => {
@@ -643,22 +664,10 @@ async fn cmd_replay(
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             if a.len() != m * k {
-                anyhow::bail!(
-                    "input length {} ≠ m·k = {}·{} = {}",
-                    a.len(),
-                    m,
-                    k,
-                    m * k
-                );
+                anyhow::bail!("input length {} ≠ m·k = {}·{} = {}", a.len(), m, k, m * k);
             }
             if w.len() != k * n && !w.is_empty() {
-                anyhow::bail!(
-                    "weight length {} ≠ k·n = {}·{} = {}",
-                    w.len(),
-                    k,
-                    n,
-                    k * n
-                );
+                anyhow::bail!("weight length {} ≠ k·n = {}·{} = {}", w.len(), k, n, k * n);
             }
             let reference = smid_component_tests::reference::matmul_f32(&a, &w, m, n, k);
             // Run smid through the engine to compare.
@@ -669,7 +678,8 @@ async fn cmd_replay(
             inputs.insert(smid_ir::TensorId(0), a.clone());
             let smid_out = engine.run_module(&inputs)?;
 
-            let compare = smid_component_tests::reference::compare(&smid_out, &reference, rtol, atol);
+            let compare =
+                smid_component_tests::reference::compare(&smid_out, &reference, rtol, atol);
             println!(
                 "- compare: max_abs={:.3e} max_rel={:.3e} → {}",
                 compare.max_abs_error,
@@ -704,9 +714,7 @@ fn current_smid_git_sha() -> String {
         .args(["rev-parse", "--short", "HEAD"])
         .output()
     {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        }
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => "unknown".to_string(),
     }
 }
@@ -835,20 +843,20 @@ async fn cmd_orchestrate(
         let s3_region = s3_region.clone();
         let campaign_name = campaign.name.clone();
         let runtime_env = campaign.runtime_env.clone();
-        std::sync::Arc::new(
-            move |ctx: &vastai_provider::JobContext| -> String {
-                orchestrate_onstart_script(
-                    &b2_key_id,
-                    &b2_application_key,
-                    &s3_endpoint,
-                    &s3_bucket,
-                    &s3_region,
-                    &campaign_name,
-                    &runtime_env,
-                    ctx,
-                )
-            },
-        )
+        std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> String {
+            orchestrate_onstart_script(
+                OnstartStorage {
+                    b2_key_id: &b2_key_id,
+                    b2_application_key: &b2_application_key,
+                    s3_endpoint: &s3_endpoint,
+                    s3_bucket: &s3_bucket,
+                    s3_region: &s3_region,
+                },
+                &campaign_name,
+                &runtime_env,
+                ctx,
+            )
+        })
     };
 
     let bid_ceiling = jobs
@@ -870,8 +878,11 @@ async fn cmd_orchestrate(
         max_dollars_per_hour: bid_ceiling,
         volume_id: None,
     };
-    let mut orchestrator =
-        smid_orchestrate::orchestrator::Orchestrator::new(storage.clone(), provider.clone(), config);
+    let mut orchestrator = smid_orchestrate::orchestrator::Orchestrator::new(
+        storage.clone(),
+        provider.clone(),
+        config,
+    );
 
     let total = jobs.len();
     let mut succeeded = 0usize;
@@ -962,7 +973,10 @@ async fn cmd_orchestrate(
             dead_host: Some(provider.clone()),
             dead_host_grace: std::time::Duration::from_secs(30),
         };
-        match orchestrator.run_job(run_id.clone(), job, &identity, &runner).await {
+        match orchestrator
+            .run_job(run_id.clone(), job, &identity, &runner)
+            .await
+        {
             Ok(report) => {
                 total_spend += report.spend_usd;
                 if matches!(report.outcome, smid_orchestrate::JobOutcome::Success) {
@@ -1012,17 +1026,28 @@ async fn cmd_orchestrate(
 /// per-layer test command, write `runs/<run_id>/.OK` on success or
 /// `runs/<run_id>/.FAIL` (with `runs/<run_id>/logs/onstart.log`) on
 /// failure. The host-side `OrchestrateRunner` polls both keys.
+struct OnstartStorage<'a> {
+    b2_key_id: &'a str,
+    b2_application_key: &'a str,
+    s3_endpoint: &'a str,
+    s3_bucket: &'a str,
+    s3_region: &'a str,
+}
+
 fn orchestrate_onstart_script(
-    b2_key_id: &str,
-    b2_application_key: &str,
-    s3_endpoint: &str,
-    s3_bucket: &str,
-    s3_region: &str,
+    storage: OnstartStorage<'_>,
     campaign: &str,
     runtime_env: &[String],
     ctx: &vastai_provider::JobContext,
 ) -> String {
     use smid_orchestrate::TestLayer;
+    let OnstartStorage {
+        b2_key_id,
+        b2_application_key,
+        s3_endpoint,
+        s3_bucket,
+        s3_region,
+    } = storage;
     // Bash `export` block emitted just before the layer command.
     // Empty when the campaign sets no `runtime_env:` field. Used for
     // runtime toggles like `SMID_BF16_MATMUL=1` that the engine reads
@@ -1442,9 +1467,9 @@ async fn cmd_storage_ping(prefix: String) -> Result<()> {
     use smid_storage::backend::ObjectStore;
     let s = open_storage().await?;
     let key = format!(
-        "{}{}",
+        "{}/{}",
         prefix.trim_end_matches('/'),
-        format!("/{}", chrono::Utc::now().timestamp_millis())
+        chrono::Utc::now().timestamp_millis()
     );
     let payload = format!("smid-storage-ping {}", chrono::Utc::now().to_rfc3339()).into_bytes();
     let started = std::time::Instant::now();
@@ -1494,11 +1519,13 @@ async fn cmd_storage_presign(key: String, ttl_s: u64, fetch: bool) -> Result<()>
     println!("bucket: {}", s.bucket());
 
     if let Some(want) = expected {
-        let resp = reqwest::get(&url)
-            .await
-            .context("presigned GET failed")?;
+        let resp = reqwest::get(&url).await.context("presigned GET failed")?;
         let status = resp.status();
-        let got = resp.bytes().await.context("read presigned response")?.to_vec();
+        let got = resp
+            .bytes()
+            .await
+            .context("read presigned response")?
+            .to_vec();
         if !status.is_success() {
             anyhow::bail!(
                 "presigned fetch returned {status}: {}",
@@ -1550,13 +1577,7 @@ async fn cmd_storage_heartbeats(orphan_after_s: i64, orphans_only: bool) -> Resu
         let age = (now - h.last_seen).num_seconds();
         println!(
             "  instance={} run={} gpu={} ${:.2}/h started_at={} age={}s campaign={}",
-            h.instance_id,
-            h.run_id,
-            h.gpu_sku,
-            h.dollars_per_hour,
-            h.started_at,
-            age,
-            h.campaign
+            h.instance_id, h.run_id, h.gpu_sku, h.dollars_per_hour, h.started_at, age, h.campaign
         );
     }
     Ok(())
@@ -1564,7 +1585,7 @@ async fn cmd_storage_heartbeats(orphan_after_s: i64, orphans_only: bool) -> Resu
 
 async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> {
     use smid_storage::backend::ObjectStore;
-    use smid_storage::paths::{ArtifactKind, artifact_key};
+    use smid_storage::paths::{artifact_key, ArtifactKind};
 
     let artifact_kind = match kind.as_str() {
         "smid-binary" => ArtifactKind::SmidBinary,
@@ -1585,8 +1606,8 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
     let mut hasher = blake3::Hasher::new();
     {
         use std::io::Read as _;
-        let mut f = std::fs::File::open(&binary)
-            .with_context(|| format!("open {}", binary.display()))?;
+        let mut f =
+            std::fs::File::open(&binary).with_context(|| format!("open {}", binary.display()))?;
         let mut buf = vec![0u8; 8 * 1024 * 1024];
         loop {
             let n = f.read(&mut buf)?;
@@ -1603,9 +1624,7 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
     let s = open_storage().await?;
     // Content-addressed: if the same hash is already present, skip the put.
     if s.head(&key).await? {
-        println!(
-            "key: {key}\nbytes: {size}\nstatus: already-present (idempotent)"
-        );
+        println!("key: {key}\nbytes: {size}\nstatus: already-present (idempotent)");
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -1617,8 +1636,7 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
     if file_size > SINGLE_PUT_LIMIT {
         s.put_file_multipart(&key, &binary).await?;
     } else {
-        let bytes = std::fs::read(&binary)
-            .with_context(|| format!("read {}", binary.display()))?;
+        let bytes = std::fs::read(&binary).with_context(|| format!("read {}", binary.display()))?;
         s.put(&key, bytes).await?;
     }
     println!(
@@ -1633,10 +1651,7 @@ async fn cmd_component_tests_smoke() -> Result<()> {
     // One-line, grep-friendly format for parsing from onstart logs.
     println!(
         "component-tests/smoke ok compile_ms={} forward_ms={} output_len={} first_out={:.6}",
-        report.compile_ms,
-        report.forward_ms,
-        report.output_len,
-        report.first_output_element,
+        report.compile_ms, report.forward_ms, report.output_len, report.first_output_element,
     );
     Ok(())
 }
@@ -1738,10 +1753,7 @@ async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) ->
             };
 
         let smid_git_sha = std::env::var("SMID_GIT_SHA").unwrap_or_else(|_| "unknown".into());
-        let summary = format!(
-            "L1 kernels: {} of {} cases failed",
-            report.failed, total
-        );
+        let summary = format!("L1 kernels: {} of {} cases failed", report.failed, total);
         let capture = FailureCapture {
             run_id: run_id.clone(),
             campaign: std::env::var("SMID_CAMPAIGN").unwrap_or_else(|_| "n/a".into()),
@@ -2092,7 +2104,11 @@ async fn cmd_analyze(ir: PathBuf, checkpoint: PathBuf, target: String) -> Result
                 match smid_ingest::checkpoint::load_tensor_f32(&checkpoint, name) {
                     Ok(d) => d,
                     Err(e) => {
-                        tracing::warn!("failed to read weight {}: {}. using synthetic fallback.", name, e);
+                        tracing::warn!(
+                            "failed to read weight {}: {}. using synthetic fallback.",
+                            name,
+                            e
+                        );
                         (0..rows * cols)
                             .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
                             .collect()
@@ -2105,9 +2121,7 @@ async fn cmd_analyze(ir: PathBuf, checkpoint: PathBuf, target: String) -> Result
                     .collect()
             };
 
-            let analysis =
-                smid_analysis::weight_structure::analyze_matrix(&data, rows, cols,
-                )?;
+            let analysis = smid_analysis::weight_structure::analyze_matrix(&data, rows, cols)?;
             let mut hash = [0u8; 32];
             hash[0] = node.id.0.to_native() as u8;
             bundle.insert_weight(hash, analysis);
@@ -2144,9 +2158,9 @@ async fn cmd_component_tests_compare_hf(
     atol: f32,
     rtol: f32,
 ) -> Result<()> {
-    use std::collections::HashMap;
-    use smid_runtime::engine::{Engine, RequestKvCache};
     use smid_ir::TensorId;
+    use smid_runtime::engine::{Engine, RequestKvCache};
+    use std::collections::HashMap;
 
     // 1. Load the smid binary + build engine.
     tracing::info!("compare-hf: loading {}", binary.display());
@@ -2202,7 +2216,8 @@ async fn cmd_component_tests_compare_hf(
     if seq_len != prompt_token_ids.len() {
         anyhow::bail!(
             "logits seq_len {} != prompt token count {}",
-            seq_len, prompt_token_ids.len()
+            seq_len,
+            prompt_token_ids.len()
         );
     }
 
@@ -2225,8 +2240,7 @@ async fn cmd_component_tests_compare_hf(
             smid_logits = Some(l);
         }
     }
-    let smid_logits =
-        smid_logits.ok_or_else(|| anyhow::anyhow!("engine never produced logits"))?;
+    let smid_logits = smid_logits.ok_or_else(|| anyhow::anyhow!("engine never produced logits"))?;
 
     // 4b. Parity check: multi-token prefill should produce
     // numerically identical logits to the per-token loop above. If
@@ -2236,12 +2250,8 @@ async fn cmd_component_tests_compare_hf(
         let mut prefill_cache = RequestKvCache::new();
         let prefill_logits =
             engine.run_module_prefill_with_kv_cache(&prompt_token_ids, 0, &mut prefill_cache)?;
-        let parity = smid_component_tests::reference::compare(
-            &prefill_logits,
-            &smid_logits,
-            1e-3,
-            1e-4,
-        );
+        let parity =
+            smid_component_tests::reference::compare(&prefill_logits, &smid_logits, 1e-3, 1e-4);
         println!(
             "multi-token-prefill vs per-token parity: passed={} max_abs={:.3e} (idx {})",
             parity.passed, parity.max_abs_error, parity.max_abs_index
@@ -2261,12 +2271,8 @@ async fn cmd_component_tests_compare_hf(
     let hf_last = &hf_logits_flat[last_start..last_start + vocab];
 
     // 6. Diff with the existing `reference::compare` helper.
-    let result = smid_component_tests::reference::compare(
-        &smid_logits,
-        hf_last,
-        rtol as f64,
-        atol as f64,
-    );
+    let result =
+        smid_component_tests::reference::compare(&smid_logits, hf_last, rtol as f64, atol as f64);
     println!(
         "last-step logits diff: passed={} max_abs={:.3e} (idx {}) max_rel={:.3e}",
         result.passed, result.max_abs_error, result.max_abs_index, result.max_rel_error
@@ -2281,14 +2287,22 @@ async fn cmd_component_tests_compare_hf(
         .iter()
         .enumerate()
         .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-            if v > bv { (i, v) } else { (bi, bv) }
+            if v > bv {
+                (i, v)
+            } else {
+                (bi, bv)
+            }
         })
         .0;
     let hf_argmax = hf_last
         .iter()
         .enumerate()
         .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-            if v > bv { (i, v) } else { (bi, bv) }
+            if v > bv {
+                (i, v)
+            } else {
+                (bi, bv)
+            }
         })
         .0;
     println!("argmax: smid={} hf={}", smid_argmax, hf_argmax);
@@ -2356,11 +2370,13 @@ async fn cmd_compile(
             bundle.insert_weight(hash, analysis);
         }
     }
-    tracing::info!("analysis bundle built, {} weights for constant-folding", weight_map.len());
+    tracing::info!(
+        "analysis bundle built, {} weights for constant-folding",
+        weight_map.len()
+    );
 
     // 3. Resolve CUDA target (needed for selection cost model).
-    let cuda_target = smid_codegen_cuda::CudaTarget::from_sku(&target
-    ).unwrap_or_else(|| {
+    let cuda_target = smid_codegen_cuda::CudaTarget::from_sku(&target).unwrap_or_else(|| {
         tracing::warn!("unknown target '{}', defaulting to A100", target);
         smid_codegen_cuda::CudaTarget::from_sku("a100").unwrap()
     });
@@ -2371,10 +2387,14 @@ async fn cmd_compile(
         id: target.clone(),
         hbm_bandwidth_gb_s: cuda_target.hbm_bandwidth_gb_s,
     };
-    let mut sel_ctx = smid_algorithms::algorithm::Context::default();
-    sel_ctx.allow_unvalidated_approx = experimental_approx;
+    let sel_ctx = smid_algorithms::algorithm::Context {
+        allow_unvalidated_approx: experimental_approx,
+        ..Default::default()
+    };
     if experimental_approx {
-        tracing::warn!("--experimental-approx enabled: unvalidated approximation algorithms may be selected");
+        tracing::warn!(
+            "--experimental-approx enabled: unvalidated approximation algorithms may be selected"
+        );
     }
     let selection = smid_selection::optimizer::select_with_context(
         &module,
@@ -2397,30 +2417,44 @@ async fn cmd_compile(
         use smid_ir::ops::Op;
         if let Op::MatMul(m) = &node.op {
             let key = smid_codegen_cuda::autotune::MatmulKey::with_sku(
-                m.m, m.n, m.k, m.a_dtype, &arch, &cuda_target.name
+                m.m,
+                m.n,
+                m.k,
+                m.a_dtype,
+                &arch,
+                &cuda_target.name,
             );
             if let Some(cfg) = tile_db.lookup(&key) {
                 tracing::info!(
                     "node {:?}: matmul {}x{}x{} -> tile {}x{}x{} ({} TFlops)",
-                    node.id, m.m, m.n, m.k,
-                    cfg.tile_m, cfg.tile_n, cfg.tile_k,
+                    node.id,
+                    m.m,
+                    m.n,
+                    m.k,
+                    cfg.tile_m,
+                    cfg.tile_n,
+                    cfg.tile_k,
                     cfg.estimated_tflops
                 );
                 tiled_nodes += 1;
             }
         }
     }
-    tracing::info!("tile-shape lookup: {} / {} matmul nodes matched", tiled_nodes, weight_map.len() as u32);
+    tracing::info!(
+        "tile-shape lookup: {} / {} matmul nodes matched",
+        tiled_nodes,
+        weight_map.len() as u32
+    );
 
     // 5. Emit GPU kernels (with constant-folded weights).
     let gpu_out = out.join("cuda");
     let gpu_files = smid_codegen_cuda::emitter::emit_and_compile_with_weights_and_target(
-        &module, &gpu_out, &weight_map, &arch
+        &module,
+        &gpu_out,
+        &weight_map,
+        &arch,
     )?;
-    tracing::info!(
-        "GPU codegen emitted {} file(s)",
-        gpu_files.len()
-    );
+    tracing::info!("GPU codegen emitted {} file(s)", gpu_files.len());
     for path in &gpu_files {
         tracing::info!("  {}", path.display());
     }
@@ -2464,11 +2498,18 @@ async fn cmd_compile(
                 smid_binary.tokenizer = bytes;
             }
             Err(e) => {
-                tracing::warn!("failed to read {}: {}. binary will have no tokenizer.", tokenizer_path.display(), e);
+                tracing::warn!(
+                    "failed to read {}: {}. binary will have no tokenizer.",
+                    tokenizer_path.display(),
+                    e
+                );
             }
         }
     } else {
-        tracing::warn!("no tokenizer.json at {}. binary will have no tokenizer.", tokenizer_path.display());
+        tracing::warn!(
+            "no tokenizer.json at {}. binary will have no tokenizer.",
+            tokenizer_path.display()
+        );
     }
 
     // Embed tokenizer_config.json: holds the Jinja2 chat_template and
@@ -2523,38 +2564,55 @@ async fn cmd_compile(
     // bf16 matmul kernel consumes bf16 weights directly anyway, so
     // there's no precision drop vs the previous f32 pipeline (the
     // f32 form was already being rounded to bf16 at GPU upload time).
-    let mut record_entry = |name: &str, shape: Vec<u32>, byte_size: u64,
-                            smid_binary: &mut smid_ir::binary::SmidBinary,
-                            weight_offset: &mut u64,
-                            packed_names: &mut std::collections::HashSet<String>| {
-        if packed_names.contains(name) {
-            return;
-        }
-        smid_binary.weight_entries.push(smid_ir::binary::WeightEntry {
-            name: name.to_string(),
-            hash: [0u8; 32],
-            shape,
-            dtype: smid_ir::ops::DType::Bf16,
-            offset: *weight_offset,
-            size: byte_size,
-        });
-        *weight_offset += byte_size;
-        packed_names.insert(name.to_string());
-    };
+    let record_entry =
+        |name: &str,
+         shape: Vec<u32>,
+         byte_size: u64,
+         smid_binary: &mut smid_ir::binary::SmidBinary,
+         weight_offset: &mut u64,
+         packed_names: &mut std::collections::HashSet<String>| {
+            if packed_names.contains(name) {
+                return;
+            }
+            smid_binary
+                .weight_entries
+                .push(smid_ir::binary::WeightEntry {
+                    name: name.to_string(),
+                    hash: [0u8; 32],
+                    shape,
+                    dtype: smid_ir::ops::DType::Bf16,
+                    offset: *weight_offset,
+                    size: byte_size,
+                });
+            *weight_offset += byte_size;
+            packed_names.insert(name.to_string());
+        };
     for node in &module.nodes {
         match &node.op {
             Op::MatMul(m) if m.b_is_weight => {
                 if let Some(wn) = m.weight_name.as_ref() {
                     let size = (m.k as u64) * (m.n as u64) * 2;
-                    record_entry(wn, vec![m.k, m.n], size, &mut smid_binary,
-                                 &mut weight_offset, &mut packed_names);
+                    record_entry(
+                        wn,
+                        vec![m.k, m.n],
+                        size,
+                        &mut smid_binary,
+                        &mut weight_offset,
+                        &mut packed_names,
+                    );
                 }
             }
             Op::Norm(n) => {
                 if let Some(gn) = n.gamma_name.as_ref() {
                     let dim = *n.normalized_shape.last().unwrap_or(&1) as u64;
-                    record_entry(gn, vec![dim as u32], dim * 2, &mut smid_binary,
-                                 &mut weight_offset, &mut packed_names);
+                    record_entry(
+                        gn,
+                        vec![dim as u32],
+                        dim * 2,
+                        &mut smid_binary,
+                        &mut weight_offset,
+                        &mut packed_names,
+                    );
                 }
             }
             Op::Gather(g) => {
@@ -2582,12 +2640,14 @@ async fn cmd_compile(
         let size = std::fs::metadata(path)
             .with_context(|| format!("stat kernel {}", path.display()))?
             .len();
-        smid_binary.kernel_entries.push(smid_ir::binary::KernelEntry {
-            name: format!("smid_kernel_{}", i),
-            offset: current_offset,
-            size,
-            arch: target.clone(),
-        });
+        smid_binary
+            .kernel_entries
+            .push(smid_ir::binary::KernelEntry {
+                name: format!("smid_kernel_{}", i),
+                offset: current_offset,
+                size,
+                arch: target.clone(),
+            });
         kernel_sizes.push(size);
         current_offset += size;
     }
@@ -2637,50 +2697,51 @@ async fn cmd_compile(
         );
     }
     let mut written_names = std::collections::HashSet::<String>::new();
-    let mut write_weight =
-        |name: &str, expected_len: usize, written_names: &mut std::collections::HashSet<String>,
-         w: &mut std::io::BufWriter<std::fs::File>|
-         -> Result<()> {
-            if written_names.contains(name) {
-                return Ok(());
-            }
-            // bf16 path: when source safetensors are already bf16 the
-            // cache returns the bytes by zero-copy; we just dump them
-            // into the .smid stream. For f32/f16 sources the cache
-            // round-to-nearest-evens to bf16 inline. The runtime's
-            // bf16 weight reader on the other side reinterprets these
-            // bytes as `__nv_bfloat16` (GPU) or expands to f32 via
-            // `bf16_bits_to_f32` (CPU).
-            let bf16_bytes: Option<Vec<u8>> = ckpt_cache
-                .as_ref()
-                .and_then(|c| c.load_tensor_bf16_bytes(name).ok());
-            let bytes: Vec<u8> = match bf16_bytes {
-                Some(b) => b,
-                None => {
-                    tracing::warn!(
-                        "could not load bf16 view of weight {}; falling back to synthetic.",
-                        name
-                    );
-                    // Synthetic small fill rounded to bf16.
-                    let mut out = Vec::with_capacity(expected_len * 2);
-                    for i in 0..expected_len {
-                        let v = ((i % 17) as f32 - 8.0) * 0.01;
-                        let bits = v.to_bits();
-                        let packed: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
-                            ((bits >> 16) as u16) | 0x0040
-                        } else {
-                            let rounding_bias = 0x7fff + ((bits >> 16) & 1);
-                            ((bits + rounding_bias) >> 16) as u16
-                        };
-                        out.extend_from_slice(&packed.to_le_bytes());
-                    }
-                    out
+    let write_weight = |name: &str,
+                        expected_len: usize,
+                        written_names: &mut std::collections::HashSet<String>,
+                        w: &mut std::io::BufWriter<std::fs::File>|
+     -> Result<()> {
+        if written_names.contains(name) {
+            return Ok(());
+        }
+        // bf16 path: when source safetensors are already bf16 the
+        // cache returns the bytes by zero-copy; we just dump them
+        // into the .smid stream. For f32/f16 sources the cache
+        // round-to-nearest-evens to bf16 inline. The runtime's
+        // bf16 weight reader on the other side reinterprets these
+        // bytes as `__nv_bfloat16` (GPU) or expands to f32 via
+        // `bf16_bits_to_f32` (CPU).
+        let bf16_bytes: Option<Vec<u8>> = ckpt_cache
+            .as_ref()
+            .and_then(|c| c.load_tensor_bf16_bytes(name).ok());
+        let bytes: Vec<u8> = match bf16_bytes {
+            Some(b) => b,
+            None => {
+                tracing::warn!(
+                    "could not load bf16 view of weight {}; falling back to synthetic.",
+                    name
+                );
+                // Synthetic small fill rounded to bf16.
+                let mut out = Vec::with_capacity(expected_len * 2);
+                for i in 0..expected_len {
+                    let v = ((i % 17) as f32 - 8.0) * 0.01;
+                    let bits = v.to_bits();
+                    let packed: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                        ((bits >> 16) as u16) | 0x0040
+                    } else {
+                        let rounding_bias = 0x7fff + ((bits >> 16) & 1);
+                        ((bits + rounding_bias) >> 16) as u16
+                    };
+                    out.extend_from_slice(&packed.to_le_bytes());
                 }
-            };
-            w.write_all(&bytes)?;
-            written_names.insert(name.to_string());
-            Ok(())
+                out
+            }
         };
+        w.write_all(&bytes)?;
+        written_names.insert(name.to_string());
+        Ok(())
+    };
     for node in &module.nodes {
         match &node.op {
             Op::MatMul(m) if m.b_is_weight => {
@@ -2733,11 +2794,7 @@ async fn cmd_compile(
 }
 
 async fn cmd_serve(binary: PathBuf, addr: String) -> Result<()> {
-    tracing::info!(
-        "serving binary: {} on {}",
-        binary.display(),
-        addr
-    );
+    tracing::info!("serving binary: {} on {}", binary.display(), addr);
     // mmap instead of std::fs::read so a 14 GB+ .smid doesn't have
     // to fit in RAM as a Vec<u8> on top of the engine's own weight
     // expansion.
@@ -2811,10 +2868,7 @@ async fn spawn_smid_serve_subprocess(
     Ok(child)
 }
 
-fn parse_benchmark_baselines(
-    baselines: &str,
-    model_id: &str,
-) -> Result<Vec<smid_bench::Baseline>> {
+fn parse_benchmark_baselines(baselines: &str, model_id: &str) -> Result<Vec<smid_bench::Baseline>> {
     let names: Vec<&str> = baselines
         .split(',')
         .map(str::trim)
@@ -2879,7 +2933,11 @@ async fn cmd_bench(
     target: String,
     model_id: Option<String>,
 ) -> Result<()> {
-    tracing::info!("benchmarking binary: {} with baselines: {}", binary.display(), baselines);
+    tracing::info!(
+        "benchmarking binary: {} with baselines: {}",
+        binary.display(),
+        baselines
+    );
 
     // Validate the cheap CLI selectors before opening a multi-GB artifact or
     // spawning anything. A typo must fail before it can consume benchmark
@@ -2895,7 +2953,9 @@ async fn cmd_bench(
         let archive = smid_ir::binary::SmidBinaryArchive::open(&binary)?;
         tracing::info!(
             "mmap'd .smid binary ({} bytes) for model-name probe",
-            std::fs::metadata(&binary).map(|metadata| metadata.len()).unwrap_or(0)
+            std::fs::metadata(&binary)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
         );
         archive.metadata().model_name.to_string()
     };
@@ -2926,14 +2986,9 @@ async fn cmd_bench(
             // No child, no baselines-from-this-process will share VRAM with it;
             // skip ahead to baseline phase, the harness will emit a report
             // without the smid row.
-            let report = smid_bench::run_with_smid(
-                &baseline_list,
-                &workload,
-                &protocol,
-                None,
-                &model_name,
-            )
-            .await?;
+            let report =
+                smid_bench::run_with_smid(&baseline_list, &workload, &protocol, None, &model_name)
+                    .await?;
             println!("{}", report.markdown);
             return Ok(());
         }
@@ -2981,7 +3036,9 @@ async fn cmd_bench(
             tracing::info!("killing smid serve child (pid={pid}) to free GPU memory");
             let _ = server_child.start_kill();
             let _ = server_child.wait().await;
-            tracing::info!("smid serve child (pid={pid}) exited; sleeping 5s for CUDA context reclaim");
+            tracing::info!(
+                "smid serve child (pid={pid}) exited; sleeping 5s for CUDA context reclaim"
+            );
         } else {
             tracing::warn!("smid serve child has no pid (already reaped?); skipping kill");
         }
@@ -3024,7 +3081,12 @@ async fn wait_for_smid_health(port: u16, timeout: std::time::Duration) -> Result
         if start.elapsed() > timeout {
             anyhow::bail!("smid /health did not respond within {timeout:?}");
         }
-        if let Ok(r) = client.get(&url).timeout(std::time::Duration::from_secs(1)).send().await {
+        if let Ok(r) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(1))
+            .send()
+            .await
+        {
             if r.status().is_success() {
                 return Ok(());
             }
@@ -3062,7 +3124,11 @@ async fn cmd_calibration_build(input: PathBuf, out: PathBuf, model: String) -> R
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("txt") {
-            let id = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            let id = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             let prompt = std::fs::read_to_string(&path)?;
             let category = path
                 .parent()
@@ -3112,16 +3178,15 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
                 let addr = format!("127.0.0.1:{port}");
                 let bytes_for_server = bytes.clone();
                 let server_handle = tokio::spawn(async move {
-                    let archive = match smid_ir::binary::SmidBinaryArchive::parse(&bytes_for_server) {
+                    let archive = match smid_ir::binary::SmidBinaryArchive::parse(&bytes_for_server)
+                    {
                         Ok(a) => a,
                         Err(e) => {
                             tracing::warn!("failed to re-parse archive for server: {e:?}");
                             return;
                         }
                     };
-                    if let Err(e) =
-                        smid_runtime::server::serve(&addr, Some(archive)).await
-                    {
+                    if let Err(e) = smid_runtime::server::serve(&addr, Some(archive)).await {
                         tracing::warn!("smid server exited: {e}");
                     }
                 });
@@ -3166,10 +3231,17 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
                     results.push(result);
                 }
                 server_handle.abort();
-                let accuracy = if take == 0 { 0.0 } else { correct as f64 / take as f64 };
+                let accuracy = if take == 0 {
+                    0.0
+                } else {
+                    correct as f64 / take as f64
+                };
                 (accuracy, results)
             } else {
-                tracing::info!("running MMLU smoke test (built-in heuristic model, {} questions)", count);
+                tracing::info!(
+                    "running MMLU smoke test (built-in heuristic model, {} questions)",
+                    count
+                );
                 smid_eval::suites::run_mmlu_builtin(count)?
             };
 
@@ -3247,7 +3319,7 @@ async fn cmd_lora() -> Result<()> {
 
 #[cfg(test)]
 mod onstart_tests {
-    use super::orchestrate_onstart_script;
+    use super::{orchestrate_onstart_script, OnstartStorage};
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
 
@@ -3255,7 +3327,12 @@ mod onstart_tests {
         ctx_with_model(layer, workload, gpu_sku, "Qwen/Qwen2.5-7B-Instruct")
     }
 
-    fn ctx_with_model(layer: TestLayer, workload: &str, gpu_sku: &str, model_id: &str) -> JobContext {
+    fn ctx_with_model(
+        layer: TestLayer,
+        workload: &str,
+        gpu_sku: &str,
+        model_id: &str,
+    ) -> JobContext {
         JobContext {
             run_id: "test-run".into(),
             layer,
@@ -3273,11 +3350,13 @@ mod onstart_tests {
 
     fn script(layer: TestLayer, workload: &str, gpu_sku: &str) -> String {
         orchestrate_onstart_script(
-            "keyid",
-            "secret",
-            "https://s3.example",
-            "smid-test",
-            "us-west-000",
+            OnstartStorage {
+                b2_key_id: "keyid",
+                b2_application_key: "secret",
+                s3_endpoint: "https://s3.example",
+                s3_bucket: "smid-test",
+                s3_region: "us-west-000",
+            },
             "l4-bench",
             &["SMID_BF16_MATMUL=1".to_string()],
             &ctx(layer, workload, gpu_sku),
@@ -3297,23 +3376,53 @@ mod onstart_tests {
         // TRT-LLM deferred under pivot A; SGLang temporarily dropped after its
         // outlines/pyairports packaging blocked 4 paid runs. smid+vLLM measure
         // cleanly — this run yields the smid-vs-vLLM headline number.
-        assert!(s.contains("--baselines vllm"), "missing vllm baseline:\n{s}");
-        assert!(!s.contains("--baselines vllm,sglang"), "sglang should be dropped from the live baseline request:\n{s}");
-        assert!(!s.contains("trt-llm"), "L4 must not request the deferred trt-llm baseline:\n{s}");
+        assert!(
+            s.contains("--baselines vllm"),
+            "missing vllm baseline:\n{s}"
+        );
+        assert!(
+            !s.contains("--baselines vllm,sglang"),
+            "sglang should be dropped from the live baseline request:\n{s}"
+        );
+        assert!(
+            !s.contains("trt-llm"),
+            "L4 must not request the deferred trt-llm baseline:\n{s}"
+        );
         // HF model id threaded through so the pip-installed baseline can
         // `--model <hf_id>` and download from HF.
-        assert!(s.contains("--model-id \"$SMID_MODEL_ID\""), "missing model-id flag:\n{s}");
-        assert!(s.contains("--workload \"$SMID_WORKLOAD\""), "missing workload flag:\n{s}");
-        assert!(s.contains("--target \"$SMID_TARGET\""), "missing target flag:\n{s}");
+        assert!(
+            s.contains("--model-id \"$SMID_MODEL_ID\""),
+            "missing model-id flag:\n{s}"
+        );
+        assert!(
+            s.contains("--workload \"$SMID_WORKLOAD\""),
+            "missing workload flag:\n{s}"
+        );
+        assert!(
+            s.contains("--target \"$SMID_TARGET\""),
+            "missing target flag:\n{s}"
+        );
         // The Ubuntu-22.04 cuda devel image ships python3 but not
         // python3-venv/pip, so the onstart apt-installs them first.
-        assert!(s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"), "missing apt-get venv/pip install:\n{s}");
-        assert!(s.contains("venv /opt/vllm-venv"), "missing vllm venv setup:\n{s}");
-        assert!(s.contains("vllm==0.6.6"), "missing vllm==0.6.6 install (0.6.3 crashes on Qwen2.5 rope_scaling):\n{s}");
+        assert!(
+            s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"),
+            "missing apt-get venv/pip install:\n{s}"
+        );
+        assert!(
+            s.contains("venv /opt/vllm-venv"),
+            "missing vllm venv setup:\n{s}"
+        );
+        assert!(
+            s.contains("vllm==0.6.6"),
+            "missing vllm==0.6.6 install (0.6.3 crashes on Qwen2.5 rope_scaling):\n{s}"
+        );
         // transformers<5.0 cap: transformers v5 removed all_special_tokens_extended,
         // which vLLM 0.6.6 references at engine init (crashed L4 run 27fd1cb5
         // one step after the rope_scaling fix).
-        assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0""#), "missing transformers<5.0 cap on vllm venv:\n{s}");
+        assert!(
+            s.contains(r#"vllm==0.6.6 "transformers<5.0""#),
+            "missing transformers<5.0 cap on vllm venv:\n{s}"
+        );
         // vLLM 0.6.6's MQEngineClient (zmq.asyncio + uvloop) crashes
         // with `ZMQError: Operation not supported` on uvloop ≥ 0.20
         // when the API server is launched via `uvloop.run(...)` (vllm
@@ -3325,13 +3434,25 @@ mod onstart_tests {
         // A100-80GB on 2026-06-29 (run 5b9dbf31); H100 path was
         // unaffected but the pin is benign there too (older uvloop
         // works on H100).
-        assert!(s.contains(r#"vllm==0.6.6 "transformers<5.0" "uvloop<0.20""#), "missing uvloop<0.20 cap on vllm venv (zqm + uvloop 0.22+ crash on A100):\n{s}");
+        assert!(
+            s.contains(r#"vllm==0.6.6 "transformers<5.0" "uvloop<0.20""#),
+            "missing uvloop<0.20 cap on vllm venv (zqm + uvloop 0.22+ crash on A100):\n{s}"
+        );
         // SGLang venv should NOT be installed while it's dropped (saves ~6 GB +
         // ~8 min and avoids the outlines packaging trap).
-        assert!(!s.contains("venv /opt/sglang-venv"), "sglang venv should be dropped while sglang is out:\n{s}");
+        assert!(
+            !s.contains("venv /opt/sglang-venv"),
+            "sglang venv should be dropped while sglang is out:\n{s}"
+        );
         // Prelude exports the workload + gpu_sku + model_id the bench reads.
-        assert!(s.contains("export SMID_WORKLOAD=\"chat-mixed\""), "missing SMID_WORKLOAD export:\n{s}");
-        assert!(s.contains("export SMID_TARGET=\"h100-sxm-80gb\""), "missing SMID_TARGET export:\n{s}");
+        assert!(
+            s.contains("export SMID_WORKLOAD=\"chat-mixed\""),
+            "missing SMID_WORKLOAD export:\n{s}"
+        );
+        assert!(
+            s.contains("export SMID_TARGET=\"h100-sxm-80gb\""),
+            "missing SMID_TARGET export:\n{s}"
+        );
         assert!(
             s.contains("export SMID_MODEL_ID=\"Qwen/Qwen2.5-7B-Instruct\""),
             "missing SMID_MODEL_ID export:\n{s}"
@@ -3339,14 +3460,19 @@ mod onstart_tests {
         // Reuses the existing fail_capture / EXIT trap (the whole point of
         // NOT early-returning like the old `other` arm).
         assert!(s.contains("fail_capture"), "missing fail_capture:\n{s}");
-        assert!(s.contains("trap fail_capture EXIT"), "missing EXIT trap:\n{s}");
+        assert!(
+            s.contains("trap fail_capture EXIT"),
+            "missing EXIT trap:\n{s}"
+        );
         // Pre-apt .STARTED beacon via raw `curl -X PUT` to the host-minted
         // presigned-PUT URL, BEFORE apt installs awscli — the only trace that
         // survives an apt-prelude hang (run bcb3c84a zero-capture, $2.42).
         assert!(
             s.contains("curl -fsS --max-time 60 -X PUT --upload-file - \"{started_put_url}\"")
                 .then_some(())
-                .or_else(|| s.contains("-X PUT --upload-file - \"http://example/started-put\"").then_some(()))
+                .or_else(|| s
+                    .contains("-X PUT --upload-file - \"http://example/started-put\"")
+                    .then_some(()))
                 .is_some(),
             "missing pre-apt curl-PUT .STARTED beacon:\n{s}"
         );
@@ -3354,34 +3480,54 @@ mod onstart_tests {
         // outlive an apt hang). Assert ordering by byte offset.
         let beacon_at = s.find("-X PUT --upload-file").expect("beacon present");
         let apt_at = s.find("apt-get update").expect("apt present");
-        assert!(beacon_at < apt_at, "the curl-PUT beacon must precede apt-get:\n{s}");
+        assert!(
+            beacon_at < apt_at,
+            "the curl-PUT beacon must precede apt-get:\n{s}"
+        );
         // apt/pip are timeout-bounded so a dead mirror aborts to the EXIT
         // trap instead of burning the full wall.
-        assert!(s.contains("timeout 600 apt-get update"), "apt-get not timeout-bounded:\n{s}");
-        assert!(s.contains("timeout 600 pip install"), "pip not timeout-bounded:\n{s}");
+        assert!(
+            s.contains("timeout 600 apt-get update"),
+            "apt-get not timeout-bounded:\n{s}"
+        );
+        assert!(
+            s.contains("timeout 600 pip install"),
+            "pip not timeout-bounded:\n{s}"
+        );
         // Background periodic log uploader — a hung layer_cmd never reaches
         // the EXIT trap, so this tails /var/log/smid-onstart.log to B2 every
         // 30s for live diagnosis (presign + curl from the host).
-        assert!(s.contains("_smid_log_tail_pid"), "missing periodic log uploader:\n{s}");
+        assert!(
+            s.contains("_smid_log_tail_pid"),
+            "missing periodic log uploader:\n{s}"
+        );
         // The ~15 GB model is fetched via `aws s3 cp` (multipart, resumable)
         // — NOT a presigned-URL curl, which stalled at 0 bytes on the
         // 2026-06-25 L4 runs. The raw model key is threaded; the creds are
         // already exported in the prelude. `timeout 1500` bounds a stall.
         assert!(
-            s.contains("aws --endpoint-url") && s.contains("s3 cp") && s.contains("/tmp/model.smid"),
+            s.contains("aws --endpoint-url")
+                && s.contains("s3 cp")
+                && s.contains("/tmp/model.smid"),
             "missing aws s3 cp model fetch:\n{s}"
         );
         assert!(s.contains("timeout --signal=KILL 1500"), "missing SIGKILL model-fetch timeout bound (SIGTERM is ignored by a stalled botocore socket read → 3600s hang):\n{s}");
         // Idempotent fetch: a container restart re-runs the onstart; if the
         // 15 GB model already downloaded, skip the re-fetch (run b03f2b1f
         // restarted then re-stalled at 2.8 GiB on every re-fetch).
-        assert!(s.contains("model already present"), "missing idempotent model-fetch skip:\n{s}");
+        assert!(
+            s.contains("model already present"),
+            "missing idempotent model-fetch skip:\n{s}"
+        );
         // venv pip installs are NOT --quiet: the ~11-min `pip install vllm`
         // phase is otherwise a blind silent gap (run b03f2b1f restarted here
         // with zero log trace). --progress-bar off keeps the log clean of \r
         // spam while still emitting the per-package Download lines.
         assert!(s.contains("--progress-bar off"), "missing --progress-bar off on venv pip installs (need observability of the install phase):\n{s}");
-        assert!(!s.contains("--quiet --no-cache-dir vllm"), "vllm pip install still --quiet (hides the install phase from diagnostics):\n{s}");
+        assert!(
+            !s.contains("--quiet --no-cache-dir vllm"),
+            "vllm pip install still --quiet (hides the install phase from diagnostics):\n{s}"
+        );
         // Per-baseline process logs (/tmp/smid-bench-<name>.log) are
         // uploaded to B2 in fail_capture AND on success — without them a
         // baseline health-timeout tells the operator nothing about WHY
@@ -3398,9 +3544,18 @@ mod onstart_tests {
         // L3 — ensure the L3 serve+probe arm is intact.
         let s = script(TestLayer::L3, "chat-mixed", "a100-sxm-40gb");
         assert!(s.contains("smid serve"), "L3 lost its serve command:\n{s}");
-        assert!(s.contains("/v1/chat/completions"), "L3 lost its chat probe:\n{s}");
-        assert!(s.contains("fail_capture"), "L3 lost its fail_capture trap:\n{s}");
-        assert!(!s.contains("unsupported layer"), "L3 hit the defensive stub:\n{s}");
+        assert!(
+            s.contains("/v1/chat/completions"),
+            "L3 lost its chat probe:\n{s}"
+        );
+        assert!(
+            s.contains("fail_capture"),
+            "L3 lost its fail_capture trap:\n{s}"
+        );
+        assert!(
+            !s.contains("unsupported layer"),
+            "L3 hit the defensive stub:\n{s}"
+        );
     }
 }
 
@@ -3412,22 +3567,29 @@ mod bench_config_tests {
 
     #[test]
     fn benchmark_baselines_are_strict_and_deduplicated() {
-        let parsed =
-            parse_benchmark_baselines("vllm, sglang", "Qwen/Qwen2.5-7B-Instruct").unwrap();
+        let parsed = parse_benchmark_baselines("vllm, sglang", "Qwen/Qwen2.5-7B-Instruct").unwrap();
         assert_eq!(
-            parsed.iter().map(|baseline| baseline.name.as_str()).collect::<Vec<_>>(),
+            parsed
+                .iter()
+                .map(|baseline| baseline.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["vllm", "sglang"]
         );
 
         assert!(parse_benchmark_baselines("", "model").is_err());
         assert!(parse_benchmark_baselines("vllm,vllm", "model").is_err());
         let err = parse_benchmark_baselines("vllm,typo", "model").unwrap_err();
-        assert!(err.to_string().contains("unknown benchmark baseline 'typo'"));
+        assert!(err
+            .to_string()
+            .contains("unknown benchmark baseline 'typo'"));
     }
 
     #[test]
     fn benchmark_workloads_are_strict_and_preserve_batch_size() {
-        assert_eq!(parse_benchmark_workload("chat-mixed").unwrap().batch_size, 1);
+        assert_eq!(
+            parse_benchmark_workload("chat-mixed").unwrap().batch_size,
+            1
+        );
         assert_eq!(
             parse_benchmark_workload("throughput-batch-8")
                 .unwrap()
@@ -3525,7 +3687,7 @@ mod bench_subprocess_tests {
         // /proc/<pid> on linux: a reaped pid is GONE from /proc within
         // a second or two of the drop).
         let bogus = std::path::Path::new("/tmp/smid-bench-test-nonexistent.smid");
-        let mut child = spawn_smid_serve_subprocess(bogus, "127.0.0.1:1")
+        let child = spawn_smid_serve_subprocess(bogus, "127.0.0.1:1")
             .await
             .expect("spawn should succeed");
         let pid = child.id().expect("child must have a pid");

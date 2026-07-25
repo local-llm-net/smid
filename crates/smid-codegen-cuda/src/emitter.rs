@@ -73,14 +73,19 @@ pub fn emit_and_compile_with_target(
     let groups = crate::fusion::fuse_module(module);
     for group in &groups {
         if group.nodes.len() == 1 {
-            let node = module.nodes.iter().find(|n| n.id == group.nodes[0]).unwrap();
+            let node = module
+                .nodes
+                .iter()
+                .find(|n| n.id == group.nodes[0])
+                .unwrap();
             emit_kernel(node, &mut out);
         } else {
             // Keep the per-node symbols alongside the fused kernel so the
             // engine's per-node GPU dispatch never regresses (see
             // `emit_group_node_kernels`).
             emit_group_node_kernels(group, module, &WeightMap::new(), &mut out);
-            let fused = crate::fused_kernels::emit_fused_kernel(group, &module.nodes, &WeightMap::new());
+            let fused =
+                crate::fused_kernels::emit_fused_kernel(group, &module.nodes, &WeightMap::new());
             out.push_str(&fused);
             out.push('\n');
         }
@@ -112,7 +117,10 @@ pub fn emit_and_compile_with_target(
             paths.push(cubin_path);
         }
         Err(e) => {
-            tracing::warn!("nvcc compilation skipped: {}. .smid binary will contain .cu source only.", e);
+            tracing::warn!(
+                "nvcc compilation skipped: {}. .smid binary will contain .cu source only.",
+                e
+            );
         }
     }
 
@@ -159,7 +167,11 @@ pub fn emit_and_compile_with_weights_and_target(
     let groups = crate::fusion::fuse_module(module);
     for group in &groups {
         if group.nodes.len() == 1 {
-            let node = module.nodes.iter().find(|n| n.id == group.nodes[0]).unwrap();
+            let node = module
+                .nodes
+                .iter()
+                .find(|n| n.id == group.nodes[0])
+                .unwrap();
             emit_kernel_with_weights(node, weights, &mut out);
         } else {
             emit_group_node_kernels(group, module, weights, &mut out);
@@ -179,7 +191,10 @@ pub fn emit_and_compile_with_weights_and_target(
             paths.push(cubin_path);
         }
         Err(e) => {
-            tracing::warn!("nvcc compilation skipped: {}. .smid binary will contain .cu source only.", e);
+            tracing::warn!(
+                "nvcc compilation skipped: {}. .smid binary will contain .cu source only.",
+                e
+            );
         }
     }
 
@@ -221,9 +236,7 @@ fn try_compile_cubin(cu_path: &Path, out_dir: &Path, arch: &str) -> Result<PathB
 /// Returns the ptx path on success. PTX is text-based and can be loaded
 /// by `cudarc` at runtime for kernel execution.
 pub fn try_compile_ptx(cu_path: &Path, out_dir: &Path, arch: &str) -> Result<PathBuf> {
-    let nvcc_check = std::process::Command::new("nvcc")
-        .arg("--version")
-        .output();
+    let nvcc_check = std::process::Command::new("nvcc").arg("--version").output();
     if nvcc_check.is_err() || !nvcc_check.unwrap().status.success() {
         anyhow::bail!("nvcc not found in PATH");
     }
@@ -269,7 +282,11 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
     let groups = crate::fusion::fuse_module(module);
     for group in &groups {
         if group.nodes.len() == 1 {
-            let node = module.nodes.iter().find(|n| n.id == group.nodes[0]).unwrap();
+            let node = module
+                .nodes
+                .iter()
+                .find(|n| n.id == group.nodes[0])
+                .unwrap();
             if weights.is_empty() {
                 emit_kernel(node, &mut out);
             } else {
@@ -318,7 +335,12 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
 /// these symbols. Dead PTX when the flag is on is the cost of decoupling
 /// "the codegen can fuse" from "the engine GPU-launches the fused
 /// kernel" — a net win for regression safety.
-fn emit_group_node_kernels(group: &FusionGroup, module: &IrModule, weights: &WeightMap, out: &mut String) {
+fn emit_group_node_kernels(
+    group: &FusionGroup,
+    module: &IrModule,
+    weights: &WeightMap,
+    out: &mut String,
+) {
     for &nid in &group.nodes {
         let node = module.nodes.iter().find(|n| n.id == nid).unwrap();
         if weights.is_empty() {
@@ -343,11 +365,7 @@ fn emit_group_node_kernels(group: &FusionGroup, module: &IrModule, weights: &Wei
 /// records the failure into `CompileArtifacts::compile_log` and
 /// leaves `ptx = None`. Toolchain absence and codegen breakage are
 /// distinct failure modes; the bundle wants both.
-pub fn emit_artifacts(
-    module: &IrModule,
-    weights: &WeightMap,
-    arch: &str,
-) -> CompileArtifacts {
+pub fn emit_artifacts(module: &IrModule, weights: &WeightMap, arch: &str) -> CompileArtifacts {
     let cu_source = build_cu_source(module, weights);
     let tmp = match tempfile::tempdir() {
         Ok(t) => t,
@@ -528,7 +546,7 @@ mod tests {
                         normalized_shape: vec![64],
                         has_gamma: true,
                         has_beta: false,
-                    gamma_name: None,
+                        gamma_name: None,
                     }),
                     inputs: vec![TensorId(2)],
                     outputs: vec![TensorId(3)],
@@ -565,7 +583,7 @@ mod tests {
         assert!(content.contains("expf("));
         assert!(content.contains("rsqrtf("));
         assert!(content.contains("1.0f + expf(-v)")); // SiLU
-        assert!(content.contains("best_idx"));        // Argmax
+        assert!(content.contains("best_idx")); // Argmax
     }
 
     #[test]
@@ -590,7 +608,13 @@ mod tests {
             }],
         };
         let mut weights = WeightMap::new();
-        weights.insert(0, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
+        weights.insert(
+            0,
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ],
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let paths = emit_and_compile_with_weights(&module, tmp.path(), &weights).unwrap();
@@ -638,9 +662,7 @@ mod tests {
         let cu_path = &paths[0];
 
         // Check if nvcc is available.
-        let nvcc_check = std::process::Command::new("nvcc")
-            .arg("--version")
-            .output();
+        let nvcc_check = std::process::Command::new("nvcc").arg("--version").output();
         if nvcc_check.is_err() || !nvcc_check.unwrap().status.success() {
             eprintln!("nvcc not available; skipping GPU smoke compile test");
             return;
@@ -679,9 +701,7 @@ mod tests {
         use cudarc::nvrtc::Ptx;
 
         // Skip if nvcc is unavailable.
-        let nvcc_check = std::process::Command::new("nvcc")
-            .arg("--version")
-            .output();
+        let nvcc_check = std::process::Command::new("nvcc").arg("--version").output();
         if nvcc_check.is_err() || !nvcc_check.unwrap().status.success() {
             eprintln!("nvcc not available; skipping GPU end-to-end test");
             return;
@@ -691,7 +711,10 @@ mod tests {
         let dev = match CudaDevice::new(0) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("CUDA device not available: {}; skipping GPU end-to-end test", e);
+                eprintln!(
+                    "CUDA device not available: {}; skipping GPU end-to-end test",
+                    e
+                );
                 return;
             }
         };
@@ -721,8 +744,7 @@ mod tests {
         };
 
         let tmp = tempfile::tempdir().unwrap();
-        let paths = emit_and_compile_with_target(&module, tmp.path(), "sm_80"
-        ).unwrap();
+        let paths = emit_and_compile_with_target(&module, tmp.path(), "sm_80").unwrap();
         let cu_path = &paths[0];
 
         // Compile to PTX for cudarc loading.
@@ -733,22 +755,23 @@ mod tests {
         let ptx = Ptx::from_file(&ptx_path);
         dev.load_ptx(ptx, "smid_module", &["smid_kernel_0"])
             .expect("failed to load PTX into cudarc");
-        let kernel = dev.get_func("smid_module", "smid_kernel_0")
+        let kernel = dev
+            .get_func("smid_module", "smid_kernel_0")
             .expect("kernel not found after PTX load");
 
         // Host data.
         let a_host: Vec<f32> = vec![
-            1.0, 2.0, 3.0,   // row 0
-            4.0, 5.0, 6.0,   // row 1
+            1.0, 2.0, 3.0, // row 0
+            4.0, 5.0, 6.0, // row 1
         ];
         let b_host: Vec<f32> = vec![
-            1.0, 0.0, 0.0, 0.0,  // col 0
-            0.0, 1.0, 0.0, 0.0,  // col 1
-            0.0, 0.0, 1.0, 0.0,  // col 2
+            1.0, 0.0, 0.0, 0.0, // col 0
+            0.0, 1.0, 0.0, 0.0, // col 1
+            0.0, 0.0, 1.0, 0.0, // col 2
         ];
         let expected: Vec<f32> = vec![
-            1.0, 2.0, 3.0, 0.0,  // row 0
-            4.0, 5.0, 6.0, 0.0,  // row 1
+            1.0, 2.0, 3.0, 0.0, // row 0
+            4.0, 5.0, 6.0, 0.0, // row 1
         ];
 
         // Upload to device.
@@ -763,8 +786,9 @@ mod tests {
             shared_mem_bytes: 0,
         };
         unsafe {
-            kernel.launch(cfg, (&a_dev, &b_dev, &mut c_dev, m, n, k,
-            )).unwrap();
+            kernel
+                .launch(cfg, (&a_dev, &b_dev, &mut c_dev, m, n, k))
+                .unwrap();
         }
 
         // Download results.
@@ -915,7 +939,9 @@ mod tests {
         weights.insert(0, vec![1.0, 2.0, 3.0, 4.0]);
         let artifacts = emit_artifacts(&module, &weights, "sm_80");
         assert!(
-            artifacts.cu_source.contains("__constant__ float smid_kernel_0_b_weight"),
+            artifacts
+                .cu_source
+                .contains("__constant__ float smid_kernel_0_b_weight"),
             "expected constant-folded weight block in cu_source"
         );
     }

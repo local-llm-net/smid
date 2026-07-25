@@ -51,8 +51,8 @@ pub fn preferred_layout(target: &CpuTarget, rows: u32, cols: u32) -> WeightLayou
                 arch: CpuArch::X86Amx,
                 block_k: tile_k,
                 block_n: tile_n,
-                num_blocks_k: (rows + tile_k - 1) / tile_k,
-                num_blocks_n: (cols + tile_n - 1) / tile_n,
+                num_blocks_k: rows.div_ceil(tile_k),
+                num_blocks_n: cols.div_ceil(tile_n),
                 needs_padding: rows % tile_k != 0 || cols % tile_n != 0,
             }
         }
@@ -71,8 +71,8 @@ pub fn preferred_layout(target: &CpuTarget, rows: u32, cols: u32) -> WeightLayou
                 arch: CpuArch::X86Avx512,
                 block_k,
                 block_n,
-                num_blocks_k: (rows + block_k - 1) / block_k,
-                num_blocks_n: (cols + block_n - 1) / block_n,
+                num_blocks_k: rows.div_ceil(block_k),
+                num_blocks_n: cols.div_ceil(block_n),
                 needs_padding: rows % block_k != 0 || cols % block_n != 0,
             }
         }
@@ -91,8 +91,8 @@ pub fn preferred_layout(target: &CpuTarget, rows: u32, cols: u32) -> WeightLayou
                 arch: CpuArch::ArmSve2,
                 block_k,
                 block_n,
-                num_blocks_k: (rows + block_k - 1) / block_k,
-                num_blocks_n: (cols + block_n - 1) / block_n,
+                num_blocks_k: rows.div_ceil(block_k),
+                num_blocks_n: cols.div_ceil(block_n),
                 needs_padding: rows % block_k != 0 || cols % block_n != 0,
             }
         }
@@ -115,9 +115,8 @@ pub fn repack_weights(data: &[f32], rows: u32, cols: u32, layout: &WeightLayout)
                 for j in 0..layout.block_n {
                     let src_row = bk * layout.block_k + i;
                     let src_col = bn * layout.block_n + j;
-                    let dst_idx = ((bk * layout.num_blocks_n + bn) * layout.block_k + i)
-                        * layout.block_n
-                        + j;
+                    let dst_idx =
+                        ((bk * layout.num_blocks_n + bn) * layout.block_k + i) * layout.block_n + j;
                     if src_row < rows && src_col < cols {
                         let src_idx = (src_row * cols + src_col) as usize;
                         out[dst_idx as usize] = data[src_idx];
@@ -138,8 +137,8 @@ pub fn repack_amx(data: &[f32], rows: u32, cols: u32, tile_rows: u32, tile_cols:
         arch: CpuArch::X86Amx,
         block_k: tile_rows,
         block_n: tile_cols,
-        num_blocks_k: (rows + tile_rows - 1) / tile_rows,
-        num_blocks_n: (cols + tile_cols - 1) / tile_cols,
+        num_blocks_k: rows.div_ceil(tile_rows),
+        num_blocks_n: cols.div_ceil(tile_cols),
         needs_padding: rows % tile_rows != 0 || cols % tile_cols != 0,
     };
     repack_weights(data, rows, cols, &layout)
@@ -151,8 +150,8 @@ pub fn repack_avx512(data: &[f32], rows: u32, cols: u32, block_k: u32, block_n: 
         arch: CpuArch::X86Avx512,
         block_k,
         block_n,
-        num_blocks_k: (rows + block_k - 1) / block_k,
-        num_blocks_n: (cols + block_n - 1) / block_n,
+        num_blocks_k: rows.div_ceil(block_k),
+        num_blocks_n: cols.div_ceil(block_n),
         needs_padding: rows % block_k != 0 || cols % block_n != 0,
     };
     repack_weights(data, rows, cols, &layout)
@@ -164,8 +163,8 @@ pub fn repack_sve2(data: &[f32], rows: u32, cols: u32, block_k: u32, block_n: u3
         arch: CpuArch::ArmSve2,
         block_k,
         block_n,
-        num_blocks_k: (rows + block_k - 1) / block_k,
-        num_blocks_n: (cols + block_n - 1) / block_n,
+        num_blocks_k: rows.div_ceil(block_k),
+        num_blocks_n: cols.div_ceil(block_n),
         needs_padding: rows % block_k != 0 || cols % block_n != 0,
     };
     repack_weights(data, rows, cols, &layout)
@@ -237,7 +236,7 @@ mod tests {
         // Check element at (1, 0) which is row 1, col 0 = 64.0 in original
         // In block layout: block_k=16, block_n=16
         // (1,0) is in block (0,0), offset (1,0) within block
-        let idx = ((0 * layout.num_blocks_n + 0) * layout.block_k + 1) * layout.block_n + 0;
+        let idx = layout.block_n;
         assert_eq!(repacked[idx as usize], 64.0);
     }
 
@@ -250,7 +249,7 @@ mod tests {
         // The padded region should be zeros.
         // Block is 16x64, but only 10x10 has data.
         // Element at (15, 63) within the single block is padding.
-        let idx = ((0 * 1 + 0) * 16 + 15) * 64 + 63;
+        let idx = 15 * 64 + 63;
         assert_eq!(repacked[idx as usize], 0.0);
     }
 }

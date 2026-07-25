@@ -26,7 +26,8 @@ pub fn op_cost(op: &Op, target: &Target) -> f64 {
     match op {
         Op::MatMul(m) => {
             let gflop = 2.0 * m.m as f64 * m.n as f64 * m.k as f64 / 1e9;
-            let bytes = ((m.m * m.k + m.k * m.n + m.m * m.n) * element_bytes(m.a_dtype)) as f64 / 1e9;
+            let bytes =
+                ((m.m * m.k + m.k * m.n + m.m * m.n) * element_bytes(m.a_dtype)) as f64 / 1e9;
             // Compute-bound: FLOPs dominate, bandwidth adds floor.
             (gflop / REF_GFLOP).max(bytes / bw)
         }
@@ -66,8 +67,7 @@ pub fn op_cost(op: &Op, target: &Target) -> f64 {
             // Conservative bound: O(seq_len * num_heads * head_dim)
             // dot products; cost model can't see seq_len so we
             // budget for a typical 1k-token context.
-            let nelem =
-                (a.num_heads as f64) * (a.head_dim as f64) * 1024.0;
+            let nelem = (a.num_heads as f64) * (a.head_dim as f64) * 1024.0;
             let gflop = 4.0 * nelem / 1e9;
             (gflop / REF_GFLOP * 0.1).max(0.05)
         }
@@ -83,7 +83,10 @@ fn element_bytes(dt: smid_ir::ops::DType) -> u32 {
     match dt {
         smid_ir::ops::DType::F32 => 4,
         smid_ir::ops::DType::F16 | smid_ir::ops::DType::Bf16 => 2,
-        smid_ir::ops::DType::F8e4m3 | smid_ir::ops::DType::F8e5m2 | smid_ir::ops::DType::I8 | smid_ir::ops::DType::U8 => 1,
+        smid_ir::ops::DType::F8e4m3
+        | smid_ir::ops::DType::F8e5m2
+        | smid_ir::ops::DType::I8
+        | smid_ir::ops::DType::U8 => 1,
         smid_ir::ops::DType::I32 => 4,
     }
 }

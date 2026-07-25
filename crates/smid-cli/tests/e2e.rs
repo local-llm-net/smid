@@ -7,12 +7,10 @@
 //! 4. GPU codegen
 //! 5. Archive serialization
 
-use std::sync::Arc;
-
 use smid_algorithms::{default_catalog, op_kind_of};
 use smid_codegen_cpu::emitter::emit as emit_cpu;
 use smid_codegen_cuda::emitter::emit_and_compile as emit_gpu;
-use smid_ingest::ir_builder::{build_model_ir, ModelConfig, Architecture};
+use smid_ingest::ir_builder::{build_model_ir, Architecture, ModelConfig};
 use smid_ir::archive::{serialize, IrArchive};
 use smid_selection::optimizer::select;
 

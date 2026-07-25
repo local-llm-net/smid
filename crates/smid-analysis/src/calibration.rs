@@ -45,7 +45,8 @@ impl CalibrationSet {
     }
 
     /// Add a sample.
-    pub fn add(&mut self,
+    pub fn add(
+        &mut self,
         id: impl Into<String>,
         prompt: impl Into<String>,
         category: impl Into<String>,
@@ -85,16 +86,8 @@ impl CalibrationSet {
 pub fn default_llama_calibration() -> CalibrationSet {
     let mut set = CalibrationSet::new("llama-default-v1", "meta-llama/Llama-3.1-8B-Instruct");
 
-    set.add(
-        "fact-1",
-        "What is the capital of France?",
-        "factual",
-    );
-    set.add(
-        "fact-2",
-        "Who wrote 'Pride and Prejudice'?",
-        "factual",
-    );
+    set.add("fact-1", "What is the capital of France?", "factual");
+    set.add("fact-2", "Who wrote 'Pride and Prejudice'?", "factual");
     set.add(
         "reason-1",
         "If a train travels 60 km/h for 2 hours, how far does it go? Explain your reasoning.",
@@ -110,11 +103,7 @@ pub fn default_llama_calibration() -> CalibrationSet {
         "Explain the difference between a list and a tuple in Python.",
         "code",
     );
-    set.add(
-        "creative-1",
-        "Write a haiku about autumn.",
-        "creative",
-    );
+    set.add("creative-1", "Write a haiku about autumn.", "creative");
     set.add(
         "math-1",
         "What is the derivative of x^3 + 2x with respect to x?",
@@ -158,6 +147,9 @@ pub struct SampleOutput {
     pub total_time_ms: f64,
 }
 
+/// Model forward function used by calibration.
+pub type ModelFn = dyn Fn(&[f32]) -> Vec<f32>;
+
 /// Run a calibration set through the model.
 ///
 /// If `model_fn` is provided, runs real forward passes by calling it with
@@ -168,7 +160,7 @@ pub struct SampleOutput {
 /// If `model_fn` is None, falls back to synthetic placeholder outputs.
 pub fn run_calibration(
     set: &CalibrationSet,
-    model_fn: Option<&dyn Fn(&[f32]) -> Vec<f32>>,
+    model_fn: Option<&ModelFn>,
 ) -> Result<CalibrationResult> {
     tracing::info!(
         "running calibration set '{}' ({} samples) for model {}",
@@ -184,11 +176,7 @@ pub fn run_calibration(
         match model_fn {
             Some(ref forward) => {
                 // Trivial tokenization: each char → u32 token id.
-                let token_ids: Vec<f32> = sample
-                    .prompt
-                    .chars()
-                    .map(|c| c as u32 as f32)
-                    .collect();
+                let token_ids: Vec<f32> = sample.prompt.chars().map(|c| c as u32 as f32).collect();
                 if token_ids.is_empty() {
                     outputs.push(SampleOutput {
                         sample_id: sample.id.clone(),
@@ -220,8 +208,7 @@ pub fn run_calibration(
                 });
             }
             None => {
-                let synthetic_output =
-                    format!("[synthetic output for prompt: {}]", sample.prompt);
+                let synthetic_output = format!("[synthetic output for prompt: {}]", sample.prompt);
                 outputs.push(SampleOutput {
                     sample_id: sample.id.clone(),
                     output_text: synthetic_output,

@@ -54,20 +54,17 @@ pub fn matmul_xwt_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec
 /// then element-wise `* gamma` if provided. Beta unused (Llama has no
 /// beta; hook for future LayerNorm).
 pub fn rms_norm_f32(x: &[f32], norm_size: usize, gamma: Option<&[f32]>) -> Vec<f32> {
-    let rows = x.len() / norm_size;
     let mut out = x.to_vec();
-    for row in 0..rows {
-        let off = row * norm_size;
-        let sum_sq: f32 = out[off..off + norm_size].iter().map(|v| v * v).sum();
+    for row in out.chunks_exact_mut(norm_size) {
+        let sum_sq: f32 = row.iter().map(|v| v * v).sum();
         let rms = (sum_sq / norm_size as f32 + 1e-5f32).sqrt();
         let inv_rms = 1.0 / rms;
-        for i in off..off + norm_size {
-            out[i] *= inv_rms;
+        for value in row.iter_mut() {
+            *value *= inv_rms;
         }
         if let Some(g) = gamma {
-            let lim = norm_size.min(g.len());
-            for j in 0..lim {
-                out[off + j] *= g[j];
+            for (value, scale) in row.iter_mut().zip(g) {
+                *value *= scale;
             }
         }
     }
@@ -103,18 +100,21 @@ pub fn rope_f32(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f3
 /// Unary elementwise reference. Mirrors `Engine::run_elementwise_unary_cpu`
 /// (engine.rs:1748). SiLU = `x / (1 + e^-x)`; GELU = tanh-approx; ReLU;
 /// Rsqrt = `1 / sqrt(x)`.
-pub fn elementwise_unary_f32(
-    a: &[f32],
-    expr: &smid_ir::ops::ElementwiseExpr,
-) -> Vec<f32> {
+pub fn elementwise_unary_f32(a: &[f32], expr: &smid_ir::ops::ElementwiseExpr) -> Vec<f32> {
     a.iter()
         .map(|&v| match expr {
             smid_ir::ops::ElementwiseExpr::Silu => v / (1.0 + (-v).exp()),
             smid_ir::ops::ElementwiseExpr::Gelu => {
-                let cdf = 0.5 * (1.0 + (0.7978845608 * (v + 0.044715 * v * v * v)).tanh());
+                let cdf = 0.5 * (1.0 + (0.797_884_6 * (v + 0.044_715 * v * v * v)).tanh());
                 v * cdf
             }
-            smid_ir::ops::ElementwiseExpr::Relu => if v > 0.0 { v } else { 0.0 },
+            smid_ir::ops::ElementwiseExpr::Relu => {
+                if v > 0.0 {
+                    v
+                } else {
+                    0.0
+                }
+            }
             smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
             _ => v,
         })
@@ -171,8 +171,8 @@ pub fn softmax_f32(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
                 .map(|v| (v - max_val).exp())
                 .sum();
             let inv_sum = 1.0 / sum;
-            for i in off..off + dim {
-                out[i] = ((out[i] - max_val).exp()) * inv_sum;
+            for value in &mut out[off..off + dim] {
+                *value = ((*value - max_val).exp()) * inv_sum;
             }
         }
     }
@@ -242,11 +242,10 @@ pub fn attention_step(
             *s *= inv_sum;
         }
         let out_off = h * head_dim;
-        for t in 0..seq_len {
+        for (t, &weight) in scores.iter().enumerate() {
             let v_off = t * kv_per_step + kv_h * head_dim;
-            let w = scores[t];
             for d in 0..head_dim {
-                out[out_off + d] += w * layer.v[v_off + d];
+                out[out_off + d] += weight * layer.v[v_off + d];
             }
         }
     }
@@ -316,12 +315,7 @@ pub fn matmul_xwt_bf16ab_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize)
 }
 
 /// Compare two output tensors with absolute + relative tolerance.
-pub fn compare(
-    smid: &[f32],
-    reference: &[f32],
-    rtol: f64,
-    atol: f64,
-) -> CompareResult {
+pub fn compare(smid: &[f32], reference: &[f32], rtol: f64, atol: f64) -> CompareResult {
     let n = smid.len().min(reference.len());
     let mut max_abs = 0.0f64;
     let mut max_rel = 0.0f64;
@@ -355,12 +349,13 @@ pub fn compare(
         max_rel_error: max_rel,
         max_abs_index: max_idx,
         mismatched_samples: samples,
-        passed: max_abs <= atol
-            + rtol
-                * reference
-                    .iter()
-                    .map(|v| (*v as f64).abs())
-                    .fold(0.0f64, f64::max),
+        passed: max_abs
+            <= atol
+                + rtol
+                    * reference
+                        .iter()
+                        .map(|v| (*v as f64).abs())
+                        .fold(0.0f64, f64::max),
     }
 }
 

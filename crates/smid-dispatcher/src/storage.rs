@@ -58,10 +58,9 @@ impl R2Cdn {
             .load()
             .await;
         Ok(Self::new(
-            &aws_sdk_s3::config::Builder::from(&sdk_config,
-            )
-            .force_path_style(true)
-            .build(),
+            &aws_sdk_s3::config::Builder::from(&sdk_config)
+                .force_path_style(true)
+                .build(),
             bucket,
         ))
     }
@@ -74,11 +73,7 @@ impl R2Cdn {
 }
 
 impl BundleCdn for R2Cdn {
-    async fn upload(
-        &self,
-        hash: [u8; 32],
-        data: Vec<u8>,
-    ) -> Result<String> {
+    async fn upload(&self, hash: [u8; 32], data: Vec<u8>) -> Result<String> {
         let key = Self::hash_to_key(&hash);
         let stream = ByteStream::from(data);
         self.client
@@ -94,10 +89,7 @@ impl BundleCdn for R2Cdn {
         Ok(key)
     }
 
-    async fn download(
-        &self,
-        hash: [u8; 32],
-    ) -> Result<(Vec<u8>, String)> {
+    async fn download(&self, hash: [u8; 32]) -> Result<(Vec<u8>, String)> {
         let key = Self::hash_to_key(&hash);
         let resp = self
             .client
@@ -116,11 +108,7 @@ impl BundleCdn for R2Cdn {
             .into_bytes()
             .to_vec();
 
-        tracing::info!(
-            "downloaded bundle {} from R2 ({} bytes)",
-            key,
-            data.len()
-        );
+        tracing::info!("downloaded bundle {} from R2 ({} bytes)", key, data.len());
         Ok((data, key))
     }
 }
@@ -138,11 +126,7 @@ pub struct CachedBundleCdn<C: BundleCdn, S: BlobStore> {
 
 impl<C: BundleCdn, S: BlobStore> CachedBundleCdn<C, S> {
     /// Create a cached CDN wrapper.
-    pub fn new(
-        cdn: C,
-        store: S,
-        cache_dir: impl Into<std::path::PathBuf>,
-    ) -> Self {
+    pub fn new(cdn: C, store: S, cache_dir: impl Into<std::path::PathBuf>) -> Self {
         Self {
             cdn,
             store,
@@ -151,10 +135,7 @@ impl<C: BundleCdn, S: BlobStore> CachedBundleCdn<C, S> {
     }
 
     /// Get bundle bytes, using the local cache when possible.
-    pub async fn get(
-        &self,
-        hash: [u8; 32],
-    ) -> Result<Vec<u8>> {
+    pub async fn get(&self, hash: [u8; 32]) -> Result<Vec<u8>> {
         // 1. Check BlobStore index.
         if let Some(blob) = self.store.get(&hash)? {
             match blob {
@@ -192,11 +173,7 @@ impl<C: BundleCdn, S: BlobStore> CachedBundleCdn<C, S> {
     }
 
     /// Upload bundle bytes to CDN and update the local cache.
-    pub async fn put(
-        &self,
-        hash: [u8; 32],
-        data: Vec<u8>,
-    ) -> Result<String> {
+    pub async fn put(&self, hash: [u8; 32], data: Vec<u8>) -> Result<String> {
         // 1. Write to local cache first.
         let hex = blake3::Hash::from_bytes(hash).to_hex().to_string();
         let cache_path = self.cache_dir.join(&hex[..2]).join(&hex);
@@ -231,18 +208,11 @@ impl<C: BundleCdn, S: BlobStore> CachedBundleCdn<C, S> {
 pub struct NoopCdn;
 
 impl BundleCdn for NoopCdn {
-    async fn upload(
-        &self,
-        _hash: [u8; 32],
-        _data: Vec<u8>,
-    ) -> Result<String> {
+    async fn upload(&self, _hash: [u8; 32], _data: Vec<u8>) -> Result<String> {
         anyhow::bail!("NoopCdn: upload not available in offline mode")
     }
 
-    async fn download(
-        &self,
-        _hash: [u8; 32],
-    ) -> Result<(Vec<u8>, String)> {
+    async fn download(&self, _hash: [u8; 32]) -> Result<(Vec<u8>, String)> {
         anyhow::bail!("NoopCdn: download not available in offline mode")
     }
 }

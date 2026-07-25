@@ -8,15 +8,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use smid_orchestrate::orchestrator::{
     JobIdentity, JobRunner, Orchestrator, OrchestratorConfig, Progress, RunOutput,
 };
-use smid_orchestrate::{
-    CampaignJob, CostCeilings, Provider, ProvisionedInstance, TestLayer,
-};
-use smid_storage::S3ObjectStore;
+use smid_orchestrate::{CampaignJob, CostCeilings, Provider, ProvisionedInstance, TestLayer};
 use smid_storage::backend::ObjectStore;
+use smid_storage::S3ObjectStore;
 use vastai_client::VastAiClient;
 
 use crate::vastai_provider::{JobContext, RunCoordinator, VastAiProvider};
@@ -54,9 +52,7 @@ impl DeadHostChecker for VastAiProvider {
             // For the bail-early check we collapse Err into "assume
             // alive" — we don't want a transient vast.ai outage to
             // cause the orchestrator to bail a healthy run.
-            self.check_preempted(instance_id)
-                .await
-                .unwrap_or(false)
+            self.check_preempted(instance_id).await.unwrap_or(false)
         })
     }
 }
@@ -100,18 +96,16 @@ pub async fn run_smoke(
         let s3_endpoint = inputs.s3_endpoint.clone();
         let s3_bucket = inputs.s3_bucket.clone();
         let s3_region = inputs.s3_region.clone();
-        Arc::new(
-            move |ctx: &JobContext| -> String {
-                smoke_onstart_script(
-                    &b2_key_id,
-                    &b2_application_key,
-                    &s3_endpoint,
-                    &s3_bucket,
-                    &s3_region,
-                    &ctx.ok_key,
-                )
-            },
-        )
+        Arc::new(move |ctx: &JobContext| -> String {
+            smoke_onstart_script(
+                &b2_key_id,
+                &b2_application_key,
+                &s3_endpoint,
+                &s3_bucket,
+                &s3_region,
+                &ctx.ok_key,
+            )
+        })
     };
 
     let provider = Arc::new(VastAiProvider::new(
@@ -183,7 +177,9 @@ pub async fn run_smoke(
         instance_id: None,
     });
 
-    orchestrator.run_job(token.clone(), &job, &identity, &runner).await
+    orchestrator
+        .run_job(token.clone(), &job, &identity, &runner)
+        .await
 }
 
 fn smoke_onstart_script(
@@ -265,10 +261,9 @@ impl JobRunner for OrchestrateRunner {
         instance: &ProvisionedInstance,
         progress: &mut dyn Progress,
     ) -> Result<RunOutput> {
-        let ctx = self
-            .coordinator
-            .current()
-            .ok_or_else(|| anyhow::anyhow!("runner: coordinator slot empty (caller must begin())"))?;
+        let ctx = self.coordinator.current().ok_or_else(|| {
+            anyhow::anyhow!("runner: coordinator slot empty (caller must begin())")
+        })?;
         let started = Instant::now();
         // Earliest monotonic time we observed the host as dead. None
         // = host is alive (or we haven't checked yet). The grace
@@ -344,7 +339,8 @@ impl JobRunner for OrchestrateRunner {
                 Err(e) => {
                     tracing::warn!(
                         "orchestrate runner: head({}) transient err: {}. retrying.",
-                        ctx.ok_key, e
+                        ctx.ok_key,
+                        e
                     );
                 }
             }
@@ -357,7 +353,8 @@ impl JobRunner for OrchestrateRunner {
                 Err(e) => {
                     tracing::warn!(
                         "orchestrate runner: head({}) transient err: {}. retrying.",
-                        ctx.fail_key, e
+                        ctx.fail_key,
+                        e
                     );
                 }
             }
@@ -460,7 +457,10 @@ mod failure_summary_tests {
         let log_bytes =
             b"[ts] smid orchestrate starting on host\n[ts] writing OK marker\n[ts] done\n".to_vec();
         let out = format_failure_summary(Ok(Some(cap_bytes)), Ok(Some(log_bytes)));
-        assert!(out.contains("capture: L1 kernels: 1 of 4 cases failed"), "{out}");
+        assert!(
+            out.contains("capture: L1 kernels: 1 of 4 cases failed"),
+            "{out}"
+        );
         assert!(out.contains("onstart.log tail"), "{out}");
         // newlines normalised
         assert!(!out.contains('\n'), "summary must be one line: {out}");
@@ -492,13 +492,20 @@ mod failure_summary_tests {
         let mut payload = vec![b'A'; 2048];
         payload.extend_from_slice(b"END");
         let out = format_failure_summary(Ok(None), Ok(Some(payload)));
-        assert!(out.contains("END"), "tail must include the trailing marker: {out}");
+        assert!(
+            out.contains("END"),
+            "tail must include the trailing marker: {out}"
+        );
         // tail capped at 1024 chars from the right edge.
         let tail_section = out
             .split("onstart.log tail (last 1KB):")
             .nth(1)
             .expect("tail section present");
-        assert!(tail_section.trim_start().len() <= 1100, "tail is too long: {}", tail_section.len());
+        assert!(
+            tail_section.trim_start().len() <= 1100,
+            "tail is too long: {}",
+            tail_section.len()
+        );
     }
 
     /// Mock DeadHostChecker that returns a hard-coded answer. Used

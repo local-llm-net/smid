@@ -330,10 +330,7 @@ impl ModuleCase {
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(2)],
-            nodes: vec![
-                mk_matmul(0, 0, 1, "W0"),
-                mk_matmul(1, 1, 2, "W1"),
-            ],
+            nodes: vec![mk_matmul(0, 0, 1, "W0"), mk_matmul(1, 1, 2, "W1")],
         };
         let mut weights = HashMap::new();
         weights.insert("W0".to_string(), w0);
@@ -429,9 +426,7 @@ pub fn run_self_consistency_suite(
     })
 }
 
-fn run_one_module_case(
-    case: &ModuleCase,
-) -> Result<(ModuleFingerprint, ModuleFingerprint)> {
+fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFingerprint)> {
     let h = module_hash(&case.module);
     let mut ref_engine = Engine::compile_cpu_fallback(&case.module)?;
     ref_engine.weights = case.weights.clone();
@@ -495,8 +490,12 @@ mod tests {
                 Node {
                     id: NodeId(0),
                     op: Op::MatMul(MatMul {
-                        m: 1, n: 4, k: 4,
-                        a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                        m: 1,
+                        n: 4,
+                        k: 4,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
                         b_is_weight: true,
                         weight_name: Some("W0".into()),
                     }),
@@ -506,8 +505,12 @@ mod tests {
                 Node {
                     id: NodeId(1),
                     op: Op::MatMul(MatMul {
-                        m: 1, n: 4, k: 4,
-                        a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                        m: 1,
+                        n: 4,
+                        k: 4,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
                         b_is_weight: true,
                         weight_name: Some("W1".into()),
                     }),
@@ -567,6 +570,9 @@ mod tests {
         let fpa = capture(&a, &inputs, module_hash(&m)).unwrap();
         let fpb = capture(&b, &inputs, module_hash(&m)).unwrap();
         let d = fpa.first_divergence(&fpb).unwrap();
-        assert_eq!(d.node_index, 1, "divergence must land on the perturbed node");
+        assert_eq!(
+            d.node_index, 1,
+            "divergence must land on the perturbed node"
+        );
     }
 }

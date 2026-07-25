@@ -24,25 +24,34 @@ pub trait Provider: Send + Sync {
 
 /// Filter for offer search.
 pub struct OfferFilter {
+    /// Optional exact SKU requirement.
     pub sku: Option<String>,
+    /// Maximum acceptable hourly price.
     pub max_price_per_hour: Option<f64>,
 }
 
 /// A single offer.
 pub struct Offer {
+    /// Provider-specific offer identifier.
     pub id: String,
+    /// Hardware SKU supplied by the offer.
     pub sku: String,
+    /// Current hourly price in US dollars.
     pub price_per_hour: f64,
 }
 
 /// Handle to a provisioned box.
 pub struct BoxHandle {
+    /// Provider-specific instance identifier.
     pub id: String,
 }
 
 /// Parameters for provisioning.
 pub struct ProvisionParams {
+    /// Machine image to boot.
     pub image: String,
+    /// Startup command or script.
     pub onstart: String,
+    /// Requested disk capacity in GiB.
     pub disk_gb: u32,
 }

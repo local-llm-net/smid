@@ -7,7 +7,9 @@ use rkyv::{Archive, Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Archive, Serialize, Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct TensorType {
+    /// Tensor dimensions in row-major logical order.
     pub shape: Vec<u32>,
+    /// Scalar element type.
     pub dtype: DType,
 }
 

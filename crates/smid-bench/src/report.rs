@@ -43,7 +43,9 @@ pub fn generate(rows: &[Row], workload_hash: &str) -> Result<Report> {
     // Quality-aware comparison section.
     md.push_str("## Quality-Aware Comparison\n\n");
     md.push_str("| Stack | TTFT p50 (ms) | Throughput (tok/s) | MMLU | Error Budget | Speedup |\n");
-    md.push_str("|-------|---------------|---------------------|------|--------------|---------|\n");
+    md.push_str(
+        "|-------|---------------|---------------------|------|--------------|---------|\n",
+    );
     for row in rows {
         let claim = if row.speedup_vs_baseline >= 3.0 && row.mmlu_score >= 68.0 {
             "✅ **3× claim**"
@@ -67,12 +69,13 @@ pub fn generate(rows: &[Row], workload_hash: &str) -> Result<Report> {
 
     // Dose–response curve section.
     md.push_str("## Dose–Response Curve\n\n");
-    md.push_str("Error budget vs. speedup (higher budget = faster, potentially lower quality):\n\n");
+    md.push_str(
+        "Error budget vs. speedup (higher budget = faster, potentially lower quality):\n\n",
+    );
     md.push_str("| Error Budget | Speedup | MMLU |\n");
     md.push_str("|--------------|---------|------|\n");
     for row in rows {
-        let is_smid_row =
-            matches!(row.stack.as_str(), "smid" | "smid-cpu" | "smid-estimate");
+        let is_smid_row = matches!(row.stack.as_str(), "smid" | "smid-cpu" | "smid-estimate");
         if is_smid_row && row.error_budget > 0.0 {
             md.push_str(&format!(
                 "| {:.4} | {:.2}x | {:.2} |\n",

@@ -84,10 +84,20 @@ fn select_exact(
 
             // Phase 1: weight-structure cost adjustment.
             if let Some(analysis) = first_weight_analysis(node, &weight_map) {
-                if analysis.low_rank.as_ref().map(|lr| lr.is_low_rank).unwrap_or(false) {
+                if analysis
+                    .low_rank
+                    .as_ref()
+                    .map(|lr| lr.is_low_rank)
+                    .unwrap_or(false)
+                {
                     cost *= 0.8;
                 }
-                if analysis.block_sparsity.as_ref().map(|bs| bs.zero_block_ratio > 0.3).unwrap_or(false) {
+                if analysis
+                    .block_sparsity
+                    .as_ref()
+                    .map(|bs| bs.zero_block_ratio > 0.3)
+                    .unwrap_or(false)
+                {
                     cost *= 0.85;
                 }
             }
@@ -154,9 +164,9 @@ fn select_with_budgets(
 
             // Phase 2: check error budget for every tile of this node.
             let err = algo.declared_error();
-            let fits_budget = budgets_for_node(node.id.0, budgets).iter().all(|b| {
-                b.accepts(err.max_rel_error as f32, err.max_abs_error as f32)
-            });
+            let fits_budget = budgets_for_node(node.id.0, budgets)
+                .iter()
+                .all(|b| b.accepts(err.max_rel_error as f32, err.max_abs_error as f32));
             if !fits_budget {
                 continue;
             }
@@ -164,10 +174,20 @@ fn select_with_budgets(
             let mut cost = algo.cost_model(&node.op, target).relative_cost;
 
             if let Some(analysis) = first_weight_analysis(node, &weight_map) {
-                if analysis.low_rank.as_ref().map(|lr| lr.is_low_rank).unwrap_or(false) {
+                if analysis
+                    .low_rank
+                    .as_ref()
+                    .map(|lr| lr.is_low_rank)
+                    .unwrap_or(false)
+                {
                     cost *= 0.8;
                 }
-                if analysis.block_sparsity.as_ref().map(|bs| bs.zero_block_ratio > 0.3).unwrap_or(false) {
+                if analysis
+                    .block_sparsity
+                    .as_ref()
+                    .map(|bs| bs.zero_block_ratio > 0.3)
+                    .unwrap_or(false)
+                {
                     cost *= 0.85;
                 }
             }
@@ -224,7 +244,10 @@ fn budgets_for_node(
 /// Look up the first weight analysis for a node's inputs.
 fn first_weight_analysis<'a>(
     node: &smid_ir::ir::Node,
-    weight_map: &std::collections::HashMap<[u8; 32], &'a smid_analysis::weight_structure::WeightAnalysis>,
+    weight_map: &std::collections::HashMap<
+        [u8; 32],
+        &'a smid_analysis::weight_structure::WeightAnalysis,
+    >,
 ) -> Option<&'a smid_analysis::weight_structure::WeightAnalysis> {
     // In Phase 1 we don't have real weight hashes tied to IR inputs yet.
     // This is a placeholder: look up by a synthetic key derived from node id.
@@ -270,7 +293,10 @@ mod tests {
         let module = simple_matmul_module();
         let catalog = default_catalog();
         let bundle = AnalysisBundle::new(module.nodes.len() as u32);
-        let target = Target { id: "test".into(), hbm_bandwidth_gb_s: 3350 };
+        let target = Target {
+            id: "test".into(),
+            hbm_bandwidth_gb_s: 3350,
+        };
         let result = select(&module, &bundle, &catalog, &target).unwrap();
         assert_eq!(result.choices.len(), 1);
         assert_eq!(result.choices[0].node_id, NodeId(0));
@@ -287,7 +313,10 @@ mod tests {
         let module = simple_matmul_module();
         let catalog = Catalog::new(); // empty
         let bundle = AnalysisBundle::new(module.nodes.len() as u32);
-        let target = Target { id: "test".into(), hbm_bandwidth_gb_s: 3350 };
+        let target = Target {
+            id: "test".into(),
+            hbm_bandwidth_gb_s: 3350,
+        };
         assert!(select(&module, &bundle, &catalog, &target).is_err());
     }
 
@@ -298,16 +327,17 @@ mod tests {
         let mut bundle = AnalysisBundle::new(module.nodes.len() as u32);
 
         // Tight budget: max relative error 0.001 (approx algorithms need 0.01+).
-        bundle.set_error_budgets(vec![
-            smid_analysis::error_budget::ErrorBudget {
-                node_id: 0,
-                tile_index: 0,
-                max_relative_error: 0.001,
-                max_absolute_error: 0.002,
-            },
-        ]);
+        bundle.set_error_budgets(vec![smid_analysis::error_budget::ErrorBudget {
+            node_id: 0,
+            tile_index: 0,
+            max_relative_error: 0.001,
+            max_absolute_error: 0.002,
+        }]);
 
-        let target = Target { id: "test".into(), hbm_bandwidth_gb_s: 3350 };
+        let target = Target {
+            id: "test".into(),
+            hbm_bandwidth_gb_s: 3350,
+        };
         let result = select(&module, &bundle, &catalog, &target).unwrap();
         assert_eq!(result.choices.len(), 1);
         // Tight budget forces exact matmul.
@@ -322,16 +352,17 @@ mod tests {
         let mut bundle = AnalysisBundle::new(module.nodes.len() as u32);
 
         // Loose budget: max relative error 0.05 (approx PQ matmul fits at 0.02).
-        bundle.set_error_budgets(vec![
-            smid_analysis::error_budget::ErrorBudget {
-                node_id: 0,
-                tile_index: 0,
-                max_relative_error: 0.05,
-                max_absolute_error: 0.10,
-            },
-        ]);
+        bundle.set_error_budgets(vec![smid_analysis::error_budget::ErrorBudget {
+            node_id: 0,
+            tile_index: 0,
+            max_relative_error: 0.05,
+            max_absolute_error: 0.10,
+        }]);
 
-        let target = Target { id: "test".into(), hbm_bandwidth_gb_s: 3350 };
+        let target = Target {
+            id: "test".into(),
+            hbm_bandwidth_gb_s: 3350,
+        };
         let result = select(&module, &bundle, &catalog, &target).unwrap();
         assert_eq!(result.choices.len(), 1);
         // With loose budget, PQ matmul (cost 0.4) should win over exact.
@@ -366,19 +397,23 @@ mod tests {
         let mut bundle = AnalysisBundle::new(module.nodes.len() as u32);
 
         // Loose budget allows PQ.
-        bundle.set_error_budgets(vec![
-            smid_analysis::error_budget::ErrorBudget {
-                node_id: 0,
-                tile_index: 0,
-                max_relative_error: 0.05,
-                max_absolute_error: 0.10,
-            },
-        ]);
+        bundle.set_error_budgets(vec![smid_analysis::error_budget::ErrorBudget {
+            node_id: 0,
+            tile_index: 0,
+            max_relative_error: 0.05,
+            max_absolute_error: 0.10,
+        }]);
 
-        let target = Target { id: "test".into(), hbm_bandwidth_gb_s: 3350 };
+        let target = Target {
+            id: "test".into(),
+            hbm_bandwidth_gb_s: 3350,
+        };
         let result = select(&module, &bundle, &catalog, &target).unwrap();
         assert_eq!(result.choices.len(), 1);
         // PQ matmul cost is 0.4, exact is 1.0.
-        assert!(result.choices[0].estimated_cost < 1.0, "should pick PQ for decode shape");
+        assert!(
+            result.choices[0].estimated_cost < 1.0,
+            "should pick PQ for decode shape"
+        );
     }
 }

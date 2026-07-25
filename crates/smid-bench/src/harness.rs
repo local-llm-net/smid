@@ -30,8 +30,11 @@ pub enum LaunchSpec {
     /// form, e.g. `["-m","vllm.entrypoints.openai.api_server","--model",...]`).
     /// `port` is the localhost port the server listens on and the harness probes.
     Process {
+        /// Virtual environment containing the server executable.
         venv: String,
+        /// Command arguments passed to the environment's Python interpreter.
         cmd: Vec<String>,
+        /// Local HTTP port exposed by the server.
         port: u16,
     },
 }
@@ -133,8 +136,8 @@ impl Baseline {
 
     /// TensorRT-LLM baseline (pinned to nvcr 24.10).
     ///
-    /// DEFERRED under pivot A: not pip-installable (needs the nvidia container
-    /// + `trtllm-build` engine step), and the Docker form can't run on vast.ai
+    /// DEFERRED under pivot A: not pip-installable (needs the NVIDIA container
+    /// and a `trtllm-build` engine step), and the Docker form can't run on vast.ai
     /// (DinD disabled). Retained as a `Docker` spec only so the Phase-3 / CPU
     /// path keeps compiling; the L4 arm never requests trt-llm.
     pub fn trt_llm() -> Self {
@@ -161,9 +164,7 @@ impl Baseline {
         Self {
             name: "llama.cpp".into(),
             model_name: "meta-llama/Llama-3.1-8B-Instruct-GGUF".into(),
-            env: vec![
-                ("LLAMA_ARGS".into(), "-ngl 99".into()),
-            ],
+            env: vec![("LLAMA_ARGS".into(), "-ngl 99".into())],
             launch: LaunchSpec::Docker {
                 image: "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949".into(),
                 docker_args: vec![
@@ -184,15 +185,10 @@ impl Baseline {
         Self {
             name: "llama.cpp-cpu".into(),
             model_name: "meta-llama/Llama-3.1-8B-Instruct-GGUF".into(),
-            env: vec![
-                ("LLAMA_ARGS".into(), "-ngl 0 -t $(nproc)".into()),
-            ],
+            env: vec![("LLAMA_ARGS".into(), "-ngl 0 -t $(nproc)".into())],
             launch: LaunchSpec::Docker {
                 image: "ghcr.io/ggerganov/llama.cpp:full-cuda-b3949".into(),
-                docker_args: vec![
-                    "-p".into(),
-                    "8000:8000".into(),
-                ],
+                docker_args: vec!["-p".into(), "8000:8000".into()],
             },
         }
     }
@@ -344,11 +340,7 @@ pub fn validate_baseline(baseline: &Baseline) -> Result<()> {
         LaunchSpec::Docker { image, .. } => image,
     };
     let output = std::process::Command::new("docker")
-        .args([&"images",
-            "--format",
-            "{{.Repository}}:{{.Tag}}",
-            image,
-        ])
+        .args(["images", "--format", "{{.Repository}}:{{.Tag}}", image])
         .output();
 
     match output {
@@ -485,7 +477,6 @@ pub async fn run_with_smid(
     crate::report::generate(&rows, &workload.hash())
 }
 
-
 /// Run a CPU-target benchmark comparison.
 ///
 /// Phase 3: attempts real Docker-based execution via `runner::run_benchmark()`.
@@ -580,7 +571,10 @@ mod tests {
             _ => vec![],
         };
         assert!(!docker_args.contains(&"--gpus".into()));
-        assert!(b.env.iter().any(|(k, v)| k == "LLAMA_ARGS" && v.contains("-ngl 0")));
+        assert!(b
+            .env
+            .iter()
+            .any(|(k, v)| k == "LLAMA_ARGS" && v.contains("-ngl 0")));
     }
 
     #[test]

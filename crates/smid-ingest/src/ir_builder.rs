@@ -2,7 +2,10 @@
 
 use smid_ir::{
     ir::{IrModule, Node, NodeId},
-    ops::{Attention, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Softmax},
+    ops::{
+        Attention, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
+        RotaryPositionEmbedding,
+    },
     TensorId,
 };
 
@@ -28,14 +31,23 @@ pub enum Architecture {
 /// Unified model configuration.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
+    /// Decoder architecture family.
     pub architecture: Architecture,
+    /// Number of tokenizer vocabulary entries.
     pub vocab_size: u32,
+    /// Width of the model residual stream.
     pub hidden_size: u32,
+    /// Number of decoder transformer layers.
     pub num_layers: u32,
+    /// Number of query attention heads.
     pub num_heads: u32,
+    /// Number of key/value attention heads.
     pub num_kv_heads: u32,
+    /// Width of the gated MLP projection.
     pub intermediate_size: u32,
+    /// Maximum sequence length declared by the checkpoint.
     pub max_position_embeddings: u32,
+    /// Epsilon used by RMS normalization.
     pub rms_norm_eps: f32,
     /// Mistral: sliding window attention size (0 = full attention).
     pub sliding_window: u32,
@@ -51,7 +63,10 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     /// Infer config from checkpoint metadata and optional config.json.
-    pub fn from_meta(metas: &[TensorMeta], config_json: Option<&serde_json::Value>) -> Option<Self> {
+    pub fn from_meta(
+        metas: &[TensorMeta],
+        config_json: Option<&serde_json::Value>,
+    ) -> Option<Self> {
         let embed = metas
             .iter()
             .find(|m| m.name.contains("embed_tokens.weight"))?;
@@ -163,9 +178,7 @@ impl ModelConfig {
         let tie_word_embeddings = config_json
             .and_then(|c| c.get("tie_word_embeddings"))
             .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| {
-                !metas.iter().any(|m| m.name.contains("lm_head.weight"))
-            });
+            .unwrap_or_else(|| !metas.iter().any(|m| m.name.contains("lm_head.weight")));
 
         Some(ModelConfig {
             architecture,
@@ -457,16 +470,17 @@ fn build_transformer_block(
             normalized_shape: vec![config.hidden_size],
             has_gamma: true,
             has_beta: false,
-            gamma_name: Some(format!("model.layers.{}.post_attention_layernorm.weight", layer)),
+            gamma_name: Some(format!(
+                "model.layers.{}.post_attention_layernorm.weight",
+                layer
+            )),
         }),
         vec![res1],
         vec![norm2_out],
     );
 
     // MLP block: architecture-specific.
-    let down = build_mlp_block(
-        config, layer, make_tensor, make_node, norm2_out,
-    );
+    let down = build_mlp_block(config, layer, make_tensor, make_node, norm2_out);
 
     // Residual 2
     let res2 = make_tensor();
@@ -842,7 +856,7 @@ mod tests {
                 rms_norm_eps: 1e-5,
                 sliding_window: 0,
                 rope_theta: 10000.0,
-            tie_word_embeddings: false,
+                tie_word_embeddings: false,
             };
             let module = build_model_ir(&config, &[]);
             module.validate_ssa().unwrap();
@@ -854,7 +868,11 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            for needle in ["mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"] {
+            for needle in [
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
                 assert!(
                     names.iter().any(|n| n.ends_with(needle)),
                     "{:?}: expected {} in IR, got {:?}",

@@ -147,6 +147,7 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    /// Create an empty scheduler with the supplied batching and cache limits.
     pub fn new(config: SchedulerConfig) -> Self {
         let cache = PagedKvCache::new(config.num_cache_pages, config.page_size);
         Self {
@@ -187,9 +188,7 @@ impl Scheduler {
         // scheduler default. The earlier "parse last message content as
         // u32" hack was useful for unit tests but produced 256-token
         // walls in production whenever the prompt wasn't numeric.
-        let max_tokens = request
-            .max_tokens
-            .unwrap_or(self.config.default_max_tokens);
+        let max_tokens = request.max_tokens.unwrap_or(self.config.default_max_tokens);
 
         let (tx, rx) = if request.stream {
             let (tx, rx) = mpsc::channel(64);
@@ -233,7 +232,11 @@ impl Scheduler {
         };
 
         self.queue.push_back(req);
-        info!("enqueued request {:?}, queue depth {}", id, self.queue.len());
+        info!(
+            "enqueued request {:?}, queue depth {}",
+            id,
+            self.queue.len()
+        );
         (id, rx)
     }
 
@@ -264,10 +267,7 @@ impl Scheduler {
                 info!("request {:?} finished: {:?}", req.id, req.finish_reason);
                 if let Some(tx) = &req.tx {
                     let _ = tx.try_send(StreamEvent::Done {
-                        finish_reason: req
-                            .finish_reason
-                            .clone()
-                            .unwrap_or_else(|| "stop".into()),
+                        finish_reason: req.finish_reason.clone().unwrap_or_else(|| "stop".into()),
                     });
                 }
                 self.finished_caches.insert(req.id, kv_cache);
@@ -340,7 +340,9 @@ impl Scheduler {
                     if self.running[idx].finished {
                         continue;
                     }
-                    if !self.running[idx].prefill_done && !self.running[idx].prompt_tokens.is_empty() {
+                    if !self.running[idx].prefill_done
+                        && !self.running[idx].prompt_tokens.is_empty()
+                    {
                         let prompt_tokens = self.running[idx].prompt_tokens.clone();
                         let is_sp = self.running[idx].sampling.is_sampling();
                         let kv = &mut self.caches[idx];
@@ -359,7 +361,8 @@ impl Scheduler {
                                 warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
                                 let mut last = self.running[idx].last_token_id;
                                 for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                                    match run_one_step(eng, tok, pos as u32, &mut self.caches[idx]) {
+                                    match run_one_step(eng, tok, pos as u32, &mut self.caches[idx])
+                                    {
                                         Ok((next, _)) => last = next,
                                         Err(_) => break,
                                     }
@@ -382,11 +385,19 @@ impl Scheduler {
                 if batch_indices.len() == 1 {
                     let idx = batch_indices[0];
                     let input_token = self.running[idx].last_token_id;
-                    let position = self.running[idx].prompt_tokens.len() as u32 + self.running[idx].tokens_generated;
+                    let position = self.running[idx].prompt_tokens.len() as u32
+                        + self.running[idx].tokens_generated;
                     let is_sp = self.running[idx].sampling.is_sampling();
                     let step_result = if is_sp {
                         let s = self.running[idx].sampling.clone();
-                        run_one_step_sample(eng, input_token, position, &mut self.caches[idx], &s, &mut self.running[idx].rng)
+                        run_one_step_sample(
+                            eng,
+                            input_token,
+                            position,
+                            &mut self.caches[idx],
+                            &s,
+                            &mut self.running[idx].rng,
+                        )
                     } else {
                         run_one_step(eng, input_token, position, &mut self.caches[idx])
                     };
@@ -394,41 +405,60 @@ impl Scheduler {
                         Ok((next, s)) => (next, s),
                         Err(e) => {
                             warn!("step failed for {:?}: {}", self.running[idx].id, e);
-                            (input_token, format!("[err_{}]>", self.running[idx].tokens_generated))
+                            (
+                                input_token,
+                                format!("[err_{}]>", self.running[idx].tokens_generated),
+                            )
                         }
                     };
                     generated.push((idx, result));
                 } else {
                     // True batched decode: m=N matmul, shared weight reads.
-                    let token_ids: Vec<u32> = batch_indices.iter()
-                        .map(|&i| self.running[i].last_token_id).collect();
-                    let positions: Vec<u32> = batch_indices.iter()
-                        .map(|&i| self.running[i].prompt_tokens.len() as u32 + self.running[i].tokens_generated)
+                    let token_ids: Vec<u32> = batch_indices
+                        .iter()
+                        .map(|&i| self.running[i].last_token_id)
                         .collect();
-                    let mut batch_caches: Vec<_> = batch_indices.iter()
-                        .map(|&i| std::mem::take(&mut self.caches[i])).collect();
+                    let positions: Vec<u32> = batch_indices
+                        .iter()
+                        .map(|&i| {
+                            self.running[i].prompt_tokens.len() as u32
+                                + self.running[i].tokens_generated
+                        })
+                        .collect();
+                    let mut batch_caches: Vec<_> = batch_indices
+                        .iter()
+                        .map(|&i| std::mem::take(&mut self.caches[i]))
+                        .collect();
                     match eng.run_batched_decode(&token_ids, &positions, &mut batch_caches) {
                         Ok(next_tokens) => {
-                            for (&idx, cache) in batch_indices.iter().zip(batch_caches.into_iter()) {
+                            for (&idx, cache) in batch_indices.iter().zip(batch_caches) {
                                 self.caches[idx] = cache;
                             }
                             for (i, &idx) in batch_indices.iter().enumerate() {
-                                let next = next_tokens.get(i).copied().unwrap_or(self.running[idx].last_token_id);
+                                let next = next_tokens
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(self.running[idx].last_token_id);
                                 generated.push((idx, (next, format!("{}", next))));
                             }
                         }
                         Err(e) => {
                             warn!("batched decode failed ({}): per-request fallback", e);
-                            for (&idx, cache) in batch_indices.iter().zip(batch_caches.into_iter()) {
+                            for (&idx, cache) in batch_indices.iter().zip(batch_caches) {
                                 self.caches[idx] = cache;
                             }
                             for &idx in &batch_indices {
                                 let input_token = self.running[idx].last_token_id;
-                                let position = self.running[idx].prompt_tokens.len() as u32 + self.running[idx].tokens_generated;
-                                let step_result = run_one_step(eng, input_token, position, &mut self.caches[idx]);
+                                let position = self.running[idx].prompt_tokens.len() as u32
+                                    + self.running[idx].tokens_generated;
+                                let step_result =
+                                    run_one_step(eng, input_token, position, &mut self.caches[idx]);
                                 let result = match step_result {
                                     Ok((next, s)) => (next, s),
-                                    Err(_) => (input_token, format!("[err_{}]>", self.running[idx].tokens_generated)),
+                                    Err(_) => (
+                                        input_token,
+                                        format!("[err_{}]>", self.running[idx].tokens_generated),
+                                    ),
                                 };
                                 generated.push((idx, result));
                             }
@@ -438,26 +468,37 @@ impl Scheduler {
             }
             None => {
                 for idx in 0..self.running.len() {
-                    if self.running[idx].finished { continue; }
-                    generated.push((idx, (0u32, format!("tok_{}", self.running[idx].tokens_generated))));
+                    if self.running[idx].finished {
+                        continue;
+                    }
+                    generated.push((
+                        idx,
+                        (0u32, format!("tok_{}", self.running[idx].tokens_generated)),
+                    ));
                 }
             }
         }
 
         for (idx, (next_token, token_str)) in generated {
             let req = &mut self.running[idx];
-            info!("request {:?} step {} -> token_id={}", req.id, req.tokens_generated, next_token);
+            info!(
+                "request {:?} step {} -> token_id={}",
+                req.id, req.tokens_generated, next_token
+            );
             req.last_token_id = next_token;
             req.tokens_generated += 1;
             req.generated.push((next_token, token_str.clone()));
             if let Some(tx) = &req.tx {
-                let _ = tx.try_send(StreamEvent::Token { id: next_token, fallback_str: token_str });
+                let _ = tx.try_send(StreamEvent::Token {
+                    id: next_token,
+                    fallback_str: token_str,
+                });
             }
             if req.tokens_generated >= req.max_tokens {
                 req.finished = true;
                 req.finish_reason = Some("length".into());
             }
-            let needed_pages = (req.tokens_generated as usize + self.config.page_size - 1) / self.config.page_size;
+            let needed_pages = (req.tokens_generated as usize).div_ceil(self.config.page_size);
             while req.cache_pages.len() < needed_pages {
                 if let Some(page) = self.cache.alloc() {
                     req.cache_pages.push(page);
@@ -469,9 +510,7 @@ impl Scheduler {
                 }
             }
         }
-
     }
-
 
     /// Check if the scheduler is idle (no running or queued requests).
     pub fn is_idle(&self) -> bool {
@@ -493,8 +532,7 @@ impl Scheduler {
     /// `finished` flag set on the most recent step) and the parked
     /// `finished` map (evicted requests awaiting `take_finished`).
     pub fn is_finished(&self, id: RequestId) -> bool {
-        self.finished.contains_key(&id)
-            || self.running.iter().any(|r| r.id == id && r.finished)
+        self.finished.contains_key(&id) || self.running.iter().any(|r| r.id == id && r.finished)
     }
 
     /// Number of requests parked in the `finished` map awaiting
@@ -516,23 +554,23 @@ impl Scheduler {
     /// `finished` map). If the request was caught before `step()`
     /// parked it, the tokens are drained from the running entry — that
     /// entry will be picked up and dropped on the next step.
-    pub fn take_finished(
-        &mut self,
-        id: RequestId,
-    ) -> Option<(Vec<(u32, String)>, Option<String>)> {
+    pub fn take_finished(&mut self, id: RequestId) -> Option<FinishedOutput> {
         if let Some(mut req) = self.finished.remove(&id) {
             let toks = std::mem::take(&mut req.generated);
             return Some((toks, req.finish_reason));
         }
-        let req = self
-            .running
-            .iter_mut()
-            .find(|r| r.id == id && r.finished)?;
+        let req = self.running.iter_mut().find(|r| r.id == id && r.finished)?;
         let toks = std::mem::take(&mut req.generated);
         let reason = req.finish_reason.clone();
         Some((toks, reason))
     }
 }
+
+/// A generated token identifier and its decoded text fragment.
+pub type GeneratedToken = (u32, String);
+
+/// Drained output and terminal finish reason for one request.
+pub type FinishedOutput = (Vec<GeneratedToken>, Option<String>);
 
 /// Shared scheduler handle used by the HTTP server.
 pub type SchedulerHandle = Arc<Mutex<Scheduler>>;
@@ -757,13 +795,24 @@ mod tests {
         // leaking the kv_cache (and on a real GPU, ~3.75 GiB of
         // device K+V per request at 32K context).
         let _ = sched.step();
-        assert_eq!(sched.finished_count(), 1, "request should be parked after finish+step");
+        assert_eq!(
+            sched.finished_count(),
+            1,
+            "request should be parked after finish+step"
+        );
         assert!(sched.is_finished(id));
 
         // Drain it (the contract `stream_response` is now bound to).
         let drained = sched.take_finished(id);
-        assert!(drained.is_some(), "take_finished must succeed for a parked request");
-        assert_eq!(sched.finished_count(), 0, "drained request must be removed from finished");
+        assert!(
+            drained.is_some(),
+            "take_finished must succeed for a parked request"
+        );
+        assert_eq!(
+            sched.finished_count(),
+            0,
+            "drained request must be removed from finished"
+        );
         assert!(!sched.is_finished(id));
 
         // Idempotent: a second take returns None and does not panic.

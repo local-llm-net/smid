@@ -5,7 +5,7 @@
 //! — good enough to drive selection decisions, fast enough to run on 70B models.
 
 use anyhow::Result;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{Array1, Array2};
 
 /// Per-tensor weight-structure analysis result.
 #[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -33,9 +33,13 @@ pub struct WeightAnalysis {
 #[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct TensorStats {
+    /// Arithmetic mean of all tensor elements.
     pub mean: f32,
+    /// Population variance of all tensor elements.
     pub variance: f32,
+    /// Minimum tensor value.
     pub min: f32,
+    /// Maximum tensor value.
     pub max: f32,
 }
 
@@ -89,7 +93,12 @@ pub struct OutlierInfo {
 /// Returns a `WeightAnalysis` with structure metrics.
 pub fn analyze_matrix(data: &[f32], rows: usize, cols: usize) -> Result<WeightAnalysis> {
     if data.len() != rows * cols {
-        anyhow::bail!("data length {} does not match shape {}×{}", data.len(), rows, cols);
+        anyhow::bail!(
+            "data length {} does not match shape {}×{}",
+            data.len(),
+            rows,
+            cols
+        );
     }
 
     let arr = Array2::from_shape_vec((rows, cols), data.to_vec())?;
@@ -120,7 +129,10 @@ pub fn analyze_matrix(data: &[f32], rows: usize, cols: usize) -> Result<WeightAn
     // 5. Outliers (elements > 3 sigma from mean).
     let sigma = stats.variance.sqrt();
     let outlier_threshold = 3.0 * sigma;
-    let outlier_count = arr.iter().filter(|&v| (v - stats.mean).abs() > outlier_threshold).count();
+    let outlier_count = arr
+        .iter()
+        .filter(|&v| (v - stats.mean).abs() > outlier_threshold)
+        .count();
     let outliers = OutlierInfo {
         count: outlier_count as u32,
         threshold: outlier_threshold,
@@ -187,14 +199,22 @@ fn detect_low_rank(arr: &Array2<f32>, max_rank: usize) -> Option<LowRankInfo> {
 
     // Sort singular values descending and reorder vectors.
     let mut indices: Vec<usize> = (0..singular_values.len()).collect();
-    indices.sort_by(|a, b| singular_values[*b].partial_cmp(&singular_values[*a]).unwrap());
+    indices.sort_by(|a, b| {
+        singular_values[*b]
+            .partial_cmp(&singular_values[*a])
+            .unwrap()
+    });
     singular_values = indices.iter().map(|&i| singular_values[i]).collect();
-    let u_basis_b_sorted: Vec<Array1<f32>> = indices.iter().map(|&i| u_basis_b[i].clone()).collect();
+    let u_basis_b_sorted: Vec<Array1<f32>> =
+        indices.iter().map(|&i| u_basis_b[i].clone()).collect();
 
     // Detect knee: find where singular values drop below 5% of max
     let s_max = singular_values.first().copied().unwrap_or(0.0);
     let threshold = s_max * 0.05;
-    let effective_rank = singular_values.iter().take_while(|&s| *s >= threshold).count() as u32;
+    let effective_rank = singular_values
+        .iter()
+        .take_while(|&s| *s >= threshold)
+        .count() as u32;
     let eff = effective_rank as usize;
 
     let singular_value_ratio = if s_max > 0.0 {
@@ -267,7 +287,9 @@ fn approximate_svd_with_vectors(b: &Array2<f32>) -> (Vec<f32>, Vec<Array1<f32>>)
             break;
         }
         // Deflate: matrix -= val * vec * vec^T
-        let outer = vec.clone().insert_axis(ndarray::Axis(1))
+        let outer = vec
+            .clone()
+            .insert_axis(ndarray::Axis(1))
             .dot(&vec.clone().insert_axis(ndarray::Axis(0)));
         matrix = matrix - val * outer;
     }
@@ -302,8 +324,8 @@ fn random_gaussian() -> f32 {
 
 fn detect_block_sparsity(arr: &Array2<f32>, block_size: usize) -> Option<BlockSparsityInfo> {
     let (m, n) = (arr.nrows(), arr.ncols());
-    let block_rows = (m + block_size - 1) / block_size;
-    let block_cols = (n + block_size - 1) / block_size;
+    let block_rows = m.div_ceil(block_size);
+    let block_cols = n.div_ceil(block_size);
     let threshold = arr.iter().map(|v| v.abs()).sum::<f32>() / arr.len() as f32 * 0.01;
 
     let mut zero_mask = Vec::with_capacity(block_rows * block_cols);
@@ -362,31 +384,30 @@ mod tests {
     fn analyze_sparse_matrix() {
         let mut data = vec![0.0f32; 256];
         // Make 90% zeros
-        for i in 0..25 {
-            data[i] = 1.0;
+        for value in data.iter_mut().take(25) {
+            *value = 1.0;
         }
         let analysis = analyze_matrix(&data, 16, 16).unwrap();
-        assert!(analysis.sparsity_ratio > 0.8, "expected high sparsity, got {}", analysis.sparsity_ratio);
+        assert!(
+            analysis.sparsity_ratio > 0.8,
+            "expected high sparsity, got {}",
+            analysis.sparsity_ratio
+        );
     }
 
     #[test]
     fn analyze_low_rank_matrix() {
         // Create a rank-2 matrix: A = U * V^T where U is 32×2, V is 16×2
         let u: Vec<f32> = vec![
-            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
-            9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
-            17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0,
-            25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0,
-            33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0,
-            41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0, 48.0,
-            49.0, 50.0, 51.0, 52.0, 53.0, 54.0, 55.0, 56.0,
-            57.0, 58.0, 59.0, 60.0, 61.0, 62.0, 63.0, 64.0,
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+            17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0,
+            31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0, 41.0, 42.0, 43.0, 44.0,
+            45.0, 46.0, 47.0, 48.0, 49.0, 50.0, 51.0, 52.0, 53.0, 54.0, 55.0, 56.0, 57.0, 58.0,
+            59.0, 60.0, 61.0, 62.0, 63.0, 64.0,
         ];
         let v: Vec<f32> = vec![
-            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0,
-            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0,
-            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0,
-            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0,
         ];
         let u_arr = Array2::from_shape_vec((32, 2), u).unwrap();
         let v_arr = Array2::from_shape_vec((16, 2), v).unwrap();
@@ -416,7 +437,7 @@ mod tests {
         let bs = analysis.block_sparsity.as_ref().unwrap();
         assert_eq!(bs.block_size, 64);
         assert_eq!(bs.mask_shape, (2, 2)); // 128×128 → 2×2 blocks of 64×64
-        // 3 of 4 blocks are zero
+                                           // 3 of 4 blocks are zero
         assert!(bs.zero_block_ratio > 0.5);
     }
 }

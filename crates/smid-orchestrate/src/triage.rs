@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use smid_storage::TelemetryRecord;
 use smid_storage::telemetry::RunOutcome;
+use smid_storage::TelemetryRecord;
 
 /// One row in the triage dashboard, keyed by component tag.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +112,11 @@ impl TriageReport {
         }
 
         let mut rows: Vec<TriageRow> = by_tag.into_values().collect();
-        rows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        rows.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         Self {
             generated_at: Utc::now(),
@@ -127,7 +131,7 @@ impl TriageReport {
         use std::fmt::Write;
         let mut s = String::new();
         let _ = writeln!(s, "# Triage report");
-        let _ = writeln!(s, "");
+        let _ = writeln!(s);
         let _ = writeln!(
             s,
             "- generated_at: {}",
@@ -135,15 +139,12 @@ impl TriageReport {
         );
         let _ = writeln!(s, "- total runs: {}", self.total_runs);
         let _ = writeln!(s, "- total spend: ${:.2}", self.total_spend_usd);
-        let _ = writeln!(s, "");
+        let _ = writeln!(s);
         let _ = writeln!(
             s,
             "| tag | runs | failed | preempted | rate | spend | score | last failure |"
         );
-        let _ = writeln!(
-            s,
-            "|---|---:|---:|---:|---:|---:|---:|---|"
-        );
+        let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---|");
         for row in &self.rows {
             let last = match row.last_failure {
                 Some(ts) => ts.format("%Y-%m-%dT%H:%MZ").to_string(),
@@ -172,12 +173,7 @@ mod tests {
     use chrono::Utc;
     use smid_storage::telemetry::RunOutcome;
 
-    fn record(
-        run_id: &str,
-        outcome: RunOutcome,
-        tags: &[&str],
-        cost: f64,
-    ) -> TelemetryRecord {
+    fn record(run_id: &str, outcome: RunOutcome, tags: &[&str], cost: f64) -> TelemetryRecord {
         TelemetryRecord {
             run_id: run_id.into(),
             campaign: "c".into(),
@@ -229,7 +225,12 @@ mod tests {
             record("r1", RunOutcome::Success, &["kernel:rope"], 0.5),
             record("r2", RunOutcome::Failed, &["kernel:matmul-tensorcore"], 0.8),
             record("r3", RunOutcome::Failed, &["kernel:matmul-tensorcore"], 0.4),
-            record("r4", RunOutcome::Success, &["kernel:matmul-tensorcore"], 0.6),
+            record(
+                "r4",
+                RunOutcome::Success,
+                &["kernel:matmul-tensorcore"],
+                0.6,
+            ),
         ];
         let rep = TriageReport::from_records(&records);
         assert_eq!(rep.total_runs, 4);

@@ -150,7 +150,9 @@ impl Activation {
             Self::Host(v) => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
             Self::Device(d) => {
                 let dev = dev.ok_or_else(|| {
-                    anyhow::anyhow!("Activation::host_view: device required for a Device activation")
+                    anyhow::anyhow!(
+                        "Activation::host_view: device required for a Device activation"
+                    )
                 })?;
                 Ok(std::borrow::Cow::Owned(dev.dtoh_sync_copy(d.as_ref())?))
             }
@@ -473,9 +475,7 @@ impl Engine {
         if bf16_enabled {
             for node in &module.nodes {
                 if let Op::MatMul(m) = &node.op {
-                    if m.b_is_weight
-                        && (m.n as usize) * (m.k as usize) >= 100_000
-                    {
+                    if m.b_is_weight && (m.n as usize) * (m.k as usize) >= 100_000 {
                         bf16_node_ids.insert(node.id);
                     }
                 }
@@ -485,7 +485,11 @@ impl Engine {
             tracing::info!(
                 "bf16-matmul: promoting {} of {} weighted matmuls (threshold n*k>=100k)",
                 bf16_node_ids.len(),
-                module.nodes.iter().filter(|n| matches!(&n.op, Op::MatMul(m) if m.b_is_weight)).count(),
+                module
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(&n.op, Op::MatMul(m) if m.b_is_weight))
+                    .count(),
             );
         }
 
@@ -528,11 +532,8 @@ impl Engine {
             module_owned = cloned;
             &module_owned
         };
-        let paths = smid_codegen_cuda::emit_and_compile_with_target(
-            module_for_codegen,
-            tmp.path(),
-            arch,
-        )?;
+        let paths =
+            smid_codegen_cuda::emit_and_compile_with_target(module_for_codegen, tmp.path(), arch)?;
         let cu_path = paths
             .first()
             .ok_or_else(|| anyhow::anyhow!("emit_and_compile produced no files"))?;
@@ -623,9 +624,15 @@ impl Engine {
             let (grid, block) = launch_dims_for(&node.op);
             if let Op::MatMul(m) = &node.op {
                 if m.b_is_weight {
-                    let Some(name) = m.weight_name.as_ref() else { continue };
-                    let Some(w_host) = weights.get(name) else { continue };
-                    let Some(func) = dev.get_func("smid_module", &name_sym) else { continue };
+                    let Some(name) = m.weight_name.as_ref() else {
+                        continue;
+                    };
+                    let Some(w_host) = weights.get(name) else {
+                        continue;
+                    };
+                    let Some(func) = dev.get_func("smid_module", &name_sym) else {
+                        continue;
+                    };
                     if bf16_node_ids.contains(&node.id) {
                         // Convert f32 → bf16 with the host-side
                         // RTNE helper, upload as a `CudaSlice<u16>`
@@ -633,10 +640,7 @@ impl Engine {
                         // `__nv_bfloat16` via the typed pointer).
                         let packed = crate::dtype::f32_slice_to_bf16(w_host);
                         let w_dev = dev.htod_copy(packed)?;
-                        kernels.insert(
-                            node.id,
-                            KernelEntry::Cuda { func, grid, block },
-                        );
+                        kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                         device_weights_bf16.insert(node.id, w_dev);
                         // Companion WMMA kernel for the tile-
                         // aligned bf16 matmul. Registered iff the
@@ -649,16 +653,17 @@ impl Engine {
                             if let Some(tc_func) = dev.get_func("smid_module", &tc_sym) {
                                 tc_kernels.insert(
                                     node.id,
-                                    KernelEntry::Cuda { func: tc_func, grid, block },
+                                    KernelEntry::Cuda {
+                                        func: tc_func,
+                                        grid,
+                                        block,
+                                    },
                                 );
                             }
                         }
                     } else {
                         let w_dev = dev.htod_copy(w_host.clone())?;
-                        kernels.insert(
-                            node.id,
-                            KernelEntry::Cuda { func, grid, block },
-                        );
+                        kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                         device_weights.insert(node.id, w_dev);
                     }
                 }
@@ -785,7 +790,7 @@ impl Engine {
                     // is safe. c_dev must be sized to m_pad * n
                     // so the kernel's 16-row store doesn't
                     // overflow.
-                    let m_pad = ((m + 15) / 16) * 16;
+                    let m_pad = m.div_ceil(16) * 16;
                     let m_pad = m_pad.max(16);
                     if m_pad != m {
                         // Re-allocate with padded size; the
@@ -797,7 +802,11 @@ impl Engine {
                     if !WMMA_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         tracing::info!(
                             "wmma fast-path fired: node={:?} m={} (padded to {}) n={} k={}",
-                            node_id, m, m_pad, n, k
+                            node_id,
+                            m,
+                            m_pad,
+                            n,
+                            k
                         );
                     }
                     let cfg = cudarc::driver::LaunchConfig {
@@ -945,10 +954,7 @@ impl Engine {
         };
         // Binary epilogue needs a second input we don't thread through the
         // fused kernel here; the matmul must be a weighted (f32) projection.
-        if matches!(
-            _ew.expr,
-            ElementwiseExpr::Add | ElementwiseExpr::Mul
-        ) {
+        if matches!(_ew.expr, ElementwiseExpr::Add | ElementwiseExpr::Mul) {
             return Ok(None);
         }
         if !mm.b_is_weight {
@@ -963,7 +969,7 @@ impl Engine {
         // only satisfy groups whose sole external output is the epilogue's.
         // A residual tap on the matmul output (group.outputs has the
         // intermediate) can't be served → per-node fallback.
-        let epi_out = match epi_node.outputs.get(0).copied() {
+        let epi_out = match epi_node.outputs.first().copied() {
             Some(t) => t,
             None => return Ok(None),
         };
@@ -977,7 +983,7 @@ impl Engine {
             None => return Ok(None),
         };
         // Input activation = the matmul's input (group.inputs[0]).
-        let in_tid = match group.inputs.get(0).copied() {
+        let in_tid = match group.inputs.first().copied() {
             Some(t) => t,
             None => return Ok(None),
         };
@@ -996,7 +1002,11 @@ impl Engine {
         let block_x: u32 = 16.min(n as u32).max(1);
         let block_y: u32 = 16.min(m as u32).max(1);
         let cfg = cudarc::driver::LaunchConfig {
-            grid_dim: ((n as u32).div_ceil(block_x), (m as u32).div_ceil(block_y), 1),
+            grid_dim: (
+                (n as u32).div_ceil(block_x),
+                (m as u32).div_ceil(block_y),
+                1,
+            ),
             block_dim: (block_x, block_y, 1),
             shared_mem_bytes: 0,
         };
@@ -1009,12 +1019,19 @@ impl Engine {
         if !FUSED_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::info!(
                 "fused matmul+epilogue fired: node={:?} m={} n={} k={} epilogue={:?}",
-                head_node.id, m, n, k, _ew.expr
+                head_node.id,
+                m,
+                n,
+                k,
+                _ew.expr
             );
         } else {
             tracing::trace!(
                 "fused matmul+epilogue: node={:?} m={} n={} k={}",
-                head_node.id, m, n, k
+                head_node.id,
+                m,
+                n,
+                k
             );
         }
         // smid_fused_<head>(const float* input_0, float* output_0,
@@ -1022,7 +1039,10 @@ impl Engine {
         //                   uint32_t k, uint32_t n) — arg order matches
         // `emit_fused_kernel` (inputs, outputs, weight_ptrs, m, k, n).
         unsafe {
-            func.launch(cfg, (a_ref, &mut out_dev, w_dev, m as u32, k as u32, n as u32))?;
+            func.launch(
+                cfg,
+                (a_ref, &mut out_dev, w_dev, m as u32, k as u32, n as u32),
+            )?;
         }
         let out = self.finish_dev_matmul(dev, out_dev, dev_act)?;
         let mut outs = HashMap::new();
@@ -1075,7 +1095,7 @@ impl Engine {
         // the cross-warp reduction. Size = num_warps * sizeof(float).
         // num_warps = ceil(block_x / 32), but the kernel computes it
         // at runtime from blockDim.x; we just need to allocate enough.
-        let num_warps = ((block_x + 31) / 32) as u32;
+        let num_warps = block_x.div_ceil(32);
         let shared_mem_bytes = num_warps * std::mem::size_of::<f32>() as u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
@@ -1146,10 +1166,16 @@ impl Engine {
     ) -> Result<Activation> {
         use cudarc::driver::LaunchAsync;
         let Some(dev) = self._cuda_dev.as_ref() else {
-            anyhow::bail!("exec_elementwise_dev: no CUDA device for node {:?}", node_id);
+            anyhow::bail!(
+                "exec_elementwise_dev: no CUDA device for node {:?}",
+                node_id
+            );
         };
         let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
-            anyhow::bail!("exec_elementwise_dev: no CUDA kernel for node {:?}", node_id);
+            anyhow::bail!(
+                "exec_elementwise_dev: no CUDA kernel for node {:?}",
+                node_id
+            );
         };
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
@@ -1163,12 +1189,14 @@ impl Engine {
             shared_mem_bytes: 0,
         };
         if is_binary {
-            let b_act = b
-                .ok_or_else(|| anyhow::anyhow!("exec_elementwise_dev: binary op missing b input"))?;
+            let b_act = b.ok_or_else(|| {
+                anyhow::anyhow!("exec_elementwise_dev: binary op missing b input")
+            })?;
             let b_dev = b_act.device_arc(dev)?;
             let b_ref = b_dev.as_ref();
             unsafe {
-                func.clone().launch(cfg, (a_ref, b_ref, &mut out_dev, n as u32))?;
+                func.clone()
+                    .launch(cfg, (a_ref, b_ref, &mut out_dev, n as u32))?;
             }
         } else {
             unsafe {
@@ -1262,7 +1290,10 @@ impl Engine {
                     step_count: 0,
                 },
             );
-            device_kv.layers.get_mut(&attn.cache_id).expect("just inserted")
+            device_kv
+                .layers
+                .get_mut(&attn.cache_id)
+                .expect("just inserted")
         };
 
         let past_len = layer.step_count;
@@ -1378,11 +1409,11 @@ impl Engine {
                 _cpu_lib: None,
                 _cuda_dev: None,
                 weights: HashMap::new(),
-            device_weights: HashMap::new(),
-            device_weights_bf16: HashMap::new(),
-            tc_kernels: HashMap::new(),
-            device_norm_gamma: HashMap::new(),
-            device_kv_capacity_rows: None,
+                device_weights: HashMap::new(),
+                device_weights_bf16: HashMap::new(),
+                tc_kernels: HashMap::new(),
+                device_norm_gamma: HashMap::new(),
+                device_kv_capacity_rows: None,
             });
         };
 
@@ -1402,7 +1433,9 @@ impl Engine {
                 let mut kernels = HashMap::new();
                 for node in &module.nodes {
                     let symbol_name = format!("smid_node_{}", node.id.0);
-                    if let Ok(sym) = unsafe { lib.get::<unsafe extern "C" fn()>(symbol_name.as_bytes()) } {
+                    if let Ok(sym) =
+                        unsafe { lib.get::<unsafe extern "C" fn()>(symbol_name.as_bytes()) }
+                    {
                         kernels.insert(node.id, KernelEntry::Cpu { ptr: *sym });
                     }
                 }
@@ -1414,11 +1447,11 @@ impl Engine {
                     _cpu_lib: Some(lib),
                     _cuda_dev: None,
                     weights: HashMap::new(),
-            device_weights: HashMap::new(),
-            device_weights_bf16: HashMap::new(),
-            tc_kernels: HashMap::new(),
-            device_norm_gamma: HashMap::new(),
-            device_kv_capacity_rows: None,
+                    device_weights: HashMap::new(),
+                    device_weights_bf16: HashMap::new(),
+                    tc_kernels: HashMap::new(),
+                    device_norm_gamma: HashMap::new(),
+                    device_kv_capacity_rows: None,
                 })
             }
             _ => {
@@ -1430,11 +1463,11 @@ impl Engine {
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
-            device_weights: HashMap::new(),
-            device_weights_bf16: HashMap::new(),
-            tc_kernels: HashMap::new(),
-            device_norm_gamma: HashMap::new(),
-            device_kv_capacity_rows: None,
+                    device_weights: HashMap::new(),
+                    device_weights_bf16: HashMap::new(),
+                    tc_kernels: HashMap::new(),
+                    device_norm_gamma: HashMap::new(),
+                    device_kv_capacity_rows: None,
                 })
             }
         }
@@ -1463,7 +1496,10 @@ impl Engine {
         let ptx_path = match smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), "sm_50") {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!("PTX compilation failed: {}. Engine will use stub kernels.", e);
+                tracing::warn!(
+                    "PTX compilation failed: {}. Engine will use stub kernels.",
+                    e
+                );
                 return Ok(Self {
                     module: module.clone(),
                     kernels: HashMap::new(),
@@ -1471,11 +1507,11 @@ impl Engine {
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
-            device_weights: HashMap::new(),
-            device_weights_bf16: HashMap::new(),
-            tc_kernels: HashMap::new(),
-            device_norm_gamma: HashMap::new(),
-            device_kv_capacity_rows: None,
+                    device_weights: HashMap::new(),
+                    device_weights_bf16: HashMap::new(),
+                    tc_kernels: HashMap::new(),
+                    device_norm_gamma: HashMap::new(),
+                    device_kv_capacity_rows: None,
                 });
             }
         };
@@ -1486,7 +1522,10 @@ impl Engine {
         let dev = match CudaDevice::new(0) {
             Ok(d) => d,
             Err(e) => {
-                tracing::warn!("CUDA device unavailable: {}. Engine will use stub kernels.", e);
+                tracing::warn!(
+                    "CUDA device unavailable: {}. Engine will use stub kernels.",
+                    e
+                );
                 return Ok(Self {
                     module: module.clone(),
                     kernels: HashMap::new(),
@@ -1494,11 +1533,11 @@ impl Engine {
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
-            device_weights: HashMap::new(),
-            device_weights_bf16: HashMap::new(),
-            tc_kernels: HashMap::new(),
-            device_norm_gamma: HashMap::new(),
-            device_kv_capacity_rows: None,
+                    device_weights: HashMap::new(),
+                    device_weights_bf16: HashMap::new(),
+                    tc_kernels: HashMap::new(),
+                    device_norm_gamma: HashMap::new(),
+                    device_kv_capacity_rows: None,
                 });
             }
         };
@@ -1535,14 +1574,7 @@ impl Engine {
             let name = format!("smid_kernel_{}", node.id.0);
             if let Some(func) = dev.get_func("smid_module", &name) {
                 let (grid, block) = launch_dims_for(&node.op);
-                kernels.insert(
-                    node.id,
-                    KernelEntry::Cuda {
-                        func,
-                        grid,
-                        block,
-                    },
-                );
+                kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
             }
         }
 
@@ -1596,14 +1628,18 @@ impl Engine {
         for node in &module.nodes {
             if let Op::MatMul(m) = &node.op {
                 if m.b_is_weight {
-                    let Some(name) = m.weight_name.as_ref() else { continue };
+                    let Some(name) = m.weight_name.as_ref() else {
+                        continue;
+                    };
                     if self.device_weights.contains_key(&node.id) {
                         continue;
                     }
                     // `.cloned()` drops the `&self.weights` borrow
                     // before the `&mut self.device_weights` insert
                     // below (htod_copy takes the Vec by value anyway).
-                    let Some(w_host) = self.weights.get(name).cloned() else { continue };
+                    let Some(w_host) = self.weights.get(name).cloned() else {
+                        continue;
+                    };
                     let w_dev = dev.htod_copy(w_host)?;
                     self.device_weights.insert(node.id, w_dev);
                 }
@@ -1615,13 +1651,16 @@ impl Engine {
                         if self.device_norm_gamma.contains_key(&node.id) {
                             continue;
                         }
-                        let Some(g_host) = self.weights.get(gname).cloned() else { continue };
+                        let Some(g_host) = self.weights.get(gname).cloned() else {
+                            continue;
+                        };
                         let g_dev = dev.htod_copy(g_host)?;
                         self.device_norm_gamma.insert(node.id, g_dev);
                     }
                 }
                 Op::RotaryPositionEmbedding(r) => {
-                    self.device_kv_capacity_rows.get_or_insert(r.max_position_embeddings);
+                    self.device_kv_capacity_rows
+                        .get_or_insert(r.max_position_embeddings);
                 }
                 _ => {}
             }
@@ -1726,11 +1765,7 @@ impl Engine {
     /// ignored (weights come from `self.weights`). The execution is routed
     /// through `run_module`, which dispatches each node to the appropriate
     /// CPU or GPU kernel.
-    pub fn forward(
-        &self,
-        a: &[f32],
-        b: &[f32],
-    ) -> Result<Vec<f32>> {
+    pub fn forward(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
         if self.module.nodes.len() == 1 {
             let node = &self.module.nodes[0];
             if let Op::MatMul(mm) = &node.op {
@@ -1768,10 +1803,7 @@ impl Engine {
     ///
     /// Returns the contents of the final output tensor.
     /// Uses the engine's built-in weight map for `b_is_weight` MatMul nodes.
-    pub fn run_module(
-        &self,
-        inputs: &HashMap<TensorId, Vec<f32>>,
-    ) -> Result<Vec<f32>> {
+    pub fn run_module(&self, inputs: &HashMap<TensorId, Vec<f32>>) -> Result<Vec<f32>> {
         self.run_module_with_weights(inputs, &self.weights)
     }
 
@@ -1818,7 +1850,13 @@ impl Engine {
         position: u32,
         cache: &mut RequestKvCache,
     ) -> Result<Vec<f32>> {
-        self.run_module_inner(inputs, &self.weights, position, Some(KvBatchRef::Single(cache)), |_, _, _| {})
+        self.run_module_inner(
+            inputs,
+            &self.weights,
+            position,
+            Some(KvBatchRef::Single(cache)),
+            |_, _, _| {},
+        )
     }
 
     /// Run a batched decode step for N concurrent requests.
@@ -1848,7 +1886,6 @@ impl Engine {
         positions: &[u32],
         caches: &mut [RequestKvCache],
     ) -> Result<Vec<u32>> {
-        use smid_ir::ops::{Op, ReduceOp};
         assert_eq!(
             token_ids.len(),
             caches.len(),
@@ -1916,7 +1953,7 @@ impl Engine {
         // For now, as a first cut, we pass the average position —
         // approximately correct for requests at similar generation
         // steps. The quality impact is small for RoPE (the rotation
-        // is smooth in position). A proper fix threads `&[u32]` 
+        // is smooth in position). A proper fix threads `&[u32]`
         // positions through `run_module_inner` → RoPE dispatch.
         // That's a bigger refactor; deferred to the next iteration.
         let avg_pos = positions.iter().sum::<u32>() / positions.len() as u32;
@@ -2039,7 +2076,9 @@ impl Engine {
         let vocab = full.len() / n.max(1);
         if vocab * n != full.len() {
             anyhow::bail!(
-                "prefill: lm-head output len {} not divisible by N={}", full.len(), n
+                "prefill: lm-head output len {} not divisible by N={}",
+                full.len(),
+                n
             );
         }
         let last_start = (n - 1) * vocab;
@@ -2232,9 +2271,9 @@ impl Engine {
                 }
             }
 
-            let in0 = tensors
-                .get(&node.inputs[0])
-                .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[0], node.id))?;
+            let in0 = tensors.get(&node.inputs[0]).ok_or_else(|| {
+                anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[0], node.id)
+            })?;
 
             let out = match &node.op {
                 Op::MatMul(mm) => {
@@ -2260,8 +2299,8 @@ impl Engine {
                             // host-Vec contract (flag off).
                             self.exec_weighted_matmul_dev(node.id, in0, m, n, k, dev_act)?
                         } else {
-                            let weight_data = mm.weight_name.as_ref()
-                                .and_then(|wn| weights.get(wn));
+                            let weight_data =
+                                mm.weight_name.as_ref().and_then(|wn| weights.get(wn));
                             // CPU bf16 simulation mirrors the GPU
                             // promotion logic exactly (env var +
                             // `n*k >= 100k` threshold) so a local
@@ -2299,20 +2338,22 @@ impl Engine {
                                     };
                                     Activation::Host(c)
                                 }
-                                None => {
-                                    match self.kernels.get(&node.id) {
-                                        Some(KernelEntry::Cuda { .. }) | Some(KernelEntry::Cpu { .. }) => {
-                                            self.exec_constant_folded_matmul(node.id, in0, m, n, dev_act)?
-                                        }
-                                        _ => Activation::Host(vec![0.0f32; m * n]),
-                                    }
-                                }
+                                None => match self.kernels.get(&node.id) {
+                                    Some(KernelEntry::Cuda { .. })
+                                    | Some(KernelEntry::Cpu { .. }) => self
+                                        .exec_constant_folded_matmul(node.id, in0, m, n, dev_act)?,
+                                    _ => Activation::Host(vec![0.0f32; m * n]),
+                                },
                             }
                         }
                     } else if node.inputs.len() >= 2 {
-                        let in1 = tensors
-                            .get(&node.inputs[1])
-                            .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?;
+                        let in1 = tensors.get(&node.inputs[1]).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing tensor {:?} for node {:?}",
+                                node.inputs[1],
+                                node.id
+                            )
+                        })?;
                         self.exec_matmul(node.id, in0, in1, m, n, k, dev_act)?
                     } else {
                         anyhow::bail!("MatMul node {:?} requires weight or second input", node.id);
@@ -2357,19 +2398,25 @@ impl Engine {
                     ) && node.inputs.len() >= 2;
                     if dev_act && has_cuda_kernel(node.id) {
                         let in1 = if is_binary {
-                            Some(
-                                tensors
-                                    .get(&node.inputs[1])
-                                    .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?,
-                            )
+                            Some(tensors.get(&node.inputs[1]).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "missing tensor {:?} for node {:?}",
+                                    node.inputs[1],
+                                    node.id
+                                )
+                            })?)
                         } else {
                             None
                         };
                         self.exec_elementwise_dev(node.id, in0, in1, is_binary, dev_act)?
                     } else if is_binary {
-                        let in1 = tensors
-                            .get(&node.inputs[1])
-                            .ok_or_else(|| anyhow::anyhow!("missing tensor {:?} for node {:?}", node.inputs[1], node.id))?;
+                        let in1 = tensors.get(&node.inputs[1]).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing tensor {:?} for node {:?}",
+                                node.inputs[1],
+                                node.id
+                            )
+                        })?;
                         let h0 = in0.host_view(dev)?;
                         let h1 = in1.host_view(dev)?;
                         Activation::Host(run_elementwise_cpu(&h0, &h1, &ew.expr))
@@ -2488,12 +2535,16 @@ impl Engine {
                     }
                 }
                 Op::Attention(attn) => {
-                    let in1 = tensors.get(&node.inputs[1])
+                    let in1 = tensors
+                        .get(&node.inputs[1])
                         .ok_or_else(|| anyhow::anyhow!("attn: missing K on node {:?}", node.id))?;
-                    let in2 = tensors.get(&node.inputs[2])
+                    let in2 = tensors
+                        .get(&node.inputs[2])
                         .ok_or_else(|| anyhow::anyhow!("attn: missing V on node {:?}", node.id))?;
-                    let dev_attn_ready = dev_act && has_cuda_kernel(node.id)
-                        && self._cuda_dev.is_some() && self.device_kv_capacity_rows.is_some();
+                    let dev_attn_ready = dev_act
+                        && has_cuda_kernel(node.id)
+                        && self._cuda_dev.is_some()
+                        && self.device_kv_capacity_rows.is_some();
                     match kv_batch.as_mut() {
                         Some(KvBatchRef::Batch(caches)) => {
                             let nh = attn.num_heads as usize;
@@ -2503,10 +2554,12 @@ impl Engine {
                             let rk = nkh * hd;
                             let n = caches.len();
 
-                            if dev_attn_ready && dev.is_some() {
-                                use cudarc::driver::LaunchAsync;
+                            if dev_attn_ready {
                                 use cudarc::driver::DevicePtr;
-                                let dev = dev.expect("dev_attn_ready");
+                                use cudarc::driver::LaunchAsync;
+                                let Some(dev) = dev else {
+                                    unreachable!("dev_attn_ready requires a CUDA device")
+                                };
                                 // True batched attention: one kernel launch
                                 // for all N requests. Each block
                                 // (request_idx, q_head) reads from that
@@ -2518,11 +2571,12 @@ impl Engine {
                                 // pointers + seq/past lens into device
                                 // arrays.
                                 // Step 3: one batched attention launch.
-                                let kvwrite = dev.get_func("smid_module", "smid_kvwrite")
-                                    .ok_or_else(|| anyhow::anyhow!("batched attn: smid_kvwrite not found"))?;
                                 let batched_name = format!("smid_batched_attn_{}", node.id.0);
-                                let batched_func = dev.get_func("smid_module", &batched_name)
-                                    .ok_or_else(|| anyhow::anyhow!("batched attn: {} not found", batched_name))?;
+                                let batched_func = dev
+                                    .get_func("smid_module", &batched_name)
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("batched attn: {} not found", batched_name)
+                                    })?;
 
                                 // Get Q on device (it's already device-resident
                                 // from the upstream matmul with dev_act=true).
@@ -2546,13 +2600,18 @@ impl Engine {
                                 // strided_copy kernel to copy each row
                                 // device-to-device without going through
                                 // host at all.
-                                let strided_copy = dev.get_func("smid_module", "smid_strided_copy")
-                                    .ok_or_else(|| anyhow::anyhow!("batched attn: smid_strided_copy not found"))?;
+                                let strided_copy = dev
+                                    .get_func("smid_module", "smid_strided_copy")
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("batched attn: smid_strided_copy not found")
+                                    })?;
 
                                 for i in 0..n {
                                     // Initialize device KV cache if needed.
                                     if caches[i].device.is_none() {
-                                        let cap = self.device_kv_capacity_rows.expect("dev_attn_ready checked");
+                                        let cap = self
+                                            .device_kv_capacity_rows
+                                            .expect("dev_attn_ready checked");
                                         caches[i].device = Some(DeviceKvCache {
                                             layers: std::collections::HashMap::new(),
                                             capacity_rows: cap,
@@ -2564,17 +2623,24 @@ impl Engine {
                                         l
                                     } else {
                                         let cap = dk.capacity_rows as usize * kv_row_elems;
-                                        let k_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
-                                        let v_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
-                                        dk.layers.insert(attn.cache_id, DeviceLayerCache { k: k_buf, v: v_buf, step_count: 0 });
+                                        let k_buf =
+                                            std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
+                                        let v_buf =
+                                            std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
+                                        dk.layers.insert(
+                                            attn.cache_id,
+                                            DeviceLayerCache {
+                                                k: k_buf,
+                                                v: v_buf,
+                                                step_count: 0,
+                                            },
+                                        );
                                         dk.layers.get_mut(&attn.cache_id).expect("just inserted")
                                     };
 
                                     let past = layer.step_count;
                                     let offset = past * kv_row_elems as u32;
-                                    let append_elems = kv_row_elems as u32;
-
-                                    // Append K row i via kvwrite.
+                                    // Append K/V row i via the strided-copy kernel.
                                     // Copy row i from the batch K/V
                                     // device tensor directly to the
                                     // cache via smid_strided_copy — no
@@ -2590,9 +2656,17 @@ impl Engine {
                                         unsafe {
                                             strided_copy.clone().launch(
                                                 cudarc::driver::LaunchConfig {
-                                                    grid_dim: (copy_grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
+                                                    grid_dim: (copy_grid, 1, 1),
+                                                    block_dim: (block, 1, 1),
+                                                    shared_mem_bytes: 0,
                                                 },
-                                                (k_cache, dst_offset, k_dev.as_ref(), src_k_offset, copy_size),
+                                                (
+                                                    k_cache,
+                                                    dst_offset,
+                                                    k_dev.as_ref(),
+                                                    src_k_offset,
+                                                    copy_size,
+                                                ),
                                             )?;
                                         }
                                     }
@@ -2602,9 +2676,17 @@ impl Engine {
                                         unsafe {
                                             strided_copy.clone().launch(
                                                 cudarc::driver::LaunchConfig {
-                                                    grid_dim: (copy_grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0,
+                                                    grid_dim: (copy_grid, 1, 1),
+                                                    block_dim: (block, 1, 1),
+                                                    shared_mem_bytes: 0,
                                                 },
-                                                (v_cache, dst_offset, v_dev.as_ref(), src_v_offset, copy_size),
+                                                (
+                                                    v_cache,
+                                                    dst_offset,
+                                                    v_dev.as_ref(),
+                                                    src_v_offset,
+                                                    copy_size,
+                                                ),
                                             )?;
                                         }
                                     }
@@ -2616,8 +2698,8 @@ impl Engine {
                                     // Collect raw device pointers for the
                                     // batched attention kernel. The CudaSlice
                                     // device_ptr gives us the raw cuFloat* .
-                                    k_ptrs.push(*layer.k.device_ptr() as u64);
-                                    v_ptrs.push(*layer.v.device_ptr() as u64);
+                                    k_ptrs.push(*layer.k.device_ptr());
+                                    v_ptrs.push(*layer.v.device_ptr());
                                 }
 
                                 // htod the pointer + metadata arrays.
@@ -2664,7 +2746,13 @@ impl Engine {
                                 let v_h = in2.host_view(dev)?;
                                 let mut out = Vec::with_capacity(n * rq);
                                 for i in 0..n {
-                                    let r = run_attention_with_cache(attn, &q_h[i*rq..(i+1)*rq], &k_h[i*rk..(i+1)*rk], &v_h[i*rk..(i+1)*rk], &mut caches[i]);
+                                    let r = run_attention_with_cache(
+                                        attn,
+                                        &q_h[i * rq..(i + 1) * rq],
+                                        &k_h[i * rk..(i + 1) * rk],
+                                        &v_h[i * rk..(i + 1) * rk],
+                                        &mut caches[i],
+                                    );
                                     out.extend_from_slice(&r);
                                 }
                                 Activation::Host(out)
@@ -2674,21 +2762,34 @@ impl Engine {
                             if dev_attn_ready {
                                 if cache.device.is_none() {
                                     let cap = self.device_kv_capacity_rows.expect("checked");
-                                    cache.device = Some(DeviceKvCache { layers: std::collections::HashMap::new(), capacity_rows: cap });
+                                    cache.device = Some(DeviceKvCache {
+                                        layers: std::collections::HashMap::new(),
+                                        capacity_rows: cap,
+                                    });
                                 }
                                 let dk = cache.device.as_mut().expect("init");
-                                self.exec_attention_dev(node.id, attn, in0, in1, in2, actual_m, dk, dev_act)?
+                                self.exec_attention_dev(
+                                    node.id, attn, in0, in1, in2, actual_m, dk, dev_act,
+                                )?
                             } else {
-                                let q = in0.host_view(dev)?; let k = in1.host_view(dev)?; let v = in2.host_view(dev)?;
+                                let q = in0.host_view(dev)?;
+                                let k = in1.host_view(dev)?;
+                                let v = in2.host_view(dev)?;
                                 if actual_m > 1 {
-                                    Activation::Host(run_attention_multi_token_with_cache(attn, &q, &k, &v, cache, actual_m))
+                                    Activation::Host(run_attention_multi_token_with_cache(
+                                        attn, &q, &k, &v, cache, actual_m,
+                                    ))
                                 } else {
-                                    Activation::Host(run_attention_with_cache(attn, &q, &k, &v, cache))
+                                    Activation::Host(run_attention_with_cache(
+                                        attn, &q, &k, &v, cache,
+                                    ))
                                 }
                             }
                         }
                         None => {
-                            let q = in0.host_view(dev)?; let k = in1.host_view(dev)?; let v = in2.host_view(dev)?;
+                            let q = in0.host_view(dev)?;
+                            let k = in1.host_view(dev)?;
+                            let v = in2.host_view(dev)?;
                             Activation::Host(run_attention_single_token(attn, &q, &k, &v))
                         }
                     }
@@ -2742,7 +2843,12 @@ impl Engine {
                 };
                 tracing::debug!(
                     "node {:?} {} len={} mean={:.4e} max_abs={:.4e} nan={}",
-                    node.id, label, len, mean, max_abs, nan_count,
+                    node.id,
+                    label,
+                    len,
+                    mean,
+                    max_abs,
+                    nan_count,
                 );
             }
             observer(node.id, label, &out);
@@ -2930,21 +3036,14 @@ fn run_matmul_xwt_cpu(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec
 /// `__bfloat162float`-then-`fmaf` chain. Used to quantify bf16's
 /// precision drop against HF references via `compare-hf` without
 /// having to ship every check through a paid L3 run.
-fn run_matmul_xwt_bf16w_cpu(
-    a: &[f32],
-    w: &[f32],
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Vec<f32> {
+fn run_matmul_xwt_bf16w_cpu(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for mi in 0..m {
         for ni in 0..n {
             let mut acc = 0.0f32;
             for ki in 0..k {
-                let w_bf = crate::dtype::bf16_bits_to_f32(
-                    crate::dtype::f32_to_bf16_bits(w[ni * k + ki]),
-                );
+                let w_bf =
+                    crate::dtype::bf16_bits_to_f32(crate::dtype::f32_to_bf16_bits(w[ni * k + ki]));
                 acc += a[mi * k + ki] * w_bf;
             }
             c[mi * n + ni] = acc;
@@ -2960,24 +3059,16 @@ fn run_matmul_xwt_bf16w_cpu(
 /// preserves argmax / max_abs against the HF reference. The path
 /// fires under `SMID_BF16_MATMUL_ACTIVATIONS=1`, which the runner
 /// reads alongside the weight-only flag.
-fn run_matmul_xwt_bf16ab_cpu(
-    a: &[f32],
-    w: &[f32],
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Vec<f32> {
+fn run_matmul_xwt_bf16ab_cpu(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for mi in 0..m {
         for ni in 0..n {
             let mut acc = 0.0f32;
             for ki in 0..k {
-                let a_bf = crate::dtype::bf16_bits_to_f32(
-                    crate::dtype::f32_to_bf16_bits(a[mi * k + ki]),
-                );
-                let w_bf = crate::dtype::bf16_bits_to_f32(
-                    crate::dtype::f32_to_bf16_bits(w[ni * k + ki]),
-                );
+                let a_bf =
+                    crate::dtype::bf16_bits_to_f32(crate::dtype::f32_to_bf16_bits(a[mi * k + ki]));
+                let w_bf =
+                    crate::dtype::bf16_bits_to_f32(crate::dtype::f32_to_bf16_bits(w[ni * k + ki]));
                 acc += a_bf * w_bf;
             }
             c[mi * n + ni] = acc;
@@ -3010,8 +3101,8 @@ fn run_softmax_cpu(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
                 .map(|v| (v - max_val).exp())
                 .sum();
             let inv_sum = 1.0 / sum;
-            for i in offset..offset + dim {
-                out[i] = ((out[i] - max_val).exp()) * inv_sum;
+            for value in &mut out[offset..offset + dim] {
+                *value = ((*value - max_val).exp()) * inv_sum;
             }
         }
     }
@@ -3020,32 +3111,26 @@ fn run_softmax_cpu(x: &[f32], dim: usize, nelem: usize) -> Vec<f32> {
 
 /// CPU reference: RMSNorm. When `gamma` is `Some`, each row's
 /// post-RMS output is multiplied element-wise by gamma — this is what
-/// every Llama-family `model.layers.<i>.{input,post_attention}_layernorm.weight`
-/// + `model.norm.weight` does. Without gamma the layer outputs are
+/// every Llama-family layer-normalization weight and `model.norm.weight`
+/// does. Without gamma the layer outputs are
 /// renormalised but flat, which (combined with the missing prompt
 /// prefill) was a contributor to the eos-token saturation we saw on
 /// the L3 box. Beta is unused on RMSNorm; it's a hook for future
 /// LayerNorm support.
 fn run_rms_norm_cpu(x: &[f32], norm_size: usize, gamma: Option<&[f32]>, _beta: bool) -> Vec<f32> {
-    let rows = x.len() / norm_size;
     let mut out = x.to_vec();
-    for row in 0..rows {
-        let offset = row * norm_size;
-        let sum_sq: f32 = out[offset..offset + norm_size]
-            .iter()
-            .map(|v| v * v)
-            .sum();
+    for row in out.chunks_exact_mut(norm_size) {
+        let sum_sq: f32 = row.iter().map(|v| v * v).sum();
         let rms = (sum_sq / norm_size as f32 + 1e-5f32).sqrt();
         let inv_rms = 1.0 / rms;
-        for i in offset..offset + norm_size {
-            out[i] *= inv_rms;
+        for value in row.iter_mut() {
+            *value *= inv_rms;
         }
         if let Some(g) = gamma {
             // gamma length should match norm_size; clamp defensively in
             // case the IR / weight pair was constructed inconsistently.
-            let lim = norm_size.min(g.len());
-            for j in 0..lim {
-                out[offset + j] *= g[j];
+            for (value, scale) in row.iter_mut().zip(g) {
+                *value *= scale;
             }
         }
     }
@@ -3055,38 +3140,50 @@ fn run_rms_norm_cpu(x: &[f32], norm_size: usize, gamma: Option<&[f32]>, _beta: b
 /// CPU reference: binary elementwise (Add, Mul).
 fn run_elementwise_cpu(a: &[f32], b: &[f32], expr: &smid_ir::ops::ElementwiseExpr) -> Vec<f32> {
     let n = a.len().min(b.len());
-    let mut out = vec![0.0f32; n];
     match expr {
-        smid_ir::ops::ElementwiseExpr::Add => {
-            for i in 0..n { out[i] = a[i] + b[i]; }
-        }
-        smid_ir::ops::ElementwiseExpr::Mul => {
-            for i in 0..n { out[i] = a[i] * b[i]; }
-        }
-        _ => out.copy_from_slice(&a[..n]),
+        smid_ir::ops::ElementwiseExpr::Add => a
+            .iter()
+            .zip(b)
+            .take(n)
+            .map(|(left, right)| left + right)
+            .collect(),
+        smid_ir::ops::ElementwiseExpr::Mul => a
+            .iter()
+            .zip(b)
+            .take(n)
+            .map(|(left, right)| left * right)
+            .collect(),
+        _ => a[..n].to_vec(),
     }
-    out
 }
 
 /// CPU reference: unary elementwise (SiLU, GELU, ReLU, Rsqrt).
 fn run_elementwise_unary_cpu(a: &[f32], expr: &smid_ir::ops::ElementwiseExpr) -> Vec<f32> {
-    a.iter().map(|&v| match expr {
-        smid_ir::ops::ElementwiseExpr::Silu => v / (1.0 + (-v).exp()),
-        smid_ir::ops::ElementwiseExpr::Gelu => {
-            let cdf = 0.5 * (1.0 + (0.7978845608 * (v + 0.044715 * v * v * v)).tanh());
-            v * cdf
-        }
-        smid_ir::ops::ElementwiseExpr::Relu => if v > 0.0 { v } else { 0.0 },
-        smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
-        _ => v,
-    }).collect()
+    a.iter()
+        .map(|&v| match expr {
+            smid_ir::ops::ElementwiseExpr::Silu => v / (1.0 + (-v).exp()),
+            smid_ir::ops::ElementwiseExpr::Gelu => {
+                let cdf = 0.5 * (1.0 + (0.797_884_6 * (v + 0.044_715 * v * v * v)).tanh());
+                v * cdf
+            }
+            smid_ir::ops::ElementwiseExpr::Relu => {
+                if v > 0.0 {
+                    v
+                } else {
+                    0.0
+                }
+            }
+            smid_ir::ops::ElementwiseExpr::Rsqrt => 1.0 / v.sqrt(),
+            _ => v,
+        })
+        .collect()
 }
 
 /// CPU reference: Argmax.
 fn run_argmax_cpu(x: &[f32], dim: usize) -> Vec<f32> {
     let rows = x.len() / dim;
     let mut out = vec![0.0f32; rows];
-    for row in 0..rows {
+    for (row, result) in out.iter_mut().enumerate() {
         let offset = row * dim;
         let mut best = f32::NEG_INFINITY;
         let mut best_idx = 0usize;
@@ -3096,7 +3193,7 @@ fn run_argmax_cpu(x: &[f32], dim: usize) -> Vec<f32> {
                 best_idx = i;
             }
         }
-        out[row] = best_idx as f32;
+        *result = best_idx as f32;
     }
     out
 }
@@ -3316,11 +3413,10 @@ fn run_attention_with_cache(
         }
         // 3. weighted sum of V_hist.
         let out_off = h * head_dim;
-        for t in 0..seq_len {
+        for (t, &weight) in scores.iter().enumerate() {
             let v_off = t * kv_per_step + kv_h * head_dim;
-            let w = scores[t];
             for d in 0..head_dim {
-                out[out_off + d] += w * layer.v[v_off + d];
+                out[out_off + d] += weight * layer.v[v_off + d];
             }
         }
     }
@@ -3330,6 +3426,7 @@ fn run_attention_with_cache(
 /// Multi-token attention with KV cache and causal mask.
 ///
 /// Inputs:
+///
 /// - `q_now`: `(num_rows, num_heads * head_dim)` flat, RoPE-rotated.
 /// - `k_now`: `(num_rows, num_kv_heads * head_dim)` flat, RoPE-rotated.
 /// - `v_now`: `(num_rows, num_kv_heads * head_dim)` flat.
@@ -3397,11 +3494,10 @@ fn run_attention_multi_token_with_cache(
                 *s *= inv_sum;
             }
             let out_off = r * q_per_row + h * head_dim;
-            for t in 0..allowed {
+            for (t, &weight) in scores.iter().enumerate() {
                 let v_off = t * kv_per_row + kv_h * head_dim;
-                let w = scores[t];
                 for d in 0..head_dim {
-                    out[out_off + d] += w * layer.v[v_off + d];
+                    out[out_off + d] += weight * layer.v[v_off + d];
                 }
             }
         }
@@ -3431,9 +3527,7 @@ fn run_attention_single_token(
         let kv_h = h / group.max(1);
         let v_off = kv_h * head_dim;
         let out_off = h * head_dim;
-        for d in 0..head_dim {
-            out[out_off + d] = v_now[v_off + d];
-        }
+        out[out_off..out_off + head_dim].copy_from_slice(&v_now[v_off..v_off + head_dim]);
     }
     out
 }
@@ -3458,19 +3552,25 @@ mod tests {
             nodes: vec![
                 Node {
                     id: NodeId(0),
-                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
                     inputs: vec![TensorId(0)],
                     outputs: vec![TensorId(1)],
                 },
                 Node {
                     id: NodeId(1),
-                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Gelu }),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Gelu,
+                    }),
                     inputs: vec![TensorId(1)],
                     outputs: vec![TensorId(2)],
                 },
                 Node {
                     id: NodeId(2),
-                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
                     inputs: vec![TensorId(2)],
                     outputs: vec![TensorId(3)],
                 },
@@ -3496,13 +3596,17 @@ mod tests {
             nodes: vec![
                 Node {
                     id: NodeId(0),
-                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
                     inputs: vec![TensorId(0)],
                     outputs: vec![TensorId(2)],
                 },
                 Node {
                     id: NodeId(1),
-                    op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Gelu }),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Gelu,
+                    }),
                     inputs: vec![TensorId(1)],
                     outputs: vec![TensorId(3)],
                 },
@@ -3597,17 +3701,17 @@ mod tests {
         assert_eq!(engine.num_kernels(), 1);
 
         let a = vec![
-            1.0f32, 2.0, 3.0,   // row 0
-            4.0, 5.0, 6.0,      // row 1
+            1.0f32, 2.0, 3.0, // row 0
+            4.0, 5.0, 6.0, // row 1
         ];
         let b = vec![
-            1.0, 0.0, 0.0, 0.0,  // col 0
-            0.0, 1.0, 0.0, 0.0,  // col 1
-            0.0, 0.0, 1.0, 0.0,  // col 2
+            1.0, 0.0, 0.0, 0.0, // col 0
+            0.0, 1.0, 0.0, 0.0, // col 1
+            0.0, 0.0, 1.0, 0.0, // col 2
         ];
-        let expected = vec![
-            1.0, 2.0, 3.0, 0.0,  // row 0
-            4.0, 5.0, 6.0, 0.0,  // row 1
+        let expected = [
+            1.0, 2.0, 3.0, 0.0, // row 0
+            4.0, 5.0, 6.0, 0.0, // row 1
         ];
 
         let c = engine.forward(&a, &b).unwrap();
@@ -3666,10 +3770,7 @@ mod tests {
         // Weight: 4×4 matrix, row-major (k=4 rows, n=4 cols).
         // Make each row different so we can verify computation.
         let weight: Vec<f32> = vec![
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 2.0, 0.0, 0.0,
-            0.0, 0.0, 3.0, 0.0,
-            0.0, 0.0, 0.0, 4.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 4.0,
         ];
         let mut weight_bytes = Vec::with_capacity(weight.len() * 4);
         for v in &weight {
@@ -3719,14 +3820,19 @@ mod tests {
         inputs.insert(TensorId(0), vec![2.0f32, 3.0, 4.0, 5.0]);
         let output = engine.run_module(&inputs).unwrap();
 
-        assert!(!output.is_empty(), "output must not be empty — real values required");
+        assert!(
+            !output.is_empty(),
+            "output must not be empty — real values required"
+        );
         assert_eq!(output.len(), 4);
         let expected = [2.0f32, 6.0, 12.0, 20.0];
         for (i, (actual, expect)) in output.iter().zip(expected.iter()).enumerate() {
             assert!(
                 (actual - expect).abs() < 1e-4,
                 "output[{}] = {}, expected {}",
-                i, actual, expect
+                i,
+                actual,
+                expect
             );
         }
     }
@@ -3751,7 +3857,9 @@ mod tests {
             nodes: vec![Node {
                 id: NodeId(0),
                 op: Op::MatMul(MatMul {
-                    m: 1, n: 4, k: 4,
+                    m: 1,
+                    n: 4,
+                    k: 4,
                     a_dtype: DType::F32,
                     b_dtype: DType::F32,
                     c_dtype: DType::F32,
@@ -3764,10 +3872,13 @@ mod tests {
         };
 
         let ir_bytes = smid_ir::archive::serialize(&module).unwrap();
-        let weight: Vec<f32> = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-                                    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let weight: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
         let mut weight_bytes = Vec::with_capacity(64);
-        for v in &weight { weight_bytes.extend_from_slice(&v.to_le_bytes()); }
+        for v in &weight {
+            weight_bytes.extend_from_slice(&v.to_le_bytes());
+        }
 
         let mut raw_data = Vec::new();
         raw_data.extend_from_slice(&ir_bytes);
@@ -3781,11 +3892,16 @@ mod tests {
         smid.weight_data_offset = w_off;
         smid.weight_data_size = w_sz;
         smid.weight_entries.push(WeightEntry {
-            name: "w".into(), hash: [0u8; 32], shape: vec![4, 4],
-            dtype: DType::F32, offset: w_off, size: w_sz,
+            name: "w".into(),
+            hash: [0u8; 32],
+            shape: vec![4, 4],
+            dtype: DType::F32,
+            offset: w_off,
+            size: w_sz,
         });
 
-        let archive = SmidBinaryArchive::parse(&serialize_binary(&smid, &raw_data).unwrap()).unwrap();
+        let archive =
+            SmidBinaryArchive::parse(&serialize_binary(&smid, &raw_data).unwrap()).unwrap();
         let engine = Engine::from_binary(&archive).unwrap();
         let input = vec![1.0f32, 2.0, 3.0, 4.0];
 
@@ -3793,7 +3909,9 @@ mod tests {
         inputs.insert(TensorId(0), input);
 
         // Baseline.
-        let baseline = engine.run_module_with_weights(&inputs, &engine.weights).unwrap();
+        let baseline = engine
+            .run_module_with_weights(&inputs, &engine.weights)
+            .unwrap();
         assert_eq!(baseline, vec![1.0, 2.0, 3.0, 4.0]);
 
         // Perturb weight[0] (row 0, col 0) by epsilon.
@@ -3804,7 +3922,9 @@ mod tests {
         let perturbed_out = engine.run_module_with_weights(&inputs, &perturbed).unwrap();
 
         // L2 divergence.
-        let div: f32 = baseline.iter().zip(&perturbed_out)
+        let div: f32 = baseline
+            .iter()
+            .zip(&perturbed_out)
             .map(|(b, p)| (b - p).powi(2))
             .sum::<f32>()
             .sqrt();
@@ -3812,7 +3932,11 @@ mod tests {
         let sens = div / eps;
 
         assert!(div > 0.0, "perturbation must produce measurable divergence");
-        assert!((sens - 1.0).abs() < 0.01, "sensitivity ≈ 1.0 for diag matrix perturb at (0,0), got {}", sens);
+        assert!(
+            (sens - 1.0).abs() < 0.01,
+            "sensitivity ≈ 1.0 for diag matrix perturb at (0,0), got {}",
+            sens
+        );
     }
 
     /// Integration test: IR → Engine → calibration → benchmark report.
@@ -3850,10 +3974,7 @@ mod tests {
         );
 
         // Step 2: Create a calibration set.
-        let mut cal_set = smid_analysis::calibration::CalibrationSet::new(
-            "test-cal",
-            "test-model",
-        );
+        let mut cal_set = smid_analysis::calibration::CalibrationSet::new("test-cal", "test-model");
         cal_set.add("s1", "hello", "test");
         cal_set.compute_hash();
 
@@ -3890,11 +4011,13 @@ mod tests {
         use smid_ir::{
             binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
             ir::{Node, NodeId},
-            ops::{DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp},
+            ops::{
+                DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
+            },
             IrModule, TensorId,
         };
 
-        let mut next_tensor = || -> TensorId {
+        let next_tensor = || -> TensorId {
             use std::sync::atomic::{AtomicU32, Ordering};
             static COUNTER: AtomicU32 = AtomicU32::new(1);
             TensorId(COUNTER.fetch_add(1, Ordering::SeqCst))
@@ -3914,16 +4037,23 @@ mod tests {
         // Node 0: Embedding lookup (Gather).
         nodes.push(Node {
             id: NodeId(0),
-            op: Op::Gather(Gather { vocab_size, embedding_dim: embed_dim }),
+            op: Op::Gather(Gather {
+                vocab_size,
+                embedding_dim: embed_dim,
+            }),
             inputs: vec![input_tensor],
             outputs: vec![t_embed],
         });
 
         // Node 1: MatMul proj_up (4×8)
         let t_up = next_tensor();
-        let w_up: Vec<f32> = (0..(embed_dim * hidden)).map(|i| ((i as f32 * 0.7).cos() * 0.5)).collect();
+        let w_up: Vec<f32> = (0..(embed_dim * hidden))
+            .map(|i| (i as f32 * 0.7).cos() * 0.5)
+            .collect();
         let mut w_up_bytes = Vec::new();
-        for v in &w_up { w_up_bytes.extend_from_slice(&v.to_le_bytes()); }
+        for v in &w_up {
+            w_up_bytes.extend_from_slice(&v.to_le_bytes());
+        }
         let w_up_off = weight_bytes_all.len() as u64;
         weight_bytes_all.extend_from_slice(&w_up_bytes);
         weight_entries.push(WeightEntry {
@@ -3937,8 +4067,12 @@ mod tests {
         nodes.push(Node {
             id: NodeId(1),
             op: Op::MatMul(MatMul {
-                m: 1, n: hidden, k: embed_dim,
-                a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                m: 1,
+                n: hidden,
+                k: embed_dim,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
                 b_is_weight: true,
                 weight_name: Some("layer.0.proj_up.weight".into()),
             }),
@@ -3950,7 +4084,12 @@ mod tests {
         let t_normed = next_tensor();
         nodes.push(Node {
             id: NodeId(2),
-            op: Op::Norm(Norm { normalized_shape: vec![hidden], has_gamma: false, has_beta: false, gamma_name: None }),
+            op: Op::Norm(Norm {
+                normalized_shape: vec![hidden],
+                has_gamma: false,
+                has_beta: false,
+                gamma_name: None,
+            }),
             inputs: vec![t_up],
             outputs: vec![t_normed],
         });
@@ -3959,16 +4098,22 @@ mod tests {
         let t_act = next_tensor();
         nodes.push(Node {
             id: NodeId(3),
-            op: Op::Elementwise(Elementwise { expr: ElementwiseExpr::Silu }),
+            op: Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::Silu,
+            }),
             inputs: vec![t_normed],
             outputs: vec![t_act],
         });
 
         // Node 4: MatMul proj_down (8×4)
         let t_down = next_tensor();
-        let w_down: Vec<f32> = (0..(hidden * embed_dim)).map(|i| ((i as f32 + 1.0).sin() * 0.5)).collect();
+        let w_down: Vec<f32> = (0..(hidden * embed_dim))
+            .map(|i| (i as f32 + 1.0).sin() * 0.5)
+            .collect();
         let mut w_down_bytes = Vec::new();
-        for v in &w_down { w_down_bytes.extend_from_slice(&v.to_le_bytes()); }
+        for v in &w_down {
+            w_down_bytes.extend_from_slice(&v.to_le_bytes());
+        }
         let w_down_off = weight_bytes_all.len() as u64;
         weight_bytes_all.extend_from_slice(&w_down_bytes);
         weight_entries.push(WeightEntry {
@@ -3982,8 +4127,12 @@ mod tests {
         nodes.push(Node {
             id: NodeId(4),
             op: Op::MatMul(MatMul {
-                m: 1, n: embed_dim, k: hidden,
-                a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                m: 1,
+                n: embed_dim,
+                k: hidden,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
                 b_is_weight: true,
                 weight_name: Some("layer.0.proj_down.weight".into()),
             }),
@@ -3993,9 +4142,13 @@ mod tests {
 
         // Node 5: lm_head MatMul (4×16) — project to vocab
         let t_logits = next_tensor();
-        let w_lm: Vec<f32> = (0..(embed_dim * vocab_size)).map(|i| ((i as f32 * 0.3).sin() * 0.3)).collect();
+        let w_lm: Vec<f32> = (0..(embed_dim * vocab_size))
+            .map(|i| (i as f32 * 0.3).sin() * 0.3)
+            .collect();
         let mut w_lm_bytes = Vec::new();
-        for v in &w_lm { w_lm_bytes.extend_from_slice(&v.to_le_bytes()); }
+        for v in &w_lm {
+            w_lm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
         let w_lm_off = weight_bytes_all.len() as u64;
         weight_bytes_all.extend_from_slice(&w_lm_bytes);
         weight_entries.push(WeightEntry {
@@ -4009,8 +4162,12 @@ mod tests {
         nodes.push(Node {
             id: NodeId(5),
             op: Op::MatMul(MatMul {
-                m: 1, n: vocab_size, k: embed_dim,
-                a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                m: 1,
+                n: vocab_size,
+                k: embed_dim,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
                 b_is_weight: true,
                 weight_name: Some("lm_head.weight".into()),
             }),
@@ -4022,7 +4179,10 @@ mod tests {
         let t_out = next_tensor();
         nodes.push(Node {
             id: NodeId(6),
-            op: Op::Reduce(Reduce { dim: vocab_size, op: ReduceOp::Argmax }),
+            op: Op::Reduce(Reduce {
+                dim: vocab_size,
+                op: ReduceOp::Argmax,
+            }),
             inputs: vec![t_logits],
             outputs: vec![t_out],
         });
@@ -4073,13 +4233,21 @@ mod tests {
             inputs.insert(TensorId(0), vec![current_token as f32]);
 
             let output = engine.run_module(&inputs).unwrap();
-            assert!(!output.is_empty(), "output must not be empty at step {}", _step);
+            assert!(
+                !output.is_empty(),
+                "output must not be empty at step {}",
+                _step
+            );
             assert_eq!(output.len(), 1, "argmax output is 1 element");
 
             let next_token = output[0] as u32;
-            assert!(next_token < vocab_size,
+            assert!(
+                next_token < vocab_size,
                 "predicted token {} must be < vocab_size {} at step {}",
-                next_token, vocab_size, _step);
+                next_token,
+                vocab_size,
+                _step
+            );
 
             generated.push(next_token);
             current_token = next_token;
@@ -4097,8 +4265,10 @@ mod tests {
             current_token = next_token;
         }
 
-        assert_eq!(generated, verify_tokens,
-            "autoregressive inference must be deterministic");
+        assert_eq!(
+            generated, verify_tokens,
+            "autoregressive inference must be deterministic"
+        );
         assert_ne!(generated[0], 1,
             "first predicted token should differ from BOS (1) — model must produce non-trivial output");
     }
@@ -4110,16 +4280,16 @@ mod tests {
     /// floating-point work (not zero-cost pass-through).
     #[test]
     fn engine_throughput_is_nonzero() {
-        use std::time::Instant;
         use smid_ir::{
             binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
             ir::{Node, NodeId},
             ops::{DType, MatMul, Op},
             IrModule, TensorId,
         };
+        use std::time::Instant;
 
         let (m, n, k) = (128u32, 128u32, 128u32);
-        let weight: Vec<f32> = (0..(k * n)).map(|i| ((i as f32 * 1.3).cos() * 0.7)).collect();
+        let weight: Vec<f32> = (0..(k * n)).map(|i| (i as f32 * 1.3).cos() * 0.7).collect();
 
         let module = IrModule {
             inputs: vec![TensorId(0)],
@@ -4127,8 +4297,12 @@ mod tests {
             nodes: vec![Node {
                 id: NodeId(0),
                 op: Op::MatMul(MatMul {
-                    m, n, k,
-                    a_dtype: DType::F32, b_dtype: DType::F32, c_dtype: DType::F32,
+                    m,
+                    n,
+                    k,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
                     b_is_weight: true,
                     weight_name: Some("w".into()),
                 }),
@@ -4139,7 +4313,9 @@ mod tests {
 
         let ir_bytes = smid_ir::archive::serialize(&module).unwrap();
         let mut w_bytes = Vec::new();
-        for v in &weight { w_bytes.extend_from_slice(&v.to_le_bytes()); }
+        for v in &weight {
+            w_bytes.extend_from_slice(&v.to_le_bytes());
+        }
 
         let mut raw_data = Vec::new();
         raw_data.extend_from_slice(&ir_bytes);
@@ -4153,15 +4329,19 @@ mod tests {
         smid.weight_data_offset = w_off;
         smid.weight_data_size = w_sz;
         smid.weight_entries.push(WeightEntry {
-            name: "w".into(), hash: [0u8; 32],
-            shape: vec![k, n], dtype: DType::F32,
-            offset: w_off, size: w_sz,
+            name: "w".into(),
+            hash: [0u8; 32],
+            shape: vec![k, n],
+            dtype: DType::F32,
+            offset: w_off,
+            size: w_sz,
         });
 
-        let archive = SmidBinaryArchive::parse(&serialize_binary(&smid, &raw_data).unwrap()).unwrap();
+        let archive =
+            SmidBinaryArchive::parse(&serialize_binary(&smid, &raw_data).unwrap()).unwrap();
         let engine = Engine::from_binary(&archive).unwrap();
 
-        let input: Vec<f32> = (0..(m * k)).map(|i| ((i as f32 + 0.5).sin())).collect();
+        let input: Vec<f32> = (0..(m * k)).map(|i| (i as f32 + 0.5).sin()).collect();
         let mut inputs = HashMap::new();
         inputs.insert(TensorId(0), input);
 
@@ -4180,7 +4360,14 @@ mod tests {
         let total_gflop = gflop_per_run * runs as f64;
         let gflops = total_gflop / elapsed.as_secs_f64();
 
-        assert!(gflops > 0.01, "engine throughput must be > 0.01 GFLOP/s, got {:.3}", gflops);
-        assert!(elapsed.as_secs_f64() > 0.0, "engine must spend real wall-clock time");
+        assert!(
+            gflops > 0.01,
+            "engine throughput must be > 0.01 GFLOP/s, got {:.3}",
+            gflops
+        );
+        assert!(
+            elapsed.as_secs_f64() > 0.0,
+            "engine must spend real wall-clock time"
+        );
     }
 }

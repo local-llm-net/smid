@@ -3,6 +3,7 @@
 /// Fixed-size page in the KV cache.
 #[derive(Clone)]
 pub struct CachePage {
+    /// Token identifiers assigned to this cache page.
     pub tokens: Vec<u32>,
 }
 

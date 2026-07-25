@@ -88,5 +88,9 @@ exact_stub!(ExactReduce, OpKind::Reduce, "exact-reduce");
 exact_stub!(ExactKvRead, OpKind::KvRead, "exact-kv-read");
 exact_stub!(ExactKvWrite, OpKind::KvWrite, "exact-kv-write");
 exact_stub!(ExactSample, OpKind::Sample, "exact-sample");
-exact_stub!(ExactRotaryPositionEmbedding, OpKind::RotaryPositionEmbedding, "exact-rotary-position-embedding");
+exact_stub!(
+    ExactRotaryPositionEmbedding,
+    OpKind::RotaryPositionEmbedding,
+    "exact-rotary-position-embedding"
+);
 exact_stub!(ExactAttention, OpKind::Attention, "exact-attention");

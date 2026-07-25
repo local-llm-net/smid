@@ -45,10 +45,7 @@ fn empirical_sensitivity_through_engine() {
         w.insert(
             "W".to_string(),
             vec![
-                1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
         );
         w
@@ -68,14 +65,18 @@ fn empirical_sensitivity_through_engine() {
     };
 
     // 2×2 tiles → 4 tiles total.
-    let map = analyze_empirical(&module, &weights, run_fn, 0.05, 4)
-        .expect("empirical analysis succeeds");
+    let map =
+        analyze_empirical(&module, &weights, run_fn, 0.05, 4).expect("empirical analysis succeeds");
 
     assert_eq!(map.method, "Empirical");
     assert_eq!(map.ops.len(), 1, "one MatMul op");
     let op = &map.ops[0];
     assert_eq!(op.op_kind, "MatMul");
-    assert_eq!(op.tiles.len(), 4, "16 elements / 4 elements per tile = 4 tiles");
+    assert_eq!(
+        op.tiles.len(),
+        4,
+        "16 elements / 4 elements per tile = 4 tiles"
+    );
 
     // Tiles perturbing the weight rows whose input is nonzero should have
     // higher raw divergence than those that don't move output. With our

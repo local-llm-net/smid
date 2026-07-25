@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1.7
+
 # Cross-compile the smid Linux binary for vast.ai boxes.
 #
 # Output is a single ELF x86_64-linux-gnu binary at `/smid` in the
@@ -18,7 +20,7 @@
 # ("GLIBC_2.36 not found"), and the orchestrator's onstart used to mask
 # that loader failure as a false Success. bullseye's 2.31 is ≤ both, so
 # the published binary runs on every target image.
-FROM rust:1.85-bullseye AS build
+FROM rust:1.97.1-bullseye@sha256:33e0cd779c556a248ac05acabb695c1da0cffaccc1796da507451482ac94d277 AS build
 
 # pkg-config + libssl-dev cover ring/openssl; cmake is needed by
 # aws-lc-sys's build script.
@@ -26,17 +28,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config libssl-dev cmake \
     && rm -rf /var/lib/apt/lists/*
 
+# The image already contains this exact toolchain. Override project-file
+# component resolution so release builds do not download Clippy/rustfmt.
+ENV RUSTUP_TOOLCHAIN=1.97.1
+
 WORKDIR /work
 COPY . .
 
 # Release build of just the CLI; the workspace's other crates compile
 # as deps. `--locked` ensures Cargo.lock is honoured (no surprise
 # upgrades).
-RUN cargo build --release --locked -p smid-cli
-
-# Strip debug symbols to keep the binary curl-friendly on the box.
-RUN strip target/release/smid
+RUN --mount=type=cache,id=smid-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=smid-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=smid-release-target,target=/work/target,sharing=locked \
+    cargo build --release --locked -p smid-cli \
+    && strip target/release/smid \
+    && cp target/release/smid /tmp/smid
 
 # Final stage: just the binary, exportable via `--output type=local`.
 FROM scratch AS export
-COPY --from=build /work/target/release/smid /smid
+COPY --from=build /tmp/smid /smid

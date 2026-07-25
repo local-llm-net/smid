@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use tokio::time::sleep;
 use vastai_client::{CreateParams, SearchQuery, VastAiClient};
 
-use crate::provider::{BoxHandle, Offer, OfferFilter, ProvisionParams, Provider};
+use crate::provider::{BoxHandle, Offer, OfferFilter, Provider, ProvisionParams};
 
 /// Time between status polls while waiting for instance to become ready.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -76,10 +76,7 @@ impl Provider for VastAiProvider {
     }
 
     async fn provision(&self, offer: &Offer, params: &ProvisionParams) -> Result<BoxHandle> {
-        let offer_id: i64 = offer
-            .id
-            .parse()
-            .context("invalid offer id")?;
+        let offer_id: i64 = offer.id.parse().context("invalid offer id")?;
 
         let max_price = offer.price_per_hour.max(0.50);
 
@@ -107,11 +104,10 @@ impl Provider for VastAiProvider {
 
         // Fetch full status row for the poll loop.
         let deadline = std::time::Instant::now() + PROVISION_TIMEOUT;
-        let mut current = self
-            .client
-            .get_instance(new_id)
-            .await?
-            .with_context(|| format!("vast.ai instance {new_id} not visible right after create"))?;
+        let mut current =
+            self.client.get_instance(new_id).await?.with_context(|| {
+                format!("vast.ai instance {new_id} not visible right after create")
+            })?;
         loop {
             if current.is_running() {
                 tracing::info!(
@@ -151,10 +147,7 @@ impl Provider for VastAiProvider {
     }
 
     async fn terminate(&self, handle: &BoxHandle) -> Result<()> {
-        let instance_id: i64 = handle
-            .id
-            .parse()
-            .context("invalid instance id")?;
+        let instance_id: i64 = handle.id.parse().context("invalid instance id")?;
 
         tracing::info!("terminating vast.ai instance {}", instance_id);
         self.client.destroy_instance(instance_id).await?;

@@ -72,7 +72,10 @@ mod tests {
             let b = f32_to_bf16_bits(x);
             let r = bf16_bits_to_f32(b);
             let rel = ((r - x) / x).abs();
-            assert!(rel < 4e-3, "value {x} round-tripped to {r}, rel error {rel}");
+            assert!(
+                rel < 4e-3,
+                "value {x} round-tripped to {r}, rel error {rel}"
+            );
         }
     }
 
@@ -84,8 +87,14 @@ mod tests {
 
     #[test]
     fn infinity_passes_through() {
-        assert_eq!(bf16_bits_to_f32(f32_to_bf16_bits(f32::INFINITY)), f32::INFINITY);
-        assert_eq!(bf16_bits_to_f32(f32_to_bf16_bits(f32::NEG_INFINITY)), f32::NEG_INFINITY);
+        assert_eq!(
+            bf16_bits_to_f32(f32_to_bf16_bits(f32::INFINITY)),
+            f32::INFINITY
+        );
+        assert_eq!(
+            bf16_bits_to_f32(f32_to_bf16_bits(f32::NEG_INFINITY)),
+            f32::NEG_INFINITY
+        );
     }
 
     #[test]

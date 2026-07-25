@@ -187,10 +187,7 @@ impl SmidBinary {
 /// (`open` path; pages load on demand).
 enum RawData {
     Owned(Vec<u8>),
-    Mmap {
-        mmap: memmap2::Mmap,
-        offset: usize,
-    },
+    Mmap { mmap: memmap2::Mmap, offset: usize },
 }
 
 impl RawData {
@@ -282,19 +279,20 @@ impl SmidBinaryArchive {
             )));
         }
         let payload_len = u64::from_le_bytes([
-            bytes[17], bytes[18], bytes[19], bytes[20],
-            bytes[21], bytes[22], bytes[23], bytes[24],
+            bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24],
         ]) as usize;
         let payload = &bytes[HEADER_SIZE..HEADER_SIZE + payload_len];
         let raw_data_offset = HEADER_SIZE + payload_len;
         let mut data: rkyv::util::AlignedVec = rkyv::util::AlignedVec::with_capacity(payload.len());
         data.extend_from_slice(payload);
-        let _: &rkyv::Archived<SmidBinary> =
-            rkyv::access::<_, rkyv::rancor::Error>(&data)
-                .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
+        let _: &rkyv::Archived<SmidBinary> = rkyv::access::<_, rkyv::rancor::Error>(&data)
+            .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
         Ok(Self {
             data,
-            raw_data: RawData::Mmap { mmap, offset: raw_data_offset },
+            raw_data: RawData::Mmap {
+                mmap,
+                offset: raw_data_offset,
+            },
         })
     }
 
@@ -329,17 +327,18 @@ impl SmidBinaryArchive {
             )));
         }
         let payload_len = u64::from_le_bytes([
-            bytes[17], bytes[18], bytes[19], bytes[20],
-            bytes[21], bytes[22], bytes[23], bytes[24],
+            bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24],
         ]) as usize;
         let payload = &bytes[HEADER_SIZE..HEADER_SIZE + payload_len];
         let raw_data = bytes[HEADER_SIZE + payload_len..].to_vec();
         let mut data: rkyv::util::AlignedVec = rkyv::util::AlignedVec::with_capacity(payload.len());
         data.extend_from_slice(payload);
-        let _: &rkyv::Archived<SmidBinary> =
-            rkyv::access::<_, rkyv::rancor::Error>(&data)
-                .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
-        Ok(Self { data, raw_data: RawData::Owned(raw_data) })
+        let _: &rkyv::Archived<SmidBinary> = rkyv::access::<_, rkyv::rancor::Error>(&data)
+            .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
+        Ok(Self {
+            data,
+            raw_data: RawData::Owned(raw_data),
+        })
     }
 
     /// Zero-copy access to the binary metadata.
@@ -405,11 +404,9 @@ impl SmidBinaryArchive {
             let name = entry.name.to_string();
             let off = entry.offset.to_native() as usize;
             let size = entry.size.to_native() as usize;
-            let dtype: crate::ops::DType = rkyv::deserialize::<
-                crate::ops::DType,
-                rkyv::rancor::Error,
-            >(&entry.dtype)
-            .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
+            let dtype: crate::ops::DType =
+                rkyv::deserialize::<crate::ops::DType, rkyv::rancor::Error>(&entry.dtype)
+                    .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
             if off + size <= raw.len() {
                 map.insert(name, (dtype, raw[off..off + size].to_vec()));
             }

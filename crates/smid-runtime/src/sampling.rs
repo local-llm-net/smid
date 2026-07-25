@@ -18,8 +18,11 @@ use fastrand::Rng;
 pub struct SamplingConfig {
     /// `0.0` (the default) → greedy argmax, ignore the rest.
     pub temperature: f32,
+    /// Maximum number of highest-logit candidates to retain.
     pub top_k: Option<u32>,
+    /// Nucleus probability mass to retain.
     pub top_p: Option<f32>,
+    /// Optional deterministic random seed.
     pub seed: Option<u64>,
 }
 
@@ -66,7 +69,9 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> u32 {
         if k > 0 && k < scaled.len() {
             let mut idx: Vec<usize> = (0..scaled.len()).collect();
             idx.sort_unstable_by(|&a, &b| {
-                scaled[b].partial_cmp(&scaled[a]).unwrap_or(std::cmp::Ordering::Equal)
+                scaled[b]
+                    .partial_cmp(&scaled[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
             let cutoff = scaled[idx[k - 1]];
             for v in scaled.iter_mut() {
@@ -96,7 +101,9 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> u32 {
         if p < 1.0 && p > 0.0 {
             let mut idx: Vec<usize> = (0..probs.len()).collect();
             idx.sort_unstable_by(|&a, &b| {
-                probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal)
+                probs[b]
+                    .partial_cmp(&probs[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
             let mut cum = 0.0f32;
             let mut keep = std::collections::HashSet::new();
@@ -166,7 +173,10 @@ mod tests {
         };
         let mut rng_a = Rng::with_seed(42);
         let mut rng_b = Rng::with_seed(42);
-        assert_eq!(sample(&logits, &cfg, &mut rng_a), sample(&logits, &cfg, &mut rng_b));
+        assert_eq!(
+            sample(&logits, &cfg, &mut rng_a),
+            sample(&logits, &cfg, &mut rng_b)
+        );
     }
 
     /// `top_k = 1` is equivalent to greedy regardless of temperature

@@ -32,7 +32,7 @@ pub mod heartbeat;
 pub mod paths;
 pub mod telemetry;
 
-pub use backend::{ObjectStore, S3ObjectStore, b2_endpoint, hetzner_endpoint};
+pub use backend::{b2_endpoint, hetzner_endpoint, ObjectStore, S3ObjectStore};
 pub use dedup::{DedupEntry, DedupIndex};
 pub use failure::{
     FailureCapture, FailureStore, KernelDiffReport, KernelMismatch, MismatchSample, Reproducer,

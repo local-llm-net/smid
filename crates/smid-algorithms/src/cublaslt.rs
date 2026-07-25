@@ -64,7 +64,9 @@ impl Algorithm for CuBlasLtMatMul {
 
     fn cost_model(&self, op: &Op, target: &Target) -> CostEstimate {
         let Op::MatMul(mm) = op else {
-            return CostEstimate { relative_cost: f64::INFINITY };
+            return CostEstimate {
+                relative_cost: f64::INFINITY,
+            };
         };
         let gflop = 2.0 * mm.m as f64 * mm.n as f64 * mm.k as f64 / 1e9;
         let peak_tflops = tensor_core_peak(mm.a_dtype, target);
@@ -180,16 +182,25 @@ mod tests {
         });
         let ctx = Context::h100();
         let app = algo.applicability(&op, &ctx);
-        assert!(app.can_apply, "expected applicable on H100 FP16: {:?}", app.reason);
+        assert!(
+            app.can_apply,
+            "expected applicable on H100 FP16: {:?}",
+            app.reason
+        );
     }
 
     #[test]
     fn cublaslt_rejects_cpu() {
         let algo = CuBlasLtMatMul;
         let op = Op::MatMul(MatMul {
-            m: 1024, n: 1024, k: 1024,
-            a_dtype: DType::F16, b_dtype: DType::F16, c_dtype: DType::F16,
-            b_is_weight: false, weight_name: None,
+            m: 1024,
+            n: 1024,
+            k: 1024,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: false,
+            weight_name: None,
         });
         let ctx = Context::cpu();
         let app = algo.applicability(&op, &ctx);
@@ -201,9 +212,14 @@ mod tests {
     fn cublaslt_fp8_requires_sm89() {
         let algo = CuBlasLtMatMul;
         let op = Op::MatMul(MatMul {
-            m: 4096, n: 4096, k: 4096,
-            a_dtype: DType::F8e4m3, b_dtype: DType::F8e4m3, c_dtype: DType::F16,
-            b_is_weight: false, weight_name: None,
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            a_dtype: DType::F8e4m3,
+            b_dtype: DType::F8e4m3,
+            c_dtype: DType::F16,
+            b_is_weight: false,
+            weight_name: None,
         });
         // A100 (SM 80) has no FP8 tensor cores.
         let ctx = Context::a100();
@@ -222,23 +238,36 @@ mod tests {
         let target = Target::default(); // H100
         let small = algo.cost_model(
             &Op::MatMul(MatMul {
-                m: 128, n: 128, k: 128,
-                a_dtype: DType::F16, b_dtype: DType::F16, c_dtype: DType::F16,
-                b_is_weight: false, weight_name: None,
+                m: 128,
+                n: 128,
+                k: 128,
+                a_dtype: DType::F16,
+                b_dtype: DType::F16,
+                c_dtype: DType::F16,
+                b_is_weight: false,
+                weight_name: None,
             }),
             &target,
         );
         let large = algo.cost_model(
             &Op::MatMul(MatMul {
-                m: 8192, n: 8192, k: 8192,
-                a_dtype: DType::F16, b_dtype: DType::F16, c_dtype: DType::F16,
-                b_is_weight: false, weight_name: None,
+                m: 8192,
+                n: 8192,
+                k: 8192,
+                a_dtype: DType::F16,
+                b_dtype: DType::F16,
+                c_dtype: DType::F16,
+                b_is_weight: false,
+                weight_name: None,
             }),
             &target,
         );
-        assert!(large.relative_cost > small.relative_cost,
+        assert!(
+            large.relative_cost > small.relative_cost,
             "large matmul should cost more than small: {} vs {}",
-            large.relative_cost, small.relative_cost);
+            large.relative_cost,
+            small.relative_cost
+        );
     }
 
     #[test]
@@ -247,23 +276,36 @@ mod tests {
         let target = Target::default(); // H100
         let fp16 = algo.cost_model(
             &Op::MatMul(MatMul {
-                m: 4096, n: 4096, k: 4096,
-                a_dtype: DType::F16, b_dtype: DType::F16, c_dtype: DType::F16,
-                b_is_weight: false, weight_name: None,
+                m: 4096,
+                n: 4096,
+                k: 4096,
+                a_dtype: DType::F16,
+                b_dtype: DType::F16,
+                c_dtype: DType::F16,
+                b_is_weight: false,
+                weight_name: None,
             }),
             &target,
         );
         let fp8 = algo.cost_model(
             &Op::MatMul(MatMul {
-                m: 4096, n: 4096, k: 4096,
-                a_dtype: DType::F8e4m3, b_dtype: DType::F8e4m3, c_dtype: DType::F16,
-                b_is_weight: false, weight_name: None,
+                m: 4096,
+                n: 4096,
+                k: 4096,
+                a_dtype: DType::F8e4m3,
+                b_dtype: DType::F8e4m3,
+                c_dtype: DType::F16,
+                b_is_weight: false,
+                weight_name: None,
             }),
             &target,
         );
-        assert!(fp8.relative_cost < fp16.relative_cost,
+        assert!(
+            fp8.relative_cost < fp16.relative_cost,
             "FP8 should be faster than FP16: {} vs {}",
-            fp8.relative_cost, fp16.relative_cost);
+            fp8.relative_cost,
+            fp16.relative_cost
+        );
     }
 
     #[test]

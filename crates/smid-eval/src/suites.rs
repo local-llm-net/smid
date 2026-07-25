@@ -22,9 +22,13 @@ pub struct MmluQuestion {
 /// A scored MMLU result for a single question.
 #[derive(Debug, Clone)]
 pub struct MmluResult {
+    /// Subject area for the evaluated question.
     pub subject: String,
+    /// Whether the extracted answer matched the reference.
     pub correct: bool,
+    /// Raw model response.
     pub predicted: String,
+    /// Expected answer letter.
     pub expected: char,
 }
 
@@ -52,7 +56,6 @@ pub struct MmluResult {
 /// extract_answer pipeline only matches A-D, so the prompt must coerce
 /// the model into emitting a letter.
 pub fn format_mmlu_prompt(q: &MmluQuestion) -> String {
-    let labels = ['A', 'B', 'C', 'D'];
     format!(
         "The following is a multiple-choice question about {}.\n{}\nA. {}\nB. {}\nC. {}\nD. {}\nAnswer: (give just the letter — A, B, C, or D)",
         q.subject, q.question, q.choices[0], q.choices[1], q.choices[2], q.choices[3]
@@ -127,7 +130,10 @@ pub fn extract_answer(output: &str) -> Option<char> {
 /// Score a single MMLU question result.
 pub fn score_mmlu(predicted: &str, expected: u8) -> MmluResult {
     let expected_char = match expected {
-        0 => 'A', 1 => 'B', 2 => 'C', 3 => 'D',
+        0 => 'A',
+        1 => 'B',
+        2 => 'C',
+        3 => 'D',
         _ => 'A',
     };
     let pred = extract_answer(predicted).unwrap_or('X');
@@ -265,7 +271,9 @@ pub fn run_mmlu(
 pub fn run_mmlu_builtin(subset_size: usize) -> Result<(f64, Vec<MmluResult>)> {
     let model = |prompt: &str| -> String {
         // Use prompt hash as a deterministic-but-diverse answer selector.
-        let hash = prompt.bytes().fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+        let hash = prompt
+            .bytes()
+            .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
         match (hash % 4) as u8 {
             0 => "A".into(),
             1 => "B".into(),
@@ -342,7 +350,7 @@ mod tests {
     fn run_mmlu_returns_accuracy() {
         let model = |_prompt: &str| -> String { "A".into() };
         let (accuracy, results) = run_mmlu(&model, 10).unwrap();
-        assert!(accuracy >= 0.0 && accuracy <= 1.0);
+        assert!((0.0..=1.0).contains(&accuracy));
         assert_eq!(results.len(), 10);
     }
 
@@ -364,7 +372,10 @@ mod tests {
             "A".into()
         };
         let (accuracy, _) = run_mmlu(&model, 10).unwrap();
-        assert!((accuracy - 1.0).abs() < 0.01, "perfect model should get 100%");
+        assert!(
+            (accuracy - 1.0).abs() < 0.01,
+            "perfect model should get 100%"
+        );
     }
 
     #[test]

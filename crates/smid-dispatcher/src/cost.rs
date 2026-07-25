@@ -106,9 +106,7 @@ impl CostStore {
     }
 
     /// Aggregate metrics by SKU over all recorded runs.
-    pub fn aggregate_by_sku(&self,
-        sku_filter: Option<&str>,
-    ) -> HashMap<String, CostWindow> {
+    pub fn aggregate_by_sku(&self, sku_filter: Option<&str>) -> HashMap<String, CostWindow> {
         let mut windows: HashMap<String, CostWindow> = HashMap::new();
 
         for run in &self.runs {
@@ -118,10 +116,12 @@ impl CostStore {
                 }
             }
 
-            let entry = windows.entry(run.sku.clone()).or_insert_with(|| CostWindow {
-                sku: run.sku.clone(),
-                ..Default::default()
-            });
+            let entry = windows
+                .entry(run.sku.clone())
+                .or_insert_with(|| CostWindow {
+                    sku: run.sku.clone(),
+                    ..Default::default()
+                });
 
             entry.total_cost_usd += run.cost_usd();
             match run.outcome {
@@ -154,8 +154,12 @@ impl CostStore {
         let windows = self.aggregate_by_sku(sku_filter);
         let mut md = String::new();
         md.push_str("# $/successful-test Dashboard\n\n");
-        md.push_str("| SKU | Successful | Failed | Infra | Total Cost | $/Success | Avg Duration |\n");
-        md.push_str("|-----|------------|--------|-------|------------|-----------|-------------|\n");
+        md.push_str(
+            "| SKU | Successful | Failed | Infra | Total Cost | $/Success | Avg Duration |\n",
+        );
+        md.push_str(
+            "|-----|------------|--------|-------|------------|-----------|-------------|\n",
+        );
 
         let mut skus: Vec<&String> = windows.keys().collect();
         skus.sort();

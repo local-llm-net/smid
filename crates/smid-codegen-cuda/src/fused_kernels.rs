@@ -172,6 +172,9 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
     out
 }
 
+// The arguments are separate typed views over one fusion group; keeping them
+// explicit makes accidental use of the wrong tensor namespace harder.
+#[allow(clippy::too_many_arguments)]
 fn emit_fused_op_inline(
     node: &Node,
     input_map: &HashMap<TensorId, String>,
@@ -271,15 +274,15 @@ fn emit_fused_elementwise_inline(
     let mut out = format!("    float {};\n    {};\n", reg, body);
 
     if let Some(name) = output_map.get(&output_tensor) {
-        out.push_str(&format!(
-            "    {}[{}] = {};\n",
-            name, index_expr, reg
-        ));
+        out.push_str(&format!("    {}[{}] = {};\n", name, index_expr, reg));
     }
 
     out
 }
 
+// These parameters mirror the generated kernel's distinct operands and
+// indexing domains.
+#[allow(clippy::too_many_arguments)]
 fn emit_fused_matmul_inline(
     m: &MatMul,
     a_var: &str,
@@ -297,8 +300,11 @@ fn emit_fused_matmul_inline(
         .unwrap_or_else(|| format!("smid_kernel_{}_b_weight", node_id));
 
     let outer_indent = if self_bounds { "        " } else { "    " };
-    let inner_indent = if self_bounds { "            " } else { "        " };
-
+    let inner_indent = if self_bounds {
+        "            "
+    } else {
+        "        "
+    };
     let mut body = String::new();
     body.push_str(&format!("{}float {};\n", outer_indent, reg));
     body.push_str(&format!("{}float acc_{} = 0.0f;\n", outer_indent, node_id));
@@ -325,10 +331,7 @@ fn emit_fused_matmul_inline(
     }
 
     if self_bounds {
-        format!(
-            "    if (row < m && col < {}) {{\n{}}};\n",
-            n_name, body
-        )
+        format!("    if (row < m && col < {}) {{\n{}}};\n", n_name, body)
     } else {
         body
     }
@@ -339,6 +342,8 @@ fn emit_fused_matmul_inline(
 /// `block_mask` is a `uint32_t` array where each bit indicates whether
 /// a tile of `block_k * block_n` elements is non-zero.  The kernel
 /// skips zero blocks, saving memory bandwidth and compute.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn emit_fused_sparse_matmul_inline(
     m: &MatMul,
     a_var: &str,
@@ -359,10 +364,14 @@ fn emit_fused_sparse_matmul_inline(
     let mask_name = format!("smid_sparse_mask_{}", node_id);
 
     let outer_indent = if self_bounds { "        " } else { "    " };
-    let inner_indent = if self_bounds { "            " } else { "        " };
+    let inner_indent = if self_bounds {
+        "            "
+    } else {
+        "        "
+    };
 
-    let num_block_k = (k + block_k - 1) / block_k;
-    let num_block_n = (m.n + block_n - 1) / block_n;
+    let num_block_k = k.div_ceil(block_k);
+    let num_block_n = m.n.div_ceil(block_n);
 
     let mut body = String::new();
     body.push_str(&format!("{}float {};\n", outer_indent, reg));
@@ -408,10 +417,7 @@ fn emit_fused_sparse_matmul_inline(
     }
 
     if self_bounds {
-        format!(
-            "    if (row < m && col < {}) {{\n{}}};\n",
-            n_name, body
-        )
+        format!("    if (row < m && col < {}) {{\n{}}};\n", n_name, body)
     } else {
         body
     }
@@ -421,6 +427,8 @@ fn emit_fused_sparse_matmul_inline(
 ///
 /// The original weight W (k x n) is approximated as U (k x rank) * V (rank x n).
 /// The kernel performs: tmp = A * U, then output = tmp * V, all in registers.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn emit_fused_lowrank_matmul_inline(
     m: &MatMul,
     a_var: &str,
@@ -438,14 +446,15 @@ fn emit_fused_lowrank_matmul_inline(
     let tmp_reg = format!("tmp_{}", node_id);
 
     let outer_indent = if self_bounds { "        " } else { "    " };
-    let inner_indent = if self_bounds { "            " } else { "        " };
-
     let mut body = String::new();
     body.push_str(&format!("{}float {};\n", outer_indent, reg));
 
     // tmp = A @ U  (m x rank)
     body.push_str(&format!("{}float {}[{}];\n", outer_indent, tmp_reg, rank));
-    body.push_str(&format!("{}for (uint32_t r = 0; r < {}; ++r) {{\n", outer_indent, rank));
+    body.push_str(&format!(
+        "{}for (uint32_t r = 0; r < {}; ++r) {{\n",
+        outer_indent, rank
+    ));
     body.push_str(&format!("{}    float acc = 0.0f;\n", outer_indent));
     body.push_str(&format!(
         "{}    for (uint32_t kk = 0; kk < {}; ++kk) {{\n",
@@ -480,10 +489,7 @@ fn emit_fused_lowrank_matmul_inline(
     }
 
     if self_bounds {
-        format!(
-            "    if (row < m && col < {}) {{\n{}}};\n",
-            n_name, body
-        )
+        format!("    if (row < m && col < {}) {{\n{}}};\n", n_name, body)
     } else {
         body
     }
@@ -492,11 +498,11 @@ fn emit_fused_lowrank_matmul_inline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fusion::fuse_module;
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
         ops::{DType, Elementwise, ElementwiseExpr, MatMul, Op},
     };
-    use crate::fusion::fuse_module;
 
     fn matmul_node(id: u32, input: u32, output: u32) -> Node {
         Node {
@@ -650,8 +656,8 @@ mod tests {
         weights.insert(
             0,
             vec![
-                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
-                15.0, 16.0,
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
             ],
         );
 

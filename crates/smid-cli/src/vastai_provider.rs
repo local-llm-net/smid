@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use smid_orchestrate::{Provider, ProvisionRequest, ProvisionedInstance, TestLayer};
 use vastai_client::{CreateParams, SearchQuery, VastAiClient};
@@ -308,39 +308,6 @@ pub fn sku_to_vastai(sku: &str) -> SkuMapping {
     }
 }
 
-#[cfg(test)]
-mod sku_tests {
-    use super::*;
-
-    #[test]
-    fn smoke_sentinel_yields_no_filter() {
-        let m = sku_to_vastai("smoke-any-spot");
-        assert!(m.gpu_name.is_none());
-        assert!(m.bid_ceiling_dph.is_none());
-    }
-
-    #[test]
-    fn h100_sxm_maps_to_marketplace_name() {
-        let m = sku_to_vastai("h100-sxm-80gb");
-        assert_eq!(m.gpu_name, Some("H100 SXM"));
-        assert!(m.bid_ceiling_dph.unwrap() > 1.5);
-    }
-
-    #[test]
-    fn a100_variants_map_to_distinct_ceilings() {
-        let sxm80 = sku_to_vastai("a100-sxm-80gb").bid_ceiling_dph.unwrap();
-        let sxm40 = sku_to_vastai("a100-sxm-40gb").bid_ceiling_dph.unwrap();
-        assert!(sxm80 > sxm40, "80GB should cost more than 40GB");
-    }
-
-    #[test]
-    fn unknown_sku_passes_through_as_filter() {
-        let m = sku_to_vastai("RTX 4090");
-        assert_eq!(m.gpu_name, Some("RTX 4090"));
-        assert!(m.bid_ceiling_dph.is_none());
-    }
-}
-
 impl Provider for VastAiProvider {
     async fn provision(&self, request: ProvisionRequest) -> Result<ProvisionedInstance> {
         // Translate gpu_sku → vast.ai gpu_name filter and effective
@@ -390,10 +357,9 @@ impl Provider for VastAiProvider {
         // Caller (cmd_orchestrate / smoke driver) populated the
         // JobContext in the coordinator before calling run_job → us.
         // We read it for run_id (label suffix) and to build the onstart.
-        let ctx = self
-            .coordinator
-            .current()
-            .context("vastai provider: RunCoordinator empty — caller must begin() before run_job")?;
+        let ctx = self.coordinator.current().context(
+            "vastai provider: RunCoordinator empty — caller must begin() before run_job",
+        )?;
         let onstart = self.onstart_factory.build(&ctx);
 
         let params = CreateParams {
@@ -463,9 +429,7 @@ impl Provider for VastAiProvider {
                         );
                         // Best-effort second destroy; do not error if it fails.
                         if let Err(e) = self.client.destroy_instance(id).await {
-                            tracing::warn!(
-                                "vastai provider: second destroy for {id} failed: {e}"
-                            );
+                            tracing::warn!("vastai provider: second destroy for {id} failed: {e}");
                         }
                     }
                 }
@@ -489,5 +453,38 @@ impl Provider for VastAiProvider {
             inst.map(|i| i.cur_state).as_deref(),
             Some("offline" | "exited")
         ))
+    }
+}
+
+#[cfg(test)]
+mod sku_tests {
+    use super::*;
+
+    #[test]
+    fn smoke_sentinel_yields_no_filter() {
+        let m = sku_to_vastai("smoke-any-spot");
+        assert!(m.gpu_name.is_none());
+        assert!(m.bid_ceiling_dph.is_none());
+    }
+
+    #[test]
+    fn h100_sxm_maps_to_marketplace_name() {
+        let m = sku_to_vastai("h100-sxm-80gb");
+        assert_eq!(m.gpu_name, Some("H100 SXM"));
+        assert!(m.bid_ceiling_dph.unwrap() > 1.5);
+    }
+
+    #[test]
+    fn a100_variants_map_to_distinct_ceilings() {
+        let sxm80 = sku_to_vastai("a100-sxm-80gb").bid_ceiling_dph.unwrap();
+        let sxm40 = sku_to_vastai("a100-sxm-40gb").bid_ceiling_dph.unwrap();
+        assert!(sxm80 > sxm40, "80GB should cost more than 40GB");
+    }
+
+    #[test]
+    fn unknown_sku_passes_through_as_filter() {
+        let m = sku_to_vastai("RTX 4090");
+        assert_eq!(m.gpu_name, Some("RTX 4090"));
+        assert!(m.bid_ceiling_dph.is_none());
     }
 }

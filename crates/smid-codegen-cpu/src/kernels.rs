@@ -7,7 +7,10 @@
 //!
 //! Phase 3: templates are naive but correct.  Optimisation is Phase 3.5+.
 
-use smid_ir::ops::{DType, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Softmax};
+use smid_ir::ops::{
+    DType, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding,
+    Softmax,
+};
 
 use crate::target::{CpuArch, CpuTarget};
 
@@ -166,8 +169,16 @@ fn emit_amx_softmax_kernel(_s: &Softmax, name: &str) -> String {
 
 fn emit_amx_norm_kernel(n: &Norm, name: &str) -> String {
     let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
-    let gamma_load = if n.has_gamma { "float g = gamma[i];" } else { "float g = 1.0f;" };
-    let beta_load = if n.has_beta { "float b = beta[i];" } else { "float b = 0.0f;" };
+    let gamma_load = if n.has_gamma {
+        "float g = gamma[i];"
+    } else {
+        "float g = 1.0f;"
+    };
+    let beta_load = if n.has_beta {
+        "float b = beta[i];"
+    } else {
+        "float b = 0.0f;"
+    };
     format!(
         "void {name}(const float* in, const float* gamma, const float* beta, float* out, uint32_t size) {{\n\
     for (uint32_t row = 0; row < size; ++row) {{\n\
@@ -226,7 +237,6 @@ fn emit_amx_elementwise_kernel(e: &smid_ir::ops::Elementwise, name: &str) -> Str
 
 fn emit_amx_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
     let half_dim = r.head_dim / 2;
-    let nelem = r.num_heads * r.head_dim;
     format!(
         "#include <math.h>\n\
 static float {name}_cos[{max_pos}][{half_dim}];\n\
@@ -292,15 +302,17 @@ void {name}(const float* logits, uint32_t* out, uint32_t vocab_size) {{\n\
 
 fn emit_amx_contract_kernel(c: &smid_ir::ops::Contract, name: &str) -> String {
     if c.contract_dims.len() != 1 {
-        return format!("void {name}(void) {{ /* multi-dim contract stub */ }}\n", name = name);
+        return format!(
+            "void {name}(void) {{ /* multi-dim contract stub */ }}\n",
+            name = name
+        );
     }
-    let (da, db) = c.contract_dims[0];
+    let (da, _db) = c.contract_dims[0];
     let k = c.a_shape[da];
     let a_tot: u32 = c.a_shape.iter().product();
     let b_tot: u32 = c.b_shape.iter().product();
     let a_out: u32 = a_tot / k;
     let b_out: u32 = b_tot / k;
-    let out_tot = a_out * b_out;
     format!(
         "void {name}(const float* a, const float* b, float* c) {{\n\
     uint32_t k = {k}u;\n\
@@ -316,7 +328,10 @@ fn emit_amx_contract_kernel(c: &smid_ir::ops::Contract, name: &str) -> String {
         }}\n\
     }}\n\
 }}\n",
-        name = name, k = k, a_out = a_out, b_out = b_out
+        name = name,
+        k = k,
+        a_out = a_out,
+        b_out = b_out
     )
 }
 
@@ -417,7 +432,6 @@ fn emit_avx512_kernel(op: &Op, name: &str, target: &CpuTarget) -> String {
 fn emit_avx512_matmul_kernel(m: &MatMul, name: &str, elements_per_vec: u32) -> String {
     // VNNI INT8 path: uses _mm512_dpbusd_epi32 for i8×u8→i32 accumulation.
     if m.a_dtype == DType::I8 && m.b_dtype == DType::U8 {
-        let vec = elements_per_vec as usize;
         return format!(
             "#include <immintrin.h>\n\
 void {name}(const int8_t* a, const uint8_t* b, int32_t* c, uint32_t m, uint32_t n, uint32_t k) {{\n\
@@ -714,9 +728,12 @@ void {name}(const float* logits, uint32_t* out, uint32_t vocab_size) {{\n\
 
 fn emit_sve2_contract_kernel(c: &smid_ir::ops::Contract, name: &str) -> String {
     if c.contract_dims.len() != 1 {
-        return format!("void {name}(void) {{ /* multi-dim contract stub */ }}\n", name = name);
+        return format!(
+            "void {name}(void) {{ /* multi-dim contract stub */ }}\n",
+            name = name
+        );
     }
-    let (da, db) = c.contract_dims[0];
+    let (da, _db) = c.contract_dims[0];
     let k = c.a_shape[da];
     let a_tot: u32 = c.a_shape.iter().product();
     let b_tot: u32 = c.b_shape.iter().product();
@@ -741,7 +758,10 @@ void {name}(const float* a, const float* b, float* c) {{\n\
         }}\n\
     }}\n\
 }}\n",
-        name = name, k = k, a_out = a_out, b_out = b_out
+        name = name,
+        k = k,
+        a_out = a_out,
+        b_out = b_out
     )
 }
 
@@ -821,7 +841,8 @@ void {name}(const float* in, const float* gamma, const float* beta, float* out, 
         }}\n\
     }}\n\
 }}\n",
-                name = name, norm_size = norm_size
+                name = name,
+                norm_size = norm_size
             )
         }
         Op::Elementwise(e) => {
@@ -851,7 +872,11 @@ void {name}(const float* in, const float* gamma, const float* beta, float* out, 
                     "vDSP_vrsqrt(a, 1, out, 1, n);",
                 ),
             };
-            format!("#include <Accelerate/Accelerate.h>\n{sig} {{\n    {body}\n}}\n", sig = sig, body = body)
+            format!(
+                "#include <Accelerate/Accelerate.h>\n{sig} {{\n    {body}\n}}\n",
+                sig = sig,
+                body = body
+            )
         }
         _ => format!(
             "#include <Accelerate/Accelerate.h>\n\
@@ -864,7 +889,9 @@ void {name}(void) {{ /* Apple Accelerate stub — Phase 3 */ }}\n",
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smid_ir::ops::{DType, Elementwise, ElementwiseExpr, MatMul, Norm, Reduce, ReduceOp, Softmax};
+    use smid_ir::ops::{
+        DType, Elementwise, ElementwiseExpr, MatMul, Norm, Reduce, ReduceOp, Softmax,
+    };
 
     #[test]
     fn amx_matmul_kernel_contains_tile_loop() {
@@ -957,7 +984,7 @@ mod tests {
             normalized_shape: vec![64],
             has_gamma: true,
             has_beta: false,
-                    gamma_name: None,
+            gamma_name: None,
         });
         let kernel = emit_cpu_kernel(&op, "test_norm", &target);
         assert!(kernel.contains("inv_rms"));

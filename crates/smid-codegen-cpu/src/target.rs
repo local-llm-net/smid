@@ -24,17 +24,24 @@ pub struct CpuTarget {
 /// CPU vendor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuVendor {
+    /// Intel x86 processors.
     Intel,
+    /// AMD x86 processors.
     Amd,
+    /// ARM server processors.
     Arm,
+    /// Apple Silicon processors.
     Apple,
 }
 
 /// Supported CPU architectures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuArch {
+    /// x86 with Intel Advanced Matrix Extensions.
     X86Amx,
+    /// x86 with AVX-512 vector extensions.
     X86Avx512,
+    /// ARM with Scalable Vector Extension 2.
     ArmSve2,
 }
 
@@ -62,6 +69,7 @@ pub struct AmxCapabilities {
     pub fp16: bool,
     /// Tile register size (rows x cols) — 16x64 for AMX.
     pub tile_rows: u32,
+    /// Number of scalar columns held by one AMX tile register.
     pub tile_cols: u32,
 }
 
@@ -374,10 +382,7 @@ impl CpuTarget {
     /// DDR5 is 64 bits per channel = 8 bytes per transfer.
     /// `speed_mts` is in MT/s (millions), so `channels * MT/s * 8 / 1000 = GB/s`.
     pub fn theoretical_bw_gb_s(&self) -> f64 {
-        self.memory_channels as f64
-            * self.ddr_speed_mts as f64
-            * 8.0
-            / 1000.0
+        self.memory_channels as f64 * self.ddr_speed_mts as f64 * 8.0 / 1000.0
     }
 }
 

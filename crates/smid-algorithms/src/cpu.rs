@@ -287,34 +287,36 @@ mod tests {
             id: "graviton4".into(),
             hbm_bandwidth_gb_s: 205,
         };
-        let cost_granite = algo.cost_model(
-            &Op::MatMul(MatMul {
-                m: 1,
-                n: 4096,
-                k: 4096,
-                a_dtype: DType::F16,
-                b_dtype: DType::F16,
-                c_dtype: DType::F16,
-                b_is_weight: true,
-                weight_name: None,
-            }),
-            &granite,
-        )
-        .relative_cost;
-        let cost_graviton = algo.cost_model(
-            &Op::MatMul(MatMul {
-                m: 1,
-                n: 4096,
-                k: 4096,
-                a_dtype: DType::F16,
-                b_dtype: DType::F16,
-                c_dtype: DType::F16,
-                b_is_weight: true,
-                weight_name: None,
-            }),
-            &graviton,
-        )
-        .relative_cost;
+        let cost_granite = algo
+            .cost_model(
+                &Op::MatMul(MatMul {
+                    m: 1,
+                    n: 4096,
+                    k: 4096,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: None,
+                }),
+                &granite,
+            )
+            .relative_cost;
+        let cost_graviton = algo
+            .cost_model(
+                &Op::MatMul(MatMul {
+                    m: 1,
+                    n: 4096,
+                    k: 4096,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: None,
+                }),
+                &graviton,
+            )
+            .relative_cost;
         assert!(
             cost_graviton > cost_granite,
             "lower BW should have higher relative cost"
@@ -328,20 +330,24 @@ mod tests {
             id: "h100".into(),
             hbm_bandwidth_gb_s: 3350,
         };
-        let cost = algo.cost_model(
-            &Op::MatMul(MatMul {
-                m: 1,
-                n: 4096,
-                k: 4096,
-                a_dtype: DType::F16,
-                b_dtype: DType::F16,
-                c_dtype: DType::F16,
-                b_is_weight: true,
-                weight_name: None,
-            }),
-            &h100,
-        )
-        .relative_cost;
-        assert_eq!(cost, 9999.0, "CPU algorithms should be penalized on GPU targets");
+        let cost = algo
+            .cost_model(
+                &Op::MatMul(MatMul {
+                    m: 1,
+                    n: 4096,
+                    k: 4096,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F16,
+                    b_is_weight: true,
+                    weight_name: None,
+                }),
+                &h100,
+            )
+            .relative_cost;
+        assert_eq!(
+            cost, 9999.0,
+            "CPU algorithms should be penalized on GPU targets"
+        );
     }
 }

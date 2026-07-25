@@ -8,8 +8,8 @@
 pub mod autotune;
 pub mod cublaslt;
 pub mod emitter;
-pub mod fusion;
 pub mod fused_kernels;
+pub mod fusion;
 pub mod kernels;
 pub mod target;
 

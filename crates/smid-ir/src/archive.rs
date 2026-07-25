@@ -19,9 +19,11 @@ pub const MAGIC: &[u8] = b"SMID\0";
 pub const RKYV_MAJOR: u32 = 0;
 
 /// Current IR schema version. Bumps so far:
+///
 /// - v2: `Op::Norm.gamma_name` (RMSNorm per-feature gamma).
 /// - v3: `Op::Attention` (replaces the per-layer attention triple
 ///   with a single op that owns the per-request KV cache).
+///
 /// Old `.smid` binaries below the current version won't parse;
 /// recompile from the checkpoint.
 pub const SCHEMA_VERSION: u32 = 3;
@@ -108,16 +110,32 @@ impl IrArchive {
 /// Errors that can occur during archive (de)serialization.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArchiveError {
+    /// The input ends before the fixed-size archive header.
     #[error("archive too short")]
     TooShort,
+    /// The archive does not start with [`MAGIC`].
     #[error("bad magic: expected SMID\\0, got {0:?}")]
     BadMagic(Vec<u8>),
+    /// The archive was serialized by an incompatible rkyv major version.
     #[error("rkyv version mismatch: expected {expected}, found {found}")]
-    RkyvVersionMismatch { expected: u32, found: u32 },
+    RkyvVersionMismatch {
+        /// The rkyv major version supported by this reader.
+        expected: u32,
+        /// The rkyv major version recorded in the archive.
+        found: u32,
+    },
+    /// The archive uses an incompatible Smid IR schema.
     #[error("schema version mismatch: expected {expected}, found {found}")]
-    SchemaVersionMismatch { expected: u32, found: u32 },
+    SchemaVersionMismatch {
+        /// The Smid IR schema version supported by this reader.
+        expected: u32,
+        /// The Smid IR schema version recorded in the archive.
+        found: u32,
+    },
+    /// rkyv failed while serializing the in-memory module.
     #[error("serialization failed: {0}")]
     Serialize(String),
+    /// Validation or deserialization of the archived module failed.
     #[error("deserialization failed: {0}")]
     Deserialize(String),
 }

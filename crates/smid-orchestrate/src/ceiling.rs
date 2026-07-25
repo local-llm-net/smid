@@ -140,7 +140,10 @@ mod tests {
 
     #[test]
     fn abort_job_when_per_job_tripped() {
-        let mut t = SpendTracker::new(CostCeilings { per_job_usd: 0.1, per_session_usd: 100.0 });
+        let mut t = SpendTracker::new(CostCeilings {
+            per_job_usd: 0.1,
+            per_session_usd: 100.0,
+        });
         t.start_job(3.0, at(0));
         // 5 min at $3/h = $0.25 → exceeds $0.10
         assert_eq!(t.check(at(300)), CeilingDecision::AbortJob);
@@ -148,7 +151,10 @@ mod tests {
 
     #[test]
     fn abort_session_when_per_session_tripped() {
-        let mut t = SpendTracker::new(CostCeilings { per_job_usd: 100.0, per_session_usd: 0.05 });
+        let mut t = SpendTracker::new(CostCeilings {
+            per_job_usd: 100.0,
+            per_session_usd: 0.05,
+        });
         t.start_job(3.0, at(0));
         // 120 s at $3/h = $0.10 → trips session ceiling
         assert_eq!(t.check(at(120)), CeilingDecision::AbortSession);

@@ -129,7 +129,11 @@ impl TelemetryRecord {
     /// Effective $/hour for this run (cost divided by wall-clock hours).
     pub fn effective_dollars_per_hour(&self) -> f64 {
         let h = self.alive_s() / 3600.0;
-        if h > 0.0 { self.total_cost_usd / h } else { 0.0 }
+        if h > 0.0 {
+            self.total_cost_usd / h
+        } else {
+            0.0
+        }
     }
 }
 

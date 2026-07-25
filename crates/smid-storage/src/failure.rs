@@ -370,10 +370,7 @@ mod tests {
             FailureCapture::cu_source_key_for("r1"),
             "runs/r1/kernel_emit.cu"
         );
-        assert_eq!(
-            FailureCapture::ptx_key_for("r1"),
-            "runs/r1/kernel_emit.ptx"
-        );
+        assert_eq!(FailureCapture::ptx_key_for("r1"), "runs/r1/kernel_emit.ptx");
     }
 
     /// `.cu` / `.ptx` / `compile.log` round-trip through the store and

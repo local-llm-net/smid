@@ -45,7 +45,15 @@ Native macOS build, no VM. First build ~8–12 min; incremental ~1–2 min. Work
 $ bash scripts/build-linux-docker.sh
 ```
 
-Builds inside `rust:1.85-bookworm` with an explicit `--platform linux/amd64`. Reproducible across machines, no host-side toolchain needed. ~15–25 min cold via Rosetta emulation on Apple Silicon. **Known caveat**: OrbStack's docker daemon has shown intermittent image-pull hangs on first use — if `docker pull rust:1.85-bookworm` hangs, prefer the zigbuild path.
+Builds inside a digest-pinned `rust:1.97.1-bullseye` image with an explicit
+`--platform linux/amd64`. Bullseye targets glibc 2.31, so the resulting binary
+runs on the Ubuntu 22.04 GPU image (glibc 2.35) as well as newer deployment
+images. BuildKit caches the Cargo registry, git checkouts, and release target
+directory across source changes. Expect ~15–25 minutes cold via Rosetta
+emulation on Apple Silicon and much faster rebuilds when dependencies are
+unchanged. **Known caveat**: OrbStack's Docker daemon has shown intermittent
+image-pull hangs on first use; if the pinned image pull hangs, prefer the
+zigbuild path.
 
 ### After either build
 

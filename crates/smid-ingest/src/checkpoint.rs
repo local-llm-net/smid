@@ -20,9 +20,13 @@ pub enum CheckpointFormat {
 /// Metadata for a single tensor in a checkpoint.
 #[derive(Debug, Clone)]
 pub struct TensorMeta {
+    /// Checkpoint-qualified tensor name.
     pub name: String,
+    /// Tensor dimensions in checkpoint order.
     pub shape: Vec<u32>,
+    /// Scalar type stored in the safetensors file.
     pub dtype: safetensors::Dtype,
+    /// Shard containing the tensor.
     pub file: PathBuf,
 }
 
@@ -92,7 +96,7 @@ fn read_safetensors_file(path: &Path) -> Result<Vec<TensorMeta>> {
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let mut metas = Vec::with_capacity(tensors.names().len());
     for name in tensors.names() {
-        let view = tensors.tensor(&name)?;
+        let view = tensors.tensor(name)?;
         metas.push(TensorMeta {
             name: name.clone(),
             shape: view.shape().iter().map(|&d| d as u32).collect(),
@@ -135,7 +139,6 @@ pub fn load_tensor_f32(checkpoint_path: &Path, name: &str) -> Result<Vec<f32>> {
 /// the source dtype. Factored out so the cached-loader path can reuse
 /// the conversion arms without copying them inline.
 fn convert_view_to_f32(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>> {
-
     match view.dtype() {
         safetensors::Dtype::F32 => {
             let bytes = view.data();
@@ -298,7 +301,10 @@ impl CheckpointCache {
                 }
                 Ok(out)
             }
-            other => anyhow::bail!("load_tensor_bf16_bytes: unsupported source dtype {:?}", other),
+            other => anyhow::bail!(
+                "load_tensor_bf16_bytes: unsupported source dtype {:?}",
+                other
+            ),
         }
     }
 

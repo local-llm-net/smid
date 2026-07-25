@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use smid_ir::{ir::Node, IrModule};
+use smid_ir::IrModule;
 
 use crate::target::CpuTarget;
 
@@ -174,10 +174,7 @@ int main() {
                 let stdout = String::from_utf8_lossy(&run.stdout);
                 let lines: Vec<&str> = stdout.lines().collect();
 
-                let expected = vec![
-                    1.0f32, 2.0, 3.0, 0.0,
-                    4.0, 5.0, 6.0, 0.0,
-                ];
+                let expected = [1.0f32, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0];
                 assert_eq!(lines.len(), expected.len(), "output line count mismatch");
                 for (i, (line, expect)) in lines.iter().zip(expected.iter()).enumerate() {
                     let actual: f32 = line.parse().expect("failed to parse output line");

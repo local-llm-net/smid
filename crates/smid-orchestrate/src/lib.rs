@@ -56,7 +56,7 @@ pub use campaign::{Campaign, CampaignJob};
 pub use ceiling::{CeilingDecision, CostCeilings, SpendTracker};
 pub use inventory::{FileEntry, VolumeInventory};
 pub use job::{JobOutcome, JobReport};
-pub use layer::{TestLayer, matches_any, tag};
+pub use layer::{matches_any, tag, TestLayer};
 pub use provider::{Provider, ProvisionRequest, ProvisionedInstance};
 pub use triage::{TriageReport, TriageRow};
 pub use volume::{ScratchDir, VolumeLayout};

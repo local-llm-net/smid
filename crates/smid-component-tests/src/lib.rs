@@ -17,8 +17,8 @@ pub mod l2;
 pub mod reference;
 
 pub use l0::run_smoke;
-pub use l1::{KernelCase, run_kernel_verifier};
+pub use l1::{run_kernel_verifier, KernelCase};
 pub use l2::{
-    capture as capture_module_fingerprint, module_hash, run_self_consistency_suite,
-    ModuleCase, ModuleDivergence, ModuleVerifierReport,
+    capture as capture_module_fingerprint, module_hash, run_self_consistency_suite, ModuleCase,
+    ModuleDivergence, ModuleVerifierReport,
 };

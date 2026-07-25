@@ -3,7 +3,7 @@
 //! Phase 3: dev-only.  Uses `BNNS_*` and `vDSP_*` for correctness.
 //! No performance claims; this path is for pre-merge CI on macOS only.
 
-use smid_ir::ops::{DType, ElementwiseExpr, Gather, MatMul, Norm, Op, ReduceOp, Softmax};
+use smid_ir::ops::{DType, ElementwiseExpr, Gather, MatMul, Norm, Op, ReduceOp};
 
 use crate::target::CpuTarget;
 
@@ -16,7 +16,12 @@ pub fn emit_apple_kernel(op: &Op, name: &str, _target: &CpuTarget) -> String {
         Op::Elementwise(e) => emit_apple_elementwise_kernel(&e.expr, name),
         Op::Gather(g) => emit_apple_gather_kernel(g, name),
         Op::Reduce(r) => emit_apple_reduce_kernel(&r.op, name),
-        Op::RotaryPositionEmbedding(_) | Op::KvRead(_) | Op::KvWrite(_) | Op::Sample(_) | Op::Contract(_) | Op::Attention(_) => {
+        Op::RotaryPositionEmbedding(_)
+        | Op::KvRead(_)
+        | Op::KvWrite(_)
+        | Op::Sample(_)
+        | Op::Contract(_)
+        | Op::Attention(_) => {
             format!(
                 "void {name}(void) {{ /* Apple Accelerate stub — Phase 3 */ }}\n",
                 name = name
@@ -67,8 +72,16 @@ void {name}(const float* in, float* out, uint32_t dim) {{\n\
 
 fn emit_apple_norm_kernel(n: &Norm, name: &str) -> String {
     let norm_size = n.normalized_shape.last().copied().unwrap_or(1);
-    let gamma_load = if n.has_gamma { "float g = gamma[i];" } else { "float g = 1.0f;" };
-    let beta_load = if n.has_beta { "float b = beta[i];" } else { "float b = 0.0f;" };
+    let gamma_load = if n.has_gamma {
+        "float g = gamma[i];"
+    } else {
+        "float g = 1.0f;"
+    };
+    let beta_load = if n.has_beta {
+        "float b = beta[i];"
+    } else {
+        "float b = 0.0f;"
+    };
     format!(
         "#include <Accelerate/Accelerate.h>\n\
 void {name}(const float* in, const float* gamma, const float* beta, float* out, uint32_t size) {{\n\
@@ -238,7 +251,7 @@ fn apple_type(dt: DType) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smid_ir::ops::{DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Reduce, ReduceOp, Softmax};
+    use smid_ir::ops::{DType, Elementwise, ElementwiseExpr, Gather, MatMul, Reduce, ReduceOp};
 
     #[test]
     fn apple_matmul_uses_vdsp() {

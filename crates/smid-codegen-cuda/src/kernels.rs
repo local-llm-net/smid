@@ -33,11 +33,7 @@ pub fn emit_kernel_body(op: &Op, name: &str) -> String {
 /// `weight_data` is the B matrix for `MatMul` when `b_is_weight` is true.
 /// If provided, the kernel embeds the weight as a `__constant__` array
 /// and only takes A and C as arguments.
-pub fn emit_kernel_body_with_weights(
-    op: &Op,
-    name: &str,
-    weight_data: Option<&[f32]>,
-) -> String {
+pub fn emit_kernel_body_with_weights(op: &Op, name: &str, weight_data: Option<&[f32]>) -> String {
     match op {
         Op::MatMul(m) if m.b_is_weight && weight_data.is_some() => {
             let data = weight_data.unwrap();
@@ -102,7 +98,9 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
         let mut out = emit_matmul_bf16weight_kernel(m, name);
         if m.n % 16 == 0 && m.k % 16 == 0 {
             let tc_name = format!("{name}_tc");
-            out.push_str(&emit_matmul_bf16ab_tensorcore_kernel(m.m, m.n, m.k, &tc_name));
+            out.push_str(&emit_matmul_bf16ab_tensorcore_kernel(
+                m.m, m.n, m.k, &tc_name,
+            ));
         }
         return out;
     }
@@ -385,7 +383,11 @@ fn emit_norm_kernel(n: &Norm, name: &str) -> String {
     let has_gamma = n.has_gamma;
 
     let gamma_arg = if has_gamma { "const float* gamma," } else { "" };
-    let gamma_load = if has_gamma { "float g = gamma[i];" } else { "float g = 1.0f;" };
+    let gamma_load = if has_gamma {
+        "float g = gamma[i];"
+    } else {
+        "float g = 1.0f;"
+    };
 
     // Block size: round up to a multiple of 32 (one warp) but cap at 256.
     // The engine launches with `clamp(norm_size, 1, 256)` threads, so
@@ -627,7 +629,7 @@ __global__ void smid_strided_copy(float* dst, uint32_t dst_offset,
 pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     const BC: u32 = 16;
     format!(
-"__global__ void {name}(const float* Q, const float* const* K_ptrs,
+        "__global__ void {name}(const float* Q, const float* const* K_ptrs,
                   const float* const* V_ptrs, float* out,
                   const uint32_t* seq_lens, const uint32_t* past_lens,
                   uint32_t num_requests) {{
@@ -901,7 +903,7 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     const BC: u32 = 16;
 
     format!(
-"__global__ void {name}(const float* Q, const float* K_cache, const float* V_cache,
+        "__global__ void {name}(const float* Q, const float* K_cache, const float* V_cache,
                   float* out, uint32_t num_rows, uint32_t seq_len, uint32_t past_len) {{
     // One block per (query row, Q head). Launch with blockDim.x = head_dim.
     uint32_t q_row = blockIdx.y;
@@ -1010,35 +1012,65 @@ fn emit_contract_kernel(contract: &smid_ir::ops::Contract, name: &str) -> String
 
     let (da, db) = contract.contract_dims[0];
     let k = contract.a_shape[da] as usize;
-    let a_nelem: usize = contract.a_shape.iter().map(|&s| s as usize).product();
-    let b_nelem: usize = contract.b_shape.iter().map(|&s| s as usize).product();
-    let rank_a = contract.a_shape.len();
-    let rank_b = contract.b_shape.len();
 
     // Compute strides for A and B to map from flat index.
-    let a_strides: Vec<usize> = contract.a_shape.iter()
+    let a_strides: Vec<usize> = contract
+        .a_shape
+        .iter()
         .rev()
-        .scan(1usize, |s, &dim| { let cur = *s; *s *= dim as usize; Some(cur) })
-        .collect::<Vec<_>>().into_iter().rev().collect();
-    let b_strides: Vec<usize> = contract.b_shape.iter()
+        .scan(1usize, |s, &dim| {
+            let cur = *s;
+            *s *= dim as usize;
+            Some(cur)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
         .rev()
-        .scan(1usize, |s, &dim| { let cur = *s; *s *= dim as usize; Some(cur) })
-        .collect::<Vec<_>>().into_iter().rev().collect();
+        .collect();
+    let b_strides: Vec<usize> = contract
+        .b_shape
+        .iter()
+        .rev()
+        .scan(1usize, |s, &dim| {
+            let cur = *s;
+            *s *= dim as usize;
+            Some(cur)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
 
     // Output size = product of uncontracted dims of A * uncontracted dims of B
-    let a_free_nelem: usize = contract.a_shape.iter().enumerate()
-        .filter(|&(d, _)| d != da).map(|(_, &s)| s as usize).product();
-    let b_free_nelem: usize = contract.b_shape.iter().enumerate()
-        .filter(|&(d, _)| d != db).map(|(_, &s)| s as usize).product();
+    let a_free_nelem: usize = contract
+        .a_shape
+        .iter()
+        .enumerate()
+        .filter(|&(d, _)| d != da)
+        .map(|(_, &s)| s as usize)
+        .product();
+    let b_free_nelem: usize = contract
+        .b_shape
+        .iter()
+        .enumerate()
+        .filter(|&(d, _)| d != db)
+        .map(|(_, &s)| s as usize)
+        .product();
     let out_nelem = a_free_nelem * b_free_nelem;
 
     // Build index-decoding logic.
     // a_free_dims: list of (size, stride) for A's uncontracted dims (in order)
-    let a_free_dims: Vec<(usize, usize)> = contract.a_shape.iter().enumerate()
+    let a_free_dims: Vec<(usize, usize)> = contract
+        .a_shape
+        .iter()
+        .enumerate()
         .filter(|&(d, _)| d != da)
         .map(|(d, &sz)| (sz as usize, a_strides[d]))
         .collect();
-    let b_free_dims: Vec<(usize, usize)> = contract.b_shape.iter().enumerate()
+    let b_free_dims: Vec<(usize, usize)> = contract
+        .b_shape
+        .iter()
+        .enumerate()
         .filter(|&(d, _)| d != db)
         .map(|(d, &sz)| (sz as usize, b_strides[d]))
         .collect();
@@ -1055,7 +1087,7 @@ fn emit_contract_kernel(contract: &smid_ir::ops::Contract, name: &str) -> String
         a_decode.push_str(&format!("uint32_t a_free = tid % {}u;\n", a_free_nelem));
         a_decode.push_str("uint32_t a_flat = 0;\n");
         a_decode.push_str("uint32_t tmp = a_free;\n");
-        for (i, (sz, stride)) in a_free_dims.iter().enumerate().rev() {
+        for (i, (_sz, stride)) in a_free_dims.iter().enumerate().rev() {
             if i == 0 {
                 a_decode.push_str(&format!("a_flat += tmp * {}u;\n", stride));
             } else {
@@ -1070,10 +1102,13 @@ fn emit_contract_kernel(contract: &smid_ir::ops::Contract, name: &str) -> String
 
     let mut b_decode = String::new();
     if b_free_count > 0 {
-        b_decode.push_str(&format!("uint32_t b_free = (tid / {}u) % {}u;\n", a_free_nelem, b_free_nelem));
+        b_decode.push_str(&format!(
+            "uint32_t b_free = (tid / {}u) % {}u;\n",
+            a_free_nelem, b_free_nelem
+        ));
         b_decode.push_str("uint32_t b_flat = 0;\n");
         b_decode.push_str("uint32_t tmp = b_free;\n");
-        for (i, (sz, stride)) in b_free_dims.iter().enumerate().rev() {
+        for (i, (_sz, stride)) in b_free_dims.iter().enumerate().rev() {
             if i == 0 {
                 b_decode.push_str(&format!("b_flat += tmp * {}u;\n", stride));
             } else {
@@ -1130,8 +1165,8 @@ fn emit_contract_stub(name: &str) -> String {
 /// `lut` holds precomputed partial products: lut[subspace][centroid][col].
 /// The kernel gathers the appropriate LUT entry per subspace and accumulates.
 pub fn emit_lut_matmul_kernel(
-    m: u32,
-    n: u32,
+    _m: u32,
+    _n: u32,
     num_subspaces: u32,
     num_centroids: u32,
     name: &str,

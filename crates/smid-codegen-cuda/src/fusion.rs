@@ -118,8 +118,8 @@ fn can_add_to_group(
         }
 
         // Shared module input: input is a module input also used by the group.
-        if module.inputs.contains(&input) {
-            if group.iter().any(|&gid| {
+        if module.inputs.contains(&input)
+            && group.iter().any(|&gid| {
                 module
                     .nodes
                     .iter()
@@ -127,9 +127,9 @@ fn can_add_to_group(
                     .unwrap()
                     .inputs
                     .contains(&input)
-            }) {
-                shares_module_input = true;
-            }
+            })
+        {
+            shares_module_input = true;
         }
     }
 
@@ -189,8 +189,7 @@ fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
     // (both symbols are emitted), so the validated baseline is unchanged.
     matches!(
         (producer, consumer),
-        (Op::Elementwise(_), Op::Elementwise(_))
-            | (Op::MatMul(_), Op::Elementwise(_))
+        (Op::Elementwise(_), Op::Elementwise(_)) | (Op::MatMul(_), Op::Elementwise(_))
     )
 }
 
@@ -220,9 +219,10 @@ fn finalize_group(
                 }
                 continue;
             }
-            let from_group = module.nodes.iter().any(|n| {
-                n.outputs.contains(&inp) && group_set.contains(&n.id)
-            });
+            let from_group = module
+                .nodes
+                .iter()
+                .any(|n| n.outputs.contains(&inp) && group_set.contains(&n.id));
             if !from_group && !inputs.contains(&inp) {
                 inputs.push(inp);
             }
@@ -320,11 +320,7 @@ mod tests {
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(3)],
-            nodes: vec![
-                silu_node(0, 0, 1),
-                gelu_node(1, 1, 2),
-                silu_node(2, 2, 3),
-            ],
+            nodes: vec![silu_node(0, 0, 1), gelu_node(1, 1, 2), silu_node(2, 2, 3)],
         };
         let groups = fuse_module(&module);
         assert_eq!(groups.len(), 1);
@@ -352,10 +348,7 @@ mod tests {
         let module = IrModule {
             inputs: vec![TensorId(0), TensorId(1)],
             outputs: vec![TensorId(2), TensorId(3)],
-            nodes: vec![
-                silu_node(0, 0, 2),
-                gelu_node(1, 1, 3),
-            ],
+            nodes: vec![silu_node(0, 0, 2), gelu_node(1, 1, 3)],
         };
         let groups = fuse_module(&module);
         assert_eq!(groups.len(), 2);
@@ -388,10 +381,7 @@ mod tests {
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(2)],
-            nodes: vec![
-                silu_node(0, 0, 1),
-                silu_node(1, 1, 2),
-            ],
+            nodes: vec![silu_node(0, 0, 1), silu_node(1, 1, 2)],
         };
         let groups = fuse_module(&module);
         assert!(group_fits_batch_size(&groups[0], 1));
@@ -404,10 +394,7 @@ mod tests {
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(2)],
-            nodes: vec![
-                matmul_node(0, 0, 1),
-                silu_node(1, 1, 2),
-            ],
+            nodes: vec![matmul_node(0, 0, 1), silu_node(1, 1, 2)],
         };
         let groups = fuse_module(&module);
         assert!(group_fits_batch_size(&groups[0], 1));

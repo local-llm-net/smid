@@ -61,9 +61,7 @@ impl<S: ObjectStore> HeartbeatStore<S> {
 
     /// Drop the heartbeat (after a clean instance teardown).
     pub async fn clear(&self, instance_id: &str) -> Result<()> {
-        self.store
-            .delete(&paths::heartbeat_key(instance_id))
-            .await
+        self.store.delete(&paths::heartbeat_key(instance_id)).await
     }
 
     /// Read one heartbeat, or `None` if it does not exist.
@@ -132,7 +130,6 @@ mod tests {
 
     #[tokio::test]
     async fn orphans_returns_only_stale() {
-        let hb = HeartbeatStore::new(InMemoryObjectStore::new());
         let stale = Utc::now() - Duration::minutes(10);
         let fresh = Utc::now() - Duration::seconds(30);
 

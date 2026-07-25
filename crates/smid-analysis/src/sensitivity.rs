@@ -74,7 +74,8 @@ impl SensitivityMap {
     }
 
     /// Add an op-level entry.
-    pub fn add_op(&mut self,
+    pub fn add_op(
+        &mut self,
         node_id: u32,
         op_kind: impl Into<String>,
         tiles: Vec<TileSensitivity>,
@@ -110,10 +111,7 @@ impl SensitivityMap {
     }
 
     /// Look up sensitivity for a specific (node_id, tile_index).
-    pub fn get(&self,
-        node_id: u32,
-        tile_index: u32,
-    ) -> Option<&TileSensitivity> {
+    pub fn get(&self, node_id: u32, tile_index: u32) -> Option<&TileSensitivity> {
         self.ops
             .iter()
             .find(|op| op.node_id == node_id)
@@ -124,9 +122,7 @@ impl SensitivityMap {
     ///
     /// `global_budget` is the maximum acceptable quality drop (e.g. 0.01 for 1%).
     /// Higher-sensitivity tiles get tighter budgets.
-    pub fn to_error_budgets(&self,
-        global_budget: f32,
-    ) -> HashMap<(u32, u32), ErrorBudget> {
+    pub fn to_error_budgets(&self, global_budget: f32) -> HashMap<(u32, u32), ErrorBudget> {
         let mut budgets = HashMap::new();
         for op in &self.ops {
             for tile in &op.tiles {
@@ -162,7 +158,10 @@ pub fn analyze(
     _calibration: Option<&crate::calibration::CalibrationResult>,
     method: SensitivityMethod,
 ) -> Result<SensitivityMap> {
-    if matches!(method, SensitivityMethod::Hessian | SensitivityMethod::Empirical) {
+    if matches!(
+        method,
+        SensitivityMethod::Hessian | SensitivityMethod::Empirical
+    ) {
         tracing::info!(
             "{:?} sensitivity requested; falling back to gradient-based in Phase 2",
             method
@@ -216,7 +215,7 @@ where
             continue;
         };
         let total = original.len();
-        let num_tiles = (total + tile_elements - 1) / tile_elements;
+        let num_tiles = total.div_ceil(tile_elements);
 
         let mut tiles = Vec::with_capacity(num_tiles);
         for tile_idx in 0..num_tiles {
@@ -298,9 +297,7 @@ pub fn analyze_synthetic(module: &IrModule) -> Result<SensitivityMap> {
                 // Reductions can amplify errors.
                 ("Reduce", 1, 0.5)
             }
-            _ => {
-                ("Other", 1, 0.2)
-            }
+            _ => ("Other", 1, 0.2),
         };
 
         let tiles: Vec<TileSensitivity> = (0..num_tiles)
@@ -391,7 +388,11 @@ mod tests {
         let module = simple_module();
         let map = analyze_synthetic(&module).unwrap();
         let matmul = map.ops.iter().find(|op| op.op_kind == "MatMul").unwrap();
-        let elem = map.ops.iter().find(|op| op.op_kind == "Elementwise").unwrap();
+        let elem = map
+            .ops
+            .iter()
+            .find(|op| op.op_kind == "Elementwise")
+            .unwrap();
         assert!(matmul.avg_score > elem.avg_score);
     }
 
@@ -405,7 +406,11 @@ mod tests {
         let (max_node, max_tile, max_score) = map
             .ops
             .iter()
-            .flat_map(|op| op.tiles.iter().map(move |t| (op.node_id, t.tile_index, t.score)))
+            .flat_map(|op| {
+                op.tiles
+                    .iter()
+                    .map(move |t| (op.node_id, t.tile_index, t.score))
+            })
             .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap())
             .unwrap();
 
@@ -413,14 +418,27 @@ mod tests {
         let (min_node, min_tile, min_score) = map
             .ops
             .iter()
-            .flat_map(|op| op.tiles.iter().map(move |t| (op.node_id, t.tile_index, t.score)))
+            .flat_map(|op| {
+                op.tiles
+                    .iter()
+                    .map(move |t| (op.node_id, t.tile_index, t.score))
+            })
             .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap())
             .unwrap();
 
-        let max_budget = budgets.get(&(max_node, max_tile)).unwrap().max_relative_error;
-        let min_budget = budgets.get(&(min_node, min_tile)).unwrap().max_relative_error;
+        let max_budget = budgets
+            .get(&(max_node, max_tile))
+            .unwrap()
+            .max_relative_error;
+        let min_budget = budgets
+            .get(&(min_node, min_tile))
+            .unwrap()
+            .max_relative_error;
 
-        assert!(max_budget < min_budget, "sensitive tiles should have tighter budgets");
+        assert!(
+            max_budget < min_budget,
+            "sensitive tiles should have tighter budgets"
+        );
         assert!(max_score > min_score);
     }
 
@@ -428,7 +446,10 @@ mod tests {
     fn gradient_method_returns_synthetic_map() {
         let module = simple_module();
         let map = analyze(&module, None, SensitivityMethod::Gradient).unwrap();
-        assert!(!map.ops.is_empty(), "synthetic fallback must produce entries");
+        assert!(
+            !map.ops.is_empty(),
+            "synthetic fallback must produce entries"
+        );
         assert_eq!(map.method, "Gradient");
     }
 
@@ -448,23 +469,21 @@ mod tests {
         let module = IrModule {
             inputs: module.inputs,
             outputs: module.outputs,
-            nodes: vec![
-                Node {
-                    id: NodeId(0),
-                    op: Op::MatMul(MatMul {
-                        m: 2,
-                        n: 4,
-                        k: 1,
-                        a_dtype: DType::F32,
-                        b_dtype: DType::F32,
-                        c_dtype: DType::F32,
-                        b_is_weight: true,
-                        weight_name: Some("w".into()),
-                    }),
-                    inputs: vec![TensorId(0)],
-                    outputs: vec![TensorId(1)],
-                },
-            ],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 2,
+                    n: 4,
+                    k: 1,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("w".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
         };
 
         let map = analyze_empirical(&module, &weights, run_fn, 0.1, 4).unwrap();

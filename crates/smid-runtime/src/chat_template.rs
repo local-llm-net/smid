@@ -23,6 +23,7 @@ pub struct ChatFormat {
     /// template context. The HF tokenizer files sometimes wrap these in
     /// an object (`{"content": "..."}`); we flatten to the string form.
     pub bos_token: Option<String>,
+    /// End-of-sequence token exposed to the chat template.
     pub eos_token: Option<String>,
 }
 
@@ -66,18 +67,24 @@ impl ChatFormat {
         // register safe no-op shims so the templates still render
         // instead of raising. None of the shims affect the assistant's
         // generation — they only stop the template from blowing up.
-        env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
-            Err(minijinja::Error::new(
-                minijinja::ErrorKind::InvalidOperation,
-                msg,
-            ))
-        });
-        env.add_function("strftime_now", |_fmt: String| -> Result<String, minijinja::Error> {
-            // Returning empty is fine for greeting generation; this is
-            // only consulted by templates that thread the date into the
-            // system prompt.
-            Ok(String::new())
-        });
+        env.add_function(
+            "raise_exception",
+            |msg: String| -> Result<String, minijinja::Error> {
+                Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    msg,
+                ))
+            },
+        );
+        env.add_function(
+            "strftime_now",
+            |_fmt: String| -> Result<String, minijinja::Error> {
+                // Returning empty is fine for greeting generation; this is
+                // only consulted by templates that thread the date into the
+                // system prompt.
+                Ok(String::new())
+            },
+        );
         if let Err(e) = env.add_template("chat", &self.template) {
             warn!("chat_template install failed: {}. using fallback.", e);
             return fallback_join(messages);
@@ -92,7 +99,7 @@ impl ChatFormat {
         let messages_val: Vec<Value> = messages
             .iter()
             .map(|m| {
-                Value::from_serialize(&serde_json::json!({
+                Value::from_serialize(serde_json::json!({
                     "role": m.role,
                     "content": m.content,
                 }))

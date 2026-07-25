@@ -52,25 +52,17 @@ impl AnalysisBundle {
     }
 
     /// Attach a sensitivity map (Phase 2).
-    pub fn set_sensitivity_map(&mut self,
-        map: SensitivityMap,
-    ) {
+    pub fn set_sensitivity_map(&mut self, map: SensitivityMap) {
         self.sensitivity_map = Some(map);
     }
 
     /// Attach per-tile error budgets (Phase 2).
-    pub fn set_error_budgets(
-        &mut self,
-        budgets: Vec<crate::error_budget::ErrorBudget>,
-    ) {
+    pub fn set_error_budgets(&mut self, budgets: Vec<crate::error_budget::ErrorBudget>) {
         self.error_budgets = budgets;
     }
 
     /// Insert a weight analysis keyed by its content hash.
-    pub fn insert_weight(&mut self,
-        hash: [u8; 32],
-        analysis: WeightAnalysis,
-    ) {
+    pub fn insert_weight(&mut self, hash: [u8; 32], analysis: WeightAnalysis) {
         self.weight_analyses.push((hash, analysis));
     }
 
@@ -90,10 +82,7 @@ impl AnalysisBundle {
 
     /// Build a HashMap view from the archived bundle for convenient lookup.
     pub fn to_hashmap(&self) -> HashMap<[u8; 32], &WeightAnalysis> {
-        self.weight_analyses
-            .iter()
-            .map(|(h, a)| (*h, a))
-            .collect()
+        self.weight_analyses.iter().map(|(h, a)| (*h, a)).collect()
     }
 }
 
@@ -115,23 +104,27 @@ impl AnalysisBundleArchive {
         }
         let rkyv_major = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
         if rkyv_major != RKYV_MAJOR {
-            anyhow::bail!("rkyv version mismatch: expected {}, found {}", RKYV_MAJOR, rkyv_major);
+            anyhow::bail!(
+                "rkyv version mismatch: expected {}, found {}",
+                RKYV_MAJOR,
+                rkyv_major
+            );
         }
         let schema_ver = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
         if schema_ver != BUNDLE_SCHEMA_VERSION {
             anyhow::bail!(
                 "analysis bundle schema version mismatch: expected {}, found {}. \
                  Migration from older bundles is not yet implemented.",
-                BUNDLE_SCHEMA_VERSION, schema_ver
+                BUNDLE_SCHEMA_VERSION,
+                schema_ver
             );
         }
         let payload = &bytes[HEADER_SIZE..];
         let mut data: rkyv::util::AlignedVec = rkyv::util::AlignedVec::with_capacity(payload.len());
         data.extend_from_slice(payload);
         // Validate.
-        let _: &rkyv::Archived<AnalysisBundle> =
-            rkyv::access::<_, rkyv::rancor::Error>(&data)
-                .map_err(|e| anyhow::anyhow!("deserialization failed: {e:?}"))?;
+        let _: &rkyv::Archived<AnalysisBundle> = rkyv::access::<_, rkyv::rancor::Error>(&data)
+            .map_err(|e| anyhow::anyhow!("deserialization failed: {e:?}"))?;
         Ok(Self { data })
     }
 
@@ -204,7 +197,11 @@ mod tests {
             "parsing bundle with wrong schema version should fail"
         );
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("schema version mismatch"), "error should mention schema version: {}", err);
+        assert!(
+            err.contains("schema version mismatch"),
+            "error should mention schema version: {}",
+            err
+        );
     }
 
     #[test]
@@ -220,22 +217,32 @@ mod tests {
 
         let mut bundle = AnalysisBundle::new(2);
         let mut map = crate::sensitivity::SensitivityMap::new(
-            crate::sensitivity::SensitivityMethod::Gradient
+            crate::sensitivity::SensitivityMethod::Gradient,
         );
-        map.add_op(0, "MatMul", vec![
-            TileSensitivity { tile_index: 0, score: 0.9, raw_gradient: 0.9 },
-            TileSensitivity { tile_index: 1, score: 0.3, raw_gradient: 0.3 },
-        ]);
+        map.add_op(
+            0,
+            "MatMul",
+            vec![
+                TileSensitivity {
+                    tile_index: 0,
+                    score: 0.9,
+                    raw_gradient: 0.9,
+                },
+                TileSensitivity {
+                    tile_index: 1,
+                    score: 0.3,
+                    raw_gradient: 0.3,
+                },
+            ],
+        );
         map.normalize();
         bundle.set_sensitivity_map(map);
-        bundle.set_error_budgets(vec![
-            crate::error_budget::ErrorBudget {
-                node_id: 0,
-                tile_index: 0,
-                max_relative_error: 0.001,
-                max_absolute_error: 0.002,
-            },
-        ]);
+        bundle.set_error_budgets(vec![crate::error_budget::ErrorBudget {
+            node_id: 0,
+            tile_index: 0,
+            max_relative_error: 0.001,
+            max_absolute_error: 0.002,
+        }]);
 
         let bytes = bundle.to_bytes().unwrap();
         let archive = AnalysisBundleArchive::parse(&bytes).unwrap();

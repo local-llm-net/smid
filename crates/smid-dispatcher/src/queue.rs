@@ -6,9 +6,13 @@ use serde::{Deserialize, Serialize};
 /// A test or benchmark job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    /// Stable caller-supplied job identifier.
     pub id: String,
+    /// Source commit to evaluate.
     pub sha: String,
+    /// Compilation or execution target.
     pub target: String,
+    /// Test set to run.
     pub test_set: String,
 }
 

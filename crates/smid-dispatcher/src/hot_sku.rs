@@ -7,8 +7,6 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use anyhow::Result;
-
 /// A SKU that needs re-evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotSku {
@@ -130,17 +128,18 @@ impl HotSkuTracker {
     /// Only returns a SKU if its `min_interval_sec` has elapsed since
     /// `last_evaluated_at`.
     pub fn next(&mut self, now: u64) -> Option<HotSku> {
-        while let Some(top) = self.heap.peek() {
-            if now.saturating_sub(top.last_evaluated_at) >= top.min_interval_sec {
-                let sku = self.heap.pop().unwrap();
+        let mut deferred = Vec::new();
+        let mut ready = None;
+        while let Some(sku) = self.heap.pop() {
+            if now.saturating_sub(sku.last_evaluated_at) >= sku.min_interval_sec {
                 self.known.remove(&sku.sku);
-                return Some(sku);
+                ready = Some(sku);
+                break;
             }
-            // Not ready yet; since this is a priority queue, nothing else
-            // with lower priority will be ready either.
-            return None;
+            deferred.push(sku);
         }
-        None
+        self.heap.extend(deferred);
+        ready
     }
 
     /// Record that a SKU was evaluated.
@@ -170,6 +169,7 @@ impl HotSkuTracker {
         self.heap.len()
     }
 
+    /// Return whether no SKUs are currently waiting.
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
     }
@@ -205,6 +205,31 @@ mod tests {
     }
 
     #[test]
+    fn not_due_high_priority_sku_does_not_starve_ready_work() {
+        let mut tracker = HotSkuTracker::new();
+        tracker.register(HotSku {
+            sku: "high-priority".into(),
+            provider: "test".into(),
+            priority: 1,
+            min_interval_sec: 100,
+            last_evaluated_at: 50,
+            reason: HotReason::CpuProductionTarget,
+        });
+        tracker.register(HotSku {
+            sku: "ready".into(),
+            provider: "test".into(),
+            priority: 2,
+            min_interval_sec: 10,
+            last_evaluated_at: 0,
+            reason: HotReason::NewIsaCapability,
+        });
+
+        let sku = tracker.next(60).expect("ready work should be returned");
+        assert_eq!(sku.sku, "ready");
+        assert!(tracker.is_hot("high-priority"));
+    }
+
+    #[test]
     fn default_cpu_skus_pop_in_priority_order() {
         let mut tracker = HotSkuTracker::new();
         tracker.register_default_cpu_skus();
@@ -219,7 +244,14 @@ mod tests {
     #[test]
     fn record_evaluation_and_requeue() {
         let mut tracker = HotSkuTracker::new();
-        tracker.register_default_cpu_skus();
+        tracker.register(HotSku {
+            sku: "reevaluate".into(),
+            provider: "test".into(),
+            priority: 1,
+            min_interval_sec: 3600,
+            last_evaluated_at: 0,
+            reason: HotReason::CpuProductionTarget,
+        });
 
         let sku = tracker.next(999_999).unwrap();
         tracker.record_evaluation(&sku.sku, 1_000_000, true);

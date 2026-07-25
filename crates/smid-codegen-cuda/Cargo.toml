@@ -9,6 +9,10 @@ repository.workspace = true
 
 description = "GPU code generation: CUDA kernels via CUTLASS + nvcc"
 
+[features]
+default = []
+runtime = []
+
 [dependencies]
 smid-ir = { workspace = true }
 smid-algorithms = { workspace = true }

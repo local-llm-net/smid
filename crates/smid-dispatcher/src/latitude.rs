@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use crate::provider::{BoxHandle, Offer, OfferFilter, ProvisionParams, Provider};
+use crate::provider::{BoxHandle, Offer, OfferFilter, Provider, ProvisionParams};
 
 /// Latitude.sh provider.
 pub struct LatitudeProvider {
@@ -18,19 +18,13 @@ impl LatitudeProvider {
     ///
     /// Reads `LATITUDE_API_TOKEN` from the environment.
     pub fn new() -> Result<Self> {
-        let token = std::env::var("LATITUDE_API_TOKEN")
-            .unwrap_or_else(|_| "dev-token".into());
-        Ok(Self {
-            _token: token,
-        })
+        let token = std::env::var("LATITUDE_API_TOKEN").unwrap_or_else(|_| "dev-token".into());
+        Ok(Self { _token: token })
     }
 }
 
 impl Provider for LatitudeProvider {
-    async fn list_offers(
-        &self,
-        filter: &OfferFilter,
-    ) -> Result<Vec<Offer>> {
+    async fn list_offers(&self, filter: &OfferFilter) -> Result<Vec<Offer>> {
         let mut out = Vec::new();
 
         // Phase 3: static offer list for supported bare-metal SKUs.
@@ -74,21 +68,13 @@ impl Provider for LatitudeProvider {
         Ok(out)
     }
 
-    async fn provision(
-        &self,
-        offer: &Offer,
-        params: &ProvisionParams,
-    ) -> Result<BoxHandle> {
+    async fn provision(&self, offer: &Offer, params: &ProvisionParams) -> Result<BoxHandle> {
         tracing::info!(
             "provisioning Latitude.sh instance: {} ({})",
             offer.id,
             offer.sku
         );
-        tracing::info!(
-            "image={}, disk={}GB",
-            params.image,
-            params.disk_gb
-        );
+        tracing::info!("image={}, disk={}GB", params.image, params.disk_gb);
 
         // Phase 3: scaffold — real provisioning uses Latitude.sh API.
         Ok(BoxHandle {

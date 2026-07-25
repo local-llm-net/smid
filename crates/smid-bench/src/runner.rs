@@ -629,6 +629,10 @@ impl Handle {
     }
 }
 
+/// Launch a pinned baseline and execute a reproducible workload against it.
+///
+/// When `require_real` is true, missing launch dependencies and synthetic
+/// fallbacks are treated as hard integrity failures.
 pub async fn run_benchmark(
     baseline: &Baseline,
     workload: &Workload,

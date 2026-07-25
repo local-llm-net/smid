@@ -207,13 +207,14 @@ where
             volume_id: self.config.volume_id.clone(),
         };
         let instance = self.provider.provision(req).await?;
-        self.tracker.start_job(instance.dollars_per_hour, Utc::now());
+        self.tracker
+            .start_job(instance.dollars_per_hour, Utc::now());
 
         // 4. heartbeat — refreshed every 30 s by a background task while
         // the runner executes. The runner only resets the idle watchdog
         // via `Progress::tick`; storage I/O is decoupled.
         let hb_store = HeartbeatStore::new(self.storage.clone());
-        let mut heartbeat = InstanceHeartbeat {
+        let heartbeat = InstanceHeartbeat {
             instance_id: instance.instance_id.clone(),
             run_id: run_id.clone(),
             campaign: job.campaign.clone(),
@@ -284,34 +285,37 @@ where
         };
 
         // 6. terminate + 7. clear heartbeat
-        let _ = self.provider.terminate_instance(&instance.instance_id).await;
+        let _ = self
+            .provider
+            .terminate_instance(&instance.instance_id)
+            .await;
         let _ = hb_store.clear(&instance.instance_id).await;
-        let _ = heartbeat; // captured already in the refresher task
-
         let now = Utc::now();
         let spent = self.tracker.complete_job(None, now);
 
         // 7b. persist telemetry & dedup
         let throughput = headline.as_ref().map(|h| h.throughput_tok_s).unwrap_or(0.0);
-        let record = build_record(
-            &run_id,
+        let record = build_record(RecordContext {
+            run_id: &run_id,
             job,
-            &instance,
+            instance: &instance,
             identity,
-            &job_hash,
+            job_hash: &job_hash,
             started,
-            now,
+            finished: now,
             spent,
-            outcome_for_telemetry,
-            failure_reason.clone(),
-            headline.as_ref(),
-        );
+            outcome: outcome_for_telemetry,
+            failure_reason: failure_reason.clone(),
+            headline: headline.as_ref(),
+        });
         let _ = TelemetryStore::new(self.storage.clone()).put(&record).await;
         // Mirror the full per-run report to `runs/{run_id}/report.md` —
         // the documented per-run report slot. Best-effort: a failed
         // mirror must not abort run completion (the telemetry record is
         // already durably written above).
-        if let Err(e) = crate::progress::mirror_report(&self.storage, &record, onstart_log.as_deref()).await {
+        if let Err(e) =
+            crate::progress::mirror_report(&self.storage, &record, onstart_log.as_deref()).await
+        {
             tracing::warn!("progress: mirror_report failed: {e:#}");
         }
 
@@ -371,19 +375,34 @@ where
     }
 }
 
-fn build_record(
-    run_id: &str,
-    job: &CampaignJob,
-    instance: &ProvisionedInstance,
-    identity: &JobIdentity,
-    job_hash: &blake3::Hash,
+struct RecordContext<'a> {
+    run_id: &'a str,
+    job: &'a CampaignJob,
+    instance: &'a ProvisionedInstance,
+    identity: &'a JobIdentity,
+    job_hash: &'a blake3::Hash,
     started: chrono::DateTime<Utc>,
     finished: chrono::DateTime<Utc>,
     spent: f64,
     outcome: RunOutcome,
     failure_reason: Option<String>,
-    headline: Option<&RunOutput>,
-) -> TelemetryRecord {
+    headline: Option<&'a RunOutput>,
+}
+
+fn build_record(context: RecordContext<'_>) -> TelemetryRecord {
+    let RecordContext {
+        run_id,
+        job,
+        instance,
+        identity,
+        job_hash,
+        started,
+        finished,
+        spent,
+        outcome,
+        failure_reason,
+        headline,
+    } = context;
     let alive_s = (finished - started).num_milliseconds() as f64 / 1000.0;
     TelemetryRecord {
         run_id: run_id.to_string(),
@@ -533,7 +552,12 @@ mod tests {
         let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
 
         let report = orch
-            .run_job("test-run-1".to_string(), &sample_job(), &sample_identity(), &OkRunner::default())
+            .run_job(
+                "test-run-1".to_string(),
+                &sample_job(),
+                &sample_identity(),
+                &OkRunner::default(),
+            )
             .await
             .unwrap();
         assert_eq!(report.outcome, JobOutcome::Success);
@@ -584,7 +608,12 @@ mod tests {
         let provider = Arc::new(StubProvider::new());
         let mut orch = Orchestrator::new(storage, provider.clone(), sample_config());
         let report = orch
-            .run_job("test-dedup".to_string(), &job, &identity, &OkRunner::default())
+            .run_job(
+                "test-dedup".to_string(),
+                &job,
+                &identity,
+                &OkRunner::default(),
+            )
             .await
             .unwrap();
 
@@ -601,12 +630,21 @@ mod tests {
         let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
 
         let report = orch
-            .run_job("test-fail".to_string(), &sample_job(), &sample_identity(), &FailingRunner)
+            .run_job(
+                "test-fail".to_string(),
+                &sample_job(),
+                &sample_identity(),
+                &FailingRunner,
+            )
             .await
             .unwrap();
         assert_eq!(report.outcome, JobOutcome::Failed);
 
-        assert_eq!(provider.terminated().len(), 1, "instance must be terminated even on failure");
+        assert_eq!(
+            provider.terminated().len(),
+            1,
+            "instance must be terminated even on failure"
+        );
         let hb = HeartbeatStore::new(storage);
         assert!(hb.list().await.unwrap().is_empty());
     }
@@ -620,7 +658,12 @@ mod tests {
         let mut orch = Orchestrator::new(storage, provider.clone(), sample_config());
 
         let report = orch
-            .run_job("test-fail".to_string(), &sample_job(), &sample_identity(), &FailingRunner)
+            .run_job(
+                "test-fail".to_string(),
+                &sample_job(),
+                &sample_identity(),
+                &FailingRunner,
+            )
             .await
             .unwrap();
         assert_eq!(report.outcome, JobOutcome::Preempted);

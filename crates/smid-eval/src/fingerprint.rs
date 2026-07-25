@@ -27,10 +27,7 @@ pub struct QualityFingerprint {
 
 impl QualityFingerprint {
     /// Create a new fingerprint from calibration results.
-    pub fn new(
-        calibration_set_hash: impl Into<String>,
-        divergence_threshold: f64,
-    ) -> Self {
+    pub fn new(calibration_set_hash: impl Into<String>, divergence_threshold: f64) -> Self {
         Self {
             calibration_set_hash: calibration_set_hash.into(),
             expected_output_hashes: HashMap::new(),
@@ -40,11 +37,7 @@ impl QualityFingerprint {
     }
 
     /// Add an expected output hash for a sample.
-    pub fn add_expected(
-        &mut self,
-        sample_id: impl Into<String>,
-        output_text: &str,
-    ) {
+    pub fn add_expected(&mut self, sample_id: impl Into<String>, output_text: &str) {
         let hash = blake3::hash(output_text.as_bytes()).to_hex().to_string();
         self.expected_output_hashes.insert(sample_id.into(), hash);
     }
@@ -53,10 +46,7 @@ impl QualityFingerprint {
     ///
     /// Returns a `ValidationResult` with whether the divergence is within
     /// the threshold and the maximum divergence observed.
-    pub fn validate(
-        &self,
-        outputs: &[(String, String)],
-    ) -> Result<ValidationResult> {
+    pub fn validate(&self, outputs: &[(String, String)]) -> Result<ValidationResult> {
         let mut max_divergence = 0.0f64;
         let mut missing = 0usize;
         let mut mismatch = 0usize;
@@ -81,9 +71,7 @@ impl QualityFingerprint {
             max_divergence = max_divergence.max(divergence);
         }
 
-        let passed = max_divergence <= self.divergence_threshold
-            && missing == 0
-            && mismatch == 0;
+        let passed = max_divergence <= self.divergence_threshold && missing == 0 && mismatch == 0;
 
         Ok(ValidationResult {
             passed,

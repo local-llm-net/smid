@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// vast.ai API v0 client.
 pub struct VastAiClient {
@@ -31,8 +31,7 @@ impl VastAiClient {
 
     /// Create a client that reads `VASTAI_API_KEY` from the environment.
     pub fn from_env() -> Result<Self> {
-        let key = std::env::var("VASTAI_API_KEY")
-            .context("VASTAI_API_KEY not set")?;
+        let key = std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?;
         Ok(Self::new(key))
     }
 
@@ -80,11 +79,7 @@ impl VastAiClient {
     /// `{success, new_contract: <instance_id>}`; this method extracts
     /// the new instance id and returns it. Use `get_instance` to fetch
     /// the full status row once the box is up.
-    pub async fn create_instance(
-        &self,
-        offer_id: i64,
-        params: &CreateParams,
-    ) -> Result<i64> {
+    pub async fn create_instance(&self, offer_id: i64, params: &CreateParams) -> Result<i64> {
         let url = format!("{}/asks/{}/", self.base_url, offer_id);
         let body = params.to_create_body();
         let resp = self
@@ -159,9 +154,9 @@ impl VastAiClient {
             Some(v) => v,
             None => return Ok(None),
         };
-        let ports = serde_json::from_value::<
-            std::collections::HashMap<String, Vec<PortMapping>>,
-        >(inner["ports"].clone())
+        let ports = serde_json::from_value::<std::collections::HashMap<String, Vec<PortMapping>>>(
+            inner["ports"].clone(),
+        )
         .unwrap_or_default();
         Ok(Some(Instance {
             id,
@@ -490,8 +485,8 @@ fn interpret_create_response(parsed: &CreateInstanceResponse) -> std::result::Re
     ))
 }
 
-/// Wrapper for `GET /instances/{id}/` — vast.ai returns the row under
-/// the `instances` key (singular row, not a list, despite the name).
+/// Legacy response shape retained as a parser regression fixture.
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize)]
 struct GetInstanceResponse {
     #[serde(default)]
@@ -552,7 +547,9 @@ impl Instance {
     pub fn http_endpoint(&self, container_port: u16) -> Option<(String, u16)> {
         let key = format!("{}/tcp", container_port);
         let mappings = self.ports.get(&key)?;
-        mappings.first().map(|m| (self.ssh_host.clone(), m.host_port))
+        mappings
+            .first()
+            .map(|m| (self.ssh_host.clone(), m.host_port))
     }
 }
 
@@ -644,8 +641,14 @@ mod tests {
         let raw = r#"{"success": false, "msg": "no capacity"}"#;
         let parsed: CreateInstanceResponse = serde_json::from_str(raw).unwrap();
         let err = interpret_create_response(&parsed).unwrap_err();
-        assert!(err.contains("no new_contract"), "err should mention no new_contract: {err}");
-        assert!(err.contains("no capacity"), "err should carry the server msg: {err}");
+        assert!(
+            err.contains("no new_contract"),
+            "err should mention no new_contract: {err}"
+        );
+        assert!(
+            err.contains("no capacity"),
+            "err should carry the server msg: {err}"
+        );
     }
 
     #[test]
@@ -674,10 +677,7 @@ mod tests {
     #[test]
     fn http_endpoint_parses_port_mapping() {
         let mut ports = std::collections::HashMap::new();
-        ports.insert(
-            "8000/tcp".into(),
-            vec![PortMapping { host_port: 35421 }],
-        );
+        ports.insert("8000/tcp".into(), vec![PortMapping { host_port: 35421 }]);
         let inst = Instance {
             id: 42,
             cur_state: "running".into(),

@@ -18,40 +18,25 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::presigning::PresigningConfig;
-use aws_sdk_s3::{Client, primitives::ByteStream};
+use aws_sdk_s3::{primitives::ByteStream, Client};
 
 /// Object-store operations smid needs. Async-trait via `impl Future`.
 pub trait ObjectStore: Send + Sync {
     /// Put bytes at `key`. Idempotent.
-    fn put(
-        &self,
-        key: &str,
-        data: Vec<u8>,
-    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn put(&self, key: &str, data: Vec<u8>)
+        -> impl std::future::Future<Output = Result<()>> + Send;
 
     /// Get bytes at `key`. Returns `None` if the key does not exist.
-    fn get(
-        &self,
-        key: &str,
-    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send;
+    fn get(&self, key: &str) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send;
 
     /// Check whether `key` exists. Cheaper than `get` for dedup checks.
-    fn head(
-        &self,
-        key: &str,
-    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    fn head(&self, key: &str) -> impl std::future::Future<Output = Result<bool>> + Send;
 
     /// List keys under `prefix`. Returns the full key paths.
-    fn list(
-        &self,
-        prefix: &str,
-    ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send;
+    fn list(&self, prefix: &str) -> impl std::future::Future<Output = Result<Vec<String>>> + Send;
 
     /// Delete the object at `key`. No-op if it doesn't exist.
-    fn delete(
-        &self,
-        key: &str,
-    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn delete(&self, key: &str) -> impl std::future::Future<Output = Result<()>> + Send;
 
     /// Mint a short-lived presigned GET URL for `key`. `ttl` is the
     /// validity window; the AWS SDK caps presigned-URL lifetimes at
@@ -97,11 +82,7 @@ impl S3ObjectStore {
     /// of the sigv4 signature — pass the provider's actual region
     /// (e.g. `us-west-004` for B2 Sacramento, `fsn1` for Hetzner
     /// Falkenstein).
-    pub async fn from_env(
-        endpoint: &str,
-        bucket: impl Into<String>,
-        region: &str,
-    ) -> Result<Self> {
+    pub async fn from_env(endpoint: &str, bucket: impl Into<String>, region: &str) -> Result<Self> {
         let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .endpoint_url(endpoint)
             .region(aws_config::Region::new(region.to_string()))
@@ -123,10 +104,10 @@ impl S3ObjectStore {
     /// The AWS SDK reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` on
     /// its own.
     pub async fn from_s3_env() -> Result<Self> {
-        let endpoint = std::env::var("S3_ENDPOINT")
-            .map_err(|_| anyhow::anyhow!("S3_ENDPOINT not set"))?;
-        let bucket = std::env::var("S3_BUCKET")
-            .map_err(|_| anyhow::anyhow!("S3_BUCKET not set"))?;
+        let endpoint =
+            std::env::var("S3_ENDPOINT").map_err(|_| anyhow::anyhow!("S3_ENDPOINT not set"))?;
+        let bucket =
+            std::env::var("S3_BUCKET").map_err(|_| anyhow::anyhow!("S3_BUCKET not set"))?;
         let region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
         Self::from_env(&endpoint, bucket, &region).await
     }
@@ -167,8 +148,8 @@ impl S3ObjectStore {
     /// chunk uploaded as a part. No `Vec<u8>` of the full file ever
     /// lives in RAM — RSS stays at ~100 MB regardless of file size.
     pub async fn put_file_multipart(&self, key: &str, path: &std::path::Path) -> Result<()> {
-        use std::io::Read as _;
         use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+        use std::io::Read as _;
 
         let part_size: usize = 100 * 1024 * 1024; // 100 MB
         let file_size = std::fs::metadata(path)?.len();
@@ -285,8 +266,7 @@ impl ObjectStore for S3ObjectStore {
             Err(SdkError::ServiceError(svc)) => match svc.err() {
                 GetObjectError::NoSuchKey(_) => Ok(None),
                 other => {
-                    if let Some(raw) = svc.raw().status().as_u16().eq(&404).then_some(()) {
-                        let _ = raw;
+                    if svc.raw().status().as_u16() == 404 {
                         return Ok(None);
                     }
                     Err(anyhow::anyhow!("s3 get {key}: {other:?}"))
@@ -454,19 +434,13 @@ impl ObjectStore for InMemoryObjectStore {
     async fn presigned_url(&self, key: &str, ttl: Duration) -> Result<String> {
         // Tests intercept this; we return a deterministic shape so
         // assertions can match. No actual signing happens.
-        Ok(format!(
-            "in-memory://{key}?ttl={}",
-            ttl.as_secs()
-        ))
+        Ok(format!("in-memory://{key}?ttl={}", ttl.as_secs()))
     }
 
     async fn presigned_put_url(&self, key: &str, ttl: Duration) -> Result<String> {
         // Deterministic shape, distinct from the GET form so tests can
         // tell a PUT beacon URL from a GET fetch URL.
-        Ok(format!(
-            "in-memory-put://{key}?ttl={}",
-            ttl.as_secs()
-        ))
+        Ok(format!("in-memory-put://{key}?ttl={}", ttl.as_secs()))
     }
 }
 

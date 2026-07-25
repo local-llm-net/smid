@@ -36,13 +36,15 @@ impl Algorithm for ApproxMaddnessMatmul {
     }
     fn applicability(&self, _op: &Op, ctx: &Context) -> Applicability {
         if ctx.allow_unvalidated_approx {
-            return Applicability { can_apply: true, reason: None };
+            return Applicability {
+                can_apply: true,
+                reason: None,
+            };
         }
         Applicability {
             can_apply: false,
             reason: Some(
-                "Maddness GPU kernel unvalidated. Enable with --experimental-approx."
-                    .into(),
+                "Maddness GPU kernel unvalidated. Enable with --experimental-approx.".into(),
             ),
         }
     }
@@ -140,7 +142,10 @@ impl Algorithm for ApproxPerformerAttention {
     }
     fn applicability(&self, _op: &Op, ctx: &Context) -> Applicability {
         if ctx.allow_unvalidated_approx {
-            return Applicability { can_apply: true, reason: None };
+            return Applicability {
+                can_apply: true,
+                reason: None,
+            };
         }
         Applicability {
             can_apply: false,
@@ -150,7 +155,9 @@ impl Algorithm for ApproxPerformerAttention {
         }
     }
     fn cost_model(&self, _op: &Op, _target: &Target) -> CostEstimate {
-        CostEstimate { relative_cost: 0.35 }
+        CostEstimate {
+            relative_cost: 0.35,
+        }
     }
     fn error_model(&self, _op: &Op, _weights: &WeightRef) -> ErrorEstimate {
         ErrorEstimate {
@@ -181,13 +188,14 @@ impl Algorithm for ApproxPolynomialAttention {
     }
     fn applicability(&self, _op: &Op, ctx: &Context) -> Applicability {
         if ctx.allow_unvalidated_approx {
-            return Applicability { can_apply: true, reason: None };
+            return Applicability {
+                can_apply: true,
+                reason: None,
+            };
         }
         Applicability {
             can_apply: false,
-            reason: Some(
-                "Polynomial attention kernel unvalidated on GPU. Research spike.".into(),
-            ),
+            reason: Some("Polynomial attention kernel unvalidated on GPU. Research spike.".into()),
         }
     }
     fn cost_model(&self, _op: &Op, _target: &Target) -> CostEstimate {
@@ -231,7 +239,9 @@ impl Algorithm for ApproxTopkMisraGries {
         }
     }
     fn cost_model(&self, _op: &Op, _target: &Target) -> CostEstimate {
-        CostEstimate { relative_cost: 0.15 }
+        CostEstimate {
+            relative_cost: 0.15,
+        }
     }
     fn error_model(&self, _op: &Op, _weights: &WeightRef) -> ErrorEstimate {
         ErrorEstimate {
@@ -344,7 +354,9 @@ mod tests {
     fn approx_pq_applies_to_small_m() {
         let algo = ApproxPqMatmul;
         let op = smid_ir::ops::Op::MatMul(smid_ir::ops::MatMul {
-            m: 1, n: 4096, k: 4096,
+            m: 1,
+            n: 4096,
+            k: 4096,
             a_dtype: smid_ir::ops::DType::F16,
             b_dtype: smid_ir::ops::DType::F16,
             c_dtype: smid_ir::ops::DType::F16,
@@ -355,7 +367,9 @@ mod tests {
         assert!(algo.applicability(&op, &ctx).can_apply);
 
         let op_large = smid_ir::ops::Op::MatMul(smid_ir::ops::MatMul {
-            m: 32, n: 4096, k: 4096,
+            m: 32,
+            n: 4096,
+            k: 4096,
             a_dtype: smid_ir::ops::DType::F16,
             b_dtype: smid_ir::ops::DType::F16,
             c_dtype: smid_ir::ops::DType::F16,
@@ -411,7 +425,9 @@ mod tests {
     #[test]
     fn unvalidated_algorithms_opt_in_via_context() {
         let op = smid_ir::ops::Op::MatMul(smid_ir::ops::MatMul {
-            m: 1, n: 4096, k: 4096,
+            m: 1,
+            n: 4096,
+            k: 4096,
             a_dtype: smid_ir::ops::DType::F16,
             b_dtype: smid_ir::ops::DType::F16,
             c_dtype: smid_ir::ops::DType::F16,
