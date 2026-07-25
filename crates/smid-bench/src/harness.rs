@@ -248,26 +248,43 @@ pub struct ReproProtocol {
 }
 
 impl ReproProtocol {
-    /// Default protocol for H100 SXM 80GB.
-    pub fn h100() -> Self {
+    fn nvidia_gpu(gpu_sku: impl Into<String>) -> Self {
         Self {
             warm_up_runs: 2,
             measured_runs: 3,
-            gpu_sku: "h100-sxm-80gb".into(),
+            gpu_sku: gpu_sku.into(),
             cuda_version: "12.6".into(),
             driver_version: "560.35.03".into(),
         }
     }
 
+    /// Default protocol for H100 SXM 80GB.
+    pub fn h100() -> Self {
+        Self::nvidia_gpu("h100-sxm-80gb")
+    }
+
     /// Default protocol for H200 SXM 141GB.
     pub fn h200() -> Self {
-        Self {
-            warm_up_runs: 2,
-            measured_runs: 3,
-            gpu_sku: "h200-sxm-141gb".into(),
-            cuda_version: "12.6".into(),
-            driver_version: "560.35.03".into(),
-        }
+        Self::nvidia_gpu("h200-sxm-141gb")
+    }
+
+    /// Protocol for A100 SXM 80GB.
+    pub fn a100_80gb() -> Self {
+        Self::nvidia_gpu("a100-sxm-80gb")
+    }
+
+    /// Protocol for A100 SXM 40GB.
+    pub fn a100_40gb() -> Self {
+        Self::nvidia_gpu("a100-sxm-40gb")
+    }
+
+    /// Diagnostic protocol for an unpinned CUDA spot SKU.
+    ///
+    /// Release claims must use a concrete SKU; this preserves the campaign's
+    /// honest `any-cuda-spot` label for smoke runs rather than misreporting it
+    /// as H100.
+    pub fn any_cuda_spot() -> Self {
+        Self::nvidia_gpu("any-cuda-spot")
     }
 
     /// Protocol for Granite Rapids (Intel AMX).
@@ -543,6 +560,15 @@ mod tests {
 
         let p = ReproProtocol::graviton4();
         assert_eq!(p.gpu_sku, "graviton4.48xl");
+    }
+
+    #[test]
+    fn gpu_repro_protocols_preserve_exact_sku() {
+        assert_eq!(ReproProtocol::h100().gpu_sku, "h100-sxm-80gb");
+        assert_eq!(ReproProtocol::h200().gpu_sku, "h200-sxm-141gb");
+        assert_eq!(ReproProtocol::a100_80gb().gpu_sku, "a100-sxm-80gb");
+        assert_eq!(ReproProtocol::a100_40gb().gpu_sku, "a100-sxm-40gb");
+        assert_eq!(ReproProtocol::any_cuda_spot().gpu_sku, "any-cuda-spot");
     }
 
     #[test]

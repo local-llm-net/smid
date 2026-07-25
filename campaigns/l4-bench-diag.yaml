@@ -5,7 +5,8 @@ name: l4-bench-diag
 # hang where "onstart.log: absent" recurred. Bounds a hang to one instance
 # (~$2.30) instead of two. If this job passes, run the full l4-bench.yaml
 # for the long-context-decode workload too.
-# Operator-approved (bright line #4): single live L4 run for diagnosis.
+# Bright line #4 applies to every live invocation: validate with --dry-run,
+# then obtain fresh operator approval before provisioning.
 #
 # 2026-06-29: switched the GPU SKU from h100-sxm-80gb to a100-sxm-80gb
 # after 3 consecutive H100 spot hosts died mid-bench (#15 glibc, #16
@@ -13,8 +14,9 @@ name: l4-bench-diag
 # bad state. A100-80GB has the same BF16/WMMA path (sm_80 PTX, both
 # devices), 75 GB usable HBM (vs 80 GB on H100), and a more available
 # pool. bid_ceiling $1.50/h × ~30min = ~$0.75/run (under the $5 ceiling).
-# The repro protocol (ReproProtocol::h100) is unchanged — the L4
-# protocol is just warm_up + measured_run counts, not GPU-specific.
+# The bench now selects ReproProtocol::a100_80gb for this target so the
+# report cites the hardware actually rented. Warm-up/measured-run counts
+# remain identical to the H100 protocol.
 models:    ["Qwen/Qwen2.5-7B-Instruct"]
 gpus:      ["a100-sxm-80gb"]
 workloads: ["chat-mixed"]

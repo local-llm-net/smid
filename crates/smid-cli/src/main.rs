@@ -98,7 +98,8 @@ enum Commands {
         /// Workload name (chat-mixed, long-context-decode, long-prefill, throughput-batch-8)
         #[arg(long, default_value = "chat-mixed")]
         workload: String,
-        /// Target GPU SKU for reproducibility protocol
+        /// Target GPU SKU for reproducibility protocol (h100-sxm-80gb,
+        /// h200-sxm-141gb, a100-sxm-80gb, a100-sxm-40gb, any-cuda-spot)
         #[arg(long, default_value = "h100-sxm-80gb")]
         target: String,
         /// HuggingFace model id the baselines serve (e.g.
@@ -2810,6 +2811,67 @@ async fn spawn_smid_serve_subprocess(
     Ok(child)
 }
 
+fn parse_benchmark_baselines(
+    baselines: &str,
+    model_id: &str,
+) -> Result<Vec<smid_bench::Baseline>> {
+    let names: Vec<&str> = baselines
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        anyhow::bail!(
+            "at least one benchmark baseline is required (supported: vllm, sglang, trt-llm)"
+        );
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut parsed = Vec::with_capacity(names.len());
+    for name in names {
+        if !seen.insert(name) {
+            anyhow::bail!("duplicate benchmark baseline '{name}'");
+        }
+        let baseline = match name {
+            "vllm" => smid_bench::Baseline::vllm(model_id),
+            "sglang" => smid_bench::Baseline::sglang(model_id),
+            "trt-llm" => smid_bench::Baseline::trt_llm(),
+            other => anyhow::bail!(
+                "unknown benchmark baseline '{other}' (supported: vllm, sglang, trt-llm)"
+            ),
+        };
+        parsed.push(baseline);
+    }
+    Ok(parsed)
+}
+
+fn parse_benchmark_workload(workload: &str) -> Result<smid_bench::Workload> {
+    match workload {
+        "chat-mixed" => Ok(smid_bench::Workload::chat_mixed()),
+        "long-context-decode" => Ok(smid_bench::Workload::long_context_decode()),
+        "long-prefill" => Ok(smid_bench::Workload::long_prefill()),
+        "throughput-batch-8" => Ok(smid_bench::Workload::throughput_batch_8()),
+        other => anyhow::bail!(
+            "unknown benchmark workload '{other}' (supported: chat-mixed, \
+             long-context-decode, long-prefill, throughput-batch-8)"
+        ),
+    }
+}
+
+fn benchmark_protocol_for_target(target: &str) -> Result<smid_bench::ReproProtocol> {
+    match target {
+        "h100-sxm-80gb" => Ok(smid_bench::ReproProtocol::h100()),
+        "h200-sxm-141gb" => Ok(smid_bench::ReproProtocol::h200()),
+        "a100-sxm-80gb" => Ok(smid_bench::ReproProtocol::a100_80gb()),
+        "a100-sxm-40gb" => Ok(smid_bench::ReproProtocol::a100_40gb()),
+        "any-cuda-spot" => Ok(smid_bench::ReproProtocol::any_cuda_spot()),
+        other => anyhow::bail!(
+            "unknown benchmark target '{other}' (supported: h100-sxm-80gb, \
+             h200-sxm-141gb, a100-sxm-80gb, a100-sxm-40gb, any-cuda-spot)"
+        ),
+    }
+}
+
 async fn cmd_bench(
     binary: PathBuf,
     baselines: String,
@@ -2819,13 +2881,22 @@ async fn cmd_bench(
 ) -> Result<()> {
     tracing::info!("benchmarking binary: {} with baselines: {}", binary.display(), baselines);
 
+    // Validate the cheap CLI selectors before opening a multi-GB artifact or
+    // spawning anything. A typo must fail before it can consume benchmark
+    // setup time or silently substitute a different experiment.
+    let workload = parse_benchmark_workload(&workload)?;
+    let protocol = benchmark_protocol_for_target(&target)?;
+    let _ = parse_benchmark_baselines(&baselines, "__validation_only__")?;
+
     // Parse the .smid binary ONLY to extract the embedded model name (we
-    // don't keep the 15+ GB of weights in memory — the subprocess will mmap
-    // the file itself). Drop everything else immediately.
+    // don't keep the 15+ GB of weights in memory — both this metadata probe
+    // and the subprocess use mmap). Drop the probe mapping immediately.
     let model_name = {
-        let bytes = std::fs::read(&binary)?;
-        tracing::info!("loaded .smid binary ({} bytes) for model-name probe", bytes.len());
-        let archive = smid_ir::binary::SmidBinaryArchive::parse(&bytes)?;
+        let archive = smid_ir::binary::SmidBinaryArchive::open(&binary)?;
+        tracing::info!(
+            "mmap'd .smid binary ({} bytes) for model-name probe",
+            std::fs::metadata(&binary).map(|metadata| metadata.len()).unwrap_or(0)
+        );
         archive.metadata().model_name.to_string()
     };
 
@@ -2835,37 +2906,7 @@ async fn cmd_bench(
     // `--model-id` wasn't passed (local-only; the L4 onstart always exports it).
     let model_id = model_id.unwrap_or_else(|| model_name.clone());
 
-    let baseline_list: Vec<smid_bench::Baseline> = baselines
-        .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|name| match name {
-            "vllm" => smid_bench::Baseline::vllm(&model_id),
-            "sglang" => smid_bench::Baseline::sglang(&model_id),
-            "trt-llm" => smid_bench::Baseline::trt_llm(),
-            other => {
-                tracing::warn!("unknown baseline '{}', using vllm as fallback", other);
-                smid_bench::Baseline::vllm(&model_id)
-            }
-        })
-        .collect();
-
-    let workload = match workload.as_str() {
-        "chat-mixed" => smid_bench::Workload::chat_mixed(),
-        "long-context-decode" => smid_bench::Workload::long_context_decode(),
-        "long-prefill" => smid_bench::Workload::long_prefill(),
-        "throughput-batch-8" => smid_bench::Workload::throughput_batch_8(),
-        _ => {
-            tracing::warn!("unknown workload '{}', using chat-mixed", workload);
-            smid_bench::Workload::chat_mixed()
-        }
-    };
-
-    let protocol = if target.contains("h200") {
-        smid_bench::ReproProtocol::h200()
-    } else {
-        smid_bench::ReproProtocol::h100()
-    };
+    let baseline_list = parse_benchmark_baselines(&baselines, &model_id)?;
 
     // Spawn the smid server as a CHILD PROCESS, not a tokio task in this
     // process. A tokio task shares the parent's CUDA context — `CudaDevice`
@@ -3360,6 +3401,59 @@ mod onstart_tests {
         assert!(s.contains("/v1/chat/completions"), "L3 lost its chat probe:\n{s}");
         assert!(s.contains("fail_capture"), "L3 lost its fail_capture trap:\n{s}");
         assert!(!s.contains("unsupported layer"), "L3 hit the defensive stub:\n{s}");
+    }
+}
+
+#[cfg(test)]
+mod bench_config_tests {
+    use super::{
+        benchmark_protocol_for_target, parse_benchmark_baselines, parse_benchmark_workload,
+    };
+
+    #[test]
+    fn benchmark_baselines_are_strict_and_deduplicated() {
+        let parsed =
+            parse_benchmark_baselines("vllm, sglang", "Qwen/Qwen2.5-7B-Instruct").unwrap();
+        assert_eq!(
+            parsed.iter().map(|baseline| baseline.name.as_str()).collect::<Vec<_>>(),
+            vec!["vllm", "sglang"]
+        );
+
+        assert!(parse_benchmark_baselines("", "model").is_err());
+        assert!(parse_benchmark_baselines("vllm,vllm", "model").is_err());
+        let err = parse_benchmark_baselines("vllm,typo", "model").unwrap_err();
+        assert!(err.to_string().contains("unknown benchmark baseline 'typo'"));
+    }
+
+    #[test]
+    fn benchmark_workloads_are_strict_and_preserve_batch_size() {
+        assert_eq!(parse_benchmark_workload("chat-mixed").unwrap().batch_size, 1);
+        assert_eq!(
+            parse_benchmark_workload("throughput-batch-8")
+                .unwrap()
+                .batch_size,
+            8
+        );
+        let err = parse_benchmark_workload("throughput-batch-80").unwrap_err();
+        assert!(err.to_string().contains("unknown benchmark workload"));
+    }
+
+    #[test]
+    fn benchmark_protocol_cites_the_requested_gpu_sku() {
+        for target in [
+            "h100-sxm-80gb",
+            "h200-sxm-141gb",
+            "a100-sxm-80gb",
+            "a100-sxm-40gb",
+            "any-cuda-spot",
+        ] {
+            assert_eq!(
+                benchmark_protocol_for_target(target).unwrap().gpu_sku,
+                target
+            );
+        }
+        let err = benchmark_protocol_for_target("a100-smx-80gb").unwrap_err();
+        assert!(err.to_string().contains("unknown benchmark target"));
     }
 }
 
