@@ -49,20 +49,20 @@ name: l4-bench
 # search filter.
 #
 # Cost ceilings — HIGHER than L1/L2/L3 (justification):
-#   * max_cost_per_job_usd = 5.00
+#   * max_cost_per_job_usd = 10.00
 #       An H100 SXM 80GB spot is ~$2-4/hr; a single baseline or smid
-#       benchmark run fits in well under $5. The L4 layer budget caps the
-#       effective per-job ceiling at min(5.00, L4.budget_usd()=10.0) = $5.00
+#       benchmark run normally fits in well under $10. The L4 layer budget
+#       caps the effective per-job ceiling at
+#       min(10.00, L4.budget_usd()=10.0) = $10.00
 #       (campaign.rs jobs() applies the layer clamp). L1/L2/L3 run at
-#       $0.30/$0.30/$0.50 per job; $5.00 is ~10-16x those, reflecting that
+#       $0.30/$0.30/$0.50 per job; $10.00 is ~20-33x those, reflecting that
 #       L4 is the expensive, long, headline benchmark.
-#   * max_cost_per_session_usd = 40.00
+#   * max_cost_per_session_usd = 60.00
 #       The matrix is 1 model x 1 GPU x 2 workloads x 1 layer = 2 campaign
-#       cells, but each cell exercises 3 stacks (smid + 2 baselines: vLLM,
-#       SGLang; TRT-LLM deferred), so a full session is ~6 benchmark runs.
-#       At $5.00/job that is ~$30; the $40 ceiling keeps headroom for a
-#       mid-run preemption re-try. The Phase-1 default is $20.00
-#       (campaign.rs); L4 needs 2x that.
+#       cells. Each cell exercises smid plus its baseline inside one rented
+#       instance, so this exact plan still has a hard aggregate job ceiling
+#       of $20. The $60 session guard leaves room for explicitly approved
+#       retries or a later widened matrix without bypassing SpendTracker.
 #   * max_wall_s = 3600
 #       1 hour per job is enough for warmup + throughput sweep + MMLU
 #       eval. The L4 layer wall cap is 7200 s; the job clamp picks
@@ -90,8 +90,8 @@ gpus:      ["h100-sxm-80gb"]
 workloads: ["chat-mixed", "long-context-decode"]
 layers:    ["L4"]
 component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines"]
-max_cost_per_job_usd:     5.00
-max_cost_per_session_usd: 40.00
+max_cost_per_job_usd:     10.00
+max_cost_per_session_usd: 60.00
 idle_timeout_s: 600
 max_wall_s:     3600
 allow_on_demand: true

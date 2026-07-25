@@ -44,8 +44,10 @@ pub struct Campaign {
     /// Object-store region tag (e.g. `fsn1`). Reported in telemetry.
     #[serde(default = "default_region")]
     pub region: String,
-    /// Optional Hetzner bucket override (otherwise read from
-    /// `HETZNER_S3_BUCKET`).
+    /// Optional S3-compatible bucket for campaign inputs and outputs.
+    ///
+    /// The live orchestrator selects this bucket instead of `S3_BUCKET` and
+    /// verifies the binary/model inputs exist before calling the provider.
     #[serde(default)]
     pub bucket: Option<String>,
     /// Existing Vast.ai persistent volume to attach at `/workspace`.

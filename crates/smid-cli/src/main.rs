@@ -743,6 +743,9 @@ async fn cmd_orchestrate(
     if !only_tags.is_empty() {
         jobs.retain(|j| j.matches_tags(&only_tags));
     }
+    if jobs.is_empty() {
+        anyhow::bail!("campaign filters selected zero jobs; refusing an empty live plan");
+    }
 
     println!("# Campaign: {}", campaign.name);
     println!("- region: {}", campaign.region);
@@ -820,10 +823,16 @@ async fn cmd_orchestrate(
         .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
         .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?;
     let s3_endpoint = std::env::var("S3_ENDPOINT").context("S3_ENDPOINT not set")?;
-    let s3_bucket = std::env::var("S3_BUCKET").context("S3_BUCKET not set")?;
+    let env_s3_bucket = std::env::var("S3_BUCKET").context("S3_BUCKET not set")?;
+    let s3_bucket = campaign.bucket.clone().unwrap_or(env_s3_bucket);
     let s3_region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into());
 
-    let storage = open_storage().await?;
+    // `campaign.bucket` is an actual storage selector, not a telemetry-only
+    // label. Construct the client against that bucket so a credential copied
+    // from another project cannot silently send run markers to the wrong
+    // namespace.
+    let storage =
+        smid_storage::S3ObjectStore::from_env(&s3_endpoint, &s3_bucket, &s3_region).await?;
     let coordinator = vastai_provider::RunCoordinator::new();
 
     let smid_binary_key = binary_key_override
@@ -833,6 +842,18 @@ async fn cmd_orchestrate(
              Run `smid storage upload-binary --binary <path>` to publish a binary first."
         ))?;
     let smid_model_key = campaign.smid_model_key.clone();
+    preflight_campaign_artifacts(
+        &storage,
+        &smid_binary_key,
+        smid_model_key.as_deref(),
+        jobs.iter().any(|job| {
+            matches!(
+                job.layer,
+                smid_orchestrate::TestLayer::L3 | smid_orchestrate::TestLayer::L4
+            )
+        }),
+    )
+    .await?;
 
     let container_image = campaign
         .container_image
@@ -1489,6 +1510,33 @@ echo "[$(date -u +%FT%TZ)] done"
         gpu_sku = ctx.gpu_sku,
         model_id = ctx.model_id,
     )
+}
+
+/// Verify every immutable input before the provider can search or provision.
+///
+/// A missing key normally fails much later inside a paid onstart. Keeping this
+/// check host-side turns wrong-bucket and stale-campaign mistakes into a
+/// zero-cost error.
+async fn preflight_campaign_artifacts<S: smid_storage::ObjectStore>(
+    storage: &S,
+    binary_key: &str,
+    model_key: Option<&str>,
+    model_required: bool,
+) -> Result<()> {
+    if !storage.head(binary_key).await? {
+        anyhow::bail!("campaign binary artifact is absent from the selected bucket: {binary_key}");
+    }
+
+    if model_required {
+        let model_key = model_key.context("L3/L4 campaign requires smid_model_key")?;
+        if !storage.head(model_key).await? {
+            anyhow::bail!(
+                "campaign model artifact is absent from the selected bucket: {model_key}"
+            );
+        }
+    }
+
+    Ok(())
 }
 
 async fn open_storage() -> Result<smid_storage::S3ObjectStore> {
@@ -3357,9 +3405,42 @@ async fn cmd_lora() -> Result<()> {
 
 #[cfg(test)]
 mod onstart_tests {
-    use super::{orchestrate_onstart_script, OnstartStorage};
+    use super::{orchestrate_onstart_script, preflight_campaign_artifacts, OnstartStorage};
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
+    use smid_storage::{backend::InMemoryObjectStore, ObjectStore};
+
+    #[tokio::test]
+    async fn artifact_preflight_rejects_missing_inputs_before_provisioning() {
+        let storage = InMemoryObjectStore::new();
+        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("binary artifact is absent"));
+
+        storage.put("artifacts/bin", vec![1]).await.unwrap();
+        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", None, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("requires smid_model_key"));
+
+        let err =
+            preflight_campaign_artifacts(&storage, "artifacts/bin", Some("artifacts/model"), true)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("model artifact is absent"));
+    }
+
+    #[tokio::test]
+    async fn artifact_preflight_accepts_complete_content_addressed_inputs() {
+        let storage = InMemoryObjectStore::new();
+        storage.put("artifacts/bin", vec![1]).await.unwrap();
+        storage.put("artifacts/model", vec![2]).await.unwrap();
+
+        preflight_campaign_artifacts(&storage, "artifacts/bin", Some("artifacts/model"), true)
+            .await
+            .unwrap();
+    }
 
     fn ctx(layer: TestLayer, workload: &str, gpu_sku: &str) -> JobContext {
         ctx_with_model(layer, workload, gpu_sku, "Qwen/Qwen2.5-7B-Instruct")

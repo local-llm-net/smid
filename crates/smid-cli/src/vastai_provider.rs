@@ -325,6 +325,24 @@ pub fn sku_to_vastai(sku: &str) -> SkuMapping {
     }
 }
 
+fn effective_market_ceiling(
+    mapping: SkuMapping,
+    requested_dollars_per_hour: f64,
+    fallback_bid_dollars_per_hour: f64,
+    on_demand: bool,
+) -> f64 {
+    if on_demand {
+        // Per-SKU ceilings are spot-bid recommendations. Applying one to
+        // on-demand makes a raised campaign guard inert and can filter out
+        // every stable offer before provisioning.
+        requested_dollars_per_hour
+    } else {
+        mapping
+            .bid_ceiling_dph
+            .unwrap_or(fallback_bid_dollars_per_hour)
+    }
+}
+
 impl Provider for VastAiProvider {
     async fn provision(&self, request: ProvisionRequest) -> Result<ProvisionedInstance> {
         // Translate gpu_sku → vast.ai gpu_name filter and effective
@@ -336,7 +354,12 @@ impl Provider for VastAiProvider {
         // per-job dollar ceiling regardless of bid.
         let mapping = sku_to_vastai(&request.gpu_sku);
         let gpu_filter = mapping.gpu_name.map(str::to_string);
-        let effective_bid = mapping.bid_ceiling_dph.unwrap_or(self.bid_ceiling_dph);
+        let effective_ceiling = effective_market_ceiling(
+            mapping,
+            request.max_dollars_per_hour,
+            self.bid_ceiling_dph,
+            request.allow_on_demand,
+        );
         let min_cuda = mapping.min_cuda;
         let min_inet_down = mapping.min_inet_down;
         let volume = if let Some(raw_id) = request.volume_id.as_deref() {
@@ -349,7 +372,7 @@ impl Provider for VastAiProvider {
         let query = SearchQuery {
             gpu_name: gpu_filter,
             verified: Some(true),
-            max_dph: Some(effective_bid),
+            max_dph: Some(effective_ceiling),
             min_gpu_count: Some(1),
             min_cuda,
             min_inet_down,
@@ -398,7 +421,7 @@ impl Provider for VastAiProvider {
             // leave the instance `stopped` (the host couldn't provision
             // 200 GB), while 16 GB booted fine on the same SKU.
             disk_gb: if ctx.layer == TestLayer::L4 { 80 } else { 16 },
-            price_bid: (!request.allow_on_demand).then_some(effective_bid),
+            price_bid: (!request.allow_on_demand).then_some(effective_ceiling),
             env: BTreeMap::new(),
             label: Some(format!("smid-{}", ctx.run_id)),
             runtype: Some("ssh".into()),
@@ -522,6 +545,14 @@ mod sku_tests {
         let m = sku_to_vastai("RTX 4090");
         assert_eq!(m.gpu_name, Some("RTX 4090"));
         assert!(m.bid_ceiling_dph.is_none());
+    }
+
+    #[test]
+    fn raised_on_demand_guard_is_not_clamped_by_spot_recommendation() {
+        let mapping = sku_to_vastai("h100-sxm-80gb");
+        assert_eq!(mapping.bid_ceiling_dph, Some(2.50));
+        assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, true), 10.0);
+        assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, false), 2.50);
     }
 
     #[test]
