@@ -25,7 +25,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.79"
 authors = ["Neul Labs <hello@neul-labs.com>"]
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
 repository = "https://github.com/neul-labs/smid"
 
 [workspace.dependencies]

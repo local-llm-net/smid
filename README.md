@@ -1,64 +1,171 @@
 # Smid
 
-> **Status:** pre-alpha. No code yet — this repository is the design and roadmap for what we're about to build. The first commit lives in [docs/roadmap/phase-0-foundation.md](docs/roadmap/phase-0-foundation.md).
+Smid is a research-stage, ahead-of-time inference compiler written in Rust.
+It specializes a frozen model checkpoint for fixed shapes, weights, and target
+hardware, then packages the result as a self-contained `.smid` artifact served
+through an OpenAI-compatible API.
 
-**Smid** is a Rust ahead-of-time inference compiler. You hand it a frozen model checkpoint and a target hardware SKU; it hands you back a single self-contained binary in which the model has been compiled, structurally analyzed, approximated where calibration permits, fused, and code-generated for *that specific deployment*.
+> **Status (July 2026): active prototype.** The 17-crate pipeline is implemented
+> and the workspace test suite is green. The exact-execution path has passed
+> live GPU validation through L3 (serve + probe). The matched-quality L4
+> benchmark is still open, so Smid does **not** yet claim a measured production
+> speedup. Approximate algorithms remain gated until empirical validation.
 
-The thesis: production stacks (TensorRT-LLM, vLLM, SGLang, llama.cpp) leave **3–5× cost-per-token on the table** because they treat each operation as parametric over arbitrary inputs and each weight tensor as opaque. For a deployed model, neither is true. Shapes are fixed, weights are fixed, hardware is fixed, compile budget is unlimited. Specializing on all of that — and substituting approximate algorithms wherever a calibration set says it's safe — closes the gap.
+## Why Smid
 
-## What you get
+General-purpose inference engines must support changing models, shapes, and
+hardware. A deployed model fixes all three. Smid explores how much of that
+generality tax can be removed when compilation may:
 
-- **Per-tile algorithmic substitution.** Each operation has multiple implementations registered against it. The compiler picks the cheapest one whose output matches the exact version within a calibrated per-op error budget. Maddness LUT matmul, sparse + low-rank decompositions, Performer-style linear attention, polynomial softmax, approximate top-k sampling — selected per-tile, not globally.
-- **Megakernel fusion.** Entire transformer blocks compiled to single kernels with weights baked in as constants. Activations never touch HBM/RAM during the fused region.
-- **Target-parameterized.** Same analysis pipeline, separate algorithm libraries and code generators per target. NVIDIA H100/H200/A100/L40S/B200 and modern x86 (AMX on Intel Sapphire/Emerald/Granite, AVX-512 on AMD Genoa/Bergamo/Turin) and ARM (Graviton 3/4) are all in scope from v0.4. AMD MI300X and GB200 NVL72 are post-GA.
-- **Zero-copy on-disk.** IR, analysis bundles, and the final `.smid` binary are content-addressed [rkyv](https://rkyv.org/) archives, mmap-loaded at runtime. Recompiles cache aggressively against checkpoint hashes.
-- **Continuous baselines.** Every Smid build reports throughput / latency / quality / `$/M-token` against pinned versions of TensorRT-LLM, vLLM, SGLang, and llama.cpp on the same hardware. Speedup claims that don't cite the baseline tag, the SKU, the workload, and the matched-quality threshold do not ship.
+- analyze weight structure and sensitivity offline;
+- choose implementations per operation and tile under explicit error budgets;
+- fuse transformer regions and specialize kernels for one hardware SKU;
+- emit a content-addressed, mmap-loaded deployment artifact; and
+- continuously compare throughput, latency, quality, and cost against pinned
+  baselines on the same hardware.
 
-## How it fits together
+The long-term hypothesis is a 3–5× cost-per-token improvement. It is a research
+target, not a current benchmark result. Performance claims only ship with a
+pinned baseline, exact SKU, workload, quality threshold, and raw run artifact.
 
+## What works today
+
+| Area | Current state |
+|---|---|
+| Ingestion and IR | Safetensors ingestion, normalized IR, rkyv archives, content-addressed caching; GGUF is detected but not yet ingested |
+| Analysis and selection | Weight-structure analysis, exact algorithm selection, explicit opt-in for unvalidated approximations |
+| CUDA path | Weight-specialized code generation, fused regions, BF16/FP16 WMMA execution |
+| Runtime | Scheduler, paged KV cache, streaming chat completions, `/health`, `/v1/models`, and OpenAI-compatible serving |
+| Validation | L0 smoke, L1 kernel checks, L2 graph fingerprints, and L3 serve + probe validated on rented GPUs |
+| Benchmarking | vLLM/SGLang process baselines, strict workload/SKU selection, concurrent batch measurement, TTFT and token throughput |
+| Operations | Cost-capped vast.ai campaigns, object-store artifacts, heartbeats, failure captures, offline replay, and spend telemetry |
+
+The main gap is L4: a clean, matched-quality Qwen2.5-7B measurement against
+pinned vLLM and SGLang baselines. See the
+[research-to-reality map](docs/development/progress-analysis.md) for the
+detailed, intentionally candid assessment.
+
+## Quick start
+
+Smid requires Rust 1.79 or newer. A CUDA toolkit is optional for the local CPU
+smoke path.
+
+```bash
+git clone https://github.com/neul-labs/smid.git
+cd smid
+cargo build -p smid-cli
+cargo test --workspace
+cargo run -p smid-cli -- component-tests smoke
 ```
-[ Frozen Model Checkpoint ]
-         ↓
-[ 1. Ingestion ]         parse checkpoint, extract graph, normalize ops
-         ↓
-[ 2. Analysis ]          weight structure + per-tile sensitivity
-         ↓
-[ 3. Selection ]         per-op algorithm choice under error budget
-         ↓
-[ 4. Compilation ]       schedule, fuse, codegen
-         ↓
-[ 5. Packaging ]         link runtime, produce binary
-         ↓
-[ Smid Binary ]
-         ↓
-[ Runtime ]              load, serve OpenAI-compatible API, observe
+
+Inspect the complete CLI:
+
+```bash
+cargo run -p smid-cli -- --help
 ```
 
-Stages 1–4 run offline (target-aware, calibration-set-driven, hours of compile budget). Stage 5 produces the deployable artifact. The runtime is intentionally thin — all meaningful decisions happen at compile time.
+The compiler/runtime flow is:
 
-## Reading order
+```bash
+smid ingest \
+  --checkpoint ./model \
+  --out ./cache
 
-1. [docs/00-vision.md](docs/00-vision.md) — the thesis, the wins, what we're not doing.
-2. [docs/01-architecture.md](docs/01-architecture.md) — the 5-stage pipeline in one page.
-3. [docs/roadmap/README.md](docs/roadmap/README.md) — phases × swimlanes; what gets built when.
-4. Pick the lane that interests you:
-   - **Frontend & IR:** [docs/02-ir.md](docs/02-ir.md), [docs/03-ingestion.md](docs/03-ingestion.md)
-   - **Algorithms & Analysis:** [docs/04-analysis.md](docs/04-analysis.md), [docs/05-algorithm-library.md](docs/05-algorithm-library.md), [docs/06-selection.md](docs/06-selection.md)
-   - **Codegen & Backends:** [docs/07-compilation.md](docs/07-compilation.md), [docs/targets/README.md](docs/targets/README.md)
-   - **Runtime, Infra & Tooling:** [docs/08-runtime.md](docs/08-runtime.md), [docs/development/README.md](docs/development/README.md)
+smid analyze \
+  --ir ./cache/module.smid-ir \
+  --checkpoint ./model \
+  --target h100-sxm-80gb
 
-The hardware target list and commercial ranking is in [docs/targets/hardware-matrix.md](docs/targets/hardware-matrix.md).
+smid select \
+  --bundle ./cache/module.smid-analysis \
+  --target h100-sxm-80gb
 
-## Tooling
+smid compile \
+  --checkpoint ./model \
+  --target h100-sxm-80gb \
+  --out ./build \
+  --name my-model
 
-Rust, end to end. [`rkyv`](https://rkyv.org/) for zero-copy IR / bundle / binary serialization. [`sled`](https://github.com/spacejam/sled) (behind a `BlobStore` trait so we can swap to `redb` if it stays stale) for the analysis cache. [`cudarc`](https://github.com/coreylowman/cudarc) for the GPU runtime path; `nvcc` + CUTLASS templates for AOT-emitted kernels. [Cranelift](https://cranelift.dev/) for CPU codegen v0, with a planned escalation to `clang -O3 -march=native` via emitted `.c` for AVX-512 / AMX hot kernels. [`axum`](https://github.com/tokio-rs/axum) + [`tokio`](https://tokio.rs/) for the OpenAI-compatible serving layer.
+smid serve \
+  --binary ./build/model.smid \
+  --addr 127.0.0.1:3000
+```
 
-CI uses [vast.ai](https://vast.ai) for GPU testing (cheapest CUDA spot) and AWS spot + Latitude.sh for CPU on-demand. Artifacts flow through [Cloudflare R2](https://developers.cloudflare.com/r2/) ($0 egress is decisive at our scale). The lead metric is `$/successful-test`. The hard invariant is that rented hardware is never idle — see [docs/development/cost-model.md](docs/development/cost-model.md).
+Unvalidated approximate algorithms are disabled by default. Enabling them
+requires the explicit `smid compile --experimental-approx` flag.
 
-## License
+## Architecture
 
-TBD. Smid is a moat; the license model is a strategic decision being deferred until we know what we have. See [LICENSE](LICENSE) for the placeholder and [docs/adr/](docs/adr/) for related discussion.
+```text
+checkpoint
+    │
+    ▼
+ingestion ──► normalized IR ──► analysis bundle
+                                      │
+                                      ▼
+                              algorithm selection
+                                      │
+                                      ▼
+                         schedule + fusion + codegen
+                                      │
+                                      ▼
+                               .smid artifact
+                                      │
+                                      ▼
+                          thin serving runtime / API
+```
+
+Stages before serving run offline and may use a large compile budget.
+Deployment loads a versioned archive containing model metadata, tokenizer
+assets, IR, weights, schedules, and generated code.
+
+## Benchmark discipline
+
+`smid bench` rejects unknown baselines, workloads, and target protocols rather
+than silently falling back to defaults. A benchmark records aggregate generated
+tokens over wall time and request-level time to first token; failed or partial
+batches fail the run.
+
+Supported workload names are:
+
+- `chat-mixed`
+- `long-context-decode`
+- `long-prefill`
+- `throughput-batch-8`
+
+Supported reproducibility targets are `h100-sxm-80gb`, `h200-sxm-141gb`,
+`a100-sxm-80gb`, `a100-sxm-40gb`, and `any-cuda-spot`.
+
+GPU campaigns have a separate spend confirmation guard. Dry-run expansion does
+not provision hardware:
+
+```bash
+smid orchestrate --campaign campaigns/l4-bench-diag.yaml --dry-run
+```
+
+See the [autonomous loop](docs/development/autonomous-loop.md) for the L0–L4
+validation ladder and its operational safety rules.
+
+## Repository guide
+
+1. [Vision and falsifiable thesis](docs/00-vision.md)
+2. [Architecture](docs/01-architecture.md)
+3. [Roadmap](docs/roadmap/README.md)
+4. [Local development](docs/development/local-development.md)
+5. [Current progress](progress/CURRENT.md)
+6. [Failure catalog](docs/development/failure-catalog.md)
+
+The crate ownership map and current CLI reference live in
+[docs/development/autonomous-loop.md](docs/development/autonomous-loop.md).
 
 ## Contributing
 
-There's nothing to contribute *to* yet. If you want to follow along: read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/development/README.md](docs/development/README.md). When code starts landing in Phase 0, the lane structure in [docs/roadmap/README.md](docs/roadmap/README.md) is how you find an entry point.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and run
+`cargo test --workspace` before submitting changes. Changes that affect public
+engine APIs, IR compatibility, selection semantics, or paid-provider behavior
+need explicit review.
+
+## License
+
+The final license has not been selected. Until it is, all rights are reserved;
+see [LICENSE](LICENSE).
