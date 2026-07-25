@@ -541,22 +541,33 @@ struct ListInstancesResponse {
     instances: Vec<AccountInstance>,
 }
 
+/// Vast occasionally returns JSON `null` for optional scalar fields instead
+/// of omitting them. `#[serde(default)]` only handles a missing key, so make
+/// both representations resolve to the Rust type's default.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Minimal account inventory row returned by `GET /instances`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct AccountInstance {
     /// Vast contract/instance identifier.
     pub id: i64,
     /// User-provided instance label.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub label: String,
     /// Provider's high-level lifecycle status.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub actual_status: String,
     /// Lower-level container state, when present.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cur_state: String,
     /// Current total hourly charge.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub dph_total: f64,
 }
 
@@ -579,7 +590,7 @@ pub struct Volume {
     /// Physical machine that hosts the volume.
     pub machine_id: i64,
     /// Provider-reported lifecycle state.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
 }
 
@@ -804,6 +815,24 @@ mod tests {
         assert_eq!(parsed.instances[0].label, "smid-run");
         assert_eq!(parsed.instances[0].state(), "running");
         assert_eq!(parsed.instances[0].dph_total, 2.8);
+    }
+
+    #[test]
+    fn list_instances_response_accepts_provider_nulls() {
+        let parsed: ListInstancesResponse = serde_json::from_str(
+            r#"{"instances":[{"id":77,"label":null,"actual_status":null,"cur_state":null,"dph_total":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.instances,
+            vec![AccountInstance {
+                id: 77,
+                label: String::new(),
+                actual_status: String::new(),
+                cur_state: String::new(),
+                dph_total: 0.0,
+            }]
+        );
     }
 
     #[test]
