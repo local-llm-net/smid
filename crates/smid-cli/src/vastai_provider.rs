@@ -206,7 +206,7 @@ impl VastAiProvider {
     }
 }
 
-fn resolve_volume_machine(volumes: &[Volume], raw_id: &str) -> Result<(i64, i64)> {
+pub(crate) fn resolve_volume_machine(volumes: &[Volume], raw_id: &str) -> Result<(i64, i64)> {
     let volume_id: i64 = raw_id
         .parse()
         .with_context(|| format!("invalid vast.ai volume id {raw_id:?}"))?;
@@ -343,6 +343,39 @@ fn effective_market_ceiling(
     }
 }
 
+/// Build the exact marketplace query used by both read-only preflight and
+/// live provisioning.
+pub(crate) fn market_search_query(
+    request: &ProvisionRequest,
+    fallback_bid_dollars_per_hour: f64,
+    machine_id: Option<i64>,
+) -> SearchQuery {
+    let mapping = sku_to_vastai(&request.gpu_sku);
+    let effective_ceiling = effective_market_ceiling(
+        mapping,
+        request.max_dollars_per_hour,
+        fallback_bid_dollars_per_hour,
+        request.allow_on_demand,
+    );
+    SearchQuery {
+        gpu_name: mapping.gpu_name.map(str::to_string),
+        verified: Some(true),
+        max_dph: Some(effective_ceiling),
+        min_gpu_count: Some(1),
+        min_cuda: mapping.min_cuda,
+        min_inet_down: mapping.min_inet_down,
+        machine_id,
+        offer_type: Some(if request.allow_on_demand {
+            "on-demand".into()
+        } else {
+            "bid".into()
+        }),
+        limit: Some(5),
+        order: Some("dph_total".into()),
+        ..Default::default()
+    }
+}
+
 impl Provider for VastAiProvider {
     async fn provision(&self, request: ProvisionRequest) -> Result<ProvisionedInstance> {
         // Translate gpu_sku → vast.ai gpu_name filter and effective
@@ -352,16 +385,6 @@ impl Provider for VastAiProvider {
         // typical spot floor for each SKU (room to win the auction
         // without overpaying); SpendTracker still enforces the hard
         // per-job dollar ceiling regardless of bid.
-        let mapping = sku_to_vastai(&request.gpu_sku);
-        let gpu_filter = mapping.gpu_name.map(str::to_string);
-        let effective_ceiling = effective_market_ceiling(
-            mapping,
-            request.max_dollars_per_hour,
-            self.bid_ceiling_dph,
-            request.allow_on_demand,
-        );
-        let min_cuda = mapping.min_cuda;
-        let min_inet_down = mapping.min_inet_down;
         let volume = if let Some(raw_id) = request.volume_id.as_deref() {
             let volumes = self.client.list_volumes().await?;
             Some(resolve_volume_machine(&volumes, raw_id)?)
@@ -369,23 +392,14 @@ impl Provider for VastAiProvider {
             None
         };
 
-        let query = SearchQuery {
-            gpu_name: gpu_filter,
-            verified: Some(true),
-            max_dph: Some(effective_ceiling),
-            min_gpu_count: Some(1),
-            min_cuda,
-            min_inet_down,
-            machine_id: volume.map(|(_, machine_id)| machine_id),
-            offer_type: Some(if request.allow_on_demand {
-                "on-demand".into()
-            } else {
-                "bid".into()
-            }),
-            limit: Some(5),
-            order: Some("dph_total".into()),
-            ..Default::default()
-        };
+        let query = market_search_query(
+            &request,
+            self.bid_ceiling_dph,
+            volume.map(|(_, machine_id)| machine_id),
+        );
+        let effective_ceiling = query
+            .max_dph
+            .expect("market search always carries a price ceiling");
         let resp = self.client.search_offers(&query).await?;
         let offer = resp
             .offers
@@ -553,6 +567,22 @@ mod sku_tests {
         assert_eq!(mapping.bid_ceiling_dph, Some(2.50));
         assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, true), 10.0);
         assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, false), 2.50);
+    }
+
+    #[test]
+    fn preflight_and_provision_share_the_same_market_query() {
+        let request = ProvisionRequest {
+            gpu_sku: "h100-sxm-80gb".into(),
+            image: "image".into(),
+            max_dollars_per_hour: 10.0,
+            allow_on_demand: true,
+            volume_id: Some("12345".into()),
+        };
+        let query = market_search_query(&request, 4.0, Some(987));
+        assert_eq!(query.gpu_name.as_deref(), Some("H100 SXM"));
+        assert_eq!(query.offer_type.as_deref(), Some("on-demand"));
+        assert_eq!(query.max_dph, Some(10.0));
+        assert_eq!(query.machine_id, Some(987));
     }
 
     #[test]

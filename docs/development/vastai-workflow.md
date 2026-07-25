@@ -89,9 +89,14 @@ These are enforced in code, not in docs:
 | Idle timeout | `IdleWatchdog::is_idle_too_long` | 300 s |
 | Wall-clock cap per job | `CampaignJob.max_wall_s` (capped further by `TestLayer::wall_s()`) | 30 min, smaller for L0/L1 |
 | Spot only | `CampaignJob.allow_on_demand` default `false` | spot only |
-| Provider stub by default | `cmd_orchestrate` refuses to provision until a `Provider` impl is plugged in | true |
+| Offline plan | `smid orchestrate --dry-run` | no credentials or API calls |
+| Read-only live gate | `smid orchestrate --preflight` | artifacts, active instances, volumes, offers, projected spend |
+| Explicit spend confirmation | `smid orchestrate --confirm-spend` | required for provisioning |
 
-The last guardrail is the most important one until the vast.ai impl lands: `cmd_orchestrate` deliberately `bail!`s rather than provisioning, so an accidental `smid orchestrate` while iterating cannot spend money.
+The live Vast provider is wired. An invocation without `--confirm-spend`
+returns after printing the plan, and `--preflight` conflicts with
+`--confirm-spend` at argument parsing, so a read-only readiness check cannot
+accidentally become a rental.
 
 ## REST API surface (provider impl target)
 
@@ -99,7 +104,7 @@ The vast.ai REST base is `https://console.vast.ai/api/v0/`. Auth via `Authorizat
 
 | Purpose | Method | Path |
 |---|---|---|
-| Search marketplace offers | `PUT` | `/bundles/` (body = JSON query) |
+| Search marketplace offers | `POST` | `/bundles/` (body = JSON query) |
 | Create instance from offer | `PUT` | `/asks/{id}/` |
 | List my instances | `GET` | `/instances/` |
 | Stop instance | `PUT` | `/instances/{id}/` (`{"state":"stopped"}`) |
@@ -117,7 +122,9 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-Implement those three methods against `vastai-client` and the orchestrator is done.
+These methods are implemented by the CLI's Vast provider. Read-only preflight
+reuses the exact same marketplace-query builder as `provision`, preventing the
+displayed capacity and price from drifting away from the live rental path.
 
 ## The instance bootstrap (`onstart.sh`)
 

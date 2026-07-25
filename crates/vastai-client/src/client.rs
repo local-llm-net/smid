@@ -204,6 +204,34 @@ impl VastAiClient {
         Ok(())
     }
 
+    /// List instances currently visible to the account.
+    ///
+    /// This is intentionally read-only and is used by campaign preflight to
+    /// detect a prior paid instance before another one can be provisioned.
+    pub async fn list_instances(&self) -> Result<Vec<AccountInstance>> {
+        let url = format!("{}/instances", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .context("vast.ai list_instances request failed")?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("failed to read instances response")?;
+        if !status.is_success() {
+            anyhow::bail!("vast.ai list_instances returned {status}: {body}");
+        }
+
+        let parsed: ListInstancesResponse =
+            serde_json::from_str(&body).context("failed to parse instances response")?;
+        Ok(parsed.instances)
+    }
+
     /// List persistent volumes owned by the current account.
     ///
     /// Volume metadata includes the physical machine id. Existing volumes
@@ -507,6 +535,42 @@ struct ListVolumesResponse {
     volumes: Vec<Volume>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ListInstancesResponse {
+    #[serde(default)]
+    instances: Vec<AccountInstance>,
+}
+
+/// Minimal account inventory row returned by `GET /instances`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct AccountInstance {
+    /// Vast contract/instance identifier.
+    pub id: i64,
+    /// User-provided instance label.
+    #[serde(default)]
+    pub label: String,
+    /// Provider's high-level lifecycle status.
+    #[serde(default)]
+    pub actual_status: String,
+    /// Lower-level container state, when present.
+    #[serde(default)]
+    pub cur_state: String,
+    /// Current total hourly charge.
+    #[serde(default)]
+    pub dph_total: f64,
+}
+
+impl AccountInstance {
+    /// Best available lifecycle label.
+    pub fn state(&self) -> &str {
+        if self.actual_status.is_empty() {
+            &self.cur_state
+        } else {
+            &self.actual_status
+        }
+    }
+}
+
 /// Account-owned Vast.ai persistent volume.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Volume {
@@ -727,6 +791,19 @@ mod tests {
                 status: "active".into(),
             }]
         );
+    }
+
+    #[test]
+    fn list_instances_response_retains_paid_resource_identity() {
+        let parsed: ListInstancesResponse = serde_json::from_str(
+            r#"{"instances":[{"id":77,"label":"smid-run","actual_status":"running","dph_total":2.8}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.instances.len(), 1);
+        assert_eq!(parsed.instances[0].id, 77);
+        assert_eq!(parsed.instances[0].label, "smid-run");
+        assert_eq!(parsed.instances[0].state(), "running");
+        assert_eq!(parsed.instances[0].dph_total, 2.8);
     }
 
     #[test]

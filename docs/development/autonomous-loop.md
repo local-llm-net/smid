@@ -86,9 +86,17 @@ L0/L1 run (cheap, fast)
 ```
 $ smid orchestrate --campaign campaigns/dev-loop.yaml --dry-run \
     --layer L0 --layer L1 --only-tag kernel:matmul-const-folded
+$ smid orchestrate --campaign campaigns/dev-loop.yaml --preflight \
+    --layer L0 --layer L1 --only-tag kernel:matmul-const-folded
 ```
 
-`--dry-run` validates the matrix and prints the planned jobs. Drop it to actually run (requires the vast.ai `Provider` impl to be wired; without it the CLI bails on purpose).
+`--dry-run` validates the matrix and prints the planned jobs without reading
+credentials. `--preflight` then performs read-only storage and Vast checks:
+immutable inputs must exist in the campaign bucket, a configured volume must
+belong to the account, no earlier smid-labelled instance may still be active,
+capacity must match the exact live query, and the projected full-wall spend is
+printed. Only an explicitly approved invocation with `--confirm-spend` can
+provision.
 
 A minimal `campaigns/dev-loop.yaml`:
 
@@ -190,7 +198,9 @@ $ smid orchestrate --campaign campaigns/regression.yaml --layer L1 --layer L2
 
 | Command | Purpose |
 |---|---|
-| `smid orchestrate --campaign foo.yaml [--dry-run] [--layer …] [--only-tag …]` | Drive a campaign. |
+| `smid orchestrate --campaign foo.yaml --dry-run [--layer …] [--only-tag …]` | Validate and print the offline campaign plan. |
+| `smid orchestrate --campaign foo.yaml --preflight [--layer …] [--only-tag …]` | Read-only artifact, account-resource, volume, offer, and cost validation. |
+| `smid orchestrate --campaign foo.yaml --confirm-spend …` | Provision an explicitly approved campaign under its hard ceilings. |
 | `smid storage list --prefix runs/` | List object keys under a prefix. |
 | `smid storage heartbeats [--orphan-after-s N] [--orphans-only]` | Inspect live instances or just orphans. |
 | `smid storage volume-layout [--root /workspace]` | Show the protected paths the gc must never touch. |

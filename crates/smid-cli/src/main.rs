@@ -145,6 +145,14 @@ enum Commands {
         /// Parse + expand the matrix without provisioning any instances
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Validate credentials, campaign artifacts, existing resources,
+        /// compatible offers, and projected cost without provisioning.
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with_all = ["dry_run", "confirm_spend"]
+        )]
+        preflight: bool,
         /// REQUIRED to actually provision GPU instances. Without it the
         /// orchestrator behaves as if --dry-run was set even if it
         /// wasn't — a hard guard against accidental spend.
@@ -462,6 +470,7 @@ async fn main() -> Result<()> {
         Commands::Orchestrate {
             campaign,
             dry_run,
+            preflight,
             confirm_spend,
             binary_key,
             layers,
@@ -470,6 +479,7 @@ async fn main() -> Result<()> {
             cmd_orchestrate(
                 campaign,
                 dry_run,
+                preflight,
                 confirm_spend,
                 binary_key,
                 layers,
@@ -722,6 +732,7 @@ fn current_smid_git_sha() -> String {
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
+    preflight: bool,
     confirm_spend: bool,
     binary_key_override: Option<String>,
     layers_filter: Vec<String>,
@@ -806,7 +817,7 @@ async fn cmd_orchestrate(
         println!("\n(dry-run): not provisioning any instances.");
         return Ok(());
     }
-    if !confirm_spend {
+    if !preflight && !confirm_spend {
         println!(
             "\n(no --confirm-spend): refusing to provision. Re-run with --confirm-spend to start GPU instances under the printed ceilings."
         );
@@ -816,12 +827,6 @@ async fn cmd_orchestrate(
     // --- live provisioning path -------------------------------------
     use vastai_client::VastAiClient;
     let vastai_key = std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?;
-    let b2_key_id = std::env::var("B2_KEY_ID")
-        .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
-        .context("B2_KEY_ID (or AWS_ACCESS_KEY_ID) not set")?;
-    let b2_application_key = std::env::var("B2_APPLICATION_KEY")
-        .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
-        .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?;
     let s3_endpoint = std::env::var("S3_ENDPOINT").context("S3_ENDPOINT not set")?;
     let env_s3_bucket = std::env::var("S3_BUCKET").context("S3_BUCKET not set")?;
     let s3_bucket = campaign.bucket.clone().unwrap_or(env_s3_bucket);
@@ -860,6 +865,41 @@ async fn cmd_orchestrate(
         .clone()
         .unwrap_or_else(|| "python:3.11-slim".into());
 
+    let bid_ceiling = jobs
+        .iter()
+        .map(|j| j.max_cost_usd)
+        .fold(0.0_f64, f64::max)
+        .max(0.30);
+    let vastai_client = VastAiClient::new(vastai_key);
+    if preflight {
+        println!(
+            "\n- storage: bucket={} binary=present model={}",
+            s3_bucket,
+            if smid_model_key.is_some() {
+                "present"
+            } else {
+                "not required"
+            }
+        );
+        preflight_vast_campaign(
+            &vastai_client,
+            &jobs,
+            &container_image,
+            bid_ceiling,
+            campaign.volume_id.as_deref(),
+            ceilings.per_session_usd,
+        )
+        .await?;
+        println!("\n(preflight): PASS — read-only checks complete; no instance provisioned.");
+        return Ok(());
+    }
+
+    let b2_key_id = std::env::var("B2_KEY_ID")
+        .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
+        .context("B2_KEY_ID (or AWS_ACCESS_KEY_ID) not set")?;
+    let b2_application_key = std::env::var("B2_APPLICATION_KEY")
+        .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
+        .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?;
     let factory = {
         let b2_key_id = b2_key_id.clone();
         let b2_application_key = b2_application_key.clone();
@@ -886,14 +926,8 @@ async fn cmd_orchestrate(
         })
     };
 
-    let bid_ceiling = jobs
-        .iter()
-        .map(|j| j.max_cost_usd)
-        .fold(0.0_f64, f64::max)
-        .max(0.30);
-
     let provider = std::sync::Arc::new(vastai_provider::VastAiProvider::new(
-        VastAiClient::new(vastai_key),
+        vastai_client,
         bid_ceiling,
         factory,
         coordinator.clone(),
@@ -1537,6 +1571,123 @@ async fn preflight_campaign_artifacts<S: smid_storage::ObjectStore>(
     }
 
     Ok(())
+}
+
+async fn preflight_vast_campaign(
+    client: &vastai_client::VastAiClient,
+    jobs: &[smid_orchestrate::CampaignJob],
+    image: &str,
+    market_ceiling_dph: f64,
+    volume_id: Option<&str>,
+    session_ceiling_usd: f64,
+) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use smid_orchestrate::ProvisionRequest;
+
+    let instances = client.list_instances().await?;
+    let existing_smid: Vec<_> = instances
+        .iter()
+        .filter(|instance| instance.label.starts_with("smid-"))
+        .collect();
+    println!(
+        "- vast account: {} active instance(s), {} smid-labelled",
+        instances.len(),
+        existing_smid.len()
+    );
+    if !existing_smid.is_empty() {
+        let details = existing_smid
+            .iter()
+            .map(|instance| {
+                format!(
+                    "{}:{}:${:.4}/hr",
+                    instance.id,
+                    instance.state(),
+                    instance.dph_total
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "existing smid Vast instance(s) require operator review before another campaign: {details}"
+        );
+    }
+
+    let volumes = client.list_volumes().await?;
+    let volume_machine = match volume_id {
+        Some(raw_id) => {
+            let (resolved_id, machine_id) =
+                vastai_provider::resolve_volume_machine(&volumes, raw_id)?;
+            println!(
+                "- persistent storage: volume {resolved_id} verified on machine {machine_id} ({} account volume(s))",
+                volumes.len()
+            );
+            Some(machine_id)
+        }
+        None => {
+            println!(
+                "- persistent storage: none configured ({} account volume(s))",
+                volumes.len()
+            );
+            None
+        }
+    };
+
+    let markets: BTreeSet<(String, bool)> = jobs
+        .iter()
+        .map(|job| (job.gpu_sku.clone(), job.allow_on_demand))
+        .collect();
+    let mut cheapest_by_market = BTreeMap::new();
+    for (gpu_sku, on_demand) in markets {
+        let request = ProvisionRequest {
+            gpu_sku: gpu_sku.clone(),
+            image: image.to_string(),
+            max_dollars_per_hour: market_ceiling_dph,
+            allow_on_demand: on_demand,
+            volume_id: volume_id.map(str::to_string),
+        };
+        let query =
+            vastai_provider::market_search_query(&request, market_ceiling_dph, volume_machine);
+        let response = client.search_offers(&query).await?;
+        let offer = response
+            .offers
+            .iter()
+            .min_by(|left, right| left.dph_total.total_cmp(&right.dph_total))
+            .with_context(|| {
+                format!(
+                    "no compatible {} offer for {gpu_sku} below ${market_ceiling_dph:.2}/hr",
+                    if on_demand { "on-demand" } else { "bid/spot" }
+                )
+            })?;
+        let available = response.total.max(response.offers.len() as u64);
+        println!(
+            "- market: {available} compatible {} {gpu_sku} offer(s); cheapest={} GPU(s) at ${:.4}/hr (offer {})",
+            if on_demand { "on-demand" } else { "bid/spot" },
+            offer.gpu_count,
+            offer.dph_total,
+            offer.id,
+        );
+        cheapest_by_market.insert((gpu_sku, on_demand), offer.dph_total);
+    }
+
+    let projected_full_wall_usd: f64 = jobs
+        .iter()
+        .map(|job| {
+            let dph = cheapest_by_market[&(job.gpu_sku.clone(), job.allow_on_demand)];
+            projected_job_cost(job, dph)
+        })
+        .sum();
+    let selected_job_ceiling_usd: f64 = jobs.iter().map(|job| job.max_cost_usd).sum();
+    let hard_selected_ceiling_usd = selected_job_ceiling_usd.min(session_ceiling_usd);
+    println!(
+        "- projected full-wall spend: ${projected_full_wall_usd:.2}; hard selected-plan ceiling: ${hard_selected_ceiling_usd:.2}"
+    );
+
+    Ok(())
+}
+
+fn projected_job_cost(job: &smid_orchestrate::CampaignJob, dollars_per_hour: f64) -> f64 {
+    (dollars_per_hour * job.max_wall_s as f64 / 3600.0).min(job.max_cost_usd)
 }
 
 async fn open_storage() -> Result<smid_storage::S3ObjectStore> {
@@ -3405,7 +3556,10 @@ async fn cmd_lora() -> Result<()> {
 
 #[cfg(test)]
 mod onstart_tests {
-    use super::{orchestrate_onstart_script, preflight_campaign_artifacts, OnstartStorage};
+    use super::{
+        orchestrate_onstart_script, preflight_campaign_artifacts, projected_job_cost,
+        OnstartStorage,
+    };
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
     use smid_storage::{backend::InMemoryObjectStore, ObjectStore};
@@ -3440,6 +3594,25 @@ mod onstart_tests {
         preflight_campaign_artifacts(&storage, "artifacts/bin", Some("artifacts/model"), true)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn preflight_projection_respects_wall_time_and_hard_job_ceiling() {
+        let mut job = smid_orchestrate::CampaignJob {
+            campaign: "c".into(),
+            model: "m".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            workload: "w".into(),
+            layer: TestLayer::L4,
+            tags: vec![],
+            max_cost_usd: 10.0,
+            max_wall_s: 1800,
+            idle_timeout_s: 600,
+            allow_on_demand: true,
+        };
+        assert_eq!(projected_job_cost(&job, 4.0), 2.0);
+        job.max_cost_usd = 1.0;
+        assert_eq!(projected_job_cost(&job, 4.0), 1.0);
     }
 
     fn ctx(layer: TestLayer, workload: &str, gpu_sku: &str) -> JobContext {
