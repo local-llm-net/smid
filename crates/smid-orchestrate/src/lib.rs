@@ -52,7 +52,7 @@ pub mod triage;
 pub mod volume;
 pub mod watchdog;
 
-pub use campaign::{Campaign, CampaignJob};
+pub use campaign::{BenchmarkAcceptance, Campaign, CampaignJob};
 pub use ceiling::{CeilingDecision, CostCeilings, SpendTracker};
 pub use inventory::{FileEntry, VolumeInventory};
 pub use job::{JobOutcome, JobReport};

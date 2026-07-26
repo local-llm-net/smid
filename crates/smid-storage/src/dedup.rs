@@ -26,20 +26,21 @@ pub struct DedupEntry {
 /// Compute the canonical job hash from the four identity inputs.
 ///
 /// Order is fixed (do not reshuffle — that would silently invalidate
-/// every existing dedup entry).
+/// every existing v2 dedup entry). `execution_spec_hash` must include the
+/// model artifact, workload, layer, container image, and runtime environment.
 pub fn job_hash(
     smid_binary_hash: &Hash,
     gpu_sku: &str,
-    workload_hash: &Hash,
+    execution_spec_hash: &Hash,
     smid_git_sha: &str,
 ) -> Hash {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"smid-job-hash-v1\0");
+    hasher.update(b"smid-job-hash-v2\0");
     hasher.update(smid_binary_hash.as_bytes());
     hasher.update(b"\0");
     hasher.update(gpu_sku.as_bytes());
     hasher.update(b"\0");
-    hasher.update(workload_hash.as_bytes());
+    hasher.update(execution_spec_hash.as_bytes());
     hasher.update(b"\0");
     hasher.update(smid_git_sha.as_bytes());
     hasher.finalize()

@@ -821,14 +821,20 @@ async fn cmd_orchestrate(
         } else {
             format!(" tags=[{}]", j.tags.join(", "))
         };
+        let gate_str = j
+            .acceptance
+            .as_ref()
+            .map(|gate| format!(" gates=[{}]", benchmark_acceptance_summary(gate)))
+            .unwrap_or_default();
         println!(
-            "  [{:02}] layer={:?} model={} gpu={} workload={}{}",
+            "  [{:02}] layer={:?} model={} gpu={} workload={}{}{}",
             i + 1,
             j.layer,
             j.model,
             j.gpu_sku,
             j.workload,
             tag_str,
+            gate_str,
         );
     }
 
@@ -866,7 +872,7 @@ async fn cmd_orchestrate(
              Run `smid storage upload-binary --binary <path>` to publish a binary first."
         ))?;
     let smid_model_key = campaign.smid_model_key.clone();
-    preflight_campaign_artifacts(
+    let smid_binary_hash = preflight_campaign_artifacts(
         &storage,
         &smid_binary_key,
         smid_model_key.as_deref(),
@@ -958,7 +964,7 @@ async fn cmd_orchestrate(
 
     let config = smid_orchestrate::orchestrator::OrchestratorConfig {
         ceilings,
-        container_image,
+        container_image: container_image.clone(),
         max_dollars_per_hour: bid_ceiling,
         volume_id: campaign.volume_id.clone(),
     };
@@ -1021,8 +1027,13 @@ async fn cmd_orchestrate(
         });
 
         let identity = smid_orchestrate::orchestrator::JobIdentity {
-            smid_binary_hash: blake3::hash(run_id.as_bytes()),
-            workload_hash: blake3::hash(job.workload.as_bytes()),
+            smid_binary_hash,
+            execution_spec_hash: campaign_execution_spec_hash(
+                job,
+                smid_model_key.as_deref(),
+                &container_image,
+                &campaign.runtime_env,
+            )?,
             smid_git_sha: smid_git_sha.clone(),
         };
         println!(
@@ -1593,21 +1604,82 @@ async fn preflight_campaign_artifacts<S: smid_storage::ObjectStore>(
     binary_key: &str,
     model_key: Option<&str>,
     model_required: bool,
-) -> Result<()> {
+) -> Result<blake3::Hash> {
+    let binary_hash = content_addressed_artifact_hash(binary_key, "smid-binary")?;
     if !storage.head(binary_key).await? {
         anyhow::bail!("campaign binary artifact is absent from the selected bucket: {binary_key}");
     }
 
     if model_required {
         let model_key = model_key.context("L3/L4 campaign requires smid_model_key")?;
+        content_addressed_artifact_hash(model_key, "model-weights")?;
         if !storage.head(model_key).await? {
             anyhow::bail!(
                 "campaign model artifact is absent from the selected bucket: {model_key}"
             );
         }
+    } else if let Some(model_key) = model_key {
+        content_addressed_artifact_hash(model_key, "model-weights")?;
     }
 
-    Ok(())
+    Ok(binary_hash)
+}
+
+fn content_addressed_artifact_hash(key: &str, expected_kind: &str) -> Result<blake3::Hash> {
+    let parts: Vec<_> = key.split('/').collect();
+    anyhow::ensure!(
+        parts.len() == 4 && parts[0] == "artifacts" && parts[1] == expected_kind,
+        "artifact key must be content-addressed as artifacts/{expected_kind}/<2-hex-prefix>/<64-hex-blake3>: {key}"
+    );
+    let prefix = parts[2];
+    let hex = parts[3];
+    anyhow::ensure!(
+        prefix.len() == 2 && hex.len() == 64 && hex.starts_with(prefix),
+        "artifact key has an invalid blake3 prefix: {key}"
+    );
+    blake3::Hash::from_hex(hex)
+        .with_context(|| format!("artifact key has an invalid blake3 digest: {key}"))
+}
+
+fn campaign_execution_spec_hash(
+    job: &smid_orchestrate::CampaignJob,
+    model_key: Option<&str>,
+    container_image: &str,
+    runtime_env: &[String],
+) -> Result<blake3::Hash> {
+    // Acceptance thresholds are intentionally excluded: cached measurements
+    // are re-evaluated against the current gate without paying for a rerun.
+    // Cost and timeout fields likewise do not change benchmark semantics.
+    let stable_spec = (
+        "smid-campaign-execution-spec-v1",
+        job.model.as_str(),
+        model_key,
+        job.workload.as_str(),
+        job.layer,
+        container_image,
+        runtime_env,
+    );
+    Ok(blake3::hash(&serde_json::to_vec(&stable_spec)?))
+}
+
+fn benchmark_acceptance_summary(acceptance: &smid_orchestrate::BenchmarkAcceptance) -> String {
+    let mut parts = Vec::new();
+    if let Some(value) = acceptance.min_throughput_tok_s {
+        parts.push(format!("throughput>={value} tok/s"));
+    }
+    if let Some(value) = acceptance.max_ttft_p50_ms {
+        parts.push(format!("ttft_p50<={value} ms"));
+    }
+    if let Some(value) = acceptance.min_mmlu {
+        parts.push(format!("mmlu>={value}"));
+    }
+    if let Some(value) = acceptance.max_mmlu_drop_from_exact {
+        parts.push(format!("mmlu_drop<={value}"));
+    }
+    if let Some(value) = acceptance.min_speedup_vs_baseline {
+        parts.push(format!("speedup>={value}x"));
+    }
+    parts.join(", ")
 }
 
 async fn preflight_vast_campaign(
@@ -3629,43 +3701,54 @@ async fn cmd_lora() -> Result<()> {
 #[cfg(test)]
 mod onstart_tests {
     use super::{
-        orchestrate_onstart_script, preflight_campaign_artifacts, projected_job_cost,
-        runtime_env_with_git_sha, OnstartStorage,
+        benchmark_acceptance_summary, campaign_execution_spec_hash, orchestrate_onstart_script,
+        preflight_campaign_artifacts, projected_job_cost, runtime_env_with_git_sha, OnstartStorage,
     };
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
+    use smid_storage::paths::{artifact_key, ArtifactKind};
     use smid_storage::{backend::InMemoryObjectStore, ObjectStore};
 
     #[tokio::test]
     async fn artifact_preflight_rejects_missing_inputs_before_provisioning() {
         let storage = InMemoryObjectStore::new();
-        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", None, false)
+        let binary_key = artifact_key(ArtifactKind::SmidBinary, &blake3::hash(b"bin"));
+        let model_key = artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"model"));
+        let err = preflight_campaign_artifacts(&storage, &binary_key, None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("binary artifact is absent"));
 
-        storage.put("artifacts/bin", vec![1]).await.unwrap();
-        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", None, true)
+        storage.put(&binary_key, vec![1]).await.unwrap();
+        let err = preflight_campaign_artifacts(&storage, &binary_key, None, true)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("requires smid_model_key"));
 
-        let err =
-            preflight_campaign_artifacts(&storage, "artifacts/bin", Some("artifacts/model"), true)
-                .await
-                .unwrap_err();
+        let err = preflight_campaign_artifacts(&storage, &binary_key, Some(&model_key), true)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("model artifact is absent"));
+
+        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must be content-addressed"));
     }
 
     #[tokio::test]
     async fn artifact_preflight_accepts_complete_content_addressed_inputs() {
         let storage = InMemoryObjectStore::new();
-        storage.put("artifacts/bin", vec![1]).await.unwrap();
-        storage.put("artifacts/model", vec![2]).await.unwrap();
+        let binary_hash = blake3::hash(b"bin");
+        let binary_key = artifact_key(ArtifactKind::SmidBinary, &binary_hash);
+        let model_key = artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"model"));
+        storage.put(&binary_key, vec![1]).await.unwrap();
+        storage.put(&model_key, vec![2]).await.unwrap();
 
-        preflight_campaign_artifacts(&storage, "artifacts/bin", Some("artifacts/model"), true)
+        let parsed = preflight_campaign_artifacts(&storage, &binary_key, Some(&model_key), true)
             .await
             .unwrap();
+        assert_eq!(parsed, binary_hash);
     }
 
     #[test]
@@ -3677,6 +3760,7 @@ mod onstart_tests {
             workload: "w".into(),
             layer: TestLayer::L4,
             tags: vec![],
+            acceptance: None,
             max_cost_usd: 10.0,
             max_wall_s: 1800,
             idle_timeout_s: 600,
@@ -3685,6 +3769,75 @@ mod onstart_tests {
         assert_eq!(projected_job_cost(&job, 4.0), 2.0);
         job.max_cost_usd = 1.0;
         assert_eq!(projected_job_cost(&job, 4.0), 1.0);
+    }
+
+    #[test]
+    fn execution_spec_hash_tracks_compute_inputs_but_not_acceptance_policy() {
+        let mut job = smid_orchestrate::CampaignJob {
+            campaign: "c".into(),
+            model: "Qwen/Qwen2.5-7B-Instruct".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            workload: "chat-mixed".into(),
+            layer: TestLayer::L4,
+            tags: vec![],
+            acceptance: None,
+            max_cost_usd: 10.0,
+            max_wall_s: 3600,
+            idle_timeout_s: 600,
+            allow_on_demand: true,
+        };
+        let base = campaign_execution_spec_hash(
+            &job,
+            Some("artifacts/model-weights/aa/aa00"),
+            "cuda:12.6",
+            &["SMID_BF16_MATMUL=1".into()],
+        )
+        .unwrap();
+
+        job.acceptance = Some(smid_orchestrate::BenchmarkAcceptance {
+            min_speedup_vs_baseline: Some(2.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            campaign_execution_spec_hash(
+                &job,
+                Some("artifacts/model-weights/aa/aa00"),
+                "cuda:12.6",
+                &["SMID_BF16_MATMUL=1".into()],
+            )
+            .unwrap(),
+            base
+        );
+        assert_ne!(
+            campaign_execution_spec_hash(
+                &job,
+                Some("artifacts/model-weights/bb/bb00"),
+                "cuda:12.6",
+                &["SMID_BF16_MATMUL=1".into()],
+            )
+            .unwrap(),
+            base
+        );
+        assert_ne!(
+            campaign_execution_spec_hash(
+                &job,
+                Some("artifacts/model-weights/aa/aa00"),
+                "cuda:12.6",
+                &["SMID_BF16_MATMUL=0".into()],
+            )
+            .unwrap(),
+            base
+        );
+    }
+
+    #[test]
+    fn acceptance_summary_surfaces_release_thresholds() {
+        let summary = benchmark_acceptance_summary(&smid_orchestrate::BenchmarkAcceptance {
+            max_mmlu_drop_from_exact: Some(0.1),
+            min_speedup_vs_baseline: Some(2.0),
+            ..Default::default()
+        });
+        assert_eq!(summary, "mmlu_drop<=0.1, speedup>=2x");
     }
 
     fn ctx(layer: TestLayer, workload: &str, gpu_sku: &str) -> JobContext {

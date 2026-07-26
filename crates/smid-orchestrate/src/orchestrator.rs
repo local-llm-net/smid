@@ -14,7 +14,7 @@ use smid_storage::dedup::{DedupEntry, DedupIndex};
 use smid_storage::heartbeat::{HeartbeatStore, InstanceHeartbeat};
 use smid_storage::telemetry::{RunOutcome, TelemetryRecord, TelemetryStore};
 
-use crate::campaign::CampaignJob;
+use crate::campaign::{BenchmarkAcceptance, CampaignJob};
 use crate::ceiling::{CeilingDecision, CostCeilings, SpendTracker};
 use crate::job::{JobOutcome, JobReport};
 use crate::provider::{Provider, ProvisionRequest, ProvisionedInstance};
@@ -26,8 +26,9 @@ use crate::provider::{Provider, ProvisionRequest, ProvisionedInstance};
 pub struct JobIdentity {
     /// blake3 of the compiled `.smid` binary.
     pub smid_binary_hash: blake3::Hash,
-    /// blake3 of the workload spec (deterministic over its serialised form).
-    pub workload_hash: blake3::Hash,
+    /// blake3 of the stable execution spec: model artifact, workload, layer,
+    /// container image, and runtime environment.
+    pub execution_spec_hash: blake3::Hash,
     /// Current smid commit sha.
     pub smid_git_sha: String,
 }
@@ -38,7 +39,7 @@ impl JobIdentity {
         smid_storage::dedup::job_hash(
             &self.smid_binary_hash,
             &job.gpu_sku,
-            &self.workload_hash,
+            &self.execution_spec_hash,
             &self.smid_git_sha,
         )
     }
@@ -86,6 +87,103 @@ pub struct RunOutput {
     pub hbm_util_p50: f32,
     /// p99 HBM bandwidth utilisation.
     pub hbm_util_p99: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BenchmarkMetrics {
+    throughput_tok_s: f64,
+    ttft_p50_ms: f64,
+    mmlu: f64,
+    mmlu_drop_from_exact: f64,
+    speedup_vs_baseline: f64,
+}
+
+impl From<&RunOutput> for BenchmarkMetrics {
+    fn from(output: &RunOutput) -> Self {
+        Self {
+            throughput_tok_s: output.throughput_tok_s,
+            ttft_p50_ms: output.ttft_p50_ms,
+            mmlu: output.mmlu,
+            mmlu_drop_from_exact: output.mmlu_drop_from_exact,
+            speedup_vs_baseline: output.speedup_vs_baseline,
+        }
+    }
+}
+
+impl From<&TelemetryRecord> for BenchmarkMetrics {
+    fn from(record: &TelemetryRecord) -> Self {
+        Self {
+            throughput_tok_s: record.throughput_tok_s,
+            ttft_p50_ms: record.ttft_p50_ms,
+            mmlu: record.mmlu,
+            mmlu_drop_from_exact: record.mmlu_drop_from_exact,
+            speedup_vs_baseline: record.speedup_vs_baseline,
+        }
+    }
+}
+
+fn validate_acceptance(
+    workload: &str,
+    acceptance: Option<&BenchmarkAcceptance>,
+    metrics: BenchmarkMetrics,
+) -> Result<()> {
+    let Some(acceptance) = acceptance else {
+        return Ok(());
+    };
+    let mut failures = Vec::new();
+
+    check_minimum(
+        &mut failures,
+        "throughput_tok_s",
+        metrics.throughput_tok_s,
+        acceptance.min_throughput_tok_s,
+    );
+    check_maximum(
+        &mut failures,
+        "ttft_p50_ms",
+        metrics.ttft_p50_ms,
+        acceptance.max_ttft_p50_ms,
+    );
+    check_minimum(&mut failures, "mmlu", metrics.mmlu, acceptance.min_mmlu);
+    check_maximum(
+        &mut failures,
+        "mmlu_drop_from_exact",
+        metrics.mmlu_drop_from_exact,
+        acceptance.max_mmlu_drop_from_exact,
+    );
+    check_minimum(
+        &mut failures,
+        "speedup_vs_baseline",
+        metrics.speedup_vs_baseline,
+        acceptance.min_speedup_vs_baseline,
+    );
+
+    anyhow::ensure!(
+        failures.is_empty(),
+        "benchmark acceptance failed for workload '{workload}': {}",
+        failures.join("; ")
+    );
+    Ok(())
+}
+
+fn check_minimum(failures: &mut Vec<String>, name: &str, actual: f64, required: Option<f64>) {
+    if let Some(required) = required {
+        if !actual.is_finite() {
+            failures.push(format!("{name} is non-finite"));
+        } else if actual < required {
+            failures.push(format!("{name} {actual:.6} < required {required:.6}"));
+        }
+    }
+}
+
+fn check_maximum(failures: &mut Vec<String>, name: &str, actual: f64, allowed: Option<f64>) {
+    if let Some(allowed) = allowed {
+        if !actual.is_finite() {
+            failures.push(format!("{name} is non-finite"));
+        } else if actual > allowed {
+            failures.push(format!("{name} {actual:.6} > allowed {allowed:.6}"));
+        }
+    }
 }
 
 /// Configuration for one orchestrator invocation.
@@ -168,6 +266,45 @@ where
 
         // 1. dedup
         if let Some(cached) = dedup.lookup(&job_hash).await? {
+            if job.acceptance.is_some() {
+                let telemetry = TelemetryStore::new(self.storage.clone())
+                    .get(&cached.run_id)
+                    .await?;
+                let Some(telemetry) = telemetry else {
+                    return Ok(self.cached_acceptance_failure_report(
+                        &run_id,
+                        job,
+                        started,
+                        format!(
+                            "cached run {} has no telemetry; refusing to accept or rerun it",
+                            cached.run_id
+                        ),
+                    ));
+                };
+                if !matches!(telemetry.outcome, RunOutcome::Success) {
+                    return Ok(self.cached_acceptance_failure_report(
+                        &run_id,
+                        job,
+                        started,
+                        format!(
+                            "cached run {} has non-success telemetry outcome {:?}; refusing to accept or rerun it",
+                            cached.run_id, telemetry.outcome
+                        ),
+                    ));
+                }
+                if let Err(error) = validate_acceptance(
+                    &job.workload,
+                    job.acceptance.as_ref(),
+                    BenchmarkMetrics::from(&telemetry),
+                ) {
+                    return Ok(self.cached_acceptance_failure_report(
+                        &run_id,
+                        job,
+                        started,
+                        format!("cached run {}: {error}", cached.run_id),
+                    ));
+                }
+            }
             tracing::info!(
                 "dedup hit for job: cached run {} (smid_git_sha={})",
                 cached.run_id,
@@ -260,13 +397,25 @@ where
         let mut onstart_log: Option<Vec<u8>> = None;
         let (job_outcome, failure_reason, headline) = match output {
             Ok(out) => {
-                outcome_for_telemetry = RunOutcome::Success;
                 let log_key = smid_storage::paths::onstart_log_key(&run_id);
                 match self.storage.get(&log_key).await {
                     Ok(b) => onstart_log = b,
                     Err(e) => tracing::warn!("orchestrate: onstart.log fetch on success: {e:#}"),
                 }
-                (JobOutcome::Success, None, Some(out))
+                match validate_acceptance(
+                    &job.workload,
+                    job.acceptance.as_ref(),
+                    BenchmarkMetrics::from(&out),
+                ) {
+                    Ok(()) => {
+                        outcome_for_telemetry = RunOutcome::Success;
+                        (JobOutcome::Success, None, Some(out))
+                    }
+                    Err(error) => {
+                        outcome_for_telemetry = RunOutcome::Failed;
+                        (JobOutcome::Failed, Some(error.to_string()), Some(out))
+                    }
+                }
             }
             Err(e) => {
                 let preempted = self
@@ -371,6 +520,30 @@ where
             finished_at: Utc::now(),
             instance_id: None,
             failure_reason: Some(format!("orchestrator aborted at {outcome:?}")),
+        }
+    }
+
+    fn cached_acceptance_failure_report(
+        &self,
+        run_id: &str,
+        job: &CampaignJob,
+        started: chrono::DateTime<Utc>,
+        failure_reason: String,
+    ) -> JobReport {
+        JobReport {
+            run_id: run_id.to_string(),
+            campaign: job.campaign.clone(),
+            gpu_sku: job.gpu_sku.clone(),
+            model: job.model.clone(),
+            workload: job.workload.clone(),
+            layer: job.layer,
+            tags: job.tags.clone(),
+            outcome: JobOutcome::Failed,
+            spend_usd: 0.0,
+            started_at: started,
+            finished_at: Utc::now(),
+            instance_id: None,
+            failure_reason: Some(failure_reason),
         }
     }
 }
@@ -521,6 +694,7 @@ mod tests {
             workload: "chat-mixed".into(),
             layer: crate::TestLayer::L1,
             tags: vec!["bench:harness".into()],
+            acceptance: None,
             max_cost_usd: 1.0,
             max_wall_s: 600,
             idle_timeout_s: 60,
@@ -531,7 +705,7 @@ mod tests {
     fn sample_identity() -> JobIdentity {
         JobIdentity {
             smid_binary_hash: blake3::hash(b"bin"),
-            workload_hash: blake3::hash(b"chat-mixed-v1"),
+            execution_spec_hash: blake3::hash(b"chat-mixed-v1"),
             smid_git_sha: "deadbeef".into(),
         }
     }
@@ -587,6 +761,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missed_acceptance_gate_fails_but_preserves_measured_metrics() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
+        let mut job = sample_job();
+        job.acceptance = Some(crate::BenchmarkAcceptance {
+            min_speedup_vs_baseline: Some(2.0),
+            max_mmlu_drop_from_exact: Some(0.1),
+            ..Default::default()
+        });
+
+        let report = orch
+            .run_job(
+                "test-gate-fail".to_string(),
+                &job,
+                &sample_identity(),
+                &OkRunner::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Failed);
+        let reason = report.failure_reason.unwrap();
+        assert!(reason.contains("speedup_vs_baseline 1.700000 < required 2.000000"));
+        let stored = TelemetryStore::new(storage.clone())
+            .get("test-gate-fail")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.outcome, RunOutcome::Failed);
+        assert_eq!(stored.speedup_vs_baseline, 1.7);
+        assert_eq!(stored.mmlu, 68.0);
+        assert!(DedupIndex::new(storage)
+            .lookup(&sample_identity().job_hash(&job))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(provider.terminated().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn passing_acceptance_gate_is_successful_and_deduplicated() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        let mut orch = Orchestrator::new(storage.clone(), provider, sample_config());
+        let mut job = sample_job();
+        job.acceptance = Some(crate::BenchmarkAcceptance {
+            min_throughput_tok_s: Some(1000.0),
+            max_ttft_p50_ms: Some(20.0),
+            min_mmlu: Some(68.0),
+            max_mmlu_drop_from_exact: Some(0.05),
+            min_speedup_vs_baseline: Some(1.7),
+        });
+
+        let report = orch
+            .run_job(
+                "test-gate-pass".to_string(),
+                &job,
+                &sample_identity(),
+                &OkRunner::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(DedupIndex::new(storage)
+            .lookup(&sample_identity().job_hash(&job))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn dedup_hit_skips_provision() {
         let storage = InMemoryObjectStore::new();
         let dedup = DedupIndex::new(storage.clone());
@@ -621,6 +868,56 @@ mod tests {
         assert!(report.instance_id.is_none());
         assert_eq!(report.spend_usd, 0.0);
         assert!(provider.terminated().is_empty(), "no instance to terminate");
+    }
+
+    #[tokio::test]
+    async fn cached_result_that_misses_new_gate_fails_without_paid_rerun() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        let identity = sample_identity();
+        let job = sample_job();
+
+        let mut first = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
+        let first_report = first
+            .run_job(
+                "cached-source".to_string(),
+                &job,
+                &identity,
+                &OkRunner::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_report.outcome, JobOutcome::Success);
+
+        let mut gated_job = job;
+        gated_job.acceptance = Some(crate::BenchmarkAcceptance {
+            min_speedup_vs_baseline: Some(2.0),
+            ..Default::default()
+        });
+        let mut second = Orchestrator::new(storage, provider.clone(), sample_config());
+        let report = second
+            .run_job(
+                "cached-gate-check".to_string(),
+                &gated_job,
+                &identity,
+                &OkRunner::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Failed);
+        assert_eq!(report.spend_usd, 0.0);
+        assert!(report.instance_id.is_none());
+        assert!(report
+            .failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("cached run cached-source"));
+        assert_eq!(
+            provider.terminated().len(),
+            1,
+            "gate failure must not provision a second instance"
+        );
     }
 
     #[tokio::test]

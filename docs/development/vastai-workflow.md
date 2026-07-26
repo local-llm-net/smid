@@ -25,14 +25,14 @@ This doc covers what's implemented today, how the orchestrator interacts with va
                                     │
                                     ▼
 ┌─ Orchestrator (Orchestrator::run_job, one job at a time) ─────────────────┐
-│ 1. dedup pre-flight       ──► cache hit → return JobOutcome::DedupHit     │
+│ 1. dedup + gate preflight ──► accepted hit → JobOutcome::DedupHit         │
 │                                                  (no instance provisioned) │
 │ 2. session ceiling check  ──► breach → JobOutcome::CostCeilingTripped     │
 │ 3. provider.provision()                                                    │
 │ 4. heartbeat write + 30-s background refresher                             │
 │ 5. JobRunner.run(progress.tick())  ─── bench loop on the instance         │
 │ 6. provider.terminate_instance()   ─── VOLUME NEVER TOUCHED               │
-│ 7. heartbeat clear + telemetry + dedup marker write                       │
+│ 7. heartbeat clear + telemetry + accepted-result dedup marker write       │
 └──────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -92,11 +92,34 @@ These are enforced in code, not in docs:
 | Offline plan | `smid orchestrate --dry-run` | no credentials or API calls |
 | Read-only live gate | `smid orchestrate --preflight` | artifacts, active instances, volumes, offers, projected spend |
 | Explicit spend confirmation | `smid orchestrate --confirm-spend` | required for provisioning |
+| Benchmark acceptance | `quality_gates.<workload>` | optional; every configured metric must pass |
 
 The live Vast provider is wired. An invocation without `--confirm-spend`
 returns after printing the plan, and `--preflight` conflicts with
 `--confirm-spend` at argument parsing, so a read-only readiness check cannot
 accidentally become a rental.
+
+L4 campaigns should encode their release criteria rather than relying on an
+operator to interpret a Markdown report:
+
+```yaml
+workloads: ["chat-mixed", "long-context-decode"]
+quality_gates:
+  chat-mixed:
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  long-context-decode:
+    min_speedup_vs_baseline: 2.0
+    max_mmlu_drop_from_exact: 0.1
+```
+
+The host evaluates these thresholds against the structured benchmark JSON. A
+remote `.OK` proves that the benchmark completed; it does not override a missed
+quality or performance bar. Failed measurements retain their real telemetry
+and never create a dedup-success marker. Dedup identity is derived from the
+content-addressed binary plus the model artifact, workload, layer, container,
+runtime environment, GPU, and pinned git SHA—not from a fresh run id.
+Changing only a gate re-evaluates cached telemetry without renting another GPU.
 
 ## REST API surface (provider impl target)
 

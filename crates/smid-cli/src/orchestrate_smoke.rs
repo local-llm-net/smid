@@ -134,6 +134,7 @@ pub async fn run_smoke(
         workload: "b2-roundtrip".into(),
         layer: TestLayer::L0,
         tags: vec!["smoke".into()],
+        acceptance: None,
         max_cost_usd: inputs.per_job_usd,
         max_wall_s: inputs.max_wait_s + 60,
         idle_timeout_s: 120,
@@ -144,7 +145,7 @@ pub async fn run_smoke(
     let token = uuid::Uuid::new_v4().to_string();
     let identity = JobIdentity {
         smid_binary_hash: blake3::hash(token.as_bytes()),
-        workload_hash: blake3::hash(b"b2-roundtrip-smoke"),
+        execution_spec_hash: blake3::hash(b"b2-roundtrip-smoke"),
         smid_git_sha: token.clone(),
     };
 
@@ -719,6 +720,7 @@ mod failure_summary_tests {
             workload: "chat-mixed".into(),
             layer: smid_orchestrate::TestLayer::L4,
             tags: vec![],
+            acceptance: None,
             max_cost_usd: 5.0,
             max_wall_s: 60,
             idle_timeout_s: 120,

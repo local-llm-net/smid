@@ -5,8 +5,79 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::layer::TestLayer;
+
+/// Release criteria applied to one workload's measured benchmark result.
+///
+/// Every configured field must pass. Minimums are inclusive; maximums are
+/// inclusive ceilings. Metrics not listed here are recorded but do not affect
+/// the job outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BenchmarkAcceptance {
+    /// Minimum measured Smid throughput, in tokens/second.
+    pub min_throughput_tok_s: Option<f64>,
+    /// Maximum p50 time-to-first-token, in milliseconds.
+    pub max_ttft_p50_ms: Option<f64>,
+    /// Minimum measured MMLU accuracy on the 0–100 scale.
+    pub min_mmlu: Option<f64>,
+    /// Maximum MMLU percentage-point drop versus the exact baseline.
+    pub max_mmlu_drop_from_exact: Option<f64>,
+    /// Minimum throughput ratio versus the primary baseline.
+    pub min_speedup_vs_baseline: Option<f64>,
+}
+
+impl BenchmarkAcceptance {
+    fn is_empty(&self) -> bool {
+        self.min_throughput_tok_s.is_none()
+            && self.max_ttft_p50_ms.is_none()
+            && self.min_mmlu.is_none()
+            && self.max_mmlu_drop_from_exact.is_none()
+            && self.min_speedup_vs_baseline.is_none()
+    }
+
+    fn validate_config(&self, workload: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_empty(),
+            "quality_gates.{workload} must configure at least one threshold"
+        );
+        validate_non_negative(workload, "min_throughput_tok_s", self.min_throughput_tok_s)?;
+        validate_non_negative(workload, "max_ttft_p50_ms", self.max_ttft_p50_ms)?;
+        validate_percentage(workload, "min_mmlu", self.min_mmlu)?;
+        validate_percentage(
+            workload,
+            "max_mmlu_drop_from_exact",
+            self.max_mmlu_drop_from_exact,
+        )?;
+        validate_non_negative(
+            workload,
+            "min_speedup_vs_baseline",
+            self.min_speedup_vs_baseline,
+        )
+    }
+}
+
+fn validate_non_negative(workload: &str, field: &str, value: Option<f64>) -> Result<()> {
+    if let Some(value) = value {
+        anyhow::ensure!(
+            value.is_finite() && value >= 0.0,
+            "quality_gates.{workload}.{field} must be finite and non-negative"
+        );
+    }
+    Ok(())
+}
+
+fn validate_percentage(workload: &str, field: &str, value: Option<f64>) -> Result<()> {
+    if let Some(value) = value {
+        anyhow::ensure!(
+            value.is_finite() && (0.0..=100.0).contains(&value),
+            "quality_gates.{workload}.{field} must be finite and in 0..=100"
+        );
+    }
+    Ok(())
+}
 
 /// One execution plan. Loaded from `campaign.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +91,12 @@ pub struct Campaign {
     pub gpus: Vec<String>,
     /// Workloads to test (`chat-mixed`, `long-context-decode`, …).
     pub workloads: Vec<String>,
+    /// Optional per-workload release criteria.
+    ///
+    /// A measured run that misses any configured threshold is persisted as a
+    /// failure with its real metrics and is not entered into the dedup index.
+    #[serde(default)]
+    pub quality_gates: BTreeMap<String, BenchmarkAcceptance>,
 
     /// Maximum spend per job, in USD. Per-job ceiling, overrideable per cell.
     #[serde(default = "default_max_cost_per_job_usd")]
@@ -129,6 +206,16 @@ impl Campaign {
                 "smid_git_sha must be a 7-40 character hexadecimal git commit"
             );
         }
+        for (workload, gate) in &campaign.quality_gates {
+            anyhow::ensure!(
+                campaign
+                    .workloads
+                    .iter()
+                    .any(|candidate| candidate == workload),
+                "quality_gates contains unknown workload '{workload}'"
+            );
+            gate.validate_config(workload)?;
+        }
         Ok(campaign)
     }
 
@@ -150,6 +237,7 @@ impl Campaign {
                             workload: workload.clone(),
                             layer: *layer,
                             tags: self.component_tags.clone(),
+                            acceptance: self.quality_gates.get(workload).cloned(),
                             max_cost_usd: max_cost,
                             max_wall_s: max_wall,
                             idle_timeout_s: self.idle_timeout_s,
@@ -188,6 +276,9 @@ pub struct CampaignJob {
     /// filtering and by the triage dashboard.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional benchmark thresholds that this concrete workload must meet.
+    #[serde(default)]
+    pub acceptance: Option<BenchmarkAcceptance>,
     /// Per-job cost ceiling, USD.
     pub max_cost_usd: f64,
     /// Wall-clock cap, seconds.
@@ -225,6 +316,7 @@ workloads: ["chat-mixed"]
         assert_eq!(c.region, "fsn1");
         assert!(!c.allow_on_demand);
         assert!(c.smid_git_sha.is_none());
+        assert!(c.quality_gates.is_empty());
     }
 
     #[test]
@@ -266,6 +358,7 @@ workloads: ["chat", "long"]
             .any(|j| j.model == "b" && j.gpu_sku == "h200" && j.workload == "long"));
         // Default layer is L4.
         assert!(jobs.iter().all(|j| j.layer == TestLayer::L4));
+        assert!(jobs.iter().all(|j| j.acceptance.is_none()));
     }
 
     #[test]
@@ -316,6 +409,7 @@ max_cost_per_job_usd: 50.0
             workload: "w".into(),
             layer: TestLayer::L1,
             tags: vec!["kernel:matmul-naive".into(), "engine:run_module".into()],
+            acceptance: None,
             max_cost_usd: 0.5,
             max_wall_s: 60,
             idle_timeout_s: 30,
@@ -352,5 +446,76 @@ volume_id: "12345"
         let job = &c.jobs()[0];
         assert_eq!(job.max_cost_usd, 0.25);
         assert!(job.allow_on_demand);
+    }
+
+    #[test]
+    fn quality_gates_follow_the_matching_workload() {
+        let yaml = r#"
+name: gated
+models: ["m"]
+gpus: ["h100"]
+workloads: ["chat-mixed", "long-context-decode"]
+quality_gates:
+  chat-mixed:
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  long-context-decode:
+    min_speedup_vs_baseline: 2.0
+"#;
+        let campaign = Campaign::from_yaml(yaml).unwrap();
+        let jobs = campaign.jobs();
+        let chat = jobs
+            .iter()
+            .find(|job| job.workload == "chat-mixed")
+            .unwrap();
+        let long = jobs
+            .iter()
+            .find(|job| job.workload == "long-context-decode")
+            .unwrap();
+
+        let chat_gate = chat.acceptance.as_ref().unwrap();
+        assert_eq!(chat_gate.min_speedup_vs_baseline, Some(1.7));
+        assert_eq!(chat_gate.max_mmlu_drop_from_exact, Some(0.1));
+        assert_eq!(
+            long.acceptance.as_ref().unwrap().min_speedup_vs_baseline,
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn quality_gate_rejects_typos_unknown_workloads_and_invalid_values() {
+        let base = r#"
+name: gated
+models: ["m"]
+gpus: ["h100"]
+workloads: ["chat-mixed"]
+quality_gates:
+  chat-mixed:
+    min_speedup_vs_baseline: 1.7
+"#;
+
+        let typo = base.replace("min_speedup_vs_baseline", "minimum_speedup_vs_baseline");
+        assert!(Campaign::from_yaml(&typo)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field"));
+
+        let unknown = base.replace("  chat-mixed:\n", "  long-context-decode:\n");
+        assert!(Campaign::from_yaml(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown workload"));
+
+        let invalid = base.replace("1.7", "-1.0");
+        assert!(Campaign::from_yaml(&invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("finite and non-negative"));
+
+        let empty = base.replace("    min_speedup_vs_baseline: 1.7\n", "");
+        assert!(Campaign::from_yaml(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one threshold"));
     }
 }

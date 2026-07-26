@@ -73,6 +73,17 @@ name: l4-bench
 models:    ["Qwen/Qwen2.5-7B-Instruct"]
 gpus:      ["h100-sxm-80gb"]
 workloads: ["chat-mixed", "long-context-decode"]
+# These gates are enforced by the orchestrator after it parses the uploaded
+# benchmark JSON. A run can upload `.OK` yet still finish as Failed when the
+# measured model misses the project exit bar; failed measurements retain their
+# telemetry and never enter the dedup-success index.
+quality_gates:
+  chat-mixed:
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  long-context-decode:
+    min_speedup_vs_baseline: 2.0
+    max_mmlu_drop_from_exact: 0.1
 layers:    ["L4"]
 component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines"]
 max_cost_per_job_usd:     10.00

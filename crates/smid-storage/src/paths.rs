@@ -40,8 +40,8 @@ pub fn artifact_key(kind: ArtifactKind, hash: &Hash) -> String {
 }
 
 /// Dedup marker key. The job hash captures everything that should make
-/// two runs equivalent: smid binary hash, GPU SKU string, workload hash,
-/// smid git sha.
+/// two runs equivalent: smid binary hash, GPU SKU, stable execution-spec
+/// hash, and smid git sha.
 pub fn dedup_key(job_hash: &Hash) -> String {
     format!("dedup/{}", job_hash.to_hex())
 }
