@@ -26,7 +26,8 @@ use crate::api::{
 use crate::chat_template::ChatFormat;
 use crate::engine::Engine;
 use crate::scheduler::{
-    FinishedOutput, RequestId, Scheduler, SchedulerConfig, SchedulerHandle, StreamEvent,
+    FinishedOutput, RequestId, Scheduler, SchedulerConfig, SchedulerHandle, SchedulerStats,
+    StreamEvent,
 };
 
 /// Shared application state.
@@ -340,13 +341,13 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
     Ok(())
 }
 
-fn health_payload(state: &AppState) -> serde_json::Value {
+fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_json::Value {
     let execution_target = match state.engine.as_deref().map(Engine::target) {
         Some(crate::engine::ExecutionTarget::Cuda) => "cuda",
         Some(crate::engine::ExecutionTarget::Cpu) => "cpu",
         None => "stub",
     };
-    json!({
+    let mut payload = json!({
         "status": "ok",
         "model": state.model_id,
         "engine_ready": state.engine.is_some(),
@@ -355,12 +356,38 @@ fn health_payload(state: &AppState) -> serde_json::Value {
         "tokenizer_ready": state.tokenizer.is_some(),
         "chat_template_ready": state.chat_format.has_template(),
         "model_assets_required": state.require_model_assets,
+    });
+    if let Some(stats) = scheduler {
+        payload["scheduler"] = scheduler_health_payload(stats);
+    }
+    payload
+}
+
+fn scheduler_health_payload(stats: SchedulerStats) -> serde_json::Value {
+    json!({
+        "busy": false,
+        "queued_requests": stats.queued_requests,
+        "running_requests": stats.running_requests,
+        "finished_requests": stats.finished_requests,
+        "cache_pages_used": stats.cache_pages_used,
+        "cache_pages_total": stats.cache_pages_total,
+        "cache_page_size": stats.cache_page_size,
+        "cache_tokens_capacity": stats
+            .cache_pages_total
+            .saturating_mul(stats.cache_page_size),
     })
 }
 
 async fn health(State(state): State<Arc<Mutex<AppState>>>) -> impl IntoResponse {
-    let state = state.lock().await;
-    Json(health_payload(&state))
+    let (mut payload, scheduler) = {
+        let state = state.lock().await;
+        (health_payload(&state, None), state.scheduler.clone())
+    };
+    payload["scheduler"] = match scheduler.try_lock() {
+        Ok(scheduler) => scheduler_health_payload(scheduler.stats()),
+        Err(_) => json!({ "busy": true }),
+    };
+    Json(payload)
 }
 
 async fn list_models(State(state): State<Arc<Mutex<AppState>>>) -> impl IntoResponse {
@@ -884,13 +911,29 @@ mod tests {
             chat_format: Arc::new(ChatFormat::default()),
             require_model_assets: false,
         };
-        let health = health_payload(&state);
+        let health = health_payload(
+            &state,
+            Some(SchedulerStats {
+                queued_requests: 2,
+                running_requests: 1,
+                finished_requests: 0,
+                cache_pages_used: 3,
+                cache_pages_total: 256,
+                cache_page_size: 16,
+            }),
+        );
         assert_eq!(health["status"], "ok");
         assert_eq!(health["model"], "test-model");
         assert_eq!(health["engine_ready"], false);
         assert_eq!(health["execution_target"], "stub");
         assert_eq!(health["tokenizer_ready"], false);
         assert_eq!(health["chat_template_ready"], false);
+        assert_eq!(health["scheduler"]["queued_requests"], 2);
+        assert_eq!(health["scheduler"]["busy"], false);
+        assert_eq!(health["scheduler"]["running_requests"], 1);
+        assert_eq!(health["scheduler"]["cache_pages_used"], 3);
+        assert_eq!(health["scheduler"]["cache_pages_total"], 256);
+        assert_eq!(health["scheduler"]["cache_tokens_capacity"], 4096);
     }
 
     #[tokio::test]

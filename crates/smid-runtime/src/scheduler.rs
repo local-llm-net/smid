@@ -125,6 +125,24 @@ pub struct Batch {
     pub total_tokens: u32,
 }
 
+/// Point-in-time scheduler pressure counters for health and telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerStats {
+    /// Requests waiting for admission.
+    pub queued_requests: usize,
+    /// Requests occupying a batch slot, including terminal requests awaiting
+    /// the next eviction/drain pass.
+    pub running_requests: usize,
+    /// Completed outputs parked until their HTTP handler drains them.
+    pub finished_requests: usize,
+    /// Logical KV pages currently allocated.
+    pub cache_pages_used: usize,
+    /// Configured logical KV page capacity.
+    pub cache_pages_total: usize,
+    /// Tokens represented by each logical page.
+    pub cache_page_size: usize,
+}
+
 /// Configuration for the scheduler.
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
@@ -693,6 +711,18 @@ impl Scheduler {
         self.queue.len()
     }
 
+    /// Return an internally consistent scheduler pressure snapshot.
+    pub fn stats(&self) -> SchedulerStats {
+        SchedulerStats {
+            queued_requests: self.queue.len(),
+            running_requests: self.running.len(),
+            finished_requests: self.finished.len(),
+            cache_pages_used: self.cache.used_pages(),
+            cache_pages_total: self.cache.total_pages(),
+            cache_page_size: self.config.page_size,
+        }
+    }
+
     /// Check whether a request with the given ID is finished.
     /// Looks in both the running set (in-flight requests with the
     /// `finished` flag set on the most recent step) and the parked
@@ -959,6 +989,17 @@ mod tests {
         assert_eq!(batch.requests[0], id1);
         assert_eq!(batch.requests[1], id2);
         assert!(rx1.is_some());
+        assert_eq!(
+            sched.stats(),
+            SchedulerStats {
+                queued_requests: 0,
+                running_requests: 2,
+                finished_requests: 0,
+                cache_pages_used: 2,
+                cache_pages_total: 4,
+                cache_page_size: 2,
+            }
+        );
     }
 
     #[test]

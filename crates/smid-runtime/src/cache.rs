@@ -61,6 +61,16 @@ impl PagedKvCache {
     pub fn free(&mut self, idx: usize) {
         self.pages[idx] = None;
     }
+
+    /// Number of currently allocated pages.
+    pub fn used_pages(&self) -> usize {
+        self.pages.iter().filter(|page| page.is_some()).count()
+    }
+
+    /// Total number of pages managed by this allocator.
+    pub fn total_pages(&self) -> usize {
+        self.pages.len()
+    }
 }
 
 #[cfg(test)]
@@ -74,5 +84,7 @@ mod tests {
         assert!(cache.alloc_many(3).is_none());
         assert_eq!(cache.alloc_many(2), Some(vec![0, 1]));
         assert!(cache.alloc().is_none());
+        assert_eq!(cache.used_pages(), 2);
+        assert_eq!(cache.total_pages(), 2);
     }
 }
