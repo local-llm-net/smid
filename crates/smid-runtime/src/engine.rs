@@ -346,6 +346,10 @@ pub struct Engine {
     /// `None` when there's no RoPE op / no CUDA device — device attention
     /// then falls back to the host cache path.
     device_kv_capacity_rows: Option<u32>,
+    /// Successful WMMA launches by this engine instance.
+    tensorcore_launches: std::sync::atomic::AtomicU64,
+    /// Successful multi-node fused launches by this engine instance.
+    fused_launches: std::sync::atomic::AtomicU64,
 }
 
 /// Execution target: GPU or CPU.
@@ -870,6 +874,8 @@ impl Engine {
             device_norm_gamma,
             device_bias,
             device_kv_capacity_rows,
+            tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -977,6 +983,8 @@ impl Engine {
                             (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                         )?;
                     }
+                    self.tensorcore_launches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // Slice the padded output back to m rows entirely on
                     // device. The former implementation dtoh'd all m_pad*n
                     // values, truncated a host Vec, then htod'd it again
@@ -1069,11 +1077,13 @@ impl Engine {
     /// `emit_group_node_kernels`).
     ///
     /// Currently handles exactly the 2-node
-    /// `(MatMul(b_is_weight, f32) -> unary Elementwise)` group — the
+    /// `(MatMul(b_is_weight) -> unary Elementwise)` group — the
     /// re-enabled `(MatMul, Elementwise)` fusion rule and the SmolLM2 MLP
     /// gate/up projection → SiLU/GELU epilogue. The fused kernel keeps the
     /// matmul output in registers for the epilogue (no HBM round-trip).
-    /// QKV (multi-matmul), binary-elementwise, bf16, and groups whose
+    /// Bf16 projections preserve the WMMA path for aligned N/K and apply the
+    /// epilogue directly to accumulator fragments before the sole store.
+    /// QKV (multi-matmul), binary-elementwise, and groups whose
     /// matmul intermediate is consumed outside the group (a residual tap)
     /// return `None` → per-node fallback, since the fused kernel never
     /// materialises the intermediate.
@@ -1108,18 +1118,18 @@ impl Engine {
             _ => return Ok(None),
         };
         // Binary epilogue needs a second input we don't thread through the
-        // fused kernel here; the matmul must be a weighted (f32) projection.
+        // fused kernel here; the matmul must be a weighted projection.
         if matches!(_ew.expr, ElementwiseExpr::Add | ElementwiseExpr::Mul) {
             return Ok(None);
         }
         if !mm.b_is_weight {
             return Ok(None);
         }
-        // f32 device weight only; bf16 fused launch is a follow-up.
-        let w_dev = match self.device_weights.get(&head_node.id) {
-            Some(w) => w,
-            None => return Ok(None),
-        };
+        let w_f32 = self.device_weights.get(&head_node.id);
+        let w_bf16 = self.device_weights_bf16.get(&head_node.id);
+        if w_f32.is_none() && w_bf16.is_none() {
+            return Ok(None);
+        }
         // The fused kernel keeps the matmul output in registers, so it can
         // only satisfy groups whose sole external output is the epilogue's.
         // A residual tap on the matmul output (group.outputs has the
@@ -1151,20 +1161,22 @@ impl Engine {
         let m = (a.len() / k.max(1)).max(1);
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
-        let mut out_dev = dev.alloc_zeros::<f32>(m * n)?;
-        // 2D grid covering (n cols, m rows) — same topology as the
-        // per-node f32 matmul. The fused kernel guards `row < m && col < n`.
-        let block_x: u32 = 16.min(n as u32).max(1);
-        let block_y: u32 = 16.min(m as u32).max(1);
-        let cfg = cudarc::driver::LaunchConfig {
-            grid_dim: (
-                (n as u32).div_ceil(block_x),
-                (m as u32).div_ceil(block_y),
-                1,
-            ),
-            block_dim: (block_x, block_y, 1),
-            shared_mem_bytes: 0,
+        let bf16_aligned = w_bf16.is_some() && n % 16 == 0 && k % 16 == 0;
+        let tensorcore_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
+            .map(|value| value == "1")
+            .unwrap_or(false);
+        // The aligned bf16 fused symbol is the WMMA implementation. Do not
+        // launch it in weight-only mode because converting A to bf16 would
+        // change that mode's promised precision semantics.
+        if bf16_aligned && !tensorcore_enabled {
+            return Ok(None);
+        }
+        let m_alloc = if bf16_aligned {
+            m.div_ceil(16).max(1) * 16
+        } else {
+            m
         };
+        let mut out_dev = dev.alloc_zeros::<f32>(m_alloc * n)?;
         use cudarc::driver::LaunchAsync;
         // First-fire marker: easier to grep in the onstart log (when it
         // uploads) than reverse-engineering kernel counts. info once per
@@ -1173,11 +1185,12 @@ impl Engine {
             std::sync::atomic::AtomicBool::new(false);
         if !FUSED_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::info!(
-                "fused matmul+epilogue fired: node={:?} m={} n={} k={} epilogue={:?}",
+                "fused matmul+epilogue fired: node={:?} m={} n={} k={} weight={} epilogue={:?}",
                 head_node.id,
                 m,
                 n,
                 k,
+                if w_bf16.is_some() { "bf16" } else { "f32" },
                 _ew.expr
             );
         } else {
@@ -1190,14 +1203,69 @@ impl Engine {
             );
         }
         // smid_fused_<head>(const float* input_0, float* output_0,
-        //                   const float* weight_0, uint32_t m,
+        //                   const {float|bf16}* weight_0, uint32_t m,
         //                   uint32_t k, uint32_t n) — arg order matches
         // `emit_fused_kernel` (inputs, outputs, weight_ptrs, m, k, n).
-        unsafe {
-            func.launch(
-                cfg,
-                (a_ref, &mut out_dev, w_dev, m as u32, k as u32, n as u32),
-            )?;
+        if let Some(weight) = w_bf16 {
+            let cfg = if bf16_aligned {
+                cudarc::driver::LaunchConfig {
+                    grid_dim: ((n / 16) as u32, (m_alloc / 16) as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                }
+            } else {
+                let block_x: u32 = 16.min(n as u32).max(1);
+                let block_y: u32 = 16.min(m as u32).max(1);
+                cudarc::driver::LaunchConfig {
+                    grid_dim: (
+                        (n as u32).div_ceil(block_x),
+                        (m as u32).div_ceil(block_y),
+                        1,
+                    ),
+                    block_dim: (block_x, block_y, 1),
+                    shared_mem_bytes: 0,
+                }
+            };
+            unsafe {
+                func.clone().launch(
+                    cfg,
+                    (a_ref, &mut out_dev, weight, m as u32, k as u32, n as u32),
+                )?;
+            }
+        } else {
+            let weight = w_f32.expect("checked one fused weight exists");
+            let block_x: u32 = 16.min(n as u32).max(1);
+            let block_y: u32 = 16.min(m as u32).max(1);
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: (
+                    (n as u32).div_ceil(block_x),
+                    (m as u32).div_ceil(block_y),
+                    1,
+                ),
+                block_dim: (block_x, block_y, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                func.launch(
+                    cfg,
+                    (a_ref, &mut out_dev, weight, m as u32, k as u32, n as u32),
+                )?;
+            }
+        }
+        if bf16_aligned {
+            self.tensorcore_launches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.fused_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if m_alloc != m {
+            let useful_len = m * n;
+            let useful = out_dev
+                .try_slice(..useful_len)
+                .context("slice useful rows from padded fused WMMA output")?;
+            let mut tight = dev.alloc_zeros::<f32>(useful_len)?;
+            dev.dtod_copy(&useful, &mut tight)?;
+            out_dev = tight;
         }
         let out = self.finish_dev_matmul(dev, out_dev, dev_act)?;
         let mut outs = HashMap::new();
@@ -1707,6 +1775,8 @@ impl Engine {
                 device_norm_gamma: HashMap::new(),
                 device_bias: HashMap::new(),
                 device_kv_capacity_rows: None,
+                tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                fused_launches: std::sync::atomic::AtomicU64::new(0),
             });
         };
 
@@ -1746,6 +1816,8 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
             _ => {
@@ -1763,6 +1835,8 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
         }
@@ -1808,6 +1882,8 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
         };
@@ -1835,6 +1911,8 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
         };
@@ -1888,6 +1966,8 @@ impl Engine {
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
+            tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -2061,6 +2141,8 @@ impl Engine {
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
+            tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -3413,6 +3495,18 @@ impl Engine {
     /// launch from the correct-but-slower naive bf16 fallback.
     pub fn has_tensorcore_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
         self.tc_kernels.contains_key(&node_id)
+    }
+
+    /// Number of successful WMMA launches made by this engine.
+    pub fn tensorcore_launch_count(&self) -> u64 {
+        self.tensorcore_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of successful multi-node fused launches made by this engine.
+    pub fn fused_launch_count(&self) -> u64 {
+        self.fused_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the engine has real compiled kernels (not stubs).

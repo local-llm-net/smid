@@ -578,6 +578,26 @@ impl KernelCase {
         }
     }
 
+    /// Production bf16/WMMA variant of [`Self::fused_matmul_silu`].
+    ///
+    /// The input remains f32; compilation packs W as bf16 and emits the
+    /// aligned fused WMMA symbol whose accumulator fragment receives SiLU
+    /// before its sole global-memory store.
+    pub fn fused_matmul_silu_bf16ab(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut case = Self::fused_matmul_silu(m, n, k, seed);
+        let Op::MatMul(matmul) = &mut case.module.nodes[0].op else {
+            unreachable!("fused MatMul+SiLU constructor changed shape");
+        };
+        matmul.b_dtype = DType::Bf16;
+        case.name = format!("fused-matmul-silu-bf16ab-{m}x{n}x{k}-seed{seed}");
+        case.op_kind = "FusedMatmulSiluBf16AB".into();
+        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into();
+        case.dtypes = ["bf16".into(), "bf16".into(), "f32".into()];
+        case.atol = 1e-3;
+        case.rtol = 1e-2;
+        case
+    }
+
     // -------------------------------------------------------------------
     // Softmax. Standalone `Op::Softmax` module, row-wise over `dim`.
     // The engine's CPU path is `run_softmax_cpu`; the verifier
@@ -930,7 +950,14 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         .lock()
         .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
     let is_bf16_weight = case.op_kind == "MatMulBf16W";
-    let is_bf16_tensorcore = case.op_kind == "MatMulBf16AB";
+    let is_bf16_tensorcore = matches!(
+        case.op_kind.as_str(),
+        "MatMulBf16AB" | "FusedMatmulSiluBf16AB"
+    );
+    let is_fused_case = matches!(
+        case.op_kind.as_str(),
+        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB"
+    );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
     // dispatch decides whether to use the WMMA companion. Set both before
@@ -1087,6 +1114,25 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         "RoPE" => engine.run_module_at_position(&inputs, case.position)?,
         _ => engine.run_module(&inputs)?,
     };
+    if strict && is_bf16_tensorcore {
+        anyhow::ensure!(
+            engine.tensorcore_launch_count() > 0,
+            "L1 strict mode: {} registered a WMMA kernel but never launched it",
+            case.name
+        );
+    }
+    if strict && is_fused_case {
+        anyhow::ensure!(
+            std::env::var("SMID_FUSED_MATMUL").as_deref() == Ok("1"),
+            "L1 strict mode: {} requires SMID_FUSED_MATMUL=1",
+            case.name
+        );
+        anyhow::ensure!(
+            engine.fused_launch_count() > 0,
+            "L1 strict mode: {} registered a fused kernel but never launched it",
+            case.name
+        );
+    }
 
     let ref_out = match case.op_kind.as_str() {
         "MatMul" | "MatMulBf16W" | "MatMulBf16AB" => {
@@ -1112,7 +1158,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 _ => reference::matmul_xwt_f32(&a, &ref_w, m, n, k),
             }
         }
-        "FusedMatmulSilu" => {
+        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB" => {
             // silu(x @ W^T): the matmul reference then the unary SiLU
             // reference applied to its (m, n) output.
             let m = case.shape[0] as usize;
@@ -1123,7 +1169,11 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 Some(b) => bytes_to_f32_vec(b),
                 None => weights.clone(),
             };
-            let mm = reference::matmul_xwt_f32(&a, &ref_w, m, n, k);
+            let mm = if case.op_kind == "FusedMatmulSiluBf16AB" {
+                reference::matmul_xwt_bf16ab_f32(&a, &ref_w, m, n, k)
+            } else {
+                reference::matmul_xwt_f32(&a, &ref_w, m, n, k)
+            };
             reference::elementwise_unary_f32(&mm, &ElementwiseExpr::Silu)
         }
         "RMSNorm" => {
@@ -1460,10 +1510,11 @@ mod tests {
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
+            KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 15);
-        assert_eq!(report.passed, 15);
+        assert_eq!(report.total, 16);
+        assert_eq!(report.passed, 16);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

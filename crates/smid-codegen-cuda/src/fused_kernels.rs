@@ -9,13 +9,23 @@ use std::collections::HashMap;
 
 use smid_ir::{
     ir::{Node, NodeId, TensorId},
-    ops::{ElementwiseExpr, MatMul, Op},
+    ops::{DType, ElementwiseExpr, MatMul, Op},
 };
 
 use crate::{emitter::WeightMap, fusion::FusionGroup};
 
 /// Emit a single fused CUDA kernel for a fusion group.
 pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMap) -> String {
+    // Runtime bf16 projections keep weights in typed device buffers rather
+    // than constant-folding them. Emit a matching fused ABI and, when the
+    // projection is tile-aligned, preserve the production WMMA path with the
+    // unary epilogue applied directly to accumulator fragments.
+    if weights.is_empty() {
+        if let Some(kernel) = emit_bf16_matmul_epilogue(group, nodes) {
+            return kernel;
+        }
+    }
+
     let mut out = String::new();
 
     // Emit __constant__ arrays for constant-folded weights.
@@ -170,6 +180,107 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 
     out.push_str("}\n");
     out
+}
+
+/// Specialized `(f32 activation × bf16 weight) -> unary elementwise` fusion.
+///
+/// Aligned N/K uses WMMA and modifies accumulator-fragment elements before the
+/// sole global store. Non-aligned shapes use the same scalar bf16-weight math
+/// as the runtime's per-node fallback.
+fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    if group.nodes.len() != 2 || group.inputs.len() != 1 || group.outputs.len() != 1 {
+        return None;
+    }
+    let head = nodes.iter().find(|node| node.id == group.nodes[0])?;
+    let tail = nodes.iter().find(|node| node.id == group.nodes[1])?;
+    let (matmul, elementwise) = match (&head.op, &tail.op) {
+        (Op::MatMul(matmul), Op::Elementwise(elementwise))
+            if matmul.b_is_weight
+                && matmul.a_dtype == DType::F32
+                && matmul.b_dtype == DType::Bf16
+                && matmul.c_dtype == DType::F32
+                && !matches!(
+                    elementwise.expr,
+                    ElementwiseExpr::Add | ElementwiseExpr::Mul
+                ) =>
+        {
+            (matmul, elementwise)
+        }
+        _ => return None,
+    };
+    let kernel_name = format!("smid_fused_{}", head.id.0);
+    let weight_name = format!("weight_{}", head.id.0);
+    let epilogue = |value: &str| {
+        match elementwise.expr {
+        ElementwiseExpr::Silu => format!("{value} / (1.0f + expf(-{value}))"),
+        ElementwiseExpr::Gelu => format!(
+            "{value} * (0.5f * (1.0f + tanhf(0.7978845608f * ({value} + 0.044715f * {value} * {value} * {value}))))"
+        ),
+        ElementwiseExpr::Relu => format!("fmaxf({value}, 0.0f)"),
+        ElementwiseExpr::Rsqrt => format!("rsqrtf({value})"),
+        ElementwiseExpr::Scale(scale) => format!("({value} * {scale:e}f)"),
+        ElementwiseExpr::SoftCap(cap) => {
+            format!("({cap:e}f * tanhf({value} / {cap:e}f))")
+        }
+        ElementwiseExpr::Add | ElementwiseExpr::Mul => unreachable!("guarded above"),
+    }
+    };
+
+    if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
+        let transformed = epilogue("acc.x[i]");
+        return Some(format!(
+            "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, uint32_t m, uint32_t k, uint32_t n) {{
+    using namespace nvcuda::wmma;
+    int tile_m = blockIdx.y;
+    int tile_n = blockIdx.x;
+    if (tile_m * 16 >= (int)m || tile_n * 16 >= (int)n) return;
+
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
+    fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.0f);
+    __shared__ __nv_bfloat16 a_tile[16 * 16];
+    int lane = threadIdx.x;
+
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
+        for (int i = 0; i < 8; ++i) {{
+            int idx = lane * 8 + i;
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            int a_col = (int)tile_k + col;
+            float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
+                ? input_0[a_row * (int)k + a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(value);
+        }}
+        __syncwarp();
+        load_matrix_sync(a_frag, a_tile, 16);
+        load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
+        mma_sync(acc, a_frag, b_frag, acc);
+    }}
+    for (int i = 0; i < acc.num_elements; ++i) {{
+        acc.x[i] = {transformed};
+    }}
+    store_matrix_sync(output_0 + tile_m * 16 * (int)n + tile_n * 16, acc, n, mem_row_major);
+}}\n"
+        ));
+    }
+
+    let transformed = epilogue("acc");
+    Some(format!(
+        "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, uint32_t m, uint32_t k, uint32_t n) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        for (uint32_t kk = 0; kk < k; ++kk) {{
+            acc = fmaf(input_0[row * k + kk], __bfloat162float({weight_name}[col * k + kk]), acc);
+        }}
+        output_0[row * n + col] = {transformed};
+    }}
+}}\n"
+    ))
 }
 
 // The arguments are separate typed views over one fusion group; keeping them
@@ -537,6 +648,24 @@ mod tests {
         }
     }
 
+    fn bf16_matmul_node(id: u32, input: u32, output: u32, n: u32, k: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n,
+                k,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some("W".into()),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
     #[test]
     fn emit_elementwise_chain_fused_kernel() {
         let module = IrModule {
@@ -602,6 +731,38 @@ mod tests {
         assert!(kernel.contains("reg_2 = v / (1.0f + expf(-v))"));
         // Output write.
         assert!(kernel.contains("output_0[row * n + col] = reg_2"));
+    }
+
+    #[test]
+    fn emit_aligned_bf16_matmul_epilogue_uses_wmma() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![bf16_matmul_node(0, 0, 1, 320, 320), silu_node(1, 1, 2)],
+        };
+        let groups = fuse_module(&module);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains("const __nv_bfloat16* weight_0"));
+        assert!(kernel.contains("fragment<matrix_a"));
+        assert!(kernel.contains("mma_sync(acc"));
+        assert!(kernel.contains("acc.x[i] = acc.x[i] / (1.0f + expf(-acc.x[i]))"));
+        assert!(kernel.contains("store_matrix_sync(output_0"));
+        assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
+    }
+
+    #[test]
+    fn emit_unaligned_bf16_matmul_epilogue_uses_typed_scalar_fallback() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![bf16_matmul_node(0, 0, 1, 319, 321), silu_node(1, 1, 2)],
+        };
+        let groups = fuse_module(&module);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains("const __nv_bfloat16* weight_0"));
+        assert!(kernel.contains("__bfloat162float(weight_0[col * k + kk])"));
+        assert!(kernel.contains("output_0[row * n + col] = acc /"));
+        assert!(!kernel.contains("mma_sync"));
     }
 
     #[test]

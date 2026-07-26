@@ -2133,6 +2133,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         KernelCase::fused_matmul_silu(1, 16, 8, 20),
         // Fused MatMul→SiLU at a prefill-ish row count (grid_y > 1).
         KernelCase::fused_matmul_silu(8, 32, 16, 21),
+        // Production precision path: f32 activation tiles + bf16 weights,
+        // WMMA accumulation, and SiLU applied inside the fused kernel.
+        KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 22),
     ]
 }
 
@@ -4104,7 +4107,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 17);
+        assert_eq!(cases.len(), 18);
         assert_eq!(
             cases
                 .iter()
@@ -4117,10 +4120,13 @@ mod onstart_tests {
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE)
                 .count(),
-            1
+            2
         );
         assert!(cases.iter().any(|case| case.op_kind == "MatMulBf16W"));
         assert!(cases.iter().any(|case| case.op_kind == "MatMulBf16AB"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedMatmulSiluBf16AB"));
     }
 
     #[tokio::test]
