@@ -22,7 +22,9 @@ use crate::api::{
 };
 use crate::chat_template::ChatFormat;
 use crate::engine::Engine;
-use crate::scheduler::{RequestId, Scheduler, SchedulerConfig, SchedulerHandle, StreamEvent};
+use crate::scheduler::{
+    FinishedOutput, RequestId, Scheduler, SchedulerConfig, SchedulerHandle, StreamEvent,
+};
 
 /// Shared application state.
 pub struct AppState {
@@ -411,12 +413,21 @@ async fn blocking_response(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let (tokens, finish_reason) = {
+    let output = {
         let mut sched = sched_handle.lock().await;
         sched
             .take_finished(RequestId(id))
-            .unwrap_or_else(|| (Vec::new(), Some("stop".into())))
+            .unwrap_or_else(|| FinishedOutput {
+                tokens: Vec::new(),
+                finish_reason: None,
+                error: Some("completed request output was unavailable".into()),
+            })
     };
+    if let Some(error) = output.error {
+        return model_input_error(format!("inference failed: {error}"));
+    }
+    let tokens = output.tokens;
+    let finish_reason = output.finish_reason;
 
     // Stitch the generated tokens into a response body. With a real
     // tokenizer, batch-decode the IDs — that handles BPE merges across
@@ -561,6 +572,19 @@ async fn stream_response(
                     if let Ok(json) = serde_json::to_string(&chunk) {
                         yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
                     }
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
+                    break;
+                }
+                Some(StreamEvent::Error { message }) => {
+                    let error = json!({
+                        "error": {
+                            "message": format!("inference failed: {message}"),
+                            "type": "server_error"
+                        }
+                    });
+                    yield Ok::<_, std::convert::Infallible>(
+                        Event::default().data(error.to_string())
+                    );
                     yield Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"));
                     break;
                 }

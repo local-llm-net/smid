@@ -43,7 +43,15 @@ pub enum StreamEvent {
         /// Reason mirrored from the request's final `finish_reason`.
         finish_reason: String,
     },
+    /// Inference failed. This is terminal and must not be represented as
+    /// generated model text.
+    Error {
+        /// Diagnostic safe to return to the API caller and logs.
+        message: String,
+    },
 }
+
+type GeneratedStep = Result<(u32, String), String>;
 
 /// State of a single generation request inside the scheduler.
 #[derive(Debug)]
@@ -71,6 +79,8 @@ pub struct ScheduledRequest {
     pub finished: bool,
     /// Finish reason if done.
     pub finish_reason: Option<String>,
+    /// Terminal inference error, when generation could not continue.
+    pub error: Option<String>,
     /// The last token ID generated (used as input for the next autoregressive step).
     /// Seeded from the encoded prompt (last token), or 1 (BOS) when no
     /// tokenizer is wired in.
@@ -247,6 +257,7 @@ impl Scheduler {
             prefill_done: false,
             finished: false,
             finish_reason: None,
+            error: None,
             last_token_id: seed,
             prompt_tokens,
             generated: Vec::new(),
@@ -291,9 +302,18 @@ impl Scheduler {
                 req.cache_pages.clear();
                 info!("request {:?} finished: {:?}", req.id, req.finish_reason);
                 if let Some(tx) = &req.tx {
-                    let _ = tx.send(StreamEvent::Done {
-                        finish_reason: req.finish_reason.clone().unwrap_or_else(|| "stop".into()),
-                    });
+                    let event = match &req.error {
+                        Some(message) => StreamEvent::Error {
+                            message: message.clone(),
+                        },
+                        None => StreamEvent::Done {
+                            finish_reason: req
+                                .finish_reason
+                                .clone()
+                                .unwrap_or_else(|| "stop".into()),
+                        },
+                    };
+                    let _ = tx.send(event);
                 }
                 self.finished.insert(req.id, req);
                 // The output lives on `ScheduledRequest`; a completed
@@ -355,7 +375,7 @@ impl Scheduler {
         _batch: &Batch,
         engine: &Option<std::sync::Arc<crate::engine::Engine>>,
     ) {
-        let mut generated: Vec<(usize, (u32, String))> = Vec::new();
+        let mut generated: Vec<(usize, GeneratedStep)> = Vec::new();
 
         match engine {
             Some(eng) => {
@@ -381,47 +401,55 @@ impl Scheduler {
                         let prompt_tokens = self.running[idx].prompt_tokens.clone();
                         let is_sp = self.running[idx].sampling.is_sampling();
                         let kv = &mut self.caches[idx];
-                        let first_completion =
-                            match eng.run_module_prefill_with_kv_cache(&prompt_tokens, 0, kv) {
-                                Ok(logits) if !logits.is_empty() => {
-                                    let next = if is_sp {
-                                        let s = self.running[idx].sampling.clone();
-                                        crate::sampling::sample(
-                                            &logits,
-                                            &s,
-                                            &mut self.running[idx].rng,
-                                        )
-                                    } else {
-                                        crate::sampling::greedy_argmax(&logits)
-                                    };
-                                    Some(next)
-                                }
-                                Ok(_) => {
-                                    warn!("prefill empty for {:?}", self.running[idx].id);
-                                    None
-                                }
-                                Err(e) => {
-                                    warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
-                                    let mut last = None;
-                                    for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                                        match run_one_step(
-                                            eng,
-                                            tok,
-                                            pos as u32,
-                                            &mut self.caches[idx],
-                                        ) {
-                                            Ok((next, _)) => last = Some(next),
-                                            Err(_) => break,
+                        let first_completion: Result<u32, String> = match eng
+                            .run_module_prefill_with_kv_cache(&prompt_tokens, 0, kv)
+                        {
+                            Ok(logits) if !logits.is_empty() => {
+                                let next = if is_sp {
+                                    let s = self.running[idx].sampling.clone();
+                                    crate::sampling::sample(&logits, &s, &mut self.running[idx].rng)
+                                } else {
+                                    crate::sampling::greedy_argmax(&logits)
+                                };
+                                Ok(next)
+                            }
+                            Ok(_) => Err("prefill returned empty logits".into()),
+                            Err(e) => {
+                                warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
+                                let mut last = None;
+                                let mut fallback_error = None;
+                                for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                                    match run_one_step(eng, tok, pos as u32, &mut self.caches[idx])
+                                    {
+                                        Ok((next, _)) => last = Some(next),
+                                        Err(error) => {
+                                            fallback_error = Some(format!(
+                                                    "prefill failed ({e:#}); per-token fallback failed at position {pos}: {error:#}"
+                                                ));
+                                            break;
                                         }
                                     }
-                                    last
                                 }
-                            };
-                        if let Some(next) = first_completion {
-                            self.running[idx].last_token_id = next;
-                            generated.push((idx, (next, next.to_string())));
-                            *was_prefilled = true;
+                                fallback_error.map_or_else(
+                                        || {
+                                            last.ok_or_else(|| {
+                                                format!(
+                                                    "prefill failed ({e:#}); per-token fallback produced no token"
+                                                )
+                                            })
+                                        },
+                                        Err,
+                                    )
+                            }
+                        };
+                        match first_completion {
+                            Ok(next) => {
+                                self.running[idx].last_token_id = next;
+                                generated.push((idx, Ok((next, next.to_string()))));
+                            }
+                            Err(error) => generated.push((idx, Err(error))),
                         }
+                        *was_prefilled = true;
                         self.running[idx].prefill_done = true;
                     }
                 }
@@ -451,16 +479,12 @@ impl Scheduler {
                         &sampling,
                         &mut self.running[idx].rng,
                     );
-                    let result = match step_result {
-                        Ok((next, s)) => (next, s),
-                        Err(e) => {
-                            warn!("sampled step failed for {:?}: {}", self.running[idx].id, e);
-                            (
-                                input_token,
-                                format!("[err_{}]>", self.running[idx].tokens_generated),
-                            )
-                        }
-                    };
+                    let result = step_result.map_err(|error| {
+                        format!(
+                            "sampled decode failed for {:?}: {error:#}",
+                            self.running[idx].id
+                        )
+                    });
                     generated.push((idx, result));
                 }
 
@@ -469,17 +493,10 @@ impl Scheduler {
                     let input_token = self.running[idx].last_token_id;
                     let position = self.running[idx].prompt_tokens.len() as u32
                         + self.running[idx].tokens_generated;
-                    let result =
-                        match run_one_step(eng, input_token, position, &mut self.caches[idx]) {
-                            Ok((next, s)) => (next, s),
-                            Err(e) => {
-                                warn!("step failed for {:?}: {}", self.running[idx].id, e);
-                                (
-                                    input_token,
-                                    format!("[err_{}]>", self.running[idx].tokens_generated),
-                                )
-                            }
-                        };
+                    let result = run_one_step(eng, input_token, position, &mut self.caches[idx])
+                        .map_err(|error| {
+                            format!("decode failed for {:?}: {error:#}", self.running[idx].id)
+                        });
                     generated.push((idx, result));
                 } else if batch_indices.len() > 1 {
                     // True batched decode: m=N matmul, shared weight reads.
@@ -508,7 +525,7 @@ impl Scheduler {
                                     .get(i)
                                     .copied()
                                     .unwrap_or(self.running[idx].last_token_id);
-                                generated.push((idx, (next, format!("{}", next))));
+                                generated.push((idx, Ok((next, format!("{}", next)))));
                             }
                         }
                         Err(e) => {
@@ -522,13 +539,12 @@ impl Scheduler {
                                     + self.running[idx].tokens_generated;
                                 let step_result =
                                     run_one_step(eng, input_token, position, &mut self.caches[idx]);
-                                let result = match step_result {
-                                    Ok((next, s)) => (next, s),
-                                    Err(_) => (
-                                        input_token,
-                                        format!("[err_{}]>", self.running[idx].tokens_generated),
-                                    ),
-                                };
+                                let result = step_result.map_err(|error| {
+                                    format!(
+                                        "batched decode fallback failed for {:?}: {error:#}",
+                                        self.running[idx].id
+                                    )
+                                });
                                 generated.push((idx, result));
                             }
                         }
@@ -542,14 +558,25 @@ impl Scheduler {
                     }
                     generated.push((
                         idx,
-                        (0u32, format!("tok_{}", self.running[idx].tokens_generated)),
+                        Ok((0u32, format!("tok_{}", self.running[idx].tokens_generated))),
                     ));
                 }
             }
         }
 
-        for (idx, (next_token, token_str)) in generated {
+        for (idx, result) in generated {
             let req = &mut self.running[idx];
+            let (next_token, token_str) = match result {
+                Ok(token) => token,
+                Err(error) => {
+                    warn!("request {:?} inference failed: {}", req.id, error);
+                    flush_pending(req, req.pending.len());
+                    req.error = Some(error);
+                    req.finished = true;
+                    req.finish_reason = Some("error".into());
+                    continue;
+                }
+            };
             info!(
                 "request {:?} step {} -> token_id={}",
                 req.id, req.tokens_generated, next_token
@@ -650,7 +677,11 @@ impl Scheduler {
     pub fn take_finished(&mut self, id: RequestId) -> Option<FinishedOutput> {
         if let Some(mut req) = self.finished.remove(&id) {
             let toks = std::mem::take(&mut req.generated);
-            return Some((toks, req.finish_reason));
+            return Some(FinishedOutput {
+                tokens: toks,
+                finish_reason: req.finish_reason,
+                error: req.error,
+            });
         }
         let index = self
             .running
@@ -663,7 +694,11 @@ impl Scheduler {
         }
         let toks = std::mem::take(&mut req.generated);
         let reason = req.finish_reason;
-        Some((toks, reason))
+        Some(FinishedOutput {
+            tokens: toks,
+            finish_reason: reason,
+            error: req.error,
+        })
     }
 
     /// Cancel an in-flight or parked request and release every scheduler
@@ -698,8 +733,15 @@ fn flush_pending(req: &mut ScheduledRequest, count: usize) {
 /// A generated token identifier and its decoded text fragment.
 pub type GeneratedToken = (u32, String);
 
-/// Drained output and terminal finish reason for one request.
-pub type FinishedOutput = (Vec<GeneratedToken>, Option<String>);
+/// Drained output and terminal state for one request.
+pub struct FinishedOutput {
+    /// Visible generated tokens, excluding matched stop sequences.
+    pub tokens: Vec<GeneratedToken>,
+    /// OpenAI-compatible completion reason for successful generation.
+    pub finish_reason: Option<String>,
+    /// Terminal inference diagnostic when generation failed.
+    pub error: Option<String>,
+}
 
 /// Shared scheduler handle used by the HTTP server.
 pub type SchedulerHandle = Arc<Mutex<Scheduler>>;
@@ -838,6 +880,15 @@ mod tests {
             .weights
             .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
         std::sync::Arc::new(engine)
+    }
+
+    fn invalid_engine() -> std::sync::Arc<crate::engine::Engine> {
+        let module = IrModule {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            nodes: Vec::new(),
+        };
+        std::sync::Arc::new(crate::engine::Engine::compile_cpu_fallback(&module).unwrap())
     }
 
     #[test]
@@ -1039,6 +1090,62 @@ mod tests {
             100
         );
         assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn inference_failure_is_terminal_and_never_becomes_fake_text() {
+        let engine = Some(invalid_engine());
+
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 3,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        let (id, rx) = sched.enqueue(dummy_request(true));
+        let batch = sched.step();
+        sched.running[0].prefill_done = true;
+        sched.running[0].last_token_id = 0;
+        sched.generate_tokens(&batch, &engine);
+
+        assert!(sched.running[0].finished);
+        assert_eq!(sched.running[0].finish_reason.as_deref(), Some("error"));
+        assert!(sched.running[0].generated.is_empty());
+        assert!(sched.running[0].error.is_some());
+        let _ = sched.step();
+
+        let mut rx = rx.unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], StreamEvent::Error { message } if message.contains("decode failed"))
+        );
+
+        let output = sched.take_finished(id).unwrap();
+        assert!(output.tokens.is_empty());
+        assert_eq!(output.finish_reason.as_deref(), Some("error"));
+        assert!(output.error.unwrap().contains("decode failed"));
+    }
+
+    #[test]
+    fn prefill_and_fallback_failure_is_terminal() {
+        let engine = Some(invalid_engine());
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 3,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        sched.enqueue_with_prompt(dummy_request(false), vec![1, 2]);
+        let batch = sched.step();
+        sched.generate_tokens(&batch, &engine);
+
+        assert!(sched.running[0].finished);
+        assert!(sched.running[0].generated.is_empty());
+        assert!(sched.running[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("prefill failed")));
     }
 
     #[test]
