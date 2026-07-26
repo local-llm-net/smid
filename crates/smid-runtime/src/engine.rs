@@ -3398,6 +3398,23 @@ impl Engine {
         self.kernels.contains_key(&node_id)
     }
 
+    /// Whether a weighted MatMul has a bf16 device weight uploaded.
+    ///
+    /// Exposed for strict component verification: a generic CUDA symbol can
+    /// exist while the engine silently lacks the typed weight buffer required
+    /// to dispatch the bf16 kernel.
+    pub fn has_bf16_device_weight(&self, node_id: smid_ir::ir::NodeId) -> bool {
+        self.device_weights_bf16.contains_key(&node_id)
+    }
+
+    /// Whether a weighted MatMul has its WMMA companion kernel registered.
+    ///
+    /// Strict tensor-core verification uses this to distinguish a real WMMA
+    /// launch from the correct-but-slower naive bf16 fallback.
+    pub fn has_tensorcore_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
+        self.tc_kernels.contains_key(&node_id)
+    }
+
     /// Whether the engine has real compiled kernels (not stubs).
     pub fn has_real_kernels(&self) -> bool {
         !self.kernels.is_empty()

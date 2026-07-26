@@ -22,8 +22,44 @@ use smid_ir::{
 use smid_runtime::engine::{Engine, RequestKvCache};
 use smid_storage::{KernelDiffReport, KernelMismatch, Reproducer};
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::sync::Mutex;
 
 use crate::reference;
+
+/// L1's bf16 feature flags are process-global environment variables. Serialize
+/// cases so parallel Rust tests cannot compile one case under another case's
+/// precision mode.
+static L1_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvOverride {
+    key: &'static str,
+    original: Option<OsString>,
+}
+
+impl EnvOverride {
+    fn set(key: &'static str, value: &str) -> Self {
+        let original = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, original }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let original = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, original }
+    }
+}
+
+impl Drop for EnvOverride {
+    fn drop(&mut self) {
+        if let Some(value) = self.original.take() {
+            std::env::set_var(self.key, value);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
 
 /// A single (op, shape, dtype) test case.
 #[derive(Debug, Clone)]
@@ -182,9 +218,9 @@ impl KernelCase {
         }
     }
 
-    /// bf16 × bf16 tensor-core (WMMA) matmul. The engine rounds BOTH
-    /// activations and weights to bf16 per fma, accumulating in f32 —
-    /// the CPU simulation of the WMMA fragment path. Tolerance
+    /// bf16 × bf16 tensor-core (WMMA) matmul. Activations enter the kernel as
+    /// f32, matching production, and are converted to bf16 in shared-memory
+    /// tiles; weights are stored as bf16 and accumulation is f32. Tolerance
     /// `atol=1e-3, rtol=1e-2` reflects bf16 rounding on both inputs.
     pub fn matmul_bf16ab_tensorcore(m: usize, n: usize, k: usize, seed: u64) -> Self {
         let mut rng = fastrand::Rng::with_seed(seed);
@@ -199,7 +235,10 @@ impl KernelCase {
                     m: m as u32,
                     n: n as u32,
                     k: k as u32,
-                    a_dtype: DType::Bf16,
+                    // Production keeps activations as f32 between kernels;
+                    // the WMMA companion converts each A tile to bf16 in
+                    // shared memory before mma_sync.
+                    a_dtype: DType::F32,
                     b_dtype: DType::Bf16,
                     c_dtype: DType::F32,
                     b_is_weight: true,
@@ -887,19 +926,65 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
 
 /// Run a single case through the engine, return `(smid_output, reference_output, compare)`.
 fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::CompareResult)> {
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let is_bf16_weight = case.op_kind == "MatMulBf16W";
+    let is_bf16_tensorcore = case.op_kind == "MatMulBf16AB";
+    let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
+    // Compilation decides whether to emit/upload bf16 resources, while
+    // dispatch decides whether to use the WMMA companion. Set both before
+    // either phase and restore the caller's environment on every return path.
+    let _bf16_weight = if is_bf16_case {
+        Some(EnvOverride::set("SMID_BF16_MATMUL", "1"))
+    } else {
+        None
+    };
+    let _bf16_activations = if is_bf16_tensorcore {
+        Some(EnvOverride::set("SMID_BF16_MATMUL_ACTIVATIONS", "1"))
+    } else if is_bf16_weight {
+        Some(EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS"))
+    } else {
+        None
+    };
+    let weights = bytes_to_f32_vec(&case.weight_bytes);
+    let case_weights = HashMap::from([(case.weight_name.clone(), weights.clone())]);
+    let dev_act = std::env::var("SMID_DEVICE_ACTIVATIONS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
+
     // CUDA-first auto-detect: on a vast.ai GPU box this links cudarc +
     // nvcc-compiled PTX; on a dev/CPU box the engine returns stub
     // kernels and the runtime uses the pure-Rust reference. The signal
     // value of L1 is the GPU path — but the CPU path must still pass
     // so dev-machine iteration isn't blocked.
-    let mut engine = Engine::compile(&case.module)?;
+    let mut engine = if is_bf16_case && dev_act {
+        match Engine::compile_cuda_with_weights(&case.module, &case_weights) {
+            Ok(engine) => engine,
+            Err(error) if strict => {
+                return Err(error.context(format!(
+                    "L1 strict mode could not compile {} with bf16 device weights",
+                    case.name
+                )));
+            }
+            Err(error) => {
+                tracing::info!(
+                    "L1 case {}: bf16 CUDA unavailable ({error:#}); using local CPU comparison",
+                    case.name
+                );
+                Engine::compile_cpu_fallback(&case.module)?
+            }
+        }
+    } else {
+        Engine::compile(&case.module)?
+    };
     tracing::info!(
         "L1 case {}: engine target={:?} kernels_loaded={}",
         case.name,
         engine.target(),
         engine.kernel_count()
     );
-    let weights = bytes_to_f32_vec(&case.weight_bytes);
     // Insert under the case's weight name (MatMul ⇒ "W", RMSNorm ⇒
     // "gamma"). Cases with no weight ship an empty `weight_bytes` and
     // a placeholder name, so the insert is a harmless empty vec.
@@ -912,16 +997,11 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     // device-side resources (weights, Norm gamma, KV-cache capacity)
     // that the auto-detect `Engine::compile` path defers. Without this,
     // weighted matmul / Norm / Attention silently fall back to CPU and
-    // a paid GPU run validates nothing new. The bf16 cases are
-    // excluded: they test the CPU bf16 *simulation* reference and must
-    // keep that path — an f32 device weight would false-fail against
-    // the bf16-rounded reference.
-    let dev_act = std::env::var("SMID_DEVICE_ACTIVATIONS")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    let is_bf16_case = matches!(case.op_kind.as_str(), "MatMulBf16W" | "MatMulBf16AB");
-    let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
-    if strict && !is_bf16_case {
+    // a paid GPU run validates nothing new. Bf16 cases use
+    // `compile_cuda_with_weights` above, which uploads the typed bf16 weight
+    // and registers the WMMA companion during compilation, so they must not
+    // pass through this f32-only late upload path.
+    if strict {
         anyhow::ensure!(dev_act, "L1 strict mode requires SMID_DEVICE_ACTIVATIONS=1");
         anyhow::ensure!(
             engine.cuda_dev().is_some(),
@@ -941,6 +1021,21 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.name,
             missing
         );
+        if is_bf16_case {
+            let node_id = case.module.nodes[0].id;
+            anyhow::ensure!(
+                engine.has_bf16_device_weight(node_id),
+                "L1 strict mode: {} has no bf16 device weight",
+                case.name
+            );
+            if is_bf16_tensorcore {
+                anyhow::ensure!(
+                    engine.has_tensorcore_kernel(node_id),
+                    "L1 strict mode: {} has no WMMA tensor-core kernel",
+                    case.name
+                );
+            }
+        }
     }
     if dev_act && engine.cuda_dev().is_some() && !is_bf16_case {
         engine.upload_device_resources(&case.module, Some(case.num_kv_steps.max(1)))?;
@@ -956,24 +1051,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         m
     };
 
-    // bf16 matmul cases need the engine's CPU bf16 simulation path
-    // enabled. The engine gates this on env vars + an `n*k >= 100_000`
-    // threshold; the bf16 cases below are sized to clear the threshold,
-    // and the env vars only affect matmuls past that threshold, so the
-    // small f32 MatMul cases in the same test process are untouched.
+    // The scoped flags above select the matching CPU simulation locally and
+    // the matching bf16/WMMA device path in strict CUDA runs.
     let smid_out = match case.op_kind.as_str() {
-        "MatMulBf16W" => {
-            std::env::set_var("SMID_BF16_MATMUL", "1");
-            let r = engine.run_module(&inputs);
-            std::env::remove_var("SMID_BF16_MATMUL");
-            r?
-        }
-        "MatMulBf16AB" => {
-            std::env::set_var("SMID_BF16_MATMUL_ACTIVATIONS", "1");
-            let r = engine.run_module(&inputs);
-            std::env::remove_var("SMID_BF16_MATMUL_ACTIVATIONS");
-            r?
-        }
+        "MatMulBf16W" | "MatMulBf16AB" => engine.run_module(&inputs)?,
         // Attention builds a KV cache over `num_kv_steps` steps. The
         // engine appends K/V each call and attends over the full
         // history; the final step's output is what we compare.
@@ -1343,6 +1424,20 @@ mod tests {
         assert_eq!(report.passed, 2);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn tensorcore_case_matches_production_activation_abi() {
+        let case = KernelCase::matmul_bf16ab_tensorcore(2, 400, 320, 72);
+        let Op::MatMul(matmul) = &case.module.nodes[0].op else {
+            panic!("tensor-core case must contain MatMul");
+        };
+        assert_eq!(matmul.a_dtype, DType::F32);
+        assert_eq!(matmul.b_dtype, DType::Bf16);
+        assert_eq!(matmul.c_dtype, DType::F32);
+        assert_eq!(matmul.n % 16, 0);
+        assert_eq!(matmul.k % 16, 0);
+        assert!((matmul.n as usize) * (matmul.k as usize) >= 100_000);
     }
 
     #[test]

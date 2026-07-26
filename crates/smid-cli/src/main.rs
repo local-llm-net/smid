@@ -2082,11 +2082,7 @@ async fn cmd_component_tests_smoke() -> Result<()> {
     Ok(())
 }
 
-async fn cmd_component_tests_kernels(
-    upload_on_failure: bool,
-    run_id: String,
-    only_tags: Vec<String>,
-) -> Result<()> {
+fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
     use smid_component_tests::KernelCase;
 
     // A small, fixed suite. Same shapes the L1 doc lists; deterministic
@@ -2099,12 +2095,17 @@ async fn cmd_component_tests_kernels(
     // transcendentals (rsqrtf / sinf-cosf / expf / tanhf); their
     // constructors keep the tight 1e-5 tolerance and we bump ONLY if a
     // GPU run shows a real numeric miss, not pre-emptively.
-    let mut cases = vec![
+    vec![
         // MatMul (f32) — the weighted-matmul device path.
         KernelCase::matmul_f32(1, 4, 4, 0),
         KernelCase::matmul_f32(8, 8, 8, 1),
         KernelCase::matmul_f32(16, 32, 16, 2),
         KernelCase::matmul_f32(64, 64, 64, 3),
+        // Bf16 weighted GEMM and its f32-input WMMA companion. Strict paid
+        // L1 compiles these with typed device weights and rejects a missing
+        // tensor-core symbol; local runs use the matching CPU simulations.
+        KernelCase::matmul_bf16weight(4, 320, 320, 4),
+        KernelCase::matmul_bf16ab_tensorcore(2, 400, 320, 5),
         // RMSNorm — rsqrtf on the device path.
         KernelCase::rms_norm(4, 8, true, 10),
         // RoPE — sinf/cosf rotation on the device path.
@@ -2132,7 +2133,15 @@ async fn cmd_component_tests_kernels(
         KernelCase::fused_matmul_silu(1, 16, 8, 20),
         // Fused MatMul→SiLU at a prefill-ish row count (grid_y > 1).
         KernelCase::fused_matmul_silu(8, 32, 16, 21),
-    ];
+    ]
+}
+
+async fn cmd_component_tests_kernels(
+    upload_on_failure: bool,
+    run_id: String,
+    only_tags: Vec<String>,
+) -> Result<()> {
+    let mut cases = l1_kernel_cases();
     if !only_tags.is_empty() {
         let available = cases
             .iter()
@@ -4056,8 +4065,9 @@ mod compile_weight_tests {
 #[cfg(test)]
 mod onstart_tests {
     use super::{
-        benchmark_acceptance_summary, campaign_execution_spec_hash, orchestrate_onstart_script,
-        preflight_campaign_artifacts, projected_job_cost, runtime_env_with_git_sha, OnstartStorage,
+        benchmark_acceptance_summary, campaign_execution_spec_hash, l1_kernel_cases,
+        orchestrate_onstart_script, preflight_campaign_artifacts, projected_job_cost,
+        runtime_env_with_git_sha, OnstartStorage,
     };
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
@@ -4089,6 +4099,28 @@ mod onstart_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must be content-addressed"));
+    }
+
+    #[test]
+    fn paid_l1_suite_contains_advertised_precision_families() {
+        let cases = l1_kernel_cases();
+        assert_eq!(cases.len(), 17);
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_NAIVE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE)
+                .count(),
+            1
+        );
+        assert!(cases.iter().any(|case| case.op_kind == "MatMulBf16W"));
+        assert!(cases.iter().any(|case| case.op_kind == "MatMulBf16AB"));
     }
 
     #[tokio::test]
