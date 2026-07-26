@@ -346,6 +346,87 @@ impl Engine {
     }
 }
 
+fn validate_binary_weights(module: &IrModule, weights: &HashMap<String, Vec<f32>>) -> Result<()> {
+    use smid_ir::ops::Op;
+
+    let mut required = HashMap::<String, usize>::new();
+    let mut add = |name: &str, elements: usize| -> Result<()> {
+        if let Some(previous) = required.insert(name.to_string(), elements) {
+            if previous != elements {
+                anyhow::bail!(
+                    "binary IR requires weight '{name}' with conflicting element counts {previous} and {elements}"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    for node in &module.nodes {
+        match &node.op {
+            Op::MatMul(matmul) if matmul.b_is_weight => {
+                let name = matmul.weight_name.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "weighted MatMul node {:?} has no checkpoint tensor name",
+                        node.id
+                    )
+                })?;
+                let elements = (matmul.n as usize)
+                    .checked_mul(matmul.k as usize)
+                    .with_context(|| format!("weight '{name}' element count overflow"))?;
+                add(name, elements)?;
+            }
+            Op::Norm(norm) if norm.has_gamma => {
+                let name = norm.gamma_name.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Norm node {:?} requires gamma but has no tensor name",
+                        node.id
+                    )
+                })?;
+                add(name, *norm.normalized_shape.last().unwrap_or(&1) as usize)?;
+            }
+            Op::BiasAdd(bias) => add(&bias.bias_name, bias.dim as usize)?,
+            Op::Gather(gather) if node.inputs.len() == 1 => {
+                let elements = (gather.vocab_size as usize)
+                    .checked_mul(gather.embedding_dim as usize)
+                    .context("embedding table element count overflow")?;
+                add("model.embed_tokens.weight", elements)?;
+            }
+            _ => {}
+        }
+    }
+
+    for (name, expected) in required {
+        let actual = weights
+            .get(&name)
+            .with_context(|| format!("binary is missing required weight '{name}'"))?
+            .len();
+        if actual != expected {
+            anyhow::bail!(
+                "binary weight '{name}' has {actual} elements, expected {expected} from the IR"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn arithmetic_position_spec(positions: &[u32]) -> Option<(u32, u32)> {
+    let &base = positions.first()?;
+    let stride = positions
+        .get(1)
+        .map(|&next| next.checked_sub(base))
+        .unwrap_or(Some(0))?;
+    positions
+        .iter()
+        .enumerate()
+        .all(|(row, &position)| {
+            (row as u32)
+                .checked_mul(stride)
+                .and_then(|offset| base.checked_add(offset))
+                == Some(position)
+        })
+        .then_some((base, stride))
+}
+
 impl Engine {
     /// Build an Engine from a parsed `.smid` binary archive.
     ///
@@ -353,7 +434,9 @@ impl Engine {
     /// execution. GPU compilation is attempted first but falls back gracefully.
     pub fn from_binary(binary: &smid_ir::binary::SmidBinaryArchive) -> Result<Self> {
         let module = binary.ir_module()?;
-        let raw_weights = binary.weight_map_with_dtype().unwrap_or_default();
+        let raw_weights = binary
+            .weight_map_with_dtype()
+            .context("read binary weight table")?;
 
         // Convert raw weight bytes to f32, honouring the stored dtype
         // tag. The .smid binary now ships weights as bf16 to halve
@@ -364,6 +447,12 @@ impl Engine {
         for (name, (dtype, bytes)) in &raw_weights {
             let data = match dtype {
                 smid_ir::ops::DType::F32 => {
+                    if bytes.len() % 4 != 0 {
+                        anyhow::bail!(
+                            "binary weight '{name}' has {} bytes, not a whole number of f32 values",
+                            bytes.len()
+                        );
+                    }
                     let f32_count = bytes.len() / 4;
                     let mut out = Vec::with_capacity(f32_count);
                     for i in 0..f32_count {
@@ -378,6 +467,12 @@ impl Engine {
                     out
                 }
                 smid_ir::ops::DType::Bf16 => {
+                    if bytes.len() % 2 != 0 {
+                        anyhow::bail!(
+                            "binary weight '{name}' has {} bytes, not a whole number of bf16 values",
+                            bytes.len()
+                        );
+                    }
                     let count = bytes.len() / 2;
                     let mut out = Vec::with_capacity(count);
                     for i in 0..count {
@@ -388,16 +483,14 @@ impl Engine {
                     out
                 }
                 other => {
-                    tracing::warn!(
-                        "unsupported weight dtype {:?} for {}; loading as zeros",
-                        other,
-                        name
+                    anyhow::bail!(
+                        "binary weight '{name}' has unsupported runtime dtype {other:?}; expected F32 or BF16"
                     );
-                    vec![0.0_f32; bytes.len() / 4]
                 }
             };
             weights.insert(name.clone(), data);
         }
+        validate_binary_weights(&module, &weights)?;
 
         // Try CUDA first — the .smid binary has constant-folded `.cu`
         // source for every weighted MatMul, and on a vast.ai box the
@@ -1291,15 +1384,15 @@ impl Engine {
     }
 
     /// Device RoPE. Kernel signature:
-    /// `(const float* x, float* out, uint32_t base_pos, uint32_t nelem,
-    /// uint32_t row_size)`. The kernel derives each element's prompt row and
-    /// rotates it at `base_pos + row`; decode has one row and therefore keeps
-    /// the historical behavior.
+    /// `(const float* x, float* out, uint32_t base_pos,
+    /// uint32_t position_stride, uint32_t nelem, uint32_t row_size)`. The
+    /// kernel rotates each row at `base_pos + row * position_stride`.
     fn exec_rope_dev(
         &self,
         node_id: NodeId,
         a: &Activation,
         position: u32,
+        position_stride: u32,
         row_size: usize,
         dev_act: bool,
     ) -> Result<Activation> {
@@ -1332,7 +1425,14 @@ impl Engine {
         unsafe {
             func.clone().launch(
                 cfg,
-                (a_ref, &mut out_dev, position, n as u32, row_size as u32),
+                (
+                    a_ref,
+                    &mut out_dev,
+                    position,
+                    position_stride,
+                    n as u32,
+                    row_size as u32,
+                ),
             )?;
         }
         self.finish_dev_matmul(dev, out_dev, dev_act)
@@ -1393,6 +1493,17 @@ impl Engine {
         };
 
         let past_len = layer.step_count;
+        let seq_len = past_len
+            .checked_add(num_rows as u32)
+            .context("device KV-cache sequence length overflow")?;
+        if seq_len > capacity_rows {
+            anyhow::bail!(
+                "device KV cache capacity exceeded for layer {}: need {} rows, capacity {}",
+                attn.cache_id,
+                seq_len,
+                capacity_rows
+            );
+        }
         let append_elems = (num_rows * kv_row_elems) as u32;
         let offset = past_len * kv_row_elems as u32;
         let q_dev = q.device_arc(dev)?;
@@ -1442,7 +1553,6 @@ impl Engine {
         }
 
         // Attention: one block per (query row, Q head); block.x = head_dim.
-        let seq_len = past_len + num_rows as u32;
         let out_elems = num_rows * (num_heads as usize) * (head_dim as usize);
         let mut out_dev = dev.alloc_zeros::<f32>(out_elems)?;
         let attn_cfg = cudarc::driver::LaunchConfig {
@@ -1945,7 +2055,7 @@ impl Engine {
         inputs: &HashMap<TensorId, Vec<f32>>,
         position: u32,
     ) -> Result<Vec<f32>> {
-        self.run_module_inner(inputs, &self.weights, position, None, |_, _, _| {})
+        self.run_module_inner(inputs, &self.weights, position, 0, None, |_, _, _| {})
     }
 
     /// Run one forward pass with a per-request KV cache.
@@ -1966,6 +2076,7 @@ impl Engine {
             inputs,
             &self.weights,
             position,
+            0,
             Some(KvBatchRef::Single(cache)),
             |_, _, _| {},
         )
@@ -2039,62 +2150,43 @@ impl Engine {
         let mut inputs = HashMap::new();
         inputs.insert(input_tensor, token_floats);
 
-        // Run the module with a batch KV cache. The attention op
-        // inside `run_module_inner` detects the batch and dispatches
-        // per-row. All other ops run transparently on the (N, hidden)
-        // batch.
-        //
-        // Position: use the first request's position for RoPE. The
-        // per-row attention handles its own positions via the KV
-        // cache's step_count. For RoPE, we need per-row positions —
-        // but the current RoPE implementation uses a single
-        // `position` for all rows. For decode (m=1 per request),
-        // each row's position is different. We handle this by running
-        // RoPE per-row in the attention's batch dispatch (see below).
-        //
-        // Actually, the RoPE op runs BEFORE attention, on the (N,
-        // hidden) tensor. With a single `position`, all N rows get
-        // the same rotation — WRONG. We need per-row positions.
-        //
-        // The fix: pass positions[0] as the base position; the RoPE
-        // CPU path (`run_rope_seq_cpu`) already handles per-row
-        // positions via `base_pos + row`. But `run_module_inner`
-        // passes a single `position` to the RoPE dispatch. We need
-        // to thread the per-row positions through.
-        //
-        // For now, as a first cut, we pass the average position —
-        // approximately correct for requests at similar generation
-        // steps. The quality impact is small for RoPE (the rotation
-        // is smooth in position). A proper fix threads `&[u32]`
-        // positions through `run_module_inner` → RoPE dispatch.
-        // That's a bigger refactor; deferred to the next iteration.
-        let avg_pos = positions.iter().sum::<u32>() / positions.len() as u32;
+        // RoPE can keep this as one kernel only when row positions form an
+        // exact arithmetic sequence: `base + row * stride`. Same-age decode
+        // requests use stride 0; prefill-shaped rows use stride 1. Irregular
+        // request ages fall back to exact per-request execution rather than
+        // rotating at the historical (incorrect) average position.
+        let Some((base_position, position_stride)) = arithmetic_position_spec(positions) else {
+            let mut next_tokens = Vec::with_capacity(token_ids.len());
+            for index in 0..token_ids.len() {
+                let mut one_input = HashMap::new();
+                one_input.insert(input_tensor, vec![token_ids[index] as f32]);
+                let output = self.run_module_with_kv_cache(
+                    &one_input,
+                    positions[index],
+                    &mut caches[index],
+                )?;
+                next_tokens.push(output.first().copied().unwrap_or(0.0) as u32);
+            }
+            return Ok(next_tokens);
+        };
         let batch_cache = KvBatchRef::Batch(caches);
-        let logits = self.run_module_inner(
+        let outputs = self.run_module_inner(
             &inputs,
             &self.weights,
-            avg_pos,
+            base_position,
+            position_stride,
             Some(batch_cache),
             |_, _, _| {},
         )?;
 
-        // Split logits per request and argmax each.
-        let vocab = logits.len() / token_ids.len();
-        let mut next_tokens = Vec::with_capacity(token_ids.len());
-        for i in 0..token_ids.len() {
-            let row = &logits[i * vocab..(i + 1) * vocab];
-            let next = if row.is_empty() {
-                0u32
-            } else {
-                row.iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(idx, _)| idx as u32)
-                    .unwrap_or(0)
-            };
-            next_tokens.push(next);
+        if outputs.len() != token_ids.len() {
+            anyhow::bail!(
+                "batched decode returned {} token IDs for {} requests",
+                outputs.len(),
+                token_ids.len()
+            );
         }
-        Ok(next_tokens)
+        Ok(outputs.into_iter().map(|token| token as u32).collect())
     }
 
     /// Multi-token prefill: feed an N-length prompt through the
@@ -2171,6 +2263,7 @@ impl Engine {
             &inputs,
             &self.weights,
             base_position,
+            1,
             Some(KvBatchRef::Single(cache)),
             |nid, _label, out| {
                 if Some(nid) == lm_head_id {
@@ -2250,6 +2343,7 @@ impl Engine {
             inputs,
             &self.weights,
             position,
+            0,
             Some(KvBatchRef::Single(cache)),
             |nid, _label, out| {
                 if Some(nid) == lm_head_id {
@@ -2276,7 +2370,7 @@ impl Engine {
     where
         F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
     {
-        self.run_module_inner(inputs, weights, 0, None, observer)
+        self.run_module_inner(inputs, weights, 0, 0, None, observer)
     }
 
     /// Clone of the CUDA device handle (if any). Lets observer / capture
@@ -2297,6 +2391,7 @@ impl Engine {
         inputs: &HashMap<TensorId, Vec<f32>>,
         weights: &HashMap<String, Vec<f32>>,
         position: u32,
+        position_stride: u32,
         mut kv_batch: Option<KvBatchRef>,
         mut observer: F,
     ) -> Result<Vec<f32>>
@@ -2656,7 +2751,9 @@ impl Engine {
                     let s: &[f32] = &h;
                     match r.op {
                         smid_ir::ops::ReduceOp::Argmax => {
-                            if actual_m > 1 {
+                            let is_prefill =
+                                matches!(kv_batch.as_ref(), Some(KvBatchRef::Single(_)));
+                            if actual_m > 1 && is_prefill {
                                 let row_size = s.len() / actual_m;
                                 let last_start = (actual_m - 1) * row_size;
                                 Activation::Host(run_argmax_cpu(
@@ -2664,7 +2761,12 @@ impl Engine {
                                     row_size,
                                 ))
                             } else {
-                                Activation::Host(run_argmax_cpu(s, s.len()))
+                                let row_size = if actual_m > 1 {
+                                    s.len() / actual_m
+                                } else {
+                                    s.len()
+                                };
+                                Activation::Host(run_argmax_cpu(s, row_size))
                             }
                         }
                         _ => Activation::Host(s.to_vec()),
@@ -2693,7 +2795,14 @@ impl Engine {
                     }
                     let rope_rows = in0.len() / row_size;
                     if dev_act && has_cuda_kernel(node.id) {
-                        self.exec_rope_dev(node.id, in0, position, row_size, dev_act)?
+                        self.exec_rope_dev(
+                            node.id,
+                            in0,
+                            position,
+                            position_stride,
+                            row_size,
+                            dev_act,
+                        )?
                     } else {
                         let h = in0.host_view(dev)?;
                         if rope_rows > 1 {
@@ -2701,6 +2810,7 @@ impl Engine {
                                 &h,
                                 rope.head_dim as usize,
                                 position,
+                                position_stride,
                                 rope.rope_theta,
                                 rope_rows,
                             ))
@@ -2725,6 +2835,28 @@ impl Engine {
                         && has_cuda_kernel(node.id)
                         && self._cuda_dev.is_some()
                         && self.device_kv_capacity_rows.is_some();
+                    let q_row = attn.num_heads as usize * attn.head_dim as usize;
+                    let kv_row = attn.num_kv_heads as usize * attn.head_dim as usize;
+                    let expected_q = actual_m.checked_mul(q_row).with_context(|| {
+                        format!("attention Q size overflow for node {:?}", node.id)
+                    })?;
+                    let expected_kv = actual_m.checked_mul(kv_row).with_context(|| {
+                        format!("attention K/V size overflow for node {:?}", node.id)
+                    })?;
+                    if in0.len() != expected_q
+                        || in1.len() != expected_kv
+                        || in2.len() != expected_kv
+                    {
+                        anyhow::bail!(
+                            "attention node {:?} shape mismatch: Q={} (expected {}), K={} V={} (expected {})",
+                            node.id,
+                            in0.len(),
+                            expected_q,
+                            in1.len(),
+                            in2.len(),
+                            expected_kv
+                        );
+                    }
                     match kv_batch.as_mut() {
                         Some(KvBatchRef::Batch(caches)) => {
                             let nh = attn.num_heads as usize;
@@ -2798,6 +2930,7 @@ impl Engine {
                                         });
                                     }
                                     let dk = caches[i].device.as_mut().expect("init");
+                                    let request_capacity = dk.capacity_rows;
                                     // Get or create this layer's cache.
                                     let layer = if let Some(l) = dk.layers.get_mut(&attn.cache_id) {
                                         l
@@ -2819,6 +2952,15 @@ impl Engine {
                                     };
 
                                     let past = layer.step_count;
+                                    if past >= request_capacity {
+                                        anyhow::bail!(
+                                            "device KV cache capacity exceeded for request row {} layer {}: need {} rows, capacity {}",
+                                            i,
+                                            attn.cache_id,
+                                            past + 1,
+                                            request_capacity
+                                        );
+                                    }
                                     let offset = past * kv_row_elems as u32;
                                     // Append K/V row i via the strided-copy kernel.
                                     // Copy row i from the batch K/V
@@ -3444,6 +3586,7 @@ fn run_rope_seq_cpu(
     x: &[f32],
     head_dim: usize,
     base_pos: u32,
+    position_stride: u32,
     rope_theta: f32,
     num_rows: usize,
 ) -> Vec<f32> {
@@ -3451,7 +3594,7 @@ fn run_rope_seq_cpu(
     let half = head_dim / 2;
     let row_size = out.len() / num_rows.max(1);
     for row in 0..num_rows {
-        let pos = base_pos + row as u32;
+        let pos = base_pos + row as u32 * position_stride;
         let row_start = row * row_size;
         for head_start in (0..row_size).step_by(head_dim) {
             if head_start + head_dim > row_size {
@@ -3872,11 +4015,96 @@ mod tests {
     #[test]
     fn rope_prefill_advances_absolute_position_per_row() {
         let input = vec![1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
-        let output = run_rope_seq_cpu(&input, 4, 3, 10_000.0, 2);
+        let output = run_rope_seq_cpu(&input, 4, 3, 1, 10_000.0, 2);
         let mut expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0);
         expected.extend(run_rope_cpu(&input[4..], 4, 4, 10_000.0));
         assert_eq!(output, expected);
         assert_ne!(&output[..4], &output[4..]);
+
+        let same_position = run_rope_seq_cpu(&input, 4, 3, 0, 10_000.0, 2);
+        let mut same_expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0);
+        same_expected.extend(run_rope_cpu(&input[4..], 4, 3, 10_000.0));
+        assert_eq!(same_position, same_expected);
+    }
+
+    #[test]
+    fn batched_decode_positions_require_an_exact_arithmetic_sequence() {
+        assert_eq!(arithmetic_position_spec(&[]), None);
+        assert_eq!(arithmetic_position_spec(&[7]), Some((7, 0)));
+        assert_eq!(arithmetic_position_spec(&[7, 7, 7]), Some((7, 0)));
+        assert_eq!(arithmetic_position_spec(&[7, 8, 9]), Some((7, 1)));
+        assert_eq!(arithmetic_position_spec(&[7, 9, 11]), Some((7, 2)));
+        assert_eq!(arithmetic_position_spec(&[7, 9, 10]), None);
+        assert_eq!(arithmetic_position_spec(&[9, 8]), None);
+    }
+
+    #[test]
+    fn batched_decode_returns_one_argmax_per_request() {
+        use smid_ir::{
+            ir::{Node, NodeId},
+            ops::{Gather, MatMul, Reduce, ReduceOp},
+        };
+
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Gather(Gather {
+                        vocab_size: 3,
+                        embedding_dim: 1,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 3,
+                        k: 1,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("lm_head.weight".into()),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Reduce(Reduce {
+                        dim: 1,
+                        op: ReduceOp::Argmax,
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let mut engine = Engine::compile_cpu_fallback(&module).unwrap();
+        engine
+            .weights
+            .insert("model.embed_tokens.weight".into(), vec![1.0, 0.0, -1.0]);
+        engine
+            .weights
+            .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
+
+        let mut caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        assert_eq!(
+            engine
+                .run_batched_decode(&[0, 2], &[5, 5], &mut caches)
+                .unwrap(),
+            vec![2, 0]
+        );
+        assert_eq!(
+            engine
+                .run_batched_decode(&[0, 2], &[5, 4], &mut caches)
+                .unwrap(),
+            vec![2, 0]
+        );
     }
 
     #[test]
@@ -4220,6 +4448,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn binary_weight_validation_rejects_missing_wrong_size_and_unsupported_dtype() {
+        use smid_ir::{
+            binary::{serialize_binary, SmidBinary, SmidBinaryArchive, WeightEntry},
+            ir::{Node, NodeId},
+            ops::{DType, MatMul, Op},
+            IrModule, TensorId,
+        };
+
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: 4,
+                    k: 4,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("proj.weight".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let missing = validate_binary_weights(&module, &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("missing required weight 'proj.weight'"));
+
+        let wrong = validate_binary_weights(
+            &module,
+            &HashMap::from([("proj.weight".into(), vec![0.0; 15])]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(wrong.contains("has 15 elements, expected 16"));
+
+        let ir = smid_ir::archive::serialize(&module).unwrap();
+        let mut raw = ir.clone();
+        let offset = raw.len() as u64;
+        raw.extend_from_slice(&[0u8; 16]);
+        let mut binary = SmidBinary::new("unsupported-dtype");
+        binary.ir_offset = 0;
+        binary.ir_size = ir.len() as u64;
+        binary.weight_entries.push(WeightEntry {
+            name: "proj.weight".into(),
+            hash: [0; 32],
+            shape: vec![4, 4],
+            dtype: DType::I8,
+            offset,
+            size: 16,
+        });
+        let bytes = serialize_binary(&binary, &raw).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let error = match Engine::from_binary(&archive) {
+            Ok(_) => panic!("unsupported weight dtype must fail binary loading"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("unsupported runtime dtype I8"));
+    }
+
     /// Sensitivity analysis: perturb weight → measure divergence.
     ///
     /// Proves that `run_module_with_weights()` enables real gradient-based
@@ -4418,6 +4711,23 @@ mod tests {
         let t_embed = next_tensor();
 
         // Node 0: Embedding lookup (Gather).
+        let embeddings: Vec<f32> = (0..(vocab_size * embed_dim))
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let mut embedding_bytes = Vec::new();
+        for value in &embeddings {
+            embedding_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let embedding_offset = weight_bytes_all.len() as u64;
+        weight_bytes_all.extend_from_slice(&embedding_bytes);
+        weight_entries.push(WeightEntry {
+            name: "model.embed_tokens.weight".into(),
+            hash: [0u8; 32],
+            shape: vec![vocab_size, embed_dim],
+            dtype: DType::F32,
+            offset: embedding_offset,
+            size: embedding_bytes.len() as u64,
+        });
         nodes.push(Node {
             id: NodeId(0),
             op: Op::Gather(Gather {
@@ -4604,7 +4914,8 @@ mod tests {
         let archive = SmidBinaryArchive::parse(&binary_bytes).unwrap();
         let engine = Engine::from_binary(&archive).unwrap();
 
-        assert_eq!(engine.weights.len(), 3);
+        assert_eq!(engine.weights.len(), 4);
+        assert!(engine.weights.contains_key("model.embed_tokens.weight"));
         assert!(engine.weights.contains_key("layer.0.proj_up.weight"));
         assert!(engine.weights.contains_key("layer.0.proj_down.weight"));
         assert!(engine.weights.contains_key("lm_head.weight"));

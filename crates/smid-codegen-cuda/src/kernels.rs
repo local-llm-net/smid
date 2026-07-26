@@ -870,7 +870,7 @@ fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
     format!(
         "#include <math.h>\n\
 \n\
-__global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t nelem, uint32_t row_size) {{\n\
+__global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t position_stride, uint32_t nelem, uint32_t row_size) {{\n\
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
     if (i >= nelem) return;\n\
     uint32_t row = i / row_size;\n\
@@ -881,7 +881,7 @@ __global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t n
     float x0 = x[head_start + pair_idx];\n\
     float x1 = x[head_start + half + pair_idx];\n\
     float freq = powf({rope_theta:e}f, -2.0f * (float)pair_idx / (float){head_dim}u);\n\
-    float angle = (float)(base_pos + row) * freq;\n\
+    float angle = (float)(base_pos + row * position_stride) * freq;\n\
     float cs = cosf(angle);\n\
     float sn = sinf(angle);\n\
     if (j < half) {{\n\
@@ -1263,9 +1263,11 @@ mod tests {
             },
             "test_rope",
         );
-        assert!(kernel.contains("uint32_t base_pos, uint32_t nelem, uint32_t row_size"));
+        assert!(kernel.contains(
+            "uint32_t base_pos, uint32_t position_stride, uint32_t nelem, uint32_t row_size"
+        ));
         assert!(kernel.contains("uint32_t row = i / row_size;"));
-        assert!(kernel.contains("(float)(base_pos + row) * freq"));
+        assert!(kernel.contains("(float)(base_pos + row * position_stride) * freq"));
         assert!(!kernel.contains("(float)pos * freq"));
     }
 

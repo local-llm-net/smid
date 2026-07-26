@@ -382,8 +382,21 @@ impl SmidBinaryArchive {
             let name = entry.name.to_string();
             let off = entry.offset.to_native() as usize;
             let size = entry.size.to_native() as usize;
-            if off + size <= raw.len() {
-                map.insert(name, raw[off..off + size].to_vec());
+            let end = off.checked_add(size).ok_or_else(|| {
+                ArchiveError::Deserialize(format!(
+                    "weight '{name}' byte range overflows: offset={off} size={size}"
+                ))
+            })?;
+            if end > raw.len() {
+                return Err(ArchiveError::Deserialize(format!(
+                    "weight '{name}' is out of bounds: offset={off} size={size} raw_data_len={}",
+                    raw.len()
+                )));
+            }
+            if map.insert(name.clone(), raw[off..end].to_vec()).is_some() {
+                return Err(ArchiveError::Deserialize(format!(
+                    "duplicate weight entry '{name}'"
+                )));
             }
         }
         Ok(map)
@@ -407,8 +420,24 @@ impl SmidBinaryArchive {
             let dtype: crate::ops::DType =
                 rkyv::deserialize::<crate::ops::DType, rkyv::rancor::Error>(&entry.dtype)
                     .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
-            if off + size <= raw.len() {
-                map.insert(name, (dtype, raw[off..off + size].to_vec()));
+            let end = off.checked_add(size).ok_or_else(|| {
+                ArchiveError::Deserialize(format!(
+                    "weight '{name}' byte range overflows: offset={off} size={size}"
+                ))
+            })?;
+            if end > raw.len() {
+                return Err(ArchiveError::Deserialize(format!(
+                    "weight '{name}' is out of bounds: offset={off} size={size} raw_data_len={}",
+                    raw.len()
+                )));
+            }
+            if map
+                .insert(name.clone(), (dtype, raw[off..end].to_vec()))
+                .is_some()
+            {
+                return Err(ArchiveError::Deserialize(format!(
+                    "duplicate weight entry '{name}'"
+                )));
             }
         }
         Ok(map)
@@ -457,5 +486,38 @@ mod tests {
         assert_eq!(meta.kernel_entries[0].name.as_str(), "smid_kernel_0");
         assert_eq!(meta.weight_entries.len(), 1);
         assert_eq!(archive.raw_data(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn weight_map_rejects_out_of_bounds_and_duplicate_entries() {
+        let raw = vec![0u8; 4];
+        let mut out_of_bounds = SmidBinary::new("invalid");
+        out_of_bounds.weight_entries.push(WeightEntry {
+            name: "w".into(),
+            hash: [0; 32],
+            shape: vec![2],
+            dtype: DType::Bf16,
+            offset: 0,
+            size: 8,
+        });
+        let bytes = serialize_binary(&out_of_bounds, &raw).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let error = archive.weight_map_with_dtype().unwrap_err().to_string();
+        assert!(error.contains("weight 'w' is out of bounds"));
+
+        let entry = WeightEntry {
+            name: "w".into(),
+            hash: [0; 32],
+            shape: vec![2],
+            dtype: DType::Bf16,
+            offset: 0,
+            size: 4,
+        };
+        let mut duplicate = SmidBinary::new("invalid");
+        duplicate.weight_entries = vec![entry.clone(), entry];
+        let bytes = serialize_binary(&duplicate, &raw).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let error = archive.weight_map().unwrap_err().to_string();
+        assert!(error.contains("duplicate weight entry 'w'"));
     }
 }
