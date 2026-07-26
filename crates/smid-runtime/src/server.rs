@@ -414,6 +414,7 @@ async fn blocking_response(
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
     model_id: String,
 ) -> Response {
+    let cleanup = StreamDrainGuard::new(RequestId(id), sched_handle.clone());
     loop {
         let done = {
             let sched = sched_handle.lock().await;
@@ -437,6 +438,7 @@ async fn blocking_response(
                 completion_tokens: 0,
             })
     };
+    cleanup.disarm();
     if let Some(error) = output.error {
         return model_input_error(format!("inference failed: {error}"));
     }
@@ -566,11 +568,7 @@ async fn stream_response(
     // Normal completion drains parked output. Early client disconnect
     // cancels the still-running request so its KV pages and device cache
     // are reclaimed instead of decoding invisibly to max_tokens.
-    let drain = StreamDrainGuard {
-        id: RequestId(id),
-        sched: sched_handle.clone(),
-        drained: std::sync::atomic::AtomicBool::new(false),
-    };
+    let drain = StreamDrainGuard::new(RequestId(id), sched_handle.clone());
     let stream = async_stream::stream! {
         // See IncrementalDecoder: maintains a running buffer + the
         // last decode's char length so each tick emits the suffix
@@ -673,11 +671,27 @@ struct StreamDrainGuard {
 }
 
 impl StreamDrainGuard {
+    fn new(id: RequestId, sched: SchedulerHandle) -> Self {
+        Self {
+            id,
+            sched,
+            drained: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn disarm(&self) {
+        self.drained
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     async fn finish_or_cancel(&self) {
-        if self.drained.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if self.drained.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let mut sched = self.sched.lock().await;
+        if self.drained.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         if sched.take_finished(self.id).is_none() {
             let _ = sched.cancel(self.id);
         }
@@ -813,6 +827,39 @@ mod tests {
         let error = validate_model_selection("other-model", "Qwen/Qwen2.5-7B").unwrap_err();
         assert!(error.contains("other-model"));
         assert!(error.contains("Qwen/Qwen2.5-7B"));
+    }
+
+    #[tokio::test]
+    async fn dropped_response_guard_cancels_queued_request() {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+        let request = ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            stream: false,
+            max_tokens: Some(4),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop: None,
+        };
+        let id = scheduler.lock().await.enqueue(request).0;
+        let cleanup = StreamDrainGuard::new(id, scheduler.clone());
+        drop(cleanup);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if scheduler.lock().await.is_idle() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drop cleanup should cancel the queued request");
     }
 
     #[test]
