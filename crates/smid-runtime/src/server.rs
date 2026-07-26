@@ -1,6 +1,9 @@
 //! axum server and routing.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -12,7 +15,7 @@ use axum::{
 };
 use serde_json::json;
 use tokio::sync::Mutex;
-use tokio::time::{interval, Duration};
+use tokio::time::Duration;
 use tracing::{info, warn};
 
 use crate::api::{
@@ -115,6 +118,47 @@ fn encode_rendered_prompt(
         .map(|encoding| encoding.get_ids().to_vec())
 }
 
+/// Owns the dedicated blocking scheduler loop and signals it to stop when the
+/// enclosing server future exits or is cancelled.
+struct SchedulerLoopGuard {
+    running: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SchedulerLoopGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        // A started blocking task cannot be force-aborted, but the flag makes
+        // it exit after its current inference step. `abort` still prevents a
+        // task that has not started from entering the loop.
+        self.task.abort();
+    }
+}
+
+fn start_scheduler_loop(
+    scheduler: SchedulerHandle,
+    engine: Option<Arc<Engine>>,
+) -> SchedulerLoopGuard {
+    let running = Arc::new(AtomicBool::new(true));
+    let running_in_task = running.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        while running_in_task.load(Ordering::Acquire) {
+            {
+                let mut sched = scheduler.blocking_lock();
+                if !running_in_task.load(Ordering::Acquire) {
+                    break;
+                }
+                let batch = sched.step();
+                if !batch.requests.is_empty() {
+                    sched.generate_tokens(&batch, &engine);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    SchedulerLoopGuard { running, task }
+}
+
 /// Start the Smid runtime server.
 ///
 /// Phase 1: loads the `.smid` binary, compiles an Engine, starts the
@@ -200,21 +244,10 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
     };
 
     let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
-    let scheduler_clone = scheduler.clone();
-    let engine_clone = engine.clone();
-
-    // Spawn the scheduler loop: composes batches and generates tokens every 10ms.
-    tokio::spawn(async move {
-        let mut tick = interval(Duration::from_millis(10));
-        loop {
-            tick.tick().await;
-            let mut sched = scheduler_clone.lock().await;
-            let batch = sched.step();
-            if !batch.requests.is_empty() {
-                sched.generate_tokens(&batch, &engine_clone);
-            }
-        }
-    });
+    // Inference contains synchronous CPU work and synchronous CUDA launches.
+    // Keep it off Tokio's async worker threads, and retain the guard for the
+    // full server lifetime so aborting an embedded server also stops its loop.
+    let _scheduler_loop = start_scheduler_loop(scheduler.clone(), engine.clone());
 
     let state = Arc::new(Mutex::new(AppState {
         model_id,
@@ -860,6 +893,48 @@ mod tests {
         })
         .await
         .expect("drop cleanup should cancel the queued request");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scheduler_loop_runs_off_runtime_and_stops_with_server_guard() {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+        let request = || ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            stream: false,
+            max_tokens: Some(1),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop: None,
+        };
+        let first = scheduler.lock().await.enqueue(request()).0;
+        let guard = start_scheduler_loop(scheduler.clone(), None);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if scheduler.lock().await.is_finished(first) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("blocking scheduler loop should generate the request");
+
+        let running = guard.running.clone();
+        drop(guard);
+        assert!(!running.load(Ordering::Acquire));
+
+        let second = scheduler.lock().await.enqueue(request()).0;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let sched = scheduler.lock().await;
+        assert_eq!(sched.queue_depth(), 1);
+        assert!(!sched.running_requests().contains(&second));
     }
 
     #[test]
