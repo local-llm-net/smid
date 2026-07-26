@@ -34,8 +34,45 @@ impl PagedKvCache {
         }
     }
 
+    /// Allocate `count` free pages atomically.
+    ///
+    /// Returns `None` without changing the cache when fewer than `count`
+    /// pages are available.
+    pub fn alloc_many(&mut self, count: usize) -> Option<Vec<usize>> {
+        let indices: Vec<_> = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, page)| page.is_none().then_some(idx))
+            .take(count)
+            .collect();
+        if indices.len() != count {
+            return None;
+        }
+        for &idx in &indices {
+            self.pages[idx] = Some(CachePage {
+                tokens: Vec::with_capacity(self.page_size),
+            });
+        }
+        Some(indices)
+    }
+
     /// Free a page.
     pub fn free(&mut self, idx: usize) {
         self.pages[idx] = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PagedKvCache;
+
+    #[test]
+    fn alloc_many_is_atomic_when_capacity_is_insufficient() {
+        let mut cache = PagedKvCache::new(2, 16);
+
+        assert!(cache.alloc_many(3).is_none());
+        assert_eq!(cache.alloc_many(2), Some(vec![0, 1]));
+        assert!(cache.alloc().is_none());
     }
 }

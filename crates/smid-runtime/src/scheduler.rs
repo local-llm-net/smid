@@ -169,6 +169,10 @@ pub struct Scheduler {
 impl Scheduler {
     /// Create an empty scheduler with the supplied batching and cache limits.
     pub fn new(config: SchedulerConfig) -> Self {
+        assert!(
+            config.page_size > 0,
+            "scheduler cache page size must be greater than zero"
+        );
         let cache = PagedKvCache::new(config.num_cache_pages, config.page_size);
         Self {
             config,
@@ -338,10 +342,34 @@ impl Scheduler {
         // 2. Admit new requests from the queue.
         while self.running.len() < self.config.max_batch_size && !self.queue.is_empty() {
             let mut req = self.queue.pop_front().unwrap();
+            let prompt_pages = req
+                .prompt_tokens
+                .len()
+                .max(1)
+                .div_ceil(self.config.page_size);
 
-            if let Some(page) = self.cache.alloc() {
-                req.cache_pages.push(page);
-                info!("admitted request {:?} with cache page {}", req.id, page);
+            if prompt_pages > self.config.num_cache_pages {
+                let message = format!(
+                    "prompt requires {prompt_pages} KV cache pages, but scheduler capacity is {}",
+                    self.config.num_cache_pages
+                );
+                warn!("rejecting request {:?}: {}", req.id, message);
+                req.error = Some(message.clone());
+                req.finished = true;
+                req.finish_reason = Some("error".into());
+                if let Some(tx) = &req.tx {
+                    let _ = tx.send(StreamEvent::Error { message });
+                }
+                self.finished.insert(req.id, req);
+                continue;
+            }
+
+            if let Some(pages) = self.cache.alloc_many(prompt_pages) {
+                req.cache_pages.extend(pages);
+                info!(
+                    "admitted request {:?} with {} cache page(s)",
+                    req.id, prompt_pages
+                );
                 self.running.push(req);
                 self.caches.push(crate::engine::RequestKvCache::new());
             } else {
@@ -625,16 +653,25 @@ impl Scheduler {
                 flush_pending(req, visible);
             }
             if !req.finished {
-                let needed_pages = (req.tokens_generated as usize).div_ceil(self.config.page_size);
-                while req.cache_pages.len() < needed_pages {
-                    if let Some(page) = self.cache.alloc() {
-                        req.cache_pages.push(page);
+                // Before the next decode, the physical cache contains every
+                // prompt token plus each generated token consumed so far.
+                // Reserve that complete sequence, not merely the completion
+                // suffix, or long prompts silently overcommit capacity.
+                let cached_tokens = req
+                    .prompt_tokens
+                    .len()
+                    .saturating_add(req.tokens_generated as usize)
+                    .max(1);
+                let needed_pages = cached_tokens.div_ceil(self.config.page_size);
+                let additional_pages = needed_pages.saturating_sub(req.cache_pages.len());
+                if additional_pages > 0 {
+                    if let Some(pages) = self.cache.alloc_many(additional_pages) {
+                        req.cache_pages.extend(pages);
                     } else {
                         warn!("KV cache exhausted for {:?}", req.id);
                         flush_pending(req, req.pending.len());
                         req.finished = true;
                         req.finish_reason = Some("cache_exhausted".into());
-                        break;
                     }
                 }
             }
@@ -964,6 +1001,77 @@ mod tests {
         assert_eq!(batch.requests.len(), 1); // only one page available
         assert_eq!(batch.requests[0], id1);
         assert_eq!(sched.queue_depth(), 1); // id2 stays queued
+    }
+
+    #[test]
+    fn admission_reserves_every_prompt_page() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 2,
+            page_size: 2,
+        });
+
+        let (long_prompt, _) = sched.enqueue_with_prompt(dummy_request(false), vec![1, 2, 3]);
+        sched.enqueue(dummy_request(false));
+
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![long_prompt]);
+        assert_eq!(sched.running[0].cache_pages.len(), 2);
+        assert_eq!(sched.queue_depth(), 1);
+    }
+
+    #[test]
+    fn impossible_prompt_fails_without_blocking_queue() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 2,
+            page_size: 2,
+        });
+
+        let (impossible, rx) = sched.enqueue_with_prompt(dummy_request(true), vec![1, 2, 3, 4, 5]);
+        let (fits, _) = sched.enqueue(dummy_request(false));
+
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![fits]);
+        assert_eq!(sched.queue_depth(), 0);
+
+        let mut rx = rx.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(StreamEvent::Error { message })
+                if message.contains("requires 3 KV cache pages")
+        ));
+        let output = sched.take_finished(impossible).unwrap();
+        assert!(output
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("scheduler capacity is 2")));
+    }
+
+    #[test]
+    fn cache_growth_includes_prompt_and_generated_tokens() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 2,
+            page_size: 2,
+        });
+
+        let (first, _) = sched.enqueue_with_prompt(dummy_request(false), vec![1, 2]);
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![first]);
+        assert_eq!(sched.running[0].cache_pages.len(), 1);
+
+        sched.generate_tokens(&batch, &None);
+        assert_eq!(sched.running[0].tokens_generated, 1);
+        assert_eq!(sched.running[0].cache_pages.len(), 2);
+
+        sched.enqueue(dummy_request(false));
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![first]);
+        assert_eq!(sched.queue_depth(), 1);
     }
 
     #[test]
