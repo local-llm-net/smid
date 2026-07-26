@@ -526,7 +526,7 @@ impl Default for IncrementalDecoder {
 async fn stream_response(
     id: u64,
     sched_handle: SchedulerHandle,
-    mut rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
     model_id: String,
 ) -> Response {

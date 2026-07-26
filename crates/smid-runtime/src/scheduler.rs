@@ -64,7 +64,7 @@ pub struct ScheduledRequest {
     /// the integer token id (for incremental BPE-aware decode at the
     /// HTTP layer) and the scheduler's own per-token rendering (used
     /// when no tokenizer was bundled).
-    pub tx: Option<mpsc::Sender<StreamEvent>>,
+    pub tx: Option<mpsc::UnboundedSender<StreamEvent>>,
     /// Whether the request has been prefill-completed.
     pub prefill_done: bool,
     /// Whether the request is finished.
@@ -174,7 +174,7 @@ impl Scheduler {
     pub fn enqueue(
         &mut self,
         request: ChatCompletionRequest,
-    ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
+    ) -> (RequestId, Option<mpsc::UnboundedReceiver<StreamEvent>>) {
         self.enqueue_with_prompt(request, Vec::new())
     }
 
@@ -185,7 +185,7 @@ impl Scheduler {
         &mut self,
         request: ChatCompletionRequest,
         prompt_tokens: Vec<u32>,
-    ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
+    ) -> (RequestId, Option<mpsc::UnboundedReceiver<StreamEvent>>) {
         self.enqueue_with_prompt_and_stops(request, prompt_tokens, Vec::new())
     }
 
@@ -198,7 +198,7 @@ impl Scheduler {
         request: ChatCompletionRequest,
         prompt_tokens: Vec<u32>,
         stop_sequences: Vec<Vec<u32>>,
-    ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
+    ) -> (RequestId, Option<mpsc::UnboundedReceiver<StreamEvent>>) {
         let id = RequestId(self.next_id);
         self.next_id += 1;
 
@@ -209,7 +209,12 @@ impl Scheduler {
         let max_tokens = request.max_tokens.unwrap_or(self.config.default_max_tokens);
 
         let (tx, rx) = if request.stream {
-            let (tx, rx) = mpsc::channel(64);
+            // Generation is synchronous inside the scheduler tick, so it
+            // cannot await bounded-channel capacity. The old 64-item
+            // `try_send` silently dropped tokens for slow clients. This
+            // queue remains request-bounded by max_tokens/context checks,
+            // while early disconnects cancel through StreamDrainGuard.
+            let (tx, rx) = mpsc::unbounded_channel();
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -286,7 +291,7 @@ impl Scheduler {
                 req.cache_pages.clear();
                 info!("request {:?} finished: {:?}", req.id, req.finish_reason);
                 if let Some(tx) = &req.tx {
-                    let _ = tx.try_send(StreamEvent::Done {
+                    let _ = tx.send(StreamEvent::Done {
                         finish_reason: req.finish_reason.clone().unwrap_or_else(|| "stop".into()),
                     });
                 }
@@ -685,7 +690,7 @@ fn flush_pending(req: &mut ScheduledRequest, count: usize) {
     for (id, fallback_str) in req.pending.drain(..count) {
         req.generated.push((id, fallback_str.clone()));
         if let Some(tx) = &req.tx {
-            let _ = tx.try_send(StreamEvent::Token { id, fallback_str });
+            let _ = tx.send(StreamEvent::Token { id, fallback_str });
         }
     }
 }
@@ -1002,6 +1007,38 @@ mod tests {
             &events[0],
             StreamEvent::Done { finish_reason } if finish_reason == "stop"
         ));
+    }
+
+    #[test]
+    fn slow_stream_consumer_does_not_lose_tokens() {
+        let mut request = dummy_request(true);
+        request.max_tokens = Some(100);
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 100,
+            num_cache_pages: 128,
+            page_size: 1,
+        });
+        let (_, rx) = sched.enqueue(request);
+        let batch = sched.step();
+        for _ in 0..100 {
+            sched.generate_tokens(&batch, &None);
+        }
+        let _ = sched.step();
+
+        // Do not read until generation is completely over. The historical
+        // bounded try_send channel retained only its first 64 events.
+        let mut rx = rx.unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 101);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, StreamEvent::Token { .. }))
+                .count(),
+            100
+        );
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
     }
 
     #[test]
