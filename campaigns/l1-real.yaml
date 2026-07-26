@@ -15,6 +15,15 @@ models:    ["n/a"]
 gpus:      ["any-cuda-spot"]
 workloads: ["component-tests-kernels"]
 layers:    ["L1"]
+component_tags:
+  - "kernel:matmul-naive"
+  - "kernel:matmul-tensorcore"
+  - "kernel:matmul-const-folded"
+  - "kernel:norm"
+  - "kernel:rope"
+  - "kernel:elementwise"
+  - "kernel:softmax"
+  - "kernel:attention"
 max_cost_per_job_usd:     0.30
 max_cost_per_session_usd: 0.35
 idle_timeout_s: 600
@@ -33,7 +42,7 @@ smid_binary_key: "artifacts/smid-binary/96/9631a4270e04cea887b0f9227129eef1c0e98
 # SMID_FUSED_MATMUL=1: GPU-launch the re-enabled (MatMul, Elementwise)
 # fused `smid_fused_<head>` kernel for the 2 fused-matmul-silu cases
 # (matmul output stays in registers for the SiLU epilogue, no HBM
-# round-trip). The other 10 cases run per-node as before.
+# round-trip). The other 11 cases run per-node as before.
 runtime_env:
   - "SMID_DEVICE_ACTIVATIONS=1"
   - "SMID_FUSED_MATMUL=1"

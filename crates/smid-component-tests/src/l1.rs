@@ -400,7 +400,7 @@ impl KernelCase {
         Self {
             name: format!("elementwise-{expr_label}-n{n}-seed{seed}"),
             op_kind: "Elementwise".into(),
-            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            tag: smid_orchestrate::tag::KERNEL_ELEMENTWISE.into(),
             shape: vec![n as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -438,7 +438,7 @@ impl KernelCase {
         Self {
             name: format!("elementwise-{expr_label}-n{n}-seed{seed}"),
             op_kind: "Elementwise".into(),
-            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            tag: smid_orchestrate::tag::KERNEL_ELEMENTWISE.into(),
             shape: vec![n as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -1213,6 +1213,22 @@ mod tests {
         assert_eq!(report.passed, 3);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn kernel_cases_use_specific_component_tags() {
+        assert_eq!(
+            KernelCase::attention_mha(2, 8, 1, 1).tag,
+            smid_orchestrate::tag::KERNEL_ATTENTION
+        );
+        assert_eq!(
+            KernelCase::elementwise_silu(8, 2).tag,
+            smid_orchestrate::tag::KERNEL_ELEMENTWISE
+        );
+        assert_eq!(
+            KernelCase::rms_norm(1, 8, false, 3).tag,
+            smid_orchestrate::tag::KERNEL_NORM
+        );
     }
 
     #[test]

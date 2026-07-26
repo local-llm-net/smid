@@ -361,6 +361,10 @@ enum ComponentTestsCmd {
         /// onstart script sets this to `$SMID_RUN_ID`.
         #[arg(long, default_value = "local")]
         run_id: String,
+        /// Run only cases carrying one of these exact component tags.
+        /// Repeat to select multiple tags.
+        #[arg(long = "only-tag")]
+        only_tags: Vec<String>,
     },
     /// L2: run a fixed set of multi-node modules through both the CPU
     /// reference engine and the auto-detected real engine, take
@@ -502,7 +506,8 @@ async fn main() -> Result<()> {
             ComponentTestsCmd::Kernels {
                 upload_on_failure,
                 run_id,
-            } => cmd_component_tests_kernels(upload_on_failure, run_id).await,
+                only_tags,
+            } => cmd_component_tests_kernels(upload_on_failure, run_id, only_tags).await,
             ComponentTestsCmd::Fingerprint {
                 upload_on_failure,
                 run_id,
@@ -789,6 +794,11 @@ fn runtime_env_with_git_sha(runtime_env: &[String], smid_git_sha: &str) -> Vec<S
     resolved
 }
 
+/// Quote one opaque CLI value for the generated POSIX shell command.
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
@@ -970,6 +980,11 @@ async fn cmd_orchestrate(
         .smid_git_sha
         .clone()
         .unwrap_or_else(current_smid_git_sha);
+    let requested_tags = only_tags.clone();
+    let mut execution_runtime_env = campaign.runtime_env.clone();
+    if !requested_tags.is_empty() {
+        execution_runtime_env.push(format!("SMID_ONLY_TAGS={}", requested_tags.join(",")));
+    }
     let factory = {
         let b2_key_id = b2_key_id.clone();
         let b2_application_key = b2_application_key.clone();
@@ -977,7 +992,8 @@ async fn cmd_orchestrate(
         let s3_bucket = s3_bucket.clone();
         let s3_region = s3_region.clone();
         let campaign_name = campaign.name.clone();
-        let runtime_env = runtime_env_with_git_sha(&campaign.runtime_env, &smid_git_sha);
+        let runtime_env = runtime_env_with_git_sha(&execution_runtime_env, &smid_git_sha);
+        let requested_tags = requested_tags.clone();
         let persistent = campaign.volume_id.is_some();
         std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> String {
             orchestrate_onstart_script(
@@ -991,6 +1007,7 @@ async fn cmd_orchestrate(
                 },
                 &campaign_name,
                 &runtime_env,
+                &requested_tags,
                 ctx,
             )
         })
@@ -1077,7 +1094,7 @@ async fn cmd_orchestrate(
                 job,
                 smid_model_key.as_deref(),
                 &container_image,
-                &campaign.runtime_env,
+                &execution_runtime_env,
             )?,
             smid_git_sha: smid_git_sha.clone(),
         };
@@ -1183,6 +1200,7 @@ fn orchestrate_onstart_script(
     storage: OnstartStorage<'_>,
     campaign: &str,
     runtime_env: &[String],
+    only_tags: &[String],
     ctx: &vastai_provider::JobContext,
 ) -> String {
     use smid_orchestrate::TestLayer;
@@ -1235,9 +1253,15 @@ fn orchestrate_onstart_script(
         s.push_str("\";\n");
         s
     };
+    let only_tag_args = only_tags
+        .iter()
+        .map(|tag| format!(" --only-tag {}", shell_single_quote(tag)))
+        .collect::<String>();
     let layer_cmd = match ctx.layer {
         TestLayer::L0 => "/usr/local/bin/smid component-tests smoke".into(),
-        TestLayer::L1 => "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"".into(),
+        TestLayer::L1 => format!(
+            "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"{only_tag_args}"
+        ),
         TestLayer::L2 => "/usr/local/bin/smid component-tests fingerprint --upload-on-failure --run-id \"$SMID_RUN_ID\"".into(),
         TestLayer::L3 => {
             // L3 = serve + probe. Starts the runtime as a background
@@ -2058,7 +2082,11 @@ async fn cmd_component_tests_smoke() -> Result<()> {
     Ok(())
 }
 
-async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) -> Result<()> {
+async fn cmd_component_tests_kernels(
+    upload_on_failure: bool,
+    run_id: String,
+    only_tags: Vec<String>,
+) -> Result<()> {
     use smid_component_tests::KernelCase;
 
     // A small, fixed suite. Same shapes the L1 doc lists; deterministic
@@ -2071,7 +2099,7 @@ async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) ->
     // transcendentals (rsqrtf / sinf-cosf / expf / tanhf); their
     // constructors keep the tight 1e-5 tolerance and we bump ONLY if a
     // GPU run shows a real numeric miss, not pre-emptively.
-    let cases = vec![
+    let mut cases = vec![
         // MatMul (f32) — the weighted-matmul device path.
         KernelCase::matmul_f32(1, 4, 4, 0),
         KernelCase::matmul_f32(8, 8, 8, 1),
@@ -2100,6 +2128,29 @@ async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) ->
         // Fused MatMul→SiLU at a prefill-ish row count (grid_y > 1).
         KernelCase::fused_matmul_silu(8, 32, 16, 21),
     ];
+    if !only_tags.is_empty() {
+        let available = cases
+            .iter()
+            .map(|case| case.tag.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let unknown = only_tags
+            .iter()
+            .filter(|tag| !available.contains(tag.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            unknown.is_empty(),
+            "L1 tag filter matched no case family for: {} (available: {})",
+            unknown.join(", "),
+            available.into_iter().collect::<Vec<_>>().join(", ")
+        );
+        cases.retain(|case| only_tags.contains(&case.tag));
+        println!(
+            "component-tests/kernels selected tags={} cases={}",
+            only_tags.join(","),
+            cases.len()
+        );
+    }
     let total = cases.len();
     let report = smid_component_tests::run_kernel_verifier(&run_id, cases)?;
     println!(
@@ -4186,6 +4237,7 @@ mod onstart_tests {
             },
             "l4-bench",
             &["SMID_BF16_MATMUL=1".to_string()],
+            &[],
             &ctx(layer, workload, gpu_sku),
         )
     }
@@ -4204,8 +4256,30 @@ mod onstart_tests {
             },
             "l4-bench",
             &["SMID_BF16_MATMUL=1".to_string()],
+            &[],
             &context,
         )
+    }
+
+    #[test]
+    fn l1_onstart_propagates_quoted_component_tags() {
+        let tags = vec!["kernel:attention".to_string(), "tag'with-quote".to_string()];
+        let s = orchestrate_onstart_script(
+            OnstartStorage {
+                b2_key_id: "keyid",
+                b2_application_key: "secret",
+                s3_endpoint: "https://s3.example",
+                s3_bucket: "smid-test",
+                s3_region: "us-west-000",
+                persistent: false,
+            },
+            "l1-real",
+            &[],
+            &tags,
+            &ctx(TestLayer::L1, "component-tests-kernels", "any-cuda-spot"),
+        );
+        assert!(s.contains("--only-tag 'kernel:attention'"));
+        assert!(s.contains("--only-tag 'tag'\"'\"'with-quote'"));
     }
 
     #[test]
