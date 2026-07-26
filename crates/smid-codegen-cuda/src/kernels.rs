@@ -362,10 +362,10 @@ fn emit_softmax_kernel(_s: &Softmax, name: &str) -> String {
         "__global__ void {name}(const float* in, float* out, uint32_t dim) {{
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
-    if (row >= dim) return;
 
     __shared__ float s_max;
     __shared__ float s_sum;
+    __shared__ float s_partial[256];
 
     // Step 1: find max
     float local_max = -INFINITY;
@@ -373,10 +373,15 @@ fn emit_softmax_kernel(_s: &Softmax, name: &str) -> String {
         float v = in[row * dim + i];
         if (v > local_max) local_max = v;
     }}
-    // simple warp-level reduction would go here; for Phase 1 we use atomic
-    if (tid == 0) s_max = -INFINITY;
+    s_partial[tid] = local_max;
     __syncthreads();
-    atomicMax((int*)&s_max, __float_as_int(local_max));
+    if (tid == 0) {{
+        float best = -INFINITY;
+        for (uint32_t i = 0; i < blockDim.x; ++i) {{
+            best = fmaxf(best, s_partial[i]);
+        }}
+        s_max = best;
+    }}
     __syncthreads();
 
     // Step 2: compute exp(x - max) and sum
@@ -1273,6 +1278,16 @@ pub fn emit_lut_matmul_kernel(
 mod tests {
     use super::*;
     use smid_ir::ops::{DType, MatMul, RotaryPositionEmbedding};
+
+    #[test]
+    fn softmax_kernel_does_not_confuse_row_count_with_width() {
+        let kernel = emit_softmax_kernel(&Softmax { dim: 16 }, "test_softmax");
+        assert!(kernel.contains("uint32_t row = blockIdx.x;"));
+        assert!(!kernel.contains("row >= dim"));
+        assert!(kernel.contains("out[row * dim + i] = ev;"));
+        assert!(kernel.contains("s_partial[tid] = local_max;"));
+        assert!(!kernel.contains("atomicMax"));
+    }
 
     #[test]
     fn rope_kernel_uses_absolute_position_per_prefill_row() {

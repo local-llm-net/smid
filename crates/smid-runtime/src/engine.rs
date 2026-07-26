@@ -205,6 +205,21 @@ impl Activation {
     }
 }
 
+/// Allocate a device output without scheduling an eager zero-fill.
+///
+/// # Safety
+///
+/// Every element must be written by the following kernel or device copy before
+/// any host/device read. Capacity-style buffers such as the KV cache must stay
+/// zero-initialized instead.
+unsafe fn alloc_kernel_output(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    len: usize,
+) -> Result<cudarc::driver::CudaSlice<f32>> {
+    // SAFETY: the caller owns the full-overwrite-before-read invariant.
+    Ok(unsafe { dev.alloc::<f32>(len)? })
+}
+
 /// Read the `SMID_DEVICE_ACTIVATIONS` flag (`=1` to enable). Mirrors the
 /// `SMID_BF16_MATMUL` idiom: read fresh per invocation, default off, so the
 /// validated CPU baseline is the default and the device path only runs on a
@@ -925,7 +940,8 @@ impl Engine {
         // slice stays alive regardless of the source `Activation`.
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
-        let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+        // SAFETY: every logical output is written by the MatMul launch below.
+        let mut c_dev = unsafe { alloc_kernel_output(dev, m * n)? };
         // bf16 path takes precedence: if this node was promoted at
         // compile time, only `device_weights_bf16` has its W. The
         // emitted kernel expects a `__nv_bfloat16*` for the weight
@@ -965,7 +981,9 @@ impl Engine {
                     if m_pad != m {
                         // Re-allocate with padded size; the
                         // extra rows will be discarded after.
-                        c_dev = dev.alloc_zeros::<f32>(m_pad * n)?;
+                        // SAFETY: each WMMA tile stores all 16x16 elements,
+                        // including padded rows.
+                        c_dev = unsafe { alloc_kernel_output(dev, m_pad * n)? };
                     }
                     static WMMA_FIRED: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -1006,7 +1024,8 @@ impl Engine {
                         let useful = c_dev
                             .try_slice(..useful_len)
                             .context("slice useful rows from padded WMMA output")?;
-                        let mut c_tight = dev.alloc_zeros::<f32>(useful_len)?;
+                        // SAFETY: the device copy fills the complete prefix.
+                        let mut c_tight = unsafe { alloc_kernel_output(dev, useful_len)? };
                         dev.dtod_copy(&useful, &mut c_tight)?;
                         return self.finish_dev_matmul(dev, c_tight, dev_act);
                     }
@@ -1183,7 +1202,9 @@ impl Engine {
         } else {
             m
         };
-        let mut out_dev = dev.alloc_zeros::<f32>(m_alloc * n)?;
+        // SAFETY: scalar and WMMA fused kernels both write every allocated
+        // element, including padded WMMA rows.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, m_alloc * n)? };
         use cudarc::driver::LaunchAsync;
         // First-fire marker: easier to grep in the onstart log (when it
         // uploads) than reverse-engineering kernel counts. info once per
@@ -1270,7 +1291,8 @@ impl Engine {
             let useful = out_dev
                 .try_slice(..useful_len)
                 .context("slice useful rows from padded fused WMMA output")?;
-            let mut tight = dev.alloc_zeros::<f32>(useful_len)?;
+            // SAFETY: the device copy fills the complete prefix.
+            let mut tight = unsafe { alloc_kernel_output(dev, useful_len)? };
             dev.dtod_copy(&useful, &mut tight)?;
             out_dev = tight;
         }
@@ -1319,7 +1341,8 @@ impl Engine {
         let a_ref = a_dev.as_ref();
         let n = a.len();
         let rows = (n / norm_size.max(1)).max(1);
-        let mut out_dev = dev.alloc_zeros::<f32>(n)?;
+        // SAFETY: RMSNorm writes every element in every launched row.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, n)? };
         let block_x = (norm_size as u32).clamp(1, 256);
         // The kernel uses `extern __shared__ float warp_sums[]` for
         // the cross-warp reduction. Size = num_warps * sizeof(float).
@@ -1369,7 +1392,8 @@ impl Engine {
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
         let rows = (nelem / dim.max(1)).max(1);
-        let mut out_dev = dev.alloc_zeros::<f32>(nelem)?;
+        // SAFETY: the row grid and per-row loops cover every element.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, nelem)? };
         let block_x = (dim as u32).clamp(1, 256);
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
@@ -1413,7 +1437,8 @@ impl Engine {
         );
 
         let input_dev = input.device_arc(dev)?;
-        let mut output = dev.alloc_zeros::<f32>(rows)?;
+        // SAFETY: thread zero in each row block writes its output index.
+        let mut output = unsafe { alloc_kernel_output(dev, rows)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
@@ -1462,7 +1487,8 @@ impl Engine {
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
         let n = a.len();
-        let mut out_dev = dev.alloc_zeros::<f32>(n)?;
+        // SAFETY: the elementwise grid writes every index below n.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, n)? };
         let block = 256u32;
         let grid_x = (n as u32).div_ceil(block);
         let cfg = cudarc::driver::LaunchConfig {
@@ -1508,7 +1534,8 @@ impl Engine {
         };
         let input_dev = input.device_arc(dev)?;
         let nelem = input.len();
-        let mut output = dev.alloc_zeros::<f32>(nelem)?;
+        // SAFETY: the bias-add grid writes every index below nelem.
+        let mut output = unsafe { alloc_kernel_output(dev, nelem)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: ((nelem as u32).div_ceil(block), 1, 1),
@@ -1546,7 +1573,8 @@ impl Engine {
         let rows = input.len() / input_dim;
         let nelem = rows * output_dim;
         let input_dev = input.device_arc(dev)?;
-        let mut output = dev.alloc_zeros::<f32>(nelem)?;
+        // SAFETY: the slice grid writes every output element.
+        let mut output = unsafe { alloc_kernel_output(dev, nelem)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: ((nelem as u32).div_ceil(block), 1, 1),
@@ -1591,7 +1619,8 @@ impl Engine {
                 node_id
             );
         }
-        let mut out_dev = dev.alloc_zeros::<f32>(n)?;
+        // SAFETY: RoPE writes every input/output index.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, n)? };
         let block = 256u32;
         let grid_x = (n as u32).div_ceil(block);
         let cfg = cudarc::driver::LaunchConfig {
@@ -1715,7 +1744,8 @@ impl Engine {
 
         // Attention: one block per (query row, Q head); block.x = head_dim.
         let out_elems = num_rows * (num_heads as usize) * (head_dim as usize);
-        let mut out_dev = dev.alloc_zeros::<f32>(out_elems)?;
+        // SAFETY: one attention thread writes every output head dimension.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, out_elems)? };
         let attn_cfg = cudarc::driver::LaunchConfig {
             grid_dim: (num_heads, num_rows as u32, 1),
             block_dim: (head_dim, 1, 1),
@@ -3247,7 +3277,9 @@ impl Engine {
 
                                 // Allocate output on device.
                                 let out_elems = n * rq;
-                                let mut out_dev = dev.alloc_zeros::<f32>(out_elems)?;
+                                // SAFETY: the batched attention grid writes
+                                // every request/head/dimension output.
+                                let mut out_dev = unsafe { alloc_kernel_output(dev, out_elems)? };
 
                                 // Launch batched attention: grid (num_heads, N).
                                 let attn_cfg = cudarc::driver::LaunchConfig {
@@ -3419,7 +3451,8 @@ impl Engine {
             let b_dev = b.device_arc(dev)?;
             let a_ref = a_dev.as_ref();
             let b_ref = b_dev.as_ref();
-            let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+            // SAFETY: the MatMul grid writes every output element.
+            let mut c_dev = unsafe { alloc_kernel_output(dev, m * n)? };
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim: *grid,
                 block_dim: *block,
@@ -3461,7 +3494,8 @@ impl Engine {
             use cudarc::driver::LaunchAsync;
             let a_dev = a.device_arc(dev)?;
             let a_ref = a_dev.as_ref();
-            let mut c_dev = dev.alloc_zeros::<f32>(m * n)?;
+            // SAFETY: the constant-folded MatMul grid writes every output.
+            let mut c_dev = unsafe { alloc_kernel_output(dev, m * n)? };
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim: *grid,
                 block_dim: *block,
