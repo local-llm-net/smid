@@ -157,13 +157,12 @@ impl ModelConfig {
             }
             None => return Err(ModelConfigError::MissingModelType),
         };
-        if architecture == Architecture::Phi
-            && config_json
-                .and_then(|config| config.get("rope_scaling"))
-                .is_some_and(|value| !value.is_null())
+        if config_json
+            .and_then(|config| config.get("rope_scaling"))
+            .is_some_and(|value| !value.is_null())
         {
             return Err(ModelConfigError::UnsupportedConfig {
-                feature: "Phi-3 LongRoPE scaling".into(),
+                feature: format!("{architecture:?} RoPE scaling"),
             });
         }
 
@@ -351,6 +350,21 @@ impl ModelConfig {
                     });
                 }
             }
+        } else if let Some(activation) = config_json
+            .and_then(|config| {
+                config
+                    .get("hidden_activation")
+                    .or_else(|| config.get("hidden_act"))
+            })
+            .and_then(|value| value.as_str())
+        {
+            if activation != "silu" {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: format!(
+                        "{architecture:?} hidden activation `{activation}` (expected silu)"
+                    ),
+                });
+            }
         }
 
         let declared_attention_bias = config_json
@@ -373,18 +387,33 @@ impl ModelConfig {
             .and_then(|v| v.as_f64())
             .map(|v| v as f32)
             .unwrap_or(10000.0);
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "rope_theta must be finite and greater than zero".into(),
+            });
+        }
 
         let max_position_embeddings = config_json
             .and_then(|c| c.get("max_position_embeddings"))
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
             .unwrap_or(8192);
+        if max_position_embeddings == 0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "max_position_embeddings must be greater than zero".into(),
+            });
+        }
 
         let rms_norm_eps = config_json
             .and_then(|c| c.get("rms_norm_eps"))
             .and_then(|v| v.as_f64())
             .map(|v| v as f32)
             .unwrap_or(1e-5);
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "rms_norm_eps must be finite and greater than zero".into(),
+            });
+        }
 
         // If config.json doesn't declare `tie_word_embeddings`, fall back
         // to "does `lm_head.weight` exist as a distinct tensor in the
@@ -1580,7 +1609,55 @@ mod tests {
             })),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("LongRoPE"));
+        assert!(error.to_string().contains("RoPE scaling"));
+    }
+
+    #[test]
+    fn unsupported_rope_scaling_fails_closed_for_every_family() {
+        let metas = minimal_metas();
+        for model_type in ["llama", "mistral", "qwen2", "gemma2", "deepseek"] {
+            let error = ModelConfig::from_meta(
+                &metas,
+                Some(&serde_json::json!({
+                    "model_type": model_type,
+                    "num_attention_heads": 4,
+                    "intermediate_size": 128,
+                    "rope_scaling": {"rope_type": "llama3", "factor": 8.0}
+                })),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("RoPE scaling"),
+                "{model_type} silently accepted scaling: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowering_assumptions_fail_closed_on_incompatible_config() {
+        let metas = minimal_metas();
+        for (field, value, expected) in [
+            ("hidden_act", serde_json::json!("gelu"), "hidden activation"),
+            ("rope_theta", serde_json::json!(0), "rope_theta"),
+            (
+                "max_position_embeddings",
+                serde_json::json!(0),
+                "max_position_embeddings",
+            ),
+            ("rms_norm_eps", serde_json::json!(0), "rms_norm_eps"),
+        ] {
+            let mut config = serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": 4,
+                "intermediate_size": 128
+            });
+            config[field] = value;
+            let error = ModelConfig::from_meta(&metas, Some(&config)).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "{field} returned unexpected error: {error}"
+            );
+        }
     }
 
     #[test]
