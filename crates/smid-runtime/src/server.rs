@@ -91,6 +91,15 @@ fn validate_context_window(
     Ok(())
 }
 
+fn validate_model_selection(requested: &str, loaded: &str) -> std::result::Result<(), String> {
+    if requested != loaded {
+        return Err(format!(
+            "requested model '{requested}' is not available; loaded model is '{loaded}'"
+        ));
+    }
+    Ok(())
+}
+
 fn encode_rendered_prompt(
     tokenizer: Option<&tokenizers::Tokenizer>,
     prompt: &str,
@@ -283,6 +292,9 @@ async fn chat_completions(
             state.engine.as_deref().and_then(Engine::max_context_tokens),
         )
     };
+    if let Err(message) = validate_model_selection(&req.model, &model_id) {
+        return api_error(StatusCode::NOT_FOUND, message, "model_not_found");
+    }
 
     // Render the model's bundled chat template over the request
     // messages. When the binary was built without a tokenizer_config the
@@ -793,6 +805,14 @@ mod tests {
             .unwrap_err()
             .contains("exceeds model context limit"));
         assert!(validate_context_window(usize::MAX, u32::MAX, None).is_ok());
+    }
+
+    #[test]
+    fn model_selection_requires_the_loaded_model_id() {
+        assert!(validate_model_selection("Qwen/Qwen2.5-7B", "Qwen/Qwen2.5-7B").is_ok());
+        let error = validate_model_selection("other-model", "Qwen/Qwen2.5-7B").unwrap_err();
+        assert!(error.contains("other-model"));
+        assert!(error.contains("Qwen/Qwen2.5-7B"));
     }
 
     #[test]
