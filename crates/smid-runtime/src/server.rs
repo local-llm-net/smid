@@ -143,7 +143,7 @@ fn start_scheduler_loop(
     let running_in_task = running.clone();
     let task = tokio::task::spawn_blocking(move || {
         while running_in_task.load(Ordering::Acquire) {
-            {
+            let did_work = {
                 let mut sched = scheduler.blocking_lock();
                 if !running_in_task.load(Ordering::Acquire) {
                     break;
@@ -151,9 +151,20 @@ fn start_scheduler_loop(
                 let batch = sched.step();
                 if !batch.requests.is_empty() {
                     sched.generate_tokens(&batch, &engine);
+                    true
+                } else {
+                    false
                 }
+            };
+            if did_work {
+                // Do not impose a fixed inter-token delay. The mutex is fair,
+                // so queued HTTP handlers get the next lock acquisition; an
+                // OS yield avoids monopolising a core when inference itself
+                // is extremely cheap (for example, stub-mode tests).
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
     });
     SchedulerLoopGuard { running, task }
@@ -935,6 +946,39 @@ mod tests {
         let sched = scheduler.lock().await;
         assert_eq!(sched.queue_depth(), 1);
         assert!(!sched.running_requests().contains(&second));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_scheduler_batches_have_no_fixed_inter_token_sleep() {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+        let request = ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            stream: false,
+            max_tokens: Some(50),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop: None,
+        };
+        let id = scheduler.lock().await.enqueue(request).0;
+        let guard = start_scheduler_loop(scheduler.clone(), None);
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if scheduler.lock().await.is_finished(id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("50 cheap decode steps should not include a 10 ms sleep per token");
+        drop(guard);
     }
 
     #[test]
