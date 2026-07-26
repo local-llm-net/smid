@@ -3345,6 +3345,15 @@ impl Engine {
         self.kernels.len()
     }
 
+    /// Whether a compiled backend kernel is registered for an IR node.
+    ///
+    /// Used by strict component verification to prove the exact nodes under
+    /// test have device implementations rather than relying on an aggregate
+    /// count that could be satisfied by different nodes.
+    pub fn has_compiled_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
+        self.kernels.contains_key(&node_id)
+    }
+
     /// Whether the engine has real compiled kernels (not stubs).
     pub fn has_real_kernels(&self) -> bool {
         !self.kernels.is_empty()

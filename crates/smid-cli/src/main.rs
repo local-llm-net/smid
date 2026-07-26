@@ -1411,6 +1411,12 @@ export RUST_LOG="${{RUST_LOG:-info}}"
 # agreement. Always on for paid runs; dev boxes without nvcc just
 # don't set this, so local iteration keeps working.
 export SMID_STRICT_KERNELS=1
+# L2 compares the CPU reference with real device execution. Without this
+# flag, non-MatMul nodes retain host activations and can trivially agree with
+# the reference even though their CUDA kernels were loaded.
+if [ "$SMID_LAYER" = "L2" ]; then
+  export SMID_DEVICE_ACTIVATIONS=1
+fi
 
 echo "[$(date -u +%FT%TZ)] smid orchestrate (run=$SMID_RUN_ID layer=$SMID_LAYER) starting on $(hostname)"
 
@@ -4394,6 +4400,18 @@ mod onstart_tests {
             !s.contains("unsupported layer"),
             "L3 hit the defensive stub:\n{s}"
         );
+    }
+
+    #[test]
+    fn l2_onstart_requires_real_device_dispatch() {
+        let s = script(
+            TestLayer::L2,
+            "component-tests-fingerprint",
+            "a100-sxm-40gb",
+        );
+        assert!(s.contains("export SMID_STRICT_KERNELS=1"));
+        assert!(s.contains("export SMID_DEVICE_ACTIVATIONS=1"));
+        assert!(s.contains("component-tests fingerprint"));
     }
 }
 

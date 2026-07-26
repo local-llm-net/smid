@@ -460,31 +460,68 @@ fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFi
     ref_engine.weights = case.weights.clone();
     let ref_fp = capture(&ref_engine, &case.inputs, h.clone())?;
 
-    let mut real_engine = Engine::compile(&case.module)?;
+    let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
+    let mut real_engine = match Engine::compile_cuda_with_weights(&case.module, &case.weights) {
+        Ok(engine) => engine,
+        Err(error) if strict => {
+            return Err(error.context(format!(
+                "L2 strict mode could not compile {} with device-resident weights",
+                case.name
+            )));
+        }
+        Err(error) => {
+            tracing::info!(
+                "L2 case {}: CUDA unavailable ({error:#}); using local CPU comparison",
+                case.name
+            );
+            Engine::compile_cpu_fallback(&case.module)?
+        }
+    };
     real_engine.weights = case.weights.clone();
 
-    // Strictness check: on a box where real_target=Cuda we expect every
-    // IR node to have a loaded CUDA kernel. If `kernel_count` is less
-    // than `nodes.len()` we're silently falling back to the CPU
-    // reference — the fingerprint comparison would then trivially
-    // pass against the CPU reference engine, hiding any real codegen
-    // bug. Treat this as an explicit infrastructure failure when we're
-    // on a GPU host that's *supposed* to be testing CUDA.
-    //
-    // We only enforce this when `SMID_STRICT_KERNELS=1` is set so dev
-    // boxes without nvcc keep working locally (`compile()` there
-    // returns a stub engine and that's fine; we just don't get GPU
-    // signal). The orchestrator's onstart will export the env var.
-    let expected_kernels = case.module.nodes.len();
-    if std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1")
-        && real_engine.target() == ExecutionTarget::Cuda
-        && real_engine.kernel_count() < expected_kernels
-    {
-        anyhow::bail!(
-            "L2 strict mode: real engine target={:?} loaded {} of {} expected kernels — silent CPU fallback would hide a codegen bug",
-            real_engine.target(),
-            real_engine.kernel_count(),
-            expected_kernels,
+    // Strict paid L2 must actually dispatch CUDA. Aggregate kernel counts
+    // are insufficient: compiling without weights can load symbols while
+    // leaving weighted MatMuls on their CPU fallback.
+    let expected_kernel_ids: Vec<_> = case
+        .module
+        .nodes
+        .iter()
+        .filter(|node| match &node.op {
+            Op::MatMul(matmul) => matmul.b_is_weight,
+            Op::Softmax(_)
+            | Op::Norm(_)
+            | Op::Elementwise(_)
+            | Op::BiasAdd(_)
+            | Op::LastDimSlice(_)
+            | Op::RotaryPositionEmbedding(_)
+            | Op::Attention(_) => true,
+            Op::Gather(_)
+            | Op::Reduce(_)
+            | Op::Contract(_)
+            | Op::KvRead(_)
+            | Op::KvWrite(_)
+            | Op::Sample(_) => false,
+        })
+        .map(|node| node.id)
+        .collect();
+    if strict {
+        anyhow::ensure!(
+            real_engine.target() == ExecutionTarget::Cuda,
+            "L2 strict mode requires a CUDA engine, got {:?}",
+            real_engine.target()
+        );
+        anyhow::ensure!(
+            std::env::var("SMID_DEVICE_ACTIVATIONS").as_deref() == Ok("1"),
+            "L2 strict mode requires SMID_DEVICE_ACTIVATIONS=1"
+        );
+        let missing: Vec<_> = expected_kernel_ids
+            .iter()
+            .copied()
+            .filter(|node_id| !real_engine.has_compiled_kernel(*node_id))
+            .collect();
+        anyhow::ensure!(
+            missing.is_empty(),
+            "L2 strict mode: missing compiled CUDA kernels for node IDs {missing:?}"
         );
     }
 
@@ -497,7 +534,7 @@ fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFi
         real_fp.nodes.len(),
         real_engine.target(),
         real_engine.kernel_count(),
-        expected_kernels,
+        expected_kernel_ids.len(),
     );
     Ok((ref_fp, real_fp))
 }
