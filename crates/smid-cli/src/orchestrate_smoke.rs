@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use smid_orchestrate::orchestrator::{
     JobIdentity, JobRunner, Orchestrator, OrchestratorConfig, Progress, RunOutput,
 };
@@ -159,6 +159,7 @@ pub async fn run_smoke(
         // disables the check.
         dead_host: None,
         dead_host_grace: Duration::from_secs(30),
+        startup_grace: None,
     };
 
     // Populate JobContext for this job. Smoke has no smid binary;
@@ -252,6 +253,9 @@ pub struct OrchestrateRunner {
     /// while still being far less than `max_wait` (which is up to
     /// 65 min for L4).
     pub dead_host_grace: Duration,
+    /// Maximum time to wait for the pre-apt `.STARTED` beacon. `None` disables
+    /// the guard for storage-only smoke tests that do not emit a beacon.
+    pub startup_grace: Option<Duration>,
 }
 
 impl JobRunner for OrchestrateRunner {
@@ -271,6 +275,8 @@ impl JobRunner for OrchestrateRunner {
         // transient "stopping" between a clean teardown's lifecycle
         // states is forgiven.
         let mut first_dead_at: Option<Instant> = None;
+        let mut startup_seen = false;
+        let started_key = format!("runs/{}/.STARTED", ctx.run_id);
         // Treat transient `head` errors as "marker not present yet". A
         // B2-side `dispatch failure` (TLS handshake, DNS hiccup, server
         // 5xx) killed two paid runs that the box itself would have
@@ -320,20 +326,39 @@ impl JobRunner for OrchestrateRunner {
                     }
                 }
             }
+            if !startup_seen {
+                match self.storage.head(&started_key).await {
+                    Ok(true) => {
+                        startup_seen = true;
+                        tracing::info!(
+                            "orchestrate runner: startup beacon observed at {started_key}"
+                        );
+                    }
+                    Ok(false) => {
+                        if self
+                            .startup_grace
+                            .is_some_and(|grace| started.elapsed() >= grace)
+                        {
+                            let summary = self.collect_failure_summary(&ctx).await;
+                            bail!(
+                                "instance {} (run {}) produced no pre-apt startup beacon within {}s; \
+                                 container/onstart did not begin. {}",
+                                instance.instance_id,
+                                ctx.run_id,
+                                self.startup_grace.expect("checked Some").as_secs(),
+                                summary,
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        "orchestrate runner: head({started_key}) transient err: {e}. retrying."
+                    ),
+                }
+            }
             match self.storage.head(&ctx.ok_key).await {
                 Ok(true) => {
                     tracing::info!("orchestrate runner: OK marker observed at {}", ctx.ok_key);
-                    return Ok(RunOutput {
-                        throughput_tok_s: 1.0,
-                        ttft_p50_ms: 0.0,
-                        mmlu: 0.0,
-                        mmlu_drop_from_exact: 0.0,
-                        speedup_vs_baseline: 1.0,
-                        gpu_util_p50: 0.0,
-                        gpu_util_p99: 0.0,
-                        hbm_util_p50: 0.0,
-                        hbm_util_p99: 0.0,
-                    });
+                    return self.collect_run_output(&ctx).await;
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -373,6 +398,19 @@ impl JobRunner for OrchestrateRunner {
 }
 
 impl OrchestrateRunner {
+    async fn collect_run_output(&self, ctx: &JobContext) -> Result<RunOutput> {
+        if ctx.layer != TestLayer::L4 {
+            return Ok(success_marker_output());
+        }
+        let key = format!("runs/{}/benchmark.json", ctx.run_id);
+        let bytes = self
+            .storage
+            .get(&key)
+            .await?
+            .with_context(|| format!("L4 success marker present but {key} is absent"))?;
+        parse_benchmark_output(&bytes)
+    }
+
     /// Try to pull the FailureCapture index and onstart log from B2.
     /// Returns a human-readable summary the orchestrator can include in
     /// `failure_reason`. Best-effort — partial captures are useful too.
@@ -389,6 +427,45 @@ impl OrchestrateRunner {
         };
         format_failure_summary(capture, log)
     }
+}
+
+fn success_marker_output() -> RunOutput {
+    RunOutput {
+        throughput_tok_s: 1.0,
+        ttft_p50_ms: 0.0,
+        mmlu: 0.0,
+        mmlu_drop_from_exact: 0.0,
+        speedup_vs_baseline: 1.0,
+        gpu_util_p50: 0.0,
+        gpu_util_p99: 0.0,
+        hbm_util_p50: 0.0,
+        hbm_util_p99: 0.0,
+    }
+}
+
+fn parse_benchmark_output(bytes: &[u8]) -> Result<RunOutput> {
+    let rows: Vec<smid_bench::Row> =
+        serde_json::from_slice(bytes).context("parse L4 benchmark.json")?;
+    let smid = rows
+        .iter()
+        .find(|row| row.stack == "smid")
+        .context("benchmark.json has no measured smid row")?;
+    let exact_mmlu = rows
+        .iter()
+        .find(|row| row.stack != "smid")
+        .map(|row| row.mmlu_score)
+        .unwrap_or(smid.mmlu_score);
+    Ok(RunOutput {
+        throughput_tok_s: smid.throughput_tok_s,
+        ttft_p50_ms: smid.ttft_p50_ms,
+        mmlu: smid.mmlu_score,
+        mmlu_drop_from_exact: (exact_mmlu - smid.mmlu_score).max(0.0),
+        speedup_vs_baseline: smid.speedup_vs_baseline,
+        gpu_util_p50: 0.0,
+        gpu_util_p99: 0.0,
+        hbm_util_p50: 0.0,
+        hbm_util_p99: 0.0,
+    })
 }
 
 /// Pure formatter for the failure summary. Takes the raw byte payloads
@@ -449,6 +526,48 @@ mod failure_summary_tests {
             ptx_key: None,
             smid_git_sha: "abc".into(),
         }
+    }
+
+    #[test]
+    fn structured_l4_result_populates_real_headline_metrics() {
+        let json = br#"[
+          {
+            "stack": "vllm",
+            "ttft_p50_ms": 24.56,
+            "throughput_tok_s": 117.43,
+            "mmlu_score": 100.0,
+            "error_budget": 0.0,
+            "speedup_vs_baseline": 1.0
+          },
+          {
+            "stack": "smid",
+            "ttft_p50_ms": 1397.40,
+            "throughput_tok_s": 11.08,
+            "mmlu_score": 0.0,
+            "error_budget": 0.0,
+            "speedup_vs_baseline": 0.09
+          }
+        ]"#;
+        let output = parse_benchmark_output(json).unwrap();
+        assert_eq!(output.throughput_tok_s, 11.08);
+        assert_eq!(output.ttft_p50_ms, 1397.40);
+        assert_eq!(output.mmlu, 0.0);
+        assert_eq!(output.mmlu_drop_from_exact, 100.0);
+        assert_eq!(output.speedup_vs_baseline, 0.09);
+    }
+
+    #[test]
+    fn structured_l4_result_requires_measured_smid_row() {
+        let json = br#"[{
+          "stack": "vllm",
+          "ttft_p50_ms": 10.0,
+          "throughput_tok_s": 100.0,
+          "mmlu_score": 75.0,
+          "error_budget": 0.0,
+          "speedup_vs_baseline": 1.0
+        }]"#;
+        let error = parse_benchmark_output(json).unwrap_err().to_string();
+        assert!(error.contains("no measured smid row"), "{error}");
     }
 
     #[test]
@@ -582,6 +701,7 @@ mod failure_summary_tests {
             max_wait: std::time::Duration::from_secs(60),
             dead_host: Some(Arc::new(ScriptedDeadHost { always: true })),
             dead_host_grace: std::time::Duration::from_millis(500),
+            startup_grace: None,
         };
         let instance = smid_orchestrate::ProvisionedInstance {
             instance_id: "424242".into(),

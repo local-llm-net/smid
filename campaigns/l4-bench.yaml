@@ -1,14 +1,14 @@
 name: l4-bench
 # =============================================================================
-# APPROVED SNAPSHOT — L4 production-benchmark campaign (Phase-1 headline).
+# POST-RUN HARDENED DRAFT — L4 production-benchmark campaign.
 #
-# APPROVAL SCOPE (2026-07-25):
+# APPROVAL STATUS (2026-07-26):
 #   * Bright line #4 (CLAUDE.md): "Never run L4 in an iteration loop. L4 is a
 #     release-gate command. Ask before triggering it."
-#   * The operator explicitly approved one invocation of the exact two-job
-#     H100 L4 plan pinned below, under a hard $20 session ceiling.
-#   * Changing artifacts, GPU/model/workload matrix, cost guards, or retrying
-#     after this invocation requires fresh operator approval.
+#   * The one approved invocation was consumed at commit ccd0fdd: one job
+#     succeeded, one host never began onstart, total spend $2.5716.
+#   * This file now contains the post-run safety correction. Any new
+#     `--confirm-spend` invocation requires fresh operator approval.
 #   * Read-only dry-run and preflight remain safe at any time. The paid
 #     invocation still requires `--confirm-spend`.
 #
@@ -94,7 +94,10 @@ container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 smid_binary_key: "artifacts/smid-binary/6e/6e215e1139380f65d2985352dacd4fc19b89b9c4a9505aed625a83dab329dd9e"
 smid_git_sha:    "b63be5d"
 smid_model_key:  "artifacts/model-weights/a0/a0526090f4123f3e9c4bd5c6c5ad149db9c7a6cef9b5f89c8bec0057c740d24e"
-# Engine opt-ins for the selected production path: bf16 weights and activation
-# staging reduce HBM traffic; device residency and validated fusion are enabled
-# together. These settings are part of the approved immutable campaign plan.
-runtime_env: ["SMID_BF16_MATMUL=1", "SMID_BF16_MATMUL_ACTIVATIONS=1", "SMID_FUSED_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]
+# Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
+# traffic and device residency avoids host round-trips. The activation-WMMA
+# opt-in is deliberately absent: the paid H100 trace produced repetitive
+# tokens and 0 MMLU under that lane. Matmul fusion is also absent because the
+# current fused epilogue accepts f32 weights only and cannot fire on this
+# bf16-weight configuration.
+runtime_env: ["SMID_BF16_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cudarc::driver::DeviceSlice;
 use smid_ir::{ir::NodeId, ops::Op, IrModule, TensorId};
 
@@ -834,25 +834,23 @@ impl Engine {
                             (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                         )?;
                     }
-                    // Slice the padded output back to m rows. The
-                    // WMMA kernel wrote m_pad*n floats (rows m..m_pad
-                    // are zero from the A zero-padding); we need only
-                    // the first m*n. CudaSlice's safe copy API
-                    // requires equal-length src/dst, so dtoh the
-                    // full padded buffer and truncate the host Vec.
-                    // For dev_act=true, htod the truncated Vec back
-                    // into a tight CudaSlice. The extra 15*n floats
-                    // of dtoh (~60 KB for n=3584) + optional htod is
-                    // negligible vs the naive GEMV we're replacing.
+                    // Slice the padded output back to m rows entirely on
+                    // device. The former implementation dtoh'd all m_pad*n
+                    // values, truncated a host Vec, then htod'd it again
+                    // whenever device activations were enabled. Decode has
+                    // m=1 and Qwen2.5-7B has 197 promoted projections, so
+                    // that was up to 394 PCIe transfers per generated token.
+                    // The useful rows are a contiguous prefix; copy that
+                    // prefix into a tight device allocation and preserve the
+                    // normal residency decision in `finish_dev_matmul`.
                     if m_pad != m {
-                        let host_out = dev.dtoh_sync_copy(&c_dev)?;
-                        let mut tight = host_out;
-                        tight.truncate(m * n);
-                        if dev_act {
-                            let c_tight = dev.htod_copy(tight)?;
-                            return Ok(Activation::Device(std::sync::Arc::new(c_tight)));
-                        }
-                        return Ok(Activation::Host(tight));
+                        let useful_len = m * n;
+                        let useful = c_dev
+                            .try_slice(..useful_len)
+                            .context("slice useful rows from padded WMMA output")?;
+                        let mut c_tight = dev.alloc_zeros::<f32>(useful_len)?;
+                        dev.dtod_copy(&useful, &mut c_tight)?;
+                        return self.finish_dev_matmul(dev, c_tight, dev_act);
                     }
                     return self.finish_dev_matmul(dev, c_dev, dev_act);
                 }

@@ -107,6 +107,11 @@ enum Commands {
         /// first launch. Defaults to the .smid's embedded model name.
         #[arg(long)]
         model_id: Option<String>,
+        /// Optional path for the structured benchmark rows. Paid campaigns
+        /// upload this artifact before writing their success marker so the
+        /// orchestrator records measured values rather than placeholders.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Run quality evaluation suites
     Eval {
@@ -436,7 +441,8 @@ async fn main() -> Result<()> {
             workload,
             target,
             model_id,
-        } => cmd_bench(binary, baselines, workload, target, model_id).await,
+            json_out,
+        } => cmd_bench(binary, baselines, workload, target, model_id, json_out).await,
         Commands::Eval {
             binary,
             suite,
@@ -1049,6 +1055,11 @@ async fn cmd_orchestrate(
             // (1be54141) on 2026-06-29.
             dead_host: Some(provider.clone()),
             dead_host_grace: std::time::Duration::from_secs(30),
+            // The first onstart action writes a presigned-PUT beacon before
+            // apt, model fetch, or benchmark setup. Five minutes without it
+            // means the rented container never began; fail fast instead of
+            // burning the full one-hour L4 wall on a broken host.
+            startup_grace: Some(std::time::Duration::from_secs(300)),
         };
         match orchestrator
             .run_job(run_id.clone(), job, &identity, &runner)
@@ -1323,7 +1334,8 @@ fn orchestrate_onstart_script(
                --baselines vllm \
                --model-id \"$SMID_MODEL_ID\" \
                --workload \"$SMID_WORKLOAD\" \
-               --target \"$SMID_TARGET\""
+               --target \"$SMID_TARGET\" \
+               --json-out /tmp/smid-bench-report.json"
                  .replace("__SMID_VLLM_VENV__", vllm_venv)
                  .replace("__SMID_MODEL_PATH__", &model_path)
         }
@@ -1519,6 +1531,15 @@ echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
 {runtime_env_exports}{layer_cmd}
 rc=$?
 kill "$_smid_log_tail_pid" 2>/dev/null || true
+
+if [ "$rc" -eq 0 ] && [ "$SMID_LAYER" = "L4" ]; then
+  echo "[$(date -u +%FT%TZ)] uploading structured benchmark result"
+  if ! aws --endpoint-url "$S3_ENDPOINT" s3 cp /tmp/smid-bench-report.json \
+      "s3://$S3_BUCKET/runs/$SMID_RUN_ID/benchmark.json"; then
+    echo "[FATAL] benchmark succeeded but benchmark.json upload failed" >&2
+    rc=72
+  fi
+fi
 
 if [ "$rc" -ne 0 ]; then
   # Exit with the real rc so the EXIT trap (fail_capture) writes `.FAIL`
@@ -3203,6 +3224,7 @@ async fn cmd_bench(
     workload: String,
     target: String,
     model_id: Option<String>,
+    json_out: Option<PathBuf>,
 ) -> Result<()> {
     tracing::info!(
         "benchmarking binary: {} with baselines: {}",
@@ -3260,7 +3282,7 @@ async fn cmd_bench(
             let report =
                 smid_bench::run_with_smid(&baseline_list, &workload, &protocol, None, &model_name)
                     .await?;
-            println!("{}", report.markdown);
+            emit_benchmark_report(&report, json_out.as_deref())?;
             return Ok(());
         }
     };
@@ -3340,6 +3362,22 @@ async fn cmd_bench(
     )
     .await?;
 
+    emit_benchmark_report(&report, json_out.as_deref())?;
+    Ok(())
+}
+
+fn emit_benchmark_report(
+    report: &smid_bench::Report,
+    json_out: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create benchmark report dir {}", parent.display()))?;
+        }
+        std::fs::write(path, &report.json)
+            .with_context(|| format!("write benchmark JSON {}", path.display()))?;
+    }
     println!("{}", report.markdown);
     Ok(())
 }
@@ -3768,6 +3806,15 @@ mod onstart_tests {
             s.contains("--target \"$SMID_TARGET\""),
             "missing target flag:\n{s}"
         );
+        assert!(
+            s.contains("--json-out /tmp/smid-bench-report.json"),
+            "missing structured benchmark output:\n{s}"
+        );
+        assert!(
+            s.contains("runs/$SMID_RUN_ID/benchmark.json")
+                && s.contains("benchmark succeeded but benchmark.json upload failed"),
+            "benchmark JSON must upload before the success marker:\n{s}"
+        );
         // The Ubuntu-22.04 cuda devel image ships python3 but not
         // python3-venv/pip, so the onstart apt-installs them first.
         assert!(
@@ -3928,8 +3975,25 @@ mod onstart_tests {
 #[cfg(test)]
 mod bench_config_tests {
     use super::{
-        benchmark_protocol_for_target, parse_benchmark_baselines, parse_benchmark_workload,
+        benchmark_protocol_for_target, emit_benchmark_report, parse_benchmark_baselines,
+        parse_benchmark_workload,
     };
+
+    #[test]
+    fn benchmark_json_is_written_to_requested_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/benchmark.json");
+        let report = smid_bench::Report {
+            markdown: "# report".into(),
+            json: "[{\"stack\":\"smid\"}]".into(),
+            workload_hash: "abc".into(),
+        };
+        emit_benchmark_report(&report, Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "[{\"stack\":\"smid\"}]"
+        );
+    }
 
     #[test]
     fn benchmark_baselines_are_strict_and_deduplicated() {
