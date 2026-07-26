@@ -31,8 +31,9 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stream: bool,
     /// Max tokens to generate. Defers to the scheduler's
-    /// `default_max_tokens` when absent.
-    #[serde(default)]
+    /// `default_max_tokens` when absent. `max_completion_tokens` is
+    /// accepted as the current OpenAI-compatible spelling.
+    #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<u32>,
     /// Sampling temperature. `0.0` (the default) selects greedy
     /// argmax — the historical behaviour. Larger values flatten the
@@ -53,6 +54,42 @@ pub struct ChatCompletionRequest {
     /// output, useful for reproducible regression tests.
     #[serde(default)]
     pub seed: Option<u64>,
+}
+
+impl ChatCompletionRequest {
+    /// Validate request controls before tokenizer or scheduler work.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("model must not be empty".into());
+        }
+        if self.messages.is_empty() {
+            return Err("messages must contain at least one item".into());
+        }
+        if self
+            .messages
+            .iter()
+            .any(|message| message.role.trim().is_empty())
+        {
+            return Err("message roles must not be empty".into());
+        }
+        if self.max_tokens == Some(0) {
+            return Err("max_tokens must be at least 1".into());
+        }
+        if let Some(temperature) = self.temperature {
+            if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+                return Err("temperature must be finite and between 0 and 2".into());
+            }
+        }
+        if let Some(top_p) = self.top_p {
+            if !(top_p.is_finite() && 0.0 < top_p && top_p <= 1.0) {
+                return Err("top_p must be finite and greater than 0 and at most 1".into());
+            }
+        }
+        if self.top_k == Some(0) {
+            return Err("top_k must be at least 1".into());
+        }
+        Ok(())
+    }
 }
 
 /// Chat message.
@@ -152,4 +189,62 @@ pub struct ValidateFingerprintResponse {
     pub missing_samples: usize,
     /// Number of samples whose fingerprints differed.
     pub mismatched_samples: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_json(extra: serde_json::Value) -> serde_json::Value {
+        let mut request = serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        request.as_object_mut().unwrap().extend(
+            extra
+                .as_object()
+                .expect("test extra must be an object")
+                .clone(),
+        );
+        request
+    }
+
+    #[test]
+    fn accepts_max_completion_tokens_alias() {
+        let request: ChatCompletionRequest =
+            serde_json::from_value(request_json(serde_json::json!({
+                "max_completion_tokens": 17
+            })))
+            .unwrap();
+        assert_eq!(request.max_tokens, Some(17));
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_generation_controls() {
+        for extra in [
+            serde_json::json!({"max_tokens": 0}),
+            serde_json::json!({"temperature": -0.1}),
+            serde_json::json!({"temperature": 2.1}),
+            serde_json::json!({"top_p": 0.0}),
+            serde_json::json!({"top_p": 1.1}),
+            serde_json::json!({"top_k": 0}),
+        ] {
+            let request: ChatCompletionRequest =
+                serde_json::from_value(request_json(extra.clone())).unwrap();
+            assert!(request.validate().is_err(), "accepted invalid {extra}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_model_messages_and_roles() {
+        for request in [
+            serde_json::json!({"model": "", "messages": [{"role": "user", "content": "x"}]}),
+            serde_json::json!({"model": "test", "messages": []}),
+            serde_json::json!({"model": "test", "messages": [{"role": "", "content": "x"}]}),
+        ] {
+            let request: ChatCompletionRequest = serde_json::from_value(request).unwrap();
+            assert!(request.validate().is_err());
+        }
+    }
 }

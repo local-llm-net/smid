@@ -343,6 +343,21 @@ impl Engine {
         self.target
     }
 
+    /// Maximum token position supported by the model's rotary
+    /// embeddings, when present in the compiled IR.
+    pub fn max_context_tokens(&self) -> Option<u32> {
+        self.module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                smid_ir::ops::Op::RotaryPositionEmbedding(rope) => {
+                    Some(rope.max_position_embeddings)
+                }
+                _ => None,
+            })
+            .min()
+    }
+
     /// Number of compiled kernels loaded. Zero means the runtime will
     /// use its pure-Rust reference path (stub engine) — useful signal
     /// when the L1 verifier wants to log whether nvcc actually built

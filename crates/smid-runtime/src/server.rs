@@ -72,6 +72,38 @@ fn validate_required_model_assets(
         .context("SMID_REQUIRE_MODEL_ASSETS=1 but binary has no valid chat template")
 }
 
+fn validate_context_window(
+    prompt_tokens: usize,
+    completion_tokens: u32,
+    context_limit: Option<u32>,
+) -> std::result::Result<(), String> {
+    let Some(limit) = context_limit else {
+        return Ok(());
+    };
+    let total = prompt_tokens as u64 + completion_tokens as u64;
+    if total > limit as u64 {
+        return Err(format!(
+            "prompt ({prompt_tokens}) plus max_tokens ({completion_tokens}) exceeds model context limit ({limit})"
+        ));
+    }
+    Ok(())
+}
+
+fn encode_rendered_prompt(
+    tokenizer: Option<&tokenizers::Tokenizer>,
+    prompt: &str,
+) -> std::result::Result<Vec<u32>, tokenizers::Error> {
+    let Some(tokenizer) = tokenizer else {
+        return Ok(Vec::new());
+    };
+    // Chat templates already place BOS/EOS and role-control tokens.
+    // Running a tokenizer post-processor afterward can duplicate BOS
+    // on Llama/Mistral-family tokenizers.
+    tokenizer
+        .encode(prompt, false)
+        .map(|encoding| encoding.get_ids().to_vec())
+}
+
 /// Start the Smid runtime server.
 ///
 /// Phase 1: loads the `.smid` binary, compiles an Engine, starts the
@@ -234,7 +266,11 @@ async fn chat_completions(
     State(state): State<Arc<Mutex<AppState>>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    let (sched_handle, tokenizer, chat_format, require_model_assets, model_id) = {
+    if let Err(message) = req.validate() {
+        return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+
+    let (sched_handle, tokenizer, chat_format, require_model_assets, model_id, context_limit) = {
         let state = state.lock().await;
         (
             state.scheduler.clone(),
@@ -242,6 +278,7 @@ async fn chat_completions(
             state.chat_format.clone(),
             state.require_model_assets,
             state.model_id.clone(),
+            state.engine.as_deref().and_then(Engine::max_context_tokens),
         )
     };
 
@@ -259,19 +296,27 @@ async fn chat_completions(
         chat_format.render(&req.messages)
     };
 
-    let prompt_tokens: Vec<u32> = match tokenizer.as_ref() {
-        Some(tk) => match tk.encode(prompt.as_str(), true) {
-            Ok(enc) => enc.get_ids().to_vec(),
-            Err(e) => {
-                if require_model_assets {
-                    return model_input_error(format!("tokenizer encoding failed: {e}"));
-                }
-                warn!("tokenizer.encode failed: {}. seeding from BOS.", e);
-                Vec::new()
+    let prompt_tokens: Vec<u32> = match encode_rendered_prompt(tokenizer.as_deref(), &prompt) {
+        Ok(tokens) => tokens,
+        Err(e) => {
+            if require_model_assets {
+                return model_input_error(format!("tokenizer encoding failed: {e}"));
             }
-        },
-        None => Vec::new(),
+            warn!("tokenizer.encode failed: {}. seeding from BOS.", e);
+            Vec::new()
+        }
     };
+    if require_model_assets && prompt_tokens.is_empty() {
+        return model_input_error("tokenizer produced an empty prompt".into());
+    }
+    let completion_tokens = req
+        .max_tokens
+        .unwrap_or_else(|| SchedulerConfig::default().default_max_tokens);
+    if let Err(message) =
+        validate_context_window(prompt_tokens.len(), completion_tokens, context_limit)
+    {
+        return api_error(StatusCode::BAD_REQUEST, message, "context_length_exceeded");
+    }
     tracing::info!(
         "chat_completions: prompt {} chars → {} tokens",
         prompt.len(),
@@ -303,12 +348,20 @@ async fn chat_completions(
 }
 
 fn model_input_error(message: String) -> Response {
-    (
+    api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+        "model_input_error",
+    )
+}
+
+fn api_error(status: StatusCode, message: String, error_type: &'static str) -> Response {
+    (
+        status,
         Json(json!({
             "error": {
                 "message": message,
-                "type": "model_input_error"
+                "type": error_type
             }
         })),
     )
@@ -662,6 +715,39 @@ mod tests {
 
         assert!(validate_required_model_assets(false, true, false, &ChatFormat::default()).is_ok());
         assert!(validate_required_model_assets(true, false, false, &ChatFormat::default()).is_ok());
+    }
+
+    #[test]
+    fn context_window_accounts_for_prompt_and_completion() {
+        assert!(validate_context_window(80, 20, Some(100)).is_ok());
+        assert!(validate_context_window(80, 21, Some(100))
+            .unwrap_err()
+            .contains("exceeds model context limit"));
+        assert!(validate_context_window(usize::MAX, u32::MAX, None).is_ok());
+    }
+
+    #[test]
+    fn rendered_chat_prompt_does_not_reapply_tokenizer_special_tokens() {
+        use tokenizers::processors::template::TemplateProcessing;
+        use tokenizers::AddedToken;
+
+        let mut tokenizer = make_byte_level_tokenizer();
+        tokenizer.add_special_tokens(&[AddedToken::from("[BOS]", true)]);
+        let bos_id = tokenizer.token_to_id("[BOS]").unwrap();
+        let processor = TemplateProcessing::builder()
+            .try_single("[BOS] $A")
+            .unwrap()
+            .special_tokens(vec![("[BOS]", bos_id)])
+            .build()
+            .unwrap();
+        tokenizer.with_post_processor(Some(processor));
+
+        let encoded = encode_rendered_prompt(Some(&tokenizer), "Hello").unwrap();
+        assert!(!encoded.is_empty());
+        assert_ne!(encoded[0], bos_id);
+
+        let with_post_processor = tokenizer.encode("Hello", true).unwrap();
+        assert_eq!(with_post_processor.get_ids()[0], bos_id);
     }
 
     /// Build a minimal ByteLevel BPE tokenizer that maps each byte 33..=126
