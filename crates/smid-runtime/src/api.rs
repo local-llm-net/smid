@@ -54,6 +54,31 @@ pub struct ChatCompletionRequest {
     /// output, useful for reproducible regression tests.
     #[serde(default)]
     pub seed: Option<u64>,
+    /// One or more text sequences that terminate generation. The server
+    /// tokenizes these with the model tokenizer and suppresses the matched
+    /// sequence from both blocking and streaming output.
+    #[serde(default)]
+    pub stop: Option<StopSequences>,
+}
+
+/// OpenAI accepts either a single stop string or an array of strings.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequences {
+    /// One terminal string.
+    One(String),
+    /// Multiple terminal strings.
+    Many(Vec<String>),
+}
+
+impl StopSequences {
+    /// Borrow all configured strings in a uniform form.
+    pub fn values(&self) -> Vec<&str> {
+        match self {
+            Self::One(value) => vec![value.as_str()],
+            Self::Many(values) => values.iter().map(String::as_str).collect(),
+        }
+    }
 }
 
 impl ChatCompletionRequest {
@@ -87,6 +112,15 @@ impl ChatCompletionRequest {
         }
         if self.top_k == Some(0) {
             return Err("top_k must be at least 1".into());
+        }
+        if let Some(stop) = &self.stop {
+            let values = stop.values();
+            if values.is_empty() || values.len() > 4 {
+                return Err("stop must contain between 1 and 4 strings".into());
+            }
+            if values.iter().any(|value| value.is_empty()) {
+                return Err("stop strings must not be empty".into());
+            }
         }
         Ok(())
     }
@@ -244,6 +278,24 @@ mod tests {
             serde_json::json!({"model": "test", "messages": [{"role": "", "content": "x"}]}),
         ] {
             let request: ChatCompletionRequest = serde_json::from_value(request).unwrap();
+            assert!(request.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_stop_strings() {
+        for stop in [serde_json::json!("END"), serde_json::json!(["END", "STOP"])] {
+            let request: ChatCompletionRequest =
+                serde_json::from_value(request_json(serde_json::json!({"stop": stop}))).unwrap();
+            assert!(request.validate().is_ok());
+        }
+        for stop in [
+            serde_json::json!(""),
+            serde_json::json!([]),
+            serde_json::json!(["a", "b", "c", "d", "e"]),
+        ] {
+            let request: ChatCompletionRequest =
+                serde_json::from_value(request_json(serde_json::json!({"stop": stop}))).unwrap();
             assert!(request.validate().is_err());
         }
     }

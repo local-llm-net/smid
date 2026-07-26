@@ -323,21 +323,47 @@ async fn chat_completions(
         prompt_tokens.len()
     );
 
-    let stop_token_ids: Vec<u32> = tokenizer
+    let eos_token_id = tokenizer
         .as_ref()
         .zip(chat_format.eos_token.as_deref())
-        .and_then(|(tk, token)| tk.token_to_id(token))
-        .into_iter()
-        .collect();
-    if chat_format.eos_token.is_some() && stop_token_ids.is_empty() {
+        .and_then(|(tk, token)| tk.token_to_id(token));
+    if chat_format.eos_token.is_some() && eos_token_id.is_none() {
         warn!(
             "configured eos_token is absent from tokenizer vocabulary; generation will use max_tokens"
         );
     }
+    let mut stop_sequences: Vec<Vec<u32>> = eos_token_id.into_iter().map(|id| vec![id]).collect();
+    if let Some(stops) = &req.stop {
+        let Some(tokenizer) = tokenizer.as_deref() else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "stop requires a model tokenizer".into(),
+                "invalid_request_error",
+            );
+        };
+        for stop in stops.values() {
+            let tokens = match encode_rendered_prompt(Some(tokenizer), stop) {
+                Ok(tokens) if !tokens.is_empty() => tokens,
+                Ok(_) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "stop string tokenized to an empty sequence".into(),
+                        "invalid_request_error",
+                    );
+                }
+                Err(error) => {
+                    return model_input_error(format!("stop tokenization failed: {error}"));
+                }
+            };
+            if !stop_sequences.contains(&tokens) {
+                stop_sequences.push(tokens);
+            }
+        }
+    }
 
     let (id, rx) = {
         let mut sched = sched_handle.lock().await;
-        sched.enqueue_with_prompt_and_stops(req, prompt_tokens, stop_token_ids)
+        sched.enqueue_with_prompt_and_stops(req, prompt_tokens, stop_sequences)
     };
 
     if let Some(rx) = rx {

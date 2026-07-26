@@ -93,10 +93,13 @@ pub struct ScheduledRequest {
     /// from the request id). Lives on the request so each step uses
     /// the same chain — same seed → same response across replays.
     pub rng: fastrand::Rng,
-    /// Token IDs that terminate generation with `finish_reason=stop`.
-    /// Resolved from the model's bundled tokenizer configuration by
-    /// the HTTP layer. Empty for synthetic/plumbing callers.
-    pub stop_token_ids: Vec<u32>,
+    /// Token-ID sequences that terminate generation with
+    /// `finish_reason=stop`. Includes model EOS and request-level stops.
+    pub stop_sequences: Vec<Vec<u32>>,
+    /// Generated tokens withheld until they can no longer be a prefix of
+    /// a multi-token stop sequence. This prevents SSE from emitting text
+    /// that would need to be retracted after a later token completes a stop.
+    pub pending: Vec<(u32, String)>,
 }
 
 /// Batch of requests scheduled for a single forward pass.
@@ -194,7 +197,7 @@ impl Scheduler {
         &mut self,
         request: ChatCompletionRequest,
         prompt_tokens: Vec<u32>,
-        stop_token_ids: Vec<u32>,
+        stop_sequences: Vec<Vec<u32>>,
     ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
         let id = RequestId(self.next_id);
         self.next_id += 1;
@@ -244,7 +247,8 @@ impl Scheduler {
             generated: Vec::new(),
             sampling,
             rng,
-            stop_token_ids,
+            stop_sequences,
+            pending: Vec::new(),
         };
 
         self.queue.push_back(req);
@@ -547,19 +551,40 @@ impl Scheduler {
             );
             req.last_token_id = next_token;
             req.tokens_generated += 1;
-            req.generated.push((next_token, token_str.clone()));
-            if let Some(tx) = &req.tx {
-                let _ = tx.try_send(StreamEvent::Token {
-                    id: next_token,
-                    fallback_str: token_str,
-                });
-            }
-            if req.stop_token_ids.contains(&next_token) {
+            req.pending.push((next_token, token_str));
+
+            let matched_stop_len = req
+                .stop_sequences
+                .iter()
+                .filter(|sequence| {
+                    sequence.len() <= req.pending.len()
+                        && req.pending[req.pending.len() - sequence.len()..]
+                            .iter()
+                            .map(|(id, _)| id)
+                            .eq(sequence.iter())
+                })
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0);
+            if matched_stop_len > 0 {
+                req.pending.truncate(req.pending.len() - matched_stop_len);
+                flush_pending(req, req.pending.len());
                 req.finished = true;
                 req.finish_reason = Some("stop".into());
             } else if req.tokens_generated >= req.max_tokens {
+                flush_pending(req, req.pending.len());
                 req.finished = true;
                 req.finish_reason = Some("length".into());
+            } else {
+                let retained_prefix = req
+                    .stop_sequences
+                    .iter()
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or(1)
+                    .saturating_sub(1);
+                let visible = req.pending.len().saturating_sub(retained_prefix);
+                flush_pending(req, visible);
             }
             if !req.finished {
                 let needed_pages = (req.tokens_generated as usize).div_ceil(self.config.page_size);
@@ -568,6 +593,7 @@ impl Scheduler {
                         req.cache_pages.push(page);
                     } else {
                         warn!("KV cache exhausted for {:?}", req.id);
+                        flush_pending(req, req.pending.len());
                         req.finished = true;
                         req.finish_reason = Some("cache_exhausted".into());
                         break;
@@ -652,6 +678,15 @@ impl Scheduler {
             return true;
         }
         self.finished.remove(&id).is_some()
+    }
+}
+
+fn flush_pending(req: &mut ScheduledRequest, count: usize) {
+    for (id, fallback_str) in req.pending.drain(..count) {
+        req.generated.push((id, fallback_str.clone()));
+        if let Some(tx) = &req.tx {
+            let _ = tx.try_send(StreamEvent::Token { id, fallback_str });
+        }
     }
 }
 
@@ -744,6 +779,7 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            stop: None,
         }
     }
 
@@ -924,7 +960,7 @@ mod tests {
             num_cache_pages: 4,
             page_size: 2,
         });
-        sched.enqueue_with_prompt_and_stops(request, Vec::new(), vec![0]);
+        sched.enqueue_with_prompt_and_stops(request, Vec::new(), vec![vec![0]]);
         let batch = sched.step();
 
         // The stub path emits token id 0, which is configured as EOS.
@@ -932,6 +968,40 @@ mod tests {
         assert!(sched.running[0].finished);
         assert_eq!(sched.running[0].tokens_generated, 1);
         assert_eq!(sched.running[0].finish_reason.as_deref(), Some("stop"));
+        assert!(sched.running[0].generated.is_empty());
+    }
+
+    #[test]
+    fn multi_token_stop_is_suppressed_from_streaming_output() {
+        let mut request = dummy_request(true);
+        request.max_tokens = Some(8);
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 8,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        let (_, rx) = sched.enqueue_with_prompt_and_stops(request, Vec::new(), vec![vec![0, 0]]);
+        let batch = sched.step();
+
+        sched.generate_tokens(&batch, &None);
+        assert!(!sched.running[0].finished);
+        assert!(sched.running[0].generated.is_empty());
+        assert_eq!(sched.running[0].pending.len(), 1);
+
+        sched.generate_tokens(&batch, &None);
+        assert!(sched.running[0].finished);
+        assert_eq!(sched.running[0].finish_reason.as_deref(), Some("stop"));
+        assert!(sched.running[0].generated.is_empty());
+        let _ = sched.step();
+
+        let mut rx = rx.unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            StreamEvent::Done { finish_reason } if finish_reason == "stop"
+        ));
     }
 
     #[test]
