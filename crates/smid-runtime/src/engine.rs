@@ -1485,7 +1485,7 @@ impl Engine {
     }
 
     /// Device flash-attention with the device KV cache. Appends the
-    /// current step's RoPE'd K/V into the pre-allocated per-layer cache
+    /// current step's RoPE'd K/V into the geometrically grown per-layer cache
     /// via the fixed-name `smid_kvwrite` helper, then launches
     /// `emit_attention_kernel` with `seq_len` = post-append cache
     /// length and `past_len` = pre-append length. Mirrors
@@ -1515,41 +1515,25 @@ impl Engine {
         let kv_row_elems = (num_kv_heads * head_dim) as usize;
         let capacity_rows = device_kv.capacity_rows;
 
-        // Lazily allocate this layer's device K/V buffers (once per
-        // request). Pre-allocated to `capacity_rows * kv_row_elems` so
-        // appends are in-place device→device copies.
-        let layer = if let Some(l) = device_kv.layers.get_mut(&attn.cache_id) {
-            l
-        } else {
-            let cap = capacity_rows as usize * kv_row_elems;
-            let k_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
-            let v_buf = std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
-            device_kv.layers.insert(
-                attn.cache_id,
-                DeviceLayerCache {
-                    k: k_buf,
-                    v: v_buf,
-                    step_count: 0,
-                },
-            );
-            device_kv
-                .layers
-                .get_mut(&attn.cache_id)
-                .expect("just inserted")
-        };
-
-        let past_len = layer.step_count;
+        let past_len = device_kv
+            .layers
+            .get(&attn.cache_id)
+            .map(|layer| layer.step_count)
+            .unwrap_or(0);
         let seq_len = past_len
             .checked_add(num_rows as u32)
             .context("device KV-cache sequence length overflow")?;
-        if seq_len > capacity_rows {
-            anyhow::bail!(
-                "device KV cache capacity exceeded for layer {}: need {} rows, capacity {}",
-                attn.cache_id,
-                seq_len,
-                capacity_rows
-            );
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            device_kv.layers.entry(attn.cache_id)
+        {
+            let layer = allocate_device_layer_cache(dev, seq_len, capacity_rows, kv_row_elems)?;
+            entry.insert(layer);
         }
+        let layer = device_kv
+            .layers
+            .get_mut(&attn.cache_id)
+            .expect("device KV layer was initialized");
+        grow_device_layer_cache(dev, layer, seq_len, capacity_rows, kv_row_elems)?;
         let append_elems = (num_rows * kv_row_elems) as u32;
         let offset = past_len * kv_row_elems as u32;
         let q_dev = q.device_arc(dev)?;
@@ -3006,36 +2990,42 @@ impl Engine {
                                     }
                                     let dk = caches[i].device.as_mut().expect("init");
                                     let request_capacity = dk.capacity_rows;
-                                    // Get or create this layer's cache.
-                                    let layer = if let Some(l) = dk.layers.get_mut(&attn.cache_id) {
-                                        l
-                                    } else {
-                                        let cap = dk.capacity_rows as usize * kv_row_elems;
-                                        let k_buf =
-                                            std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
-                                        let v_buf =
-                                            std::sync::Arc::new(dev.alloc_zeros::<f32>(cap)?);
-                                        dk.layers.insert(
-                                            attn.cache_id,
-                                            DeviceLayerCache {
-                                                k: k_buf,
-                                                v: v_buf,
-                                                step_count: 0,
-                                            },
-                                        );
-                                        dk.layers.get_mut(&attn.cache_id).expect("just inserted")
-                                    };
-
-                                    let past = layer.step_count;
-                                    if past >= request_capacity {
-                                        anyhow::bail!(
-                                            "device KV cache capacity exceeded for request row {} layer {}: need {} rows, capacity {}",
-                                            i,
-                                            attn.cache_id,
-                                            past + 1,
-                                            request_capacity
-                                        );
+                                    let past = dk
+                                        .layers
+                                        .get(&attn.cache_id)
+                                        .map(|layer| layer.step_count)
+                                        .unwrap_or(0);
+                                    let required = past.checked_add(1).context(
+                                        "batched device KV-cache sequence length overflow",
+                                    )?;
+                                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                                        dk.layers.entry(attn.cache_id)
+                                    {
+                                        let layer = allocate_device_layer_cache(
+                                            dev,
+                                            required,
+                                            request_capacity,
+                                            kv_row_elems,
+                                        )?;
+                                        entry.insert(layer);
                                     }
+                                    let layer = dk
+                                        .layers
+                                        .get_mut(&attn.cache_id)
+                                        .expect("device KV layer was initialized");
+                                    grow_device_layer_cache(
+                                        dev,
+                                        layer,
+                                        required,
+                                        request_capacity,
+                                        kv_row_elems,
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "grow device KV cache for request row {i} layer {}",
+                                            attn.cache_id
+                                        )
+                                    })?;
                                     let offset = past * kv_row_elems as u32;
                                     // Append K/V row i via the strided-copy kernel.
                                     // Copy row i from the batch K/V
@@ -3088,8 +3078,8 @@ impl Engine {
                                         }
                                     }
 
-                                    layer.step_count = past + 1;
-                                    seq_lens.push(past + 1);
+                                    layer.step_count = required;
+                                    seq_lens.push(required);
                                     past_lens.push(past);
 
                                     // Collect raw device pointers for the
@@ -3720,9 +3710,10 @@ pub enum KvBatchRef<'a> {
 }
 
 /// Device-resident KV cache mirror. One `DeviceLayerCache` per layer,
-/// pre-allocated to `capacity_rows` rows so appends are in-place
-/// device→device copies (via the fixed-name `smid_kvwrite` helper kernel)
-/// instead of grow-and-copy. Layout matches `LayerCache`'s flat
+/// allocated lazily and grown geometrically up to `capacity_rows`. Existing
+/// rows are preserved with device-to-device copies when growth is required.
+/// Appends use the fixed-name `smid_kvwrite` helper kernel. Layout matches
+/// `LayerCache`'s flat
 /// `(step_count, num_kv_heads, head_dim)` row-major buffer, so the
 /// flash-attention kernel reads it unchanged.
 #[derive(Debug, Default, Clone)]
@@ -3733,9 +3724,8 @@ pub struct DeviceKvCache {
     pub capacity_rows: u32,
 }
 
-/// One layer's device K/V buffers, pre-allocated to `capacity_rows *
-/// num_kv_heads * head_dim` floats. `step_count` tracks how many rows
-/// are live; the trailing capacity is scratch for future appends.
+/// One layer's device K/V buffers. `step_count` tracks how many rows are live;
+/// `capacity_rows` tracks the current geometric allocation.
 #[derive(Debug, Clone)]
 pub struct DeviceLayerCache {
     /// Pre-allocated K buffer.
@@ -3744,6 +3734,8 @@ pub struct DeviceLayerCache {
     pub v: std::sync::Arc<cudarc::driver::CudaSlice<f32>>,
     /// Rows currently live (appended so far).
     pub step_count: u32,
+    /// Rows currently allocated in `k` and `v`.
+    pub capacity_rows: u32,
 }
 
 /// One layer's K and V history. Stored as flat `Vec<f32>` of length
@@ -3758,6 +3750,84 @@ pub struct LayerCache {
     pub v: Vec<f32>,
     /// Number of steps already stored.
     pub step_count: u32,
+}
+
+fn device_kv_capacity_target(current: u32, required: u32, maximum: u32) -> Result<u32> {
+    anyhow::ensure!(
+        required <= maximum,
+        "device KV cache needs {required} rows, maximum is {maximum}"
+    );
+    if required == 0 {
+        return Ok(current.min(maximum));
+    }
+    let mut target = current.max(16).min(maximum);
+    while target < required {
+        let next = target.saturating_mul(2).min(maximum);
+        anyhow::ensure!(next > target, "device KV cache capacity cannot grow");
+        target = next;
+    }
+    Ok(target)
+}
+
+fn allocate_device_layer_cache(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    required_rows: u32,
+    maximum_rows: u32,
+    row_elems: usize,
+) -> Result<DeviceLayerCache> {
+    let capacity_rows = device_kv_capacity_target(0, required_rows, maximum_rows)?;
+    let elements = (capacity_rows as usize)
+        .checked_mul(row_elems)
+        .context("device KV cache allocation size overflow")?;
+    Ok(DeviceLayerCache {
+        k: std::sync::Arc::new(dev.alloc_zeros::<f32>(elements)?),
+        v: std::sync::Arc::new(dev.alloc_zeros::<f32>(elements)?),
+        step_count: 0,
+        capacity_rows,
+    })
+}
+
+fn grow_device_layer_cache(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    layer: &mut DeviceLayerCache,
+    required_rows: u32,
+    maximum_rows: u32,
+    row_elems: usize,
+) -> Result<()> {
+    let target = device_kv_capacity_target(layer.capacity_rows, required_rows, maximum_rows)?;
+    if target == layer.capacity_rows {
+        return Ok(());
+    }
+    let new_elements = (target as usize)
+        .checked_mul(row_elems)
+        .context("device KV cache growth size overflow")?;
+    let live_elements = (layer.step_count as usize)
+        .checked_mul(row_elems)
+        .context("device KV cache live size overflow")?;
+    let mut new_k = dev.alloc_zeros::<f32>(new_elements)?;
+    let mut new_v = dev.alloc_zeros::<f32>(new_elements)?;
+    if live_elements > 0 {
+        let old_k = layer
+            .k
+            .try_slice(..live_elements)
+            .context("slice live device K cache")?;
+        let old_v = layer
+            .v
+            .try_slice(..live_elements)
+            .context("slice live device V cache")?;
+        let mut dst_k = new_k
+            .try_slice_mut(..live_elements)
+            .context("slice grown device K cache")?;
+        let mut dst_v = new_v
+            .try_slice_mut(..live_elements)
+            .context("slice grown device V cache")?;
+        dev.dtod_copy(&old_k, &mut dst_k)?;
+        dev.dtod_copy(&old_v, &mut dst_v)?;
+    }
+    layer.k = std::sync::Arc::new(new_k);
+    layer.v = std::sync::Arc::new(new_v);
+    layer.capacity_rows = target;
+    Ok(())
 }
 
 impl RequestKvCache {
@@ -3985,6 +4055,20 @@ mod tests {
         ops::{Attention, DType, Elementwise, ElementwiseExpr, MatMul, Op},
         IrModule, TensorId,
     };
+
+    #[test]
+    fn device_kv_capacity_grows_geometrically_within_context_limit() {
+        assert_eq!(device_kv_capacity_target(0, 1, 32_768).unwrap(), 16);
+        assert_eq!(device_kv_capacity_target(16, 16, 32_768).unwrap(), 16);
+        assert_eq!(device_kv_capacity_target(16, 17, 32_768).unwrap(), 32);
+        assert_eq!(device_kv_capacity_target(512, 513, 32_768).unwrap(), 1_024);
+        assert_eq!(
+            device_kv_capacity_target(16_384, 32_768, 32_768).unwrap(),
+            32_768
+        );
+        assert_eq!(device_kv_capacity_target(0, 1, 8).unwrap(), 8);
+        assert!(device_kv_capacity_target(32_768, 32_769, 32_768).is_err());
+    }
 
     #[test]
     fn sliding_window_decode_excludes_old_values() {
