@@ -3597,6 +3597,70 @@ async fn cmd_calibration_build(input: PathBuf, out: PathBuf, model: String) -> R
     Ok(())
 }
 
+struct AbortTaskOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn parse_eval_chat_response(status: reqwest::StatusCode, body: &[u8]) -> Result<String> {
+    if !status.is_success() {
+        let detail: String = String::from_utf8_lossy(body).chars().take(512).collect();
+        anyhow::bail!("eval chat completion returned HTTP {status}: {detail}");
+    }
+
+    let response: serde_json::Value =
+        serde_json::from_slice(body).context("failed to parse eval chat completion response")?;
+    if let Some(message) = response
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(|message| message.as_str())
+    {
+        anyhow::bail!("eval chat completion returned an error: {message}");
+    }
+    let content = response
+        .get("choices")
+        .and_then(|choices| choices.as_array())
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(|content| content.as_str())
+        .context("eval chat completion response has no assistant content")?;
+    if content.trim().is_empty() {
+        anyhow::bail!("eval chat completion response has empty assistant content");
+    }
+    Ok(content.to_string())
+}
+
+async fn request_eval_answer(
+    client: &reqwest::Client,
+    base_url: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<String> {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 16,
+        "stream": false,
+    });
+    let response = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await
+        .context("failed to send eval chat completion request")?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .context("failed to read eval chat completion response")?;
+    parse_eval_chat_response(status, &body)
+}
+
 async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool) -> Result<()> {
     tracing::info!(
         "running eval suite '{}' on binary: {} ({} questions, via_server={})",
@@ -3624,7 +3688,7 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
                 let port: u16 = 3940;
                 let addr = format!("127.0.0.1:{port}");
                 let bytes_for_server = bytes.clone();
-                let server_handle = tokio::spawn(async move {
+                let _server_guard = AbortTaskOnDrop(tokio::spawn(async move {
                     let archive = match smid_ir::binary::SmidBinaryArchive::parse(&bytes_for_server)
                     {
                         Ok(a) => a,
@@ -3636,7 +3700,7 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
                     if let Err(e) = smid_runtime::server::serve(&addr, Some(archive)).await {
                         tracing::warn!("smid server exited: {e}");
                     }
-                });
+                }));
                 wait_for_smid_health(port, std::time::Duration::from_secs(15), false).await?;
                 let base_url = format!("http://127.0.0.1:{port}");
                 let questions = smid_eval::suites::builtin_questions();
@@ -3644,40 +3708,17 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
                 let mut results: Vec<smid_eval::suites::MmluResult> = Vec::with_capacity(take);
                 let mut correct = 0usize;
                 let client = reqwest::Client::new();
-                for q in questions.iter().take(take) {
+                for (index, q) in questions.iter().take(take).enumerate() {
                     let prompt = smid_eval::suites::format_mmlu_prompt(q);
-                    let body = serde_json::json!({
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 16,
-                        "stream": false,
-                    });
-                    let output = match client
-                        .post(format!("{base_url}/v1/chat/completions"))
-                        .json(&body)
-                        .timeout(std::time::Duration::from_secs(60))
-                        .send()
+                    let output = request_eval_answer(&client, &base_url, &model_name, &prompt)
                         .await
-                    {
-                        Ok(r) => match r.json::<serde_json::Value>().await {
-                            Ok(v) => v["choices"][0]["message"]["content"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string(),
-                            Err(_) => String::new(),
-                        },
-                        Err(e) => {
-                            tracing::warn!("eval request failed: {e}");
-                            String::new()
-                        }
-                    };
+                        .with_context(|| format!("MMLU question {} failed", index + 1))?;
                     let result = smid_eval::suites::score_mmlu(&output, q.answer);
                     if result.correct {
                         correct += 1;
                     }
                     results.push(result);
                 }
-                server_handle.abort();
                 let accuracy = if take == 0 {
                     0.0
                 } else {
@@ -3735,6 +3776,48 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod eval_response_tests {
+    use super::{parse_eval_chat_response, AbortTaskOnDrop};
+    use reqwest::StatusCode;
+
+    #[test]
+    fn eval_chat_parser_requires_a_successful_non_empty_response() {
+        let valid = br#"{"choices":[{"message":{"content":"A"}}]}"#;
+        assert_eq!(
+            parse_eval_chat_response(StatusCode::OK, valid).unwrap(),
+            "A"
+        );
+
+        for invalid in [
+            br#"not json"#.as_slice(),
+            br#"{"choices":[]}"#.as_slice(),
+            br#"{"choices":[{"message":{"content":"  "}}]}"#.as_slice(),
+            br#"{"error":{"message":"inference failed"}}"#.as_slice(),
+        ] {
+            assert!(parse_eval_chat_response(StatusCode::OK, invalid).is_err());
+        }
+
+        let error = parse_eval_chat_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":{"message":"engine failed"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("HTTP 500"));
+        assert!(error.contains("engine failed"));
+    }
+
+    #[tokio::test]
+    async fn eval_server_task_is_aborted_on_early_return() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort_handle = task.abort_handle();
+        drop(AbortTaskOnDrop(task));
+        tokio::task::yield_now().await;
+        assert!(abort_handle.is_finished());
+    }
 }
 
 async fn cmd_lora() -> Result<()> {
