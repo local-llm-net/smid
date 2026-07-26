@@ -257,6 +257,13 @@ impl SseTokenCounter {
 
         let event: serde_json::Value =
             serde_json::from_slice(payload).context("invalid JSON in SSE data event")?;
+        if let Some(message) = event
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(serde_json::Value::as_str)
+        {
+            anyhow::bail!("SSE server error: {message}");
+        }
         if let Some(tokens) = event
             .get("usage")
             .and_then(|usage| usage.get("completion_tokens"))
@@ -395,6 +402,10 @@ async fn send_chat_completion(
         .json()
         .await
         .context("failed to parse chat completion response")?;
+    parse_chat_content(&body)
+}
+
+fn parse_chat_content(body: &serde_json::Value) -> Result<String> {
     let content = body
         .get("choices")
         .and_then(|c| c.as_array())
@@ -402,29 +413,27 @@ async fn send_chat_completion(
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok(content)
+        .context("chat completion response has no assistant content")?;
+    if content.is_empty() {
+        anyhow::bail!("chat completion response has empty assistant content");
+    }
+    Ok(content.to_string())
 }
 
 /// Run the built-in MMLU smoke test against an OpenAI-compatible chat endpoint.
 ///
-/// Returns accuracy as a percentage (0–100). Individual request failures are
-/// logged and counted as incorrect rather than aborting the whole eval — the
-/// goal is to produce a baseline number even when the server is flaky.
+/// Returns accuracy as a percentage (0–100). Transport, HTTP, schema, and
+/// inference failures invalidate the evaluation rather than being scored as
+/// wrong model answers.
 pub async fn run_mmlu_over_http(base_url: &str, model: &str, num_questions: usize) -> Result<f64> {
     let questions = smid_eval::suites::builtin_questions();
     let n = num_questions.min(questions.len());
     let mut correct = 0usize;
     for q in questions.iter().take(n) {
         let prompt = smid_eval::suites::format_mmlu_prompt(q);
-        let output = match send_chat_completion(base_url, model, &prompt, 16).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("mmlu request failed: {e}");
-                continue;
-            }
-        };
+        let output = send_chat_completion(base_url, model, &prompt, 16)
+            .await
+            .with_context(|| format!("MMLU request for `{}` failed", q.subject))?;
         let result = smid_eval::suites::score_mmlu(&output, q.answer);
         if result.correct {
             correct += 1;
@@ -759,13 +768,9 @@ async fn measure_workload(
     let (ttft_ms, throughput_tok_s, total_tokens, duration) =
         collect_performance(base_url, model, baseline_name, workload, protocol).await?;
 
-    let mmlu_score = match run_mmlu_over_http(base_url, model, 10).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("mmlu eval failed for {}: {e}", baseline_name);
-            0.0
-        }
-    };
+    let mmlu_score = run_mmlu_over_http(base_url, model, 10)
+        .await
+        .with_context(|| format!("MMLU evaluation failed for {baseline_name}"))?;
 
     Ok((
         ttft_ms,
@@ -813,13 +818,9 @@ pub async fn run_smid_benchmark(
     let (ttft_ms, throughput_tok_s, total_tokens, duration) =
         collect_performance(&base_url, model_name, "smid", workload, protocol).await?;
 
-    let mmlu_score = match run_mmlu_over_http(&base_url, model_name, 10).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("smid mmlu eval failed: {e}");
-            0.0
-        }
-    };
+    let mmlu_score = run_mmlu_over_http(&base_url, model_name, 10)
+        .await
+        .context("Smid MMLU evaluation failed")?;
 
     Ok(RunResult {
         baseline: "smid".into(),
@@ -1010,6 +1011,37 @@ mod tests {
         assert_eq!(counter.content_events, 1);
         assert_eq!(counter.tokens_generated(), 7);
         assert!(counter.saw_done);
+    }
+
+    #[test]
+    fn sse_counter_rejects_terminal_server_errors_after_content() {
+        let mut counter = SseTokenCounter::default();
+        counter
+            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+            .unwrap();
+        let error = counter
+            .push(
+                b"data: {\"error\":{\"message\":\"inference failed\"}}\n\n\
+                  data: [DONE]\n\n",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("inference failed"));
+    }
+
+    #[test]
+    fn chat_content_parser_requires_non_empty_assistant_text() {
+        let valid = serde_json::json!({
+            "choices": [{"message": {"content": "A"}}]
+        });
+        assert_eq!(parse_chat_content(&valid).unwrap(), "A");
+
+        for invalid in [
+            serde_json::json!({"error": {"message": "failed"}}),
+            serde_json::json!({"choices": []}),
+            serde_json::json!({"choices": [{"message": {"content": ""}}]}),
+        ] {
+            assert!(parse_chat_content(&invalid).is_err());
+        }
     }
 
     #[tokio::test]
