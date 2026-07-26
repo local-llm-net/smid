@@ -112,6 +112,10 @@ enum Commands {
         /// orchestrator records measured values rather than placeholders.
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional absolute MMLU floor for Smid's pre-baseline measurement.
+        /// If missed, abort before launching paid baseline processes.
+        #[arg(long)]
+        min_smid_mmlu: Option<f64>,
     },
     /// Run quality evaluation suites
     Eval {
@@ -442,7 +446,19 @@ async fn main() -> Result<()> {
             target,
             model_id,
             json_out,
-        } => cmd_bench(binary, baselines, workload, target, model_id, json_out).await,
+            min_smid_mmlu,
+        } => {
+            cmd_bench(
+                binary,
+                baselines,
+                workload,
+                target,
+                model_id,
+                json_out,
+                min_smid_mmlu,
+            )
+            .await
+        }
         Commands::Eval {
             binary,
             suite,
@@ -1018,6 +1034,10 @@ async fn cmd_orchestrate(
             workload: job.workload.clone(),
             gpu_sku: job.gpu_sku.clone(),
             model_id: job.model.clone(),
+            min_smid_mmlu: job
+                .acceptance
+                .as_ref()
+                .and_then(|acceptance| acceptance.min_mmlu),
             binary_url,
             started_put_url,
             model_key,
@@ -1160,6 +1180,10 @@ fn orchestrate_onstart_script(
     } else {
         "/opt/vllm-venv"
     };
+    let min_smid_mmlu_arg = ctx
+        .min_smid_mmlu
+        .map(|floor| format!(" --min-smid-mmlu {floor}"))
+        .unwrap_or_default();
     let persistent_prelude = if persistent {
         "mkdir -p /workspace/persistent/hf_cache /workspace/persistent/toolkit \
          /workspace/persistent/smid_cache/models\n\
@@ -1346,9 +1370,10 @@ fn orchestrate_onstart_script(
                --model-id \"$SMID_MODEL_ID\" \
                --workload \"$SMID_WORKLOAD\" \
                --target \"$SMID_TARGET\" \
-               --json-out /tmp/smid-bench-report.json"
+               --json-out /tmp/smid-bench-report.json__SMID_MIN_MMLU_ARG__"
                  .replace("__SMID_VLLM_VENV__", vllm_venv)
                  .replace("__SMID_MODEL_PATH__", &model_path)
+                 .replace("__SMID_MIN_MMLU_ARG__", &min_smid_mmlu_arg)
         }
         // No `other =>` / `_` arm: TestLayer is not `#[non_exhaustive]`, so
         // the compiler enforces full coverage — adding a new variant is a
@@ -3297,6 +3322,7 @@ async fn cmd_bench(
     target: String,
     model_id: Option<String>,
     json_out: Option<PathBuf>,
+    min_smid_mmlu: Option<f64>,
 ) -> Result<()> {
     tracing::info!(
         "benchmarking binary: {} with baselines: {}",
@@ -3310,6 +3336,7 @@ async fn cmd_bench(
     let workload = parse_benchmark_workload(&workload)?;
     let protocol = benchmark_protocol_for_target(&target)?;
     let _ = parse_benchmark_baselines(&baselines, "__validation_only__")?;
+    validate_mmlu_floor(min_smid_mmlu)?;
 
     // Parse the .smid binary ONLY to extract the embedded model name (we
     // don't keep the 15+ GB of weights in memory — both this metadata probe
@@ -3344,20 +3371,9 @@ async fn cmd_bench(
     // (main.rs:1044 — `nohup /usr/local/bin/smid serve ...`).
     let port: u16 = 3939;
     let addr = format!("127.0.0.1:{port}");
-    let mut server_child = match spawn_smid_serve_subprocess(&binary, &addr).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("failed to spawn smid serve child: {e}; running without live smid row");
-            // No child, no baselines-from-this-process will share VRAM with it;
-            // skip ahead to baseline phase, the harness will emit a report
-            // without the smid row.
-            let report =
-                smid_bench::run_with_smid(&baseline_list, &workload, &protocol, None, &model_name)
-                    .await?;
-            emit_benchmark_report(&report, json_out.as_deref())?;
-            return Ok(());
-        }
-    };
+    let mut server_child = spawn_smid_serve_subprocess(&binary, &addr)
+        .await
+        .context("L4 requires a live Smid measurement; refusing baseline-only fallback")?;
 
     // Wait for /health. The engine compiles EAGERLY inside `serve`
     // (Engine::from_binary before the listener binds), and the bf16 JIT of a
@@ -3367,21 +3383,16 @@ async fn cmd_bench(
     // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
     // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
     // baselines (now capped at 0.4 util) then fit alongside the resident engine.
-    let smid_healthy = match wait_for_smid_health(port, std::time::Duration::from_secs(180)).await {
-        Ok(()) => {
-            tracing::info!("smid server healthy on :{port} (engine compiled, GPU-resident)");
-            true
-        }
-        Err(e) => {
-            tracing::warn!("smid server health check failed: {e}; killing child + running without live smid row");
-            // Kill the child so its VRAM is released before baselines allocate,
-            // even if smid never reached /health. Without this, a 90s-slow
-            // compile would still leave a child holding 67 GiB.
-            let _ = server_child.start_kill();
-            let _ = server_child.wait().await;
-            false
-        }
-    };
+    if let Err(error) = wait_for_smid_health(port, std::time::Duration::from_secs(180)).await {
+        // Kill the child so its VRAM is released even if engine compilation
+        // stalled. Baselines must not run when Smid itself was not measured.
+        let _ = server_child.start_kill();
+        let _ = server_child.wait().await;
+        anyhow::bail!(
+            "Smid server health check failed ({error}); refusing baseline-only benchmark"
+        );
+    }
+    tracing::info!("smid server healthy on :{port} (engine compiled, GPU-resident)");
 
     // Measure smid ALONE on the pristine GPU, then KILL THE CHILD PROCESS
     // before any baseline spawns. smid's runtime holds ~67 GiB resident for
@@ -3390,51 +3401,85 @@ async fn cmd_bench(
     // actually reclaim the CUDA context). Same-SKU sequential, fully
     // isolated: measure smid → kill child (frees VRAM) → measure baselines
     // on a smid-free card → assemble the report from smid's saved RunResult.
-    let smid_pre_measured = if smid_healthy {
-        let measured =
-            smid_bench::run_smid_benchmark(port, &model_name, &workload, &protocol).await;
-        // SIGKILL (not SIGTERM) the child: SIGTERM is ignored by a stalled
-        // CUDA call (the same signal-ignored hang the L4 onstart hardened
-        // against, commit 748dc63). `kill_on_drop=true` is the safety net
-        // for the early-return path; explicit kill here is the main one.
-        if let Some(pid) = server_child.id() {
-            tracing::info!("killing smid serve child (pid={pid}) to free GPU memory");
-            let _ = server_child.start_kill();
-            let _ = server_child.wait().await;
-            tracing::info!(
-                "smid serve child (pid={pid}) exited; sleeping 5s for CUDA context reclaim"
-            );
-        } else {
-            tracing::warn!("smid serve child has no pid (already reaped?); skipping kill");
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        match measured {
-            Ok(smid) => {
-                tracing::info!(
-                    "smid measured alone (throughput={:.2} tok/s, mmlu={:.2}); child killed, GPU freed for baselines",
-                    smid.throughput_tok_s, smid.mmlu_score
-                );
-                Some(smid)
-            }
-            Err(e) => {
-                tracing::warn!("smid measurement failed ({e}); reporting baselines only");
-                None
-            }
-        }
+    let measured = smid_bench::run_smid_benchmark(port, &model_name, &workload, &protocol).await;
+    // SIGKILL (not SIGTERM) the child: SIGTERM is ignored by a stalled
+    // CUDA call (the same signal-ignored hang the L4 onstart hardened
+    // against, commit 748dc63). `kill_on_drop=true` is the safety net
+    // for the early-return path; explicit kill here is the main one.
+    if let Some(pid) = server_child.id() {
+        tracing::info!("killing smid serve child (pid={pid}) to free GPU memory");
+        let _ = server_child.start_kill();
+        let _ = server_child.wait().await;
+        tracing::info!("smid serve child (pid={pid}) exited");
     } else {
-        None
-    };
+        tracing::warn!("smid serve child has no pid (already reaped?); skipping kill");
+    }
+    let smid_pre_measured =
+        measured.context("Smid measurement failed; refusing baseline-only benchmark")?;
+    validate_smid_measurement(&smid_pre_measured, min_smid_mmlu)?;
+    tracing::info!(
+        "smid measured alone (throughput={:.2} tok/s, mmlu={:.2}); quality floor passed",
+        smid_pre_measured.throughput_tok_s,
+        smid_pre_measured.mmlu_score
+    );
+    tracing::info!("sleeping 5s for CUDA context reclaim before baselines");
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
     let report = smid_bench::run_with_smid(
         &baseline_list,
         &workload,
         &protocol,
-        smid_pre_measured,
+        Some(smid_pre_measured),
         &model_name,
     )
     .await?;
 
     emit_benchmark_report(&report, json_out.as_deref())?;
+    Ok(())
+}
+
+fn validate_mmlu_floor(min_smid_mmlu: Option<f64>) -> Result<()> {
+    if let Some(floor) = min_smid_mmlu {
+        anyhow::ensure!(
+            floor.is_finite() && (0.0..=100.0).contains(&floor),
+            "--min-smid-mmlu must be finite and in 0..=100"
+        );
+    }
+    Ok(())
+}
+
+fn validate_smid_measurement(
+    measured: &smid_bench::RunResult,
+    min_smid_mmlu: Option<f64>,
+) -> Result<()> {
+    anyhow::ensure!(
+        measured.success,
+        "Smid pre-baseline measurement reported failure: {}",
+        measured.error.as_deref().unwrap_or("no error detail")
+    );
+    anyhow::ensure!(
+        measured.tokens_generated > 0
+            && measured.throughput_tok_s.is_finite()
+            && measured.throughput_tok_s > 0.0
+            && measured.ttft_ms.is_finite()
+            && measured.ttft_ms >= 0.0
+            && measured.mmlu_score.is_finite()
+            && (0.0..=100.0).contains(&measured.mmlu_score),
+        "Smid pre-baseline measurement emitted invalid metrics: tokens={} throughput={} ttft_ms={} mmlu={}",
+        measured.tokens_generated,
+        measured.throughput_tok_s,
+        measured.ttft_ms,
+        measured.mmlu_score
+    );
+    let Some(floor) = min_smid_mmlu else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        measured.mmlu_score >= floor,
+        "Smid pre-baseline quality gate failed: MMLU {:.2} < required {:.2}; refusing to launch baselines",
+        measured.mmlu_score,
+        floor
+    );
     Ok(())
 }
 
@@ -3856,6 +3901,7 @@ mod onstart_tests {
             workload: workload.into(),
             gpu_sku: gpu_sku.into(),
             model_id: model_id.into(),
+            min_smid_mmlu: None,
             binary_url: "http://example/binary".into(),
             started_put_url: "http://example/started-put".into(),
             model_key: "artifacts/model-weights/example".into(),
@@ -3887,6 +3933,24 @@ mod onstart_tests {
             "l4-bench",
             &["SMID_BF16_MATMUL=1".to_string()],
             &ctx(layer, workload, gpu_sku),
+        )
+    }
+
+    fn l4_script_with_mmlu_floor(floor: f64) -> String {
+        let mut context = ctx(TestLayer::L4, "chat-mixed", "h100-sxm-80gb");
+        context.min_smid_mmlu = Some(floor);
+        orchestrate_onstart_script(
+            OnstartStorage {
+                b2_key_id: "keyid",
+                b2_application_key: "secret",
+                s3_endpoint: "https://s3.example",
+                s3_bucket: "smid-test",
+                s3_region: "us-west-000",
+                persistent: false,
+            },
+            "l4-bench",
+            &["SMID_BF16_MATMUL=1".to_string()],
+            &context,
         )
     }
 
@@ -3922,7 +3986,7 @@ mod onstart_tests {
 
     #[test]
     fn l4_onstart_invokes_smid_bench_with_baselines_target_and_trap() {
-        let s = script(TestLayer::L4, "chat-mixed", "h100-sxm-80gb");
+        let s = l4_script_with_mmlu_floor(50.0);
         // Must NOT be the bare defensive stub.
         assert!(
             !s.contains("unsupported layer"),
@@ -3962,6 +4026,10 @@ mod onstart_tests {
         assert!(
             s.contains("--json-out /tmp/smid-bench-report.json"),
             "missing structured benchmark output:\n{s}"
+        );
+        assert!(
+            s.contains("--min-smid-mmlu 50"),
+            "missing fail-fast Smid quality floor:\n{s}"
         );
         assert!(
             s.contains("runs/$SMID_RUN_ID/benchmark.json")
@@ -4129,7 +4197,7 @@ mod onstart_tests {
 mod bench_config_tests {
     use super::{
         benchmark_protocol_for_target, emit_benchmark_report, parse_benchmark_baselines,
-        parse_benchmark_workload,
+        parse_benchmark_workload, validate_mmlu_floor, validate_smid_measurement,
     };
 
     #[test]
@@ -4146,6 +4214,58 @@ mod bench_config_tests {
             std::fs::read_to_string(path).unwrap(),
             "[{\"stack\":\"smid\"}]"
         );
+    }
+
+    #[test]
+    fn smid_mmlu_floor_fails_before_baselines_on_gross_quality_loss() {
+        let measured = smid_bench::RunResult {
+            baseline: "smid".into(),
+            workload: "long-context-decode".into(),
+            ttft_ms: 1397.4,
+            throughput_tok_s: 11.08,
+            mmlu_score: 0.0,
+            error_budget: 0.0,
+            speedup: 1.0,
+            duration: std::time::Duration::from_secs(1),
+            tokens_generated: 128,
+            success: true,
+            error: None,
+        };
+        let error = validate_smid_measurement(&measured, Some(50.0))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MMLU 0.00 < required 50.00"));
+        assert!(error.contains("refusing to launch baselines"));
+
+        let mut passing = measured;
+        passing.mmlu_score = 50.0;
+        validate_smid_measurement(&passing, Some(50.0)).unwrap();
+        validate_smid_measurement(&passing, None).unwrap();
+
+        let mut failed = passing.clone();
+        failed.success = false;
+        failed.error = Some("engine diverged".into());
+        assert!(validate_smid_measurement(&failed, None)
+            .unwrap_err()
+            .to_string()
+            .contains("engine diverged"));
+
+        let mut invalid = passing;
+        invalid.tokens_generated = 0;
+        assert!(validate_smid_measurement(&invalid, None)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid metrics"));
+    }
+
+    #[test]
+    fn smid_mmlu_floor_rejects_invalid_configuration() {
+        validate_mmlu_floor(None).unwrap();
+        validate_mmlu_floor(Some(0.0)).unwrap();
+        validate_mmlu_floor(Some(100.0)).unwrap();
+        assert!(validate_mmlu_floor(Some(-0.1)).is_err());
+        assert!(validate_mmlu_floor(Some(100.1)).is_err());
+        assert!(validate_mmlu_floor(Some(f64::NAN)).is_err());
     }
 
     #[test]
@@ -4255,20 +4375,20 @@ mod bench_subprocess_tests {
     }
 
     #[tokio::test]
-    async fn kill_on_drop_reaps_child_if_handler_drops_it_early() {
+    async fn kill_on_drop_terminates_child_if_handler_drops_it_early() {
         // Safety-net test: `cmd_bench` sets `kill_on_drop(true)` on the
         // child so that an early `return` or panic in the bench path
-        // (e.g. /health timeout, baseline setup error) still reaps the
+        // (e.g. an unexpected panic) still terminates the
         // smid server. Without this, a panic in the bench orchestrator
-        // would leak the child + its VRAM and the L4 onstart's
-        // `fail_capture` would observe a zombie holding the GPU.
+        // would leak the live child + its VRAM.
         //
         // We can't easily simulate a panic in async code without
         // tokio::task::spawn; instead we drop the `Child` and verify the
-        // OS reaped the pid (try_wait on a reaped pid is non-trivial in
-        // a single test, so we use the process-existence check via
-        // /proc/<pid> on linux: a reaped pid is GONE from /proc within
-        // a second or two of the drop).
+        // child is no longer running. Tokio's `kill_on_drop` sends the
+        // kill signal but cannot synchronously `wait(2)` from Drop, so a
+        // terminated zombie may remain in /proc until the parent runtime
+        // exits. A zombie has already released its CUDA context and VRAM;
+        // normal cmd_bench paths still call `wait().await` explicitly.
         let bogus = std::path::Path::new("/tmp/smid-bench-test-nonexistent.smid");
         let child = spawn_smid_serve_subprocess(bogus, "127.0.0.1:1")
             .await
@@ -4278,19 +4398,23 @@ mod bench_subprocess_tests {
         // Drop the child — kill_on_drop fires here.
         drop(child);
 
-        // Poll /proc for up to 5s waiting for the pid to disappear.
-        // On macOS this is /proc-less; skip the assertion there.
+        // Poll /proc for up to 5s waiting for the process to disappear or
+        // enter the zombie state. On macOS this is /proc-less; skip there.
         #[cfg(target_os = "linux")]
         {
-            let proc_path = format!("/proc/{pid}");
+            let stat_path = format!("/proc/{pid}/stat");
             let start = Instant::now();
             loop {
-                if !std::path::Path::new(&proc_path).exists() {
+                let state = std::fs::read_to_string(&stat_path)
+                    .ok()
+                    .and_then(|stat| stat.rsplit_once(") ").map(|(_, tail)| tail.to_string()))
+                    .and_then(|tail| tail.chars().next());
+                if state.is_none() || state == Some('Z') {
                     break;
                 }
                 if start.elapsed() > Duration::from_secs(5) {
                     panic!(
-                        "child pid={pid} still in {proc_path} after 5s — kill_on_drop did not fire"
+                        "child pid={pid} still running after 5s (state={state:?}) — kill_on_drop did not terminate it"
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;

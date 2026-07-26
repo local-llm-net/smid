@@ -79,9 +79,11 @@ workloads: ["chat-mixed", "long-context-decode"]
 # telemetry and never enter the dedup-success index.
 quality_gates:
   chat-mixed:
+    min_mmlu: 50.0
     min_speedup_vs_baseline: 1.7
     max_mmlu_drop_from_exact: 0.1
   long-context-decode:
+    min_mmlu: 50.0
     min_speedup_vs_baseline: 2.0
     max_mmlu_drop_from_exact: 0.1
 layers:    ["L4"]

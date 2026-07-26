@@ -106,9 +106,11 @@ operator to interpret a Markdown report:
 workloads: ["chat-mixed", "long-context-decode"]
 quality_gates:
   chat-mixed:
+    min_mmlu: 50.0
     min_speedup_vs_baseline: 1.7
     max_mmlu_drop_from_exact: 0.1
   long-context-decode:
+    min_mmlu: 50.0
     min_speedup_vs_baseline: 2.0
     max_mmlu_drop_from_exact: 0.1
 ```
@@ -120,6 +122,10 @@ and never create a dedup-success marker. Dedup identity is derived from the
 content-addressed binary plus the model artifact, workload, layer, container,
 runtime environment, GPU, and pinned git SHA—not from a fresh run id.
 Changing only a gate re-evaluates cached telemetry without renting another GPU.
+For L4, `min_mmlu` is also passed to `smid bench --min-smid-mmlu`: Smid is
+measured first, and a failed server, invalid metrics, or missed absolute floor
+aborts before baseline processes launch. Relative quality and performance bars
+still run after the primary baseline is measured.
 
 ## REST API surface (provider impl target)
 

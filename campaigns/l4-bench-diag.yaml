@@ -22,6 +22,7 @@ gpus:      ["a100-sxm-80gb"]
 workloads: ["chat-mixed"]
 quality_gates:
   chat-mixed:
+    min_mmlu: 50.0
     min_speedup_vs_baseline: 1.7
     max_mmlu_drop_from_exact: 0.1
 layers:    ["L4"]

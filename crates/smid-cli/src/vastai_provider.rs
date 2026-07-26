@@ -52,6 +52,9 @@ pub struct JobContext {
     /// SGLang baselines (they serve `--model <hf_id>` and download it from
     /// HF on first launch).
     pub model_id: String,
+    /// Optional absolute MMLU floor evaluated after Smid is measured and
+    /// before any L4 baseline process is launched.
+    pub min_smid_mmlu: Option<f64>,
     /// Presigned GET URL for the smid binary artifact. Empty for the
     /// pure-B2 smoke (which doesn't curl any binary).
     pub binary_url: String,
