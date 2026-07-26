@@ -2,7 +2,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, Mutex as StdMutex,
 };
 
 use anyhow::{Context, Result};
@@ -39,6 +39,8 @@ pub struct AppState {
     pub engine: Option<Arc<Engine>>,
     /// Continuous batching scheduler.
     pub scheduler: SchedulerHandle,
+    /// Wakes the blocking scheduler when HTTP handlers enqueue work.
+    scheduler_wake: Arc<SchedulerWake>,
     /// Tokenizer loaded from the binary's embedded `tokenizer.json`.
     /// `None` means the binary was built without one — in that case the
     /// server falls back to stringifying raw token IDs, useful only for
@@ -122,12 +124,14 @@ fn encode_rendered_prompt(
 /// enclosing server future exits or is cancelled.
 struct SchedulerLoopGuard {
     running: Arc<AtomicBool>,
+    wake: Arc<SchedulerWake>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for SchedulerLoopGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.wake.notify();
         // A started blocking task cannot be force-aborted, but the flag makes
         // it exit after its current inference step. `abort` still prevents a
         // task that has not started from entering the loop.
@@ -135,14 +139,60 @@ impl Drop for SchedulerLoopGuard {
     }
 }
 
+#[derive(Default)]
+struct SchedulerWake {
+    epoch: StdMutex<u64>,
+    changed: Condvar,
+}
+
+impl SchedulerWake {
+    fn snapshot(&self) -> u64 {
+        *self
+            .epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        let mut epoch = self
+            .epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *epoch = epoch.wrapping_add(1);
+        self.changed.notify_one();
+    }
+
+    fn wait_for_change(&self, observed: u64, running: &AtomicBool) {
+        let epoch = self
+            .epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *epoch != observed || !running.load(Ordering::Acquire) {
+            return;
+        }
+        // The timeout is a defensive heartbeat; normal work and shutdown
+        // wake immediately through `notify`.
+        let _ = self
+            .changed
+            .wait_timeout(epoch, Duration::from_secs(1))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 fn start_scheduler_loop(
     scheduler: SchedulerHandle,
     engine: Option<Arc<Engine>>,
+    wake: Arc<SchedulerWake>,
 ) -> SchedulerLoopGuard {
     let running = Arc::new(AtomicBool::new(true));
     let running_in_task = running.clone();
+    let wake_in_task = wake.clone();
     let task = tokio::task::spawn_blocking(move || {
         while running_in_task.load(Ordering::Acquire) {
+            // Snapshot before inspecting the queue. If enqueue happens after
+            // the inspection but before the wait, its increment prevents a
+            // lost wakeup.
+            let observed_wake = wake_in_task.snapshot();
             let did_work = {
                 let mut sched = scheduler.blocking_lock();
                 if !running_in_task.load(Ordering::Acquire) {
@@ -163,11 +213,15 @@ fn start_scheduler_loop(
                 // is extremely cheap (for example, stub-mode tests).
                 std::thread::yield_now();
             } else {
-                std::thread::sleep(Duration::from_millis(10));
+                wake_in_task.wait_for_change(observed_wake, &running_in_task);
             }
         }
     });
-    SchedulerLoopGuard { running, task }
+    SchedulerLoopGuard {
+        running,
+        wake,
+        task,
+    }
 }
 
 /// Start the Smid runtime server.
@@ -255,16 +309,19 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
     };
 
     let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+    let scheduler_wake = Arc::new(SchedulerWake::default());
     // Inference contains synchronous CPU work and synchronous CUDA launches.
     // Keep it off Tokio's async worker threads, and retain the guard for the
     // full server lifetime so aborting an embedded server also stops its loop.
-    let _scheduler_loop = start_scheduler_loop(scheduler.clone(), engine.clone());
+    let _scheduler_loop =
+        start_scheduler_loop(scheduler.clone(), engine.clone(), scheduler_wake.clone());
 
     let state = Arc::new(Mutex::new(AppState {
         model_id,
         binary,
         engine,
         scheduler,
+        scheduler_wake,
         tokenizer,
         chat_format,
         require_model_assets,
@@ -325,10 +382,19 @@ async fn chat_completions(
         return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
 
-    let (sched_handle, tokenizer, chat_format, require_model_assets, model_id, context_limit) = {
+    let (
+        sched_handle,
+        scheduler_wake,
+        tokenizer,
+        chat_format,
+        require_model_assets,
+        model_id,
+        context_limit,
+    ) = {
         let state = state.lock().await;
         (
             state.scheduler.clone(),
+            state.scheduler_wake.clone(),
             state.tokenizer.clone(),
             state.chat_format.clone(),
             state.require_model_assets,
@@ -423,6 +489,7 @@ async fn chat_completions(
         let mut sched = sched_handle.lock().await;
         sched.enqueue_with_prompt_and_stops(req, prompt_tokens, stop_sequences)
     };
+    scheduler_wake.notify();
 
     if let Some(rx) = rx {
         stream_response(id.0, sched_handle, rx, tokenizer, model_id).await
@@ -812,6 +879,7 @@ mod tests {
             binary: None,
             engine: None,
             scheduler: Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default()))),
+            scheduler_wake: Arc::new(SchedulerWake::default()),
             tokenizer: None,
             chat_format: Arc::new(ChatFormat::default()),
             require_model_assets: false,
@@ -924,7 +992,8 @@ mod tests {
             stop: None,
         };
         let first = scheduler.lock().await.enqueue(request()).0;
-        let guard = start_scheduler_loop(scheduler.clone(), None);
+        let guard =
+            start_scheduler_loop(scheduler.clone(), None, Arc::new(SchedulerWake::default()));
 
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -966,7 +1035,8 @@ mod tests {
             stop: None,
         };
         let id = scheduler.lock().await.enqueue(request).0;
-        let guard = start_scheduler_loop(scheduler.clone(), None);
+        let guard =
+            start_scheduler_loop(scheduler.clone(), None, Arc::new(SchedulerWake::default()));
 
         tokio::time::timeout(Duration::from_millis(200), async {
             loop {
@@ -978,6 +1048,43 @@ mod tests {
         })
         .await
         .expect("50 cheap decode steps should not include a 10 ms sleep per token");
+        drop(guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enqueue_notification_wakes_an_idle_scheduler() {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+        let wake = Arc::new(SchedulerWake::default());
+        let guard = start_scheduler_loop(scheduler.clone(), None, wake.clone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let request = ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            stream: false,
+            max_tokens: Some(1),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop: None,
+        };
+        let id = scheduler.lock().await.enqueue(request).0;
+        wake.notify();
+
+        tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                if scheduler.lock().await.is_finished(id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("enqueue should wake the idle scheduler immediately");
         drop(guard);
     }
 
