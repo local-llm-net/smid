@@ -234,6 +234,26 @@ fn fused_matmul_epilogue() -> bool {
         .unwrap_or(false)
 }
 
+fn op_label(op: &smid_ir::ops::Op) -> &'static str {
+    use smid_ir::ops::Op;
+    match op {
+        Op::MatMul(_) => "MatMul",
+        Op::Softmax(_) => "Softmax",
+        Op::Norm(_) => "Norm",
+        Op::Elementwise(_) => "Elementwise",
+        Op::BiasAdd(_) => "BiasAdd",
+        Op::LastDimSlice(_) => "LastDimSlice",
+        Op::Gather(_) => "Gather",
+        Op::Reduce(_) => "Reduce",
+        Op::RotaryPositionEmbedding(_) => "RotaryPositionEmbedding",
+        Op::KvRead(_) => "KvRead",
+        Op::KvWrite(_) => "KvWrite",
+        Op::Sample(_) => "Sample",
+        Op::Contract(_) => "Contract",
+        Op::Attention(_) => "Attention",
+    }
+}
+
 /// Engine-facing view of the codegen fusion pass: which nodes fold into
 /// a single `smid_fused_<head>` kernel, and the symbol names the engine
 /// must register with `load_ptx` so those fused kernels are resolvable
@@ -2718,39 +2738,61 @@ impl Engine {
                 }
                 Op::Gather(g) => {
                     // Embedding lookup — stays on the host. The IR
-                    // builder doesn't tag the Gather node with a
-                    // weight name (Gather only has shape info), so
-                    // the engine convention-loads
-                    // `model.embed_tokens.weight` — the universal HF
-                    // name for the input embedding table. Falls back
-                    // to zeros only if no embedding table was
-                    // bundled, so the synthetic plumbing tests still
-                    // produce *something* non-error. The `Host` output
-                    // is the flag-on path's first htod point — the
-                    // next GPU op lazily uploads it.
+                    // builder uses a single input and convention-loads
+                    // `model.embed_tokens.weight`. Generic IR may
+                    // provide the table as the second input instead.
+                    // The `Host` output is the flag-on path's first
+                    // htod point — the next GPU op lazily uploads it.
                     let embed_dim = g.embedding_dim as usize;
                     let h = in0.host_view(dev)?;
                     let idxs: &[f32] = &h;
-                    match weights.get("model.embed_tokens.weight") {
-                        Some(table) => {
-                            let vocab = g.vocab_size as usize;
-                            let mut out = Vec::with_capacity(idxs.len() * embed_dim);
-                            for &idx_f in idxs {
-                                // Indices arrive as f32 because the IR's
-                                // single-input convention packs everything
-                                // through a Vec<f32>. Round and bounds-check.
-                                let idx = idx_f.round() as i64;
-                                if idx >= 0 && (idx as usize) < vocab {
-                                    let start = (idx as usize) * embed_dim;
-                                    out.extend_from_slice(&table[start..start + embed_dim]);
-                                } else {
-                                    out.extend(std::iter::repeat(0.0f32).take(embed_dim));
-                                }
-                            }
-                            Activation::Host(out)
-                        }
-                        None => Activation::Host(vec![0.0f32; idxs.len() * embed_dim]),
+                    let table = if let Some(table_id) = node.inputs.get(1) {
+                        tensors
+                            .get(table_id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "missing embedding table tensor {:?} for node {:?}",
+                                    table_id,
+                                    node.id
+                                )
+                            })?
+                            .host_view(dev)?
+                    } else {
+                        std::borrow::Cow::Borrowed(
+                            weights
+                                .get("model.embed_tokens.weight")
+                                .context("missing model.embed_tokens.weight")?
+                                .as_slice(),
+                        )
+                    };
+                    let vocab = g.vocab_size as usize;
+                    let expected_table_len = vocab.checked_mul(embed_dim).ok_or_else(|| {
+                        anyhow::anyhow!("embedding table size overflow for node {:?}", node.id)
+                    })?;
+                    if table.len() != expected_table_len {
+                        anyhow::bail!(
+                            "embedding table for node {:?} has {} values, expected {}",
+                            node.id,
+                            table.len(),
+                            expected_table_len
+                        );
                     }
+                    let mut out = Vec::with_capacity(idxs.len() * embed_dim);
+                    for &idx_f in idxs {
+                        if !idx_f.is_finite() || idx_f < 0.0 || idx_f.fract() != 0.0 {
+                            anyhow::bail!("invalid embedding index {idx_f} for node {:?}", node.id);
+                        }
+                        let idx = idx_f as usize;
+                        if idx >= vocab {
+                            anyhow::bail!(
+                                "embedding index {idx} is outside vocabulary size {vocab} for node {:?}",
+                                node.id
+                            );
+                        }
+                        let start = idx * embed_dim;
+                        out.extend_from_slice(&table[start..start + embed_dim]);
+                    }
+                    Activation::Host(out)
                 }
                 Op::Reduce(r) => {
                     // The IR builder uses `dim` as the *axis index* to
@@ -2795,7 +2837,14 @@ impl Engine {
                                 Activation::Host(run_argmax_cpu(s, row_size))
                             }
                         }
-                        _ => Activation::Host(s.to_vec()),
+                        smid_ir::ops::ReduceOp::Sum => {
+                            Activation::Host(vec![s.iter().copied().sum()])
+                        }
+                        smid_ir::ops::ReduceOp::Max => Activation::Host(vec![s
+                            .iter()
+                            .copied()
+                            .reduce(f32::max)
+                            .unwrap_or(f32::NEG_INFINITY)]),
                     }
                 }
                 Op::RotaryPositionEmbedding(rope) => {
@@ -3142,28 +3191,16 @@ impl Engine {
                         }
                     }
                 }
-                _ => {
-                    // Pass-through for unsupported ops in Phase 1.
-                    in0.clone()
+                Op::Contract(_) | Op::KvRead(_) | Op::KvWrite(_) | Op::Sample(_) => {
+                    anyhow::bail!(
+                        "runtime execution for {} node {:?} is not implemented",
+                        op_label(&node.op),
+                        node.id
+                    );
                 }
             };
 
-            let label: &'static str = match &node.op {
-                Op::MatMul(_) => "MatMul",
-                Op::Softmax(_) => "Softmax",
-                Op::Norm(_) => "Norm",
-                Op::Elementwise(_) => "Elementwise",
-                Op::BiasAdd(_) => "BiasAdd",
-                Op::LastDimSlice(_) => "LastDimSlice",
-                Op::Gather(_) => "Gather",
-                Op::Reduce(_) => "Reduce",
-                Op::RotaryPositionEmbedding(_) => "RotaryPositionEmbedding",
-                Op::KvRead(_) => "KvRead",
-                Op::KvWrite(_) => "KvWrite",
-                Op::Sample(_) => "Sample",
-                Op::Contract(_) => "Contract",
-                Op::Attention(_) => "Attention",
-            };
+            let label = op_label(&node.op);
             if tracing::enabled!(tracing::Level::DEBUG) {
                 // Per-node summary: lets `RUST_LOG=smid_runtime::engine=debug`
                 // localise where the signal dies during a real-model
@@ -4131,6 +4168,111 @@ mod tests {
                 .unwrap(),
             vec![2, 0]
         );
+    }
+
+    #[test]
+    fn generic_gather_reads_and_validates_its_table_input() {
+        use smid_ir::{
+            ir::{Node, NodeId},
+            ops::Gather,
+        };
+
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Gather(Gather {
+                    vocab_size: 3,
+                    embedding_dim: 2,
+                }),
+                inputs: vec![TensorId(0), TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        let engine = Engine::compile_cpu_fallback(&module).unwrap();
+        let table = vec![10.0, 11.0, 20.0, 21.0, 30.0, 31.0];
+        let output = engine
+            .run_module(&HashMap::from([
+                (TensorId(0), vec![2.0, 0.0]),
+                (TensorId(1), table.clone()),
+            ]))
+            .unwrap();
+        assert_eq!(output, vec![30.0, 31.0, 10.0, 11.0]);
+
+        let invalid_index = engine
+            .run_module(&HashMap::from([
+                (TensorId(0), vec![3.0]),
+                (TensorId(1), table.clone()),
+            ]))
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_index.contains("outside vocabulary size 3"));
+
+        let invalid_table = engine
+            .run_module(&HashMap::from([
+                (TensorId(0), vec![0.0]),
+                (TensorId(1), table[..5].to_vec()),
+            ]))
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_table.contains("has 5 values, expected 6"));
+    }
+
+    #[test]
+    fn sum_and_max_reductions_do_not_pass_input_through() {
+        use smid_ir::{
+            ir::{Node, NodeId},
+            ops::{Reduce, ReduceOp},
+        };
+
+        for (op, expected) in [(ReduceOp::Sum, 5.0), (ReduceOp::Max, 4.0)] {
+            let module = IrModule {
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+                nodes: vec![Node {
+                    id: NodeId(0),
+                    op: Op::Reduce(Reduce { dim: 0, op }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                }],
+            };
+            let engine = Engine::compile_cpu_fallback(&module).unwrap();
+            let output = engine
+                .run_module(&HashMap::from([(TensorId(0), vec![1.0, -2.0, 4.0, 2.0])]))
+                .unwrap();
+            assert_eq!(output, vec![expected]);
+        }
+    }
+
+    #[test]
+    fn unsupported_ir_ops_fail_instead_of_passing_input_through() {
+        use smid_ir::{
+            ir::{Node, NodeId},
+            ops::Contract,
+        };
+
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Contract(Contract {
+                    a_shape: vec![2],
+                    b_shape: vec![2],
+                    contract_dims: vec![(0, 0)],
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let engine = Engine::compile_cpu_fallback(&module).unwrap();
+        let error = engine
+            .run_module(&HashMap::from([(TensorId(0), vec![1.0, 2.0])]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("runtime execution for Contract"));
+        assert!(error.contains("not implemented"));
     }
 
     #[test]
