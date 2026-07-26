@@ -144,7 +144,6 @@ pub struct Scheduler {
     running: Vec<ScheduledRequest>,
     /// Per-request KV caches, parallel to `running`.
     caches: Vec<crate::engine::RequestKvCache>,
-    finished_caches: std::collections::HashMap<RequestId, crate::engine::RequestKvCache>,
     finished: std::collections::HashMap<RequestId, ScheduledRequest>,
     cache: PagedKvCache,
     next_id: u64,
@@ -159,7 +158,6 @@ impl Scheduler {
             queue: VecDeque::new(),
             running: Vec::new(),
             caches: Vec::new(),
-            finished_caches: std::collections::HashMap::new(),
             finished: std::collections::HashMap::new(),
             cache,
             next_id: 0,
@@ -288,8 +286,12 @@ impl Scheduler {
                         finish_reason: req.finish_reason.clone().unwrap_or_else(|| "stop".into()),
                     });
                 }
-                self.finished_caches.insert(req.id, kv_cache);
                 self.finished.insert(req.id, req);
+                // The output lives on `ScheduledRequest`; a completed
+                // request never needs its host/device KV cache again.
+                // Let `kv_cache` drop here instead of parking a second
+                // unbounded map of model-sized allocations.
+                drop(kv_cache);
             } else {
                 kept.push(req);
                 kept_caches.push(kv_cache);
@@ -599,33 +601,57 @@ impl Scheduler {
     }
 
     /// Number of requests parked in the `finished` map awaiting
-    /// `take_finished`. Tests + ops introspection: every parked request
-    /// still owns its per-request KV cache (host + device), so a
-    /// monotonically-growing count on a long-lived server is a sign
-    /// the stream/blocking handler isn't draining finished requests
-    /// (the bug behind the 67 GiB / 4.5x-model VRAM observation in
-    /// L4 run 6ebcf563 — `stream_response` used to ignore `_id` and
-    /// never call `take_finished`).
+    /// `take_finished`. KV caches are released as soon as requests are
+    /// parked, but a monotonically-growing output count still signals
+    /// that stream/blocking handlers are not draining completions.
     pub fn finished_count(&self) -> usize {
         self.finished.len()
     }
 
     /// Drain the generated tokens + finish reason for a completed
     /// request. Returns `None` if the request is unknown or not yet
-    /// finished. Used by `blocking_response` in the HTTP server.
-    /// Consumes the request entry (removes it from the parked
-    /// `finished` map). If the request was caught before `step()`
-    /// parked it, the tokens are drained from the running entry — that
-    /// entry will be picked up and dropped on the next step.
+    /// finished. Used by blocking and streaming HTTP responses.
+    ///
+    /// This removes the request and its KV cache immediately even when
+    /// the handler observes completion before the next scheduler tick.
+    /// Leaving an empty request in `running` would let `step()` park it
+    /// again after the response had already drained it.
     pub fn take_finished(&mut self, id: RequestId) -> Option<FinishedOutput> {
         if let Some(mut req) = self.finished.remove(&id) {
             let toks = std::mem::take(&mut req.generated);
             return Some((toks, req.finish_reason));
         }
-        let req = self.running.iter_mut().find(|r| r.id == id && r.finished)?;
+        let index = self
+            .running
+            .iter()
+            .position(|request| request.id == id && request.finished)?;
+        let mut req = self.running.remove(index);
+        let _cache = self.caches.remove(index);
+        for page in req.cache_pages.drain(..) {
+            self.cache.free(page);
+        }
         let toks = std::mem::take(&mut req.generated);
-        let reason = req.finish_reason.clone();
+        let reason = req.finish_reason;
         Some((toks, reason))
+    }
+
+    /// Cancel an in-flight or parked request and release every scheduler
+    /// and KV-cache resource it owns. Used when an SSE client disconnects
+    /// before generation reaches a terminal token.
+    pub fn cancel(&mut self, id: RequestId) -> bool {
+        if let Some(index) = self.queue.iter().position(|request| request.id == id) {
+            self.queue.remove(index);
+            return true;
+        }
+        if let Some(index) = self.running.iter().position(|request| request.id == id) {
+            let mut req = self.running.remove(index);
+            let _cache = self.caches.remove(index);
+            for page in req.cache_pages.drain(..) {
+                self.cache.free(page);
+            }
+            return true;
+        }
+        self.finished.remove(&id).is_some()
     }
 }
 
@@ -982,12 +1008,9 @@ mod tests {
 
     #[test]
     fn finished_count_tracks_drained_requests() {
-        // Regression guard for the 67 GiB / 4.5x-model VRAM leak in
-        // L4 run 6ebcf563: `stream_response` previously ignored `_id`
-        // and never called `take_finished`, so every streaming request
-        // parked forever in `self.finished` holding its `DeviceKvCache`.
-        // The lifecycle below (enqueue → step → finish → drain) is
-        // exactly what `stream_response` is now expected to do.
+        // Regression guard for abandoned completion records. Device KV
+        // is released when the request is parked; the HTTP layer still
+        // drains the generated output record afterward.
         let mut sched = Scheduler::new(SchedulerConfig {
             max_batch_size: 1,
             default_max_tokens: 2,
@@ -1003,9 +1026,8 @@ mod tests {
         assert!(sched.running[0].finished);
 
         // Step parks the finished request in `self.finished`. With the
-        // old stream_response, this is where it would stay FOREVER,
-        // leaking the kv_cache (and on a real GPU, ~3.75 GiB of
-        // device K+V per request at 32K context).
+        // old stream_response, this output would stay forever. KV
+        // allocations are now released at park time independently.
         let _ = sched.step();
         assert_eq!(
             sched.finished_count(),
@@ -1031,5 +1053,52 @@ mod tests {
         let drained_again = sched.take_finished(id);
         assert!(drained_again.is_none());
         assert_eq!(sched.finished_count(), 0);
+    }
+
+    #[test]
+    fn take_finished_before_parking_removes_request_immediately() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 1,
+            num_cache_pages: 1,
+            page_size: 1,
+        });
+        let (id, _) = sched.enqueue(dummy_request(false));
+        let _ = sched.step();
+        sched.running[0].max_tokens = 1;
+        sched.generate_tokens(&Batch::default(), &None);
+        assert!(sched.is_finished(id));
+
+        let output = sched.take_finished(id);
+        assert!(output.is_some());
+        assert!(sched.running.is_empty());
+        assert!(sched.caches.is_empty());
+        assert!(!sched.is_finished(id));
+
+        // The page was released immediately, so another request can
+        // be admitted without an intervening scheduler eviction tick.
+        let (next, _) = sched.enqueue(dummy_request(false));
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![next]);
+    }
+
+    #[test]
+    fn cancel_releases_running_request_resources() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 3,
+            num_cache_pages: 1,
+            page_size: 1,
+        });
+        let (id, _) = sched.enqueue(dummy_request(true));
+        let _ = sched.step();
+        assert!(sched.cancel(id));
+        assert!(sched.is_idle());
+        assert!(sched.caches.is_empty());
+        assert!(!sched.cancel(id));
+
+        let (next, _) = sched.enqueue(dummy_request(false));
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![next]);
     }
 }

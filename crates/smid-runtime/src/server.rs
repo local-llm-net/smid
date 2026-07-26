@@ -215,13 +215,14 @@ async fn chat_completions(
     State(state): State<Arc<Mutex<AppState>>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    let (sched_handle, tokenizer, chat_format, require_model_assets) = {
+    let (sched_handle, tokenizer, chat_format, require_model_assets, model_id) = {
         let state = state.lock().await;
         (
             state.scheduler.clone(),
             state.tokenizer.clone(),
             state.chat_format.clone(),
             state.require_model_assets,
+            state.model_id.clone(),
         )
     };
 
@@ -276,9 +277,9 @@ async fn chat_completions(
     };
 
     if let Some(rx) = rx {
-        stream_response(id.0, sched_handle, rx, tokenizer).await
+        stream_response(id.0, sched_handle, rx, tokenizer, model_id).await
     } else {
-        blocking_response(id.0, sched_handle, tokenizer).await
+        blocking_response(id.0, sched_handle, tokenizer, model_id).await
     }
 }
 
@@ -299,6 +300,7 @@ async fn blocking_response(
     id: u64,
     sched_handle: SchedulerHandle,
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    model_id: String,
 ) -> Response {
     loop {
         let done = {
@@ -351,7 +353,7 @@ async fn blocking_response(
     let response = ChatCompletionResponse {
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
         object: "chat.completion".into(),
-        model: "smid-model".into(),
+        model: model_id,
         choices: vec![Choice {
             index: 0,
             message: Message {
@@ -428,20 +430,12 @@ async fn stream_response(
     sched_handle: SchedulerHandle,
     mut rx: tokio::sync::mpsc::Receiver<StreamEvent>,
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    model_id: String,
 ) -> Response {
-    let model_id = "smid-model".to_string();
-    // RAII drain: when the stream generator ends (Done event seen) or the
-    // client drops the response early, this guard calls `take_finished(id)`
-    // so the scheduler drops the `ScheduledRequest` (and with it the
-    // per-request `DeviceKvCache` + host KV cache). Without this, every
-    // streaming request parks forever in `self.finished` and leaks its GPU
-    // memory — the bug behind the 67 GiB / 4.5x model size observation
-    // in L4 run 6ebcf563: ~3.75 GiB leaked per streaming request, 14
-    // requests = ~52 GiB on top of the 16.5 GiB bf16 weights.
-    //
-    // `take_finished` is idempotent (returns None if the request was
-    // already drained), so it's safe to call from both the normal-exit
-    // and the early-drop path.
+    let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    // Normal completion drains parked output. Early client disconnect
+    // cancels the still-running request so its KV pages and device cache
+    // are reclaimed instead of decoding invisibly to max_tokens.
     let drain = StreamDrainGuard {
         id: RequestId(id),
         sched: sched_handle.clone(),
@@ -457,7 +451,7 @@ async fn stream_response(
             match rx.recv().await {
                 Some(StreamEvent::Done { finish_reason }) => {
                     let chunk = ChatCompletionChunk {
-                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        id: completion_id.clone(),
                         object: "chat.completion.chunk".into(),
                         model: model_id.clone(),
                         choices: vec![ChunkChoice {
@@ -479,11 +473,10 @@ async fn stream_response(
                         tokenizer.as_deref(),
                     );
                     if delta_text.is_empty() {
-                        i += 1;
                         continue;
                     }
                     let chunk = ChatCompletionChunk {
-                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        id: completion_id.clone(),
                         object: "chat.completion.chunk".into(),
                         model: model_id.clone(),
                         choices: vec![ChunkChoice {
@@ -512,18 +505,14 @@ async fn stream_response(
         // Normal exit (Done seen OR sender closed): explicitly drain
         // before the RAII guard's drop runs, so the await is awaited
         // (the guard's drop is sync; awaiting in drop is not possible).
-        drain.drain_now().await;
+        drain.finish_or_cancel().await;
     };
 
     Sse::new(stream).into_response()
 }
 
-/// RAII guard that drains a finished streaming request from the
-/// scheduler's `finished` map when the response stream is dropped
-/// (normal completion, client disconnect, or handler error). The drop
-/// path is sync, so the actual await lives in [`StreamDrainGuard::drain_now`]
-/// — called from the stream generator's normal-exit branch — and the
-/// `Drop` impl is a no-op safety net for the early-disconnect case.
+/// RAII guard that drains normally completed streams and cancels requests
+/// whose clients disconnect early.
 struct StreamDrainGuard {
     id: RequestId,
     sched: SchedulerHandle,
@@ -531,18 +520,20 @@ struct StreamDrainGuard {
 }
 
 impl StreamDrainGuard {
-    async fn drain_now(&self) {
+    async fn finish_or_cancel(&self) {
         if self.drained.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
         let mut sched = self.sched.lock().await;
-        let _ = sched.take_finished(self.id);
+        if sched.take_finished(self.id).is_none() {
+            let _ = sched.cancel(self.id);
+        }
     }
 }
 
 impl Drop for StreamDrainGuard {
     fn drop(&mut self) {
-        // The normal-exit path already awaited `drain_now`; this Drop is
+        // The normal-exit path already awaited `finish_or_cancel`; this Drop is
         // a best-effort fallback for the early-disconnect case (client
         // hangs up before the stream's Done event). The async work
         // can't be awaited here, but we at least *try*: spawn a one-
@@ -559,7 +550,7 @@ impl Drop for StreamDrainGuard {
         let sched = self.sched.clone();
         tokio::spawn(async move {
             let mut s = sched.lock().await;
-            let _ = s.take_finished(id);
+            let _ = s.cancel(id);
         });
     }
 }
