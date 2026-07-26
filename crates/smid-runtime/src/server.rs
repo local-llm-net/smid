@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::api::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, Choice, ChunkChoice,
-    DeltaMessage, Message, ModelInfo, ModelsResponse, ValidateFingerprintRequest,
+    DeltaMessage, Message, ModelInfo, ModelsResponse, Usage, ValidateFingerprintRequest,
     ValidateFingerprintResponse,
 };
 use crate::chat_template::ChatFormat;
@@ -421,6 +421,8 @@ async fn blocking_response(
                 tokens: Vec::new(),
                 finish_reason: None,
                 error: Some("completed request output was unavailable".into()),
+                prompt_tokens: 0,
+                completion_tokens: 0,
             })
     };
     if let Some(error) = output.error {
@@ -471,6 +473,13 @@ async fn blocking_response(
             },
             finish_reason: Some(finish),
         }],
+        usage: Usage {
+            prompt_tokens: output.prompt_tokens,
+            completion_tokens: output.completion_tokens,
+            total_tokens: output
+                .prompt_tokens
+                .saturating_add(output.completion_tokens),
+        },
     };
 
     Json(response).into_response()
@@ -558,7 +567,11 @@ async fn stream_response(
         let mut i = 0u32;
         loop {
             match rx.recv().await {
-                Some(StreamEvent::Done { finish_reason }) => {
+                Some(StreamEvent::Done {
+                    finish_reason,
+                    completion_tokens,
+                    prompt_tokens,
+                }) => {
                     let chunk = ChatCompletionChunk {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk".into(),
@@ -568,6 +581,11 @@ async fn stream_response(
                             delta: DeltaMessage { role: None, content: None },
                             finish_reason: Some(finish_reason),
                         }],
+                        usage: Some(Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                        }),
                     };
                     if let Ok(json) = serde_json::to_string(&chunk) {
                         yield Ok::<_, std::convert::Infallible>(Event::default().data(json));
@@ -609,6 +627,7 @@ async fn stream_response(
                             },
                             finish_reason: None,
                         }],
+                        usage: None,
                     };
                     if let Ok(json) = serde_json::to_string(&chunk) {
                         yield Ok::<_, std::convert::Infallible>(Event::default().data(json));

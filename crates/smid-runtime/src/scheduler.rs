@@ -42,6 +42,10 @@ pub enum StreamEvent {
     Done {
         /// Reason mirrored from the request's final `finish_reason`.
         finish_reason: String,
+        /// Exact number of model tokens generated for this request.
+        completion_tokens: u32,
+        /// Encoded prompt length.
+        prompt_tokens: u32,
     },
     /// Inference failed. This is terminal and must not be represented as
     /// generated model text.
@@ -311,6 +315,8 @@ impl Scheduler {
                                 .finish_reason
                                 .clone()
                                 .unwrap_or_else(|| "stop".into()),
+                            completion_tokens: req.tokens_generated,
+                            prompt_tokens: req.prompt_tokens.len() as u32,
                         },
                     };
                     let _ = tx.send(event);
@@ -681,6 +687,8 @@ impl Scheduler {
                 tokens: toks,
                 finish_reason: req.finish_reason,
                 error: req.error,
+                prompt_tokens: req.prompt_tokens.len() as u32,
+                completion_tokens: req.tokens_generated,
             });
         }
         let index = self
@@ -698,6 +706,8 @@ impl Scheduler {
             tokens: toks,
             finish_reason: reason,
             error: req.error,
+            prompt_tokens: req.prompt_tokens.len() as u32,
+            completion_tokens: req.tokens_generated,
         })
     }
 
@@ -741,6 +751,10 @@ pub struct FinishedOutput {
     pub finish_reason: Option<String>,
     /// Terminal inference diagnostic when generation failed.
     pub error: Option<String>,
+    /// Encoded prompt length.
+    pub prompt_tokens: u32,
+    /// Exact number of model tokens generated.
+    pub completion_tokens: u32,
 }
 
 /// Shared scheduler handle used by the HTTP server.
@@ -999,8 +1013,14 @@ mod tests {
             }
         }
         match &events[3] {
-            StreamEvent::Done { finish_reason } => {
+            StreamEvent::Done {
+                finish_reason,
+                completion_tokens,
+                prompt_tokens,
+            } => {
                 assert_eq!(finish_reason, "length");
+                assert_eq!(*completion_tokens, 3);
+                assert_eq!(*prompt_tokens, 0);
             }
             other => panic!("expected Done last, got {other:?}"),
         }
@@ -1056,7 +1076,11 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            StreamEvent::Done { finish_reason } if finish_reason == "stop"
+            StreamEvent::Done {
+                finish_reason,
+                completion_tokens: 2,
+                prompt_tokens: 0,
+            } if finish_reason == "stop"
         ));
     }
 
