@@ -33,16 +33,42 @@ pub fn capture(
     inputs: &HashMap<TensorId, Vec<f32>>,
     module_hash: impl Into<String>,
 ) -> Result<ModuleFingerprint> {
+    let dev = engine.cuda_dev();
+    capture_with(engine, inputs, module_hash, |out| {
+        out.host_vec(dev.as_ref())
+    })
+}
+
+fn capture_with<F>(
+    engine: &Engine,
+    inputs: &HashMap<TensorId, Vec<f32>>,
+    module_hash: impl Into<String>,
+    mut read_output: F,
+) -> Result<ModuleFingerprint>
+where
+    F: FnMut(&smid_runtime::engine::Activation) -> Result<Vec<f32>>,
+{
     let mut fp = ModuleFingerprint::new(module_hash);
     // The observer receives `&Activation` (host or device). The flag-off
     // L2 path keeps every activation host-resident, so `host_vec` is a
     // cheap clone with no device touch; on a GPU box with
     // `SMID_DEVICE_ACTIVATIONS=1` it dtohs once per node for hashing.
-    let dev = engine.cuda_dev();
+    let mut capture_error = None;
     engine.run_module_with_observer(inputs, &engine.weights.clone(), |node_id, op_kind, out| {
-        let bytes = out.host_vec(dev.as_ref()).unwrap_or_default();
-        fp.push(NodeFingerprint::from_output(node_id.0, op_kind, &bytes));
+        if capture_error.is_some() {
+            return;
+        }
+        match read_output(out) {
+            Ok(bytes) => fp.push(NodeFingerprint::from_output(node_id.0, op_kind, &bytes)),
+            Err(error) => {
+                capture_error =
+                    Some(error.context(format!("capture output for {op_kind} node {}", node_id.0)));
+            }
+        }
     })?;
+    if let Some(error) = capture_error {
+        return Err(error);
+    }
     Ok(fp)
 }
 
@@ -547,6 +573,23 @@ mod tests {
         assert_eq!(fp.nodes[1].op_kind, "MatMul");
         // Identity × identity × input = input → all rows have head[0]=1.
         assert!((fp.nodes[1].head[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn capture_propagates_observer_read_failures() {
+        let m = two_layer();
+        let mut engine = Engine::compile_cpu_fallback(&m).unwrap();
+        engine.weights.insert("W0".into(), identity(4));
+        engine.weights.insert("W1".into(), identity(4));
+        let inputs = HashMap::from([(TensorId(0), vec![1.0, 2.0, 3.0, 4.0])]);
+
+        let error = capture_with(&engine, &inputs, module_hash(&m), |_| {
+            anyhow::bail!("simulated dtoh failure")
+        })
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("capture output for MatMul node 0"));
+        assert!(error.contains("simulated dtoh failure"));
     }
 
     #[test]
