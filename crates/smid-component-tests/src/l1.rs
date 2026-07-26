@@ -641,6 +641,20 @@ impl KernelCase {
         }
     }
 
+    /// Softmax stress case with more rows than the normalized width and every
+    /// input negative. This catches CUDA code that mistakes `dim` for the row
+    /// count or bit-casts negative floats through integer `atomicMax`.
+    pub fn softmax_all_negative(rows: usize, dim: usize, seed: u64) -> Self {
+        let mut case = Self::softmax(rows, dim, seed);
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let x = (0..rows * dim)
+            .map(|_| -1.0 - rng.f32() * 8.0)
+            .collect::<Vec<_>>();
+        case.name = format!("softmax-negative-{rows}x{dim}-seed{seed}");
+        case.input_bytes = f32_slice_to_bytes(&x);
+        case
+    }
+
     /// Row-wise greedy argmax over a `(rows, dim)` logits tensor. A dummy
     /// first module input carries the runtime row count while the real logits
     /// are the second input, matching model execution where token IDs define
@@ -1406,10 +1420,11 @@ mod tests {
         let cases = vec![
             KernelCase::softmax(2, 32, 51),
             KernelCase::softmax(4, 64, 52),
+            KernelCase::softmax_all_negative(33, 16, 53),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 2);
-        assert_eq!(report.passed, 2);
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 3);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -1506,6 +1521,7 @@ mod tests {
             KernelCase::elementwise_add(32, 44),
             KernelCase::elementwise_mul(32, 45),
             KernelCase::softmax(2, 32, 51),
+            KernelCase::softmax_all_negative(33, 16, 52),
             KernelCase::argmax(4, 257, 53),
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
@@ -1513,8 +1529,8 @@ mod tests {
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 16);
-        assert_eq!(report.passed, 16);
+        assert_eq!(report.total, 17);
+        assert_eq!(report.passed, 17);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

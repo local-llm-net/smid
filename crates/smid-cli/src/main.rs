@@ -2115,6 +2115,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         KernelCase::elementwise_gelu(32, 13),
         // Softmax — expf on the device path (looser 1e-4 tol).
         KernelCase::softmax(4, 16, 14),
+        // More rows than width plus all-negative values catches incomplete
+        // row coverage and float-ordering mistakes in the max reduction.
+        KernelCase::softmax_all_negative(33, 16, 19),
         // Greedy sampling boundary — keep logits on device and return only
         // one argmax index per row. 257 exercises a non-warp-aligned
         // vocabulary width; four rows exercise batched decode.
@@ -4107,7 +4110,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 18);
+        assert_eq!(cases.len(), 19);
         assert_eq!(
             cases
                 .iter()
@@ -4119,6 +4122,13 @@ mod onstart_tests {
             cases
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE)
+                .count(),
+            2
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_SOFTMAX)
                 .count(),
             2
         );
