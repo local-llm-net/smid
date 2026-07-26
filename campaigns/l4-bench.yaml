@@ -113,4 +113,4 @@ smid_model_key:  "artifacts/model-weights/a0/a0526090f4123f3e9c4bd5c6c5ad149db9c
 # tokens and 0 MMLU under that lane. Matmul fusion is also absent because the
 # current fused epilogue accepts f32 weights only and cannot fire on this
 # bf16-weight configuration.
-runtime_env: ["SMID_BF16_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]
+runtime_env: ["SMID_REQUIRE_CUDA=1", "SMID_BF16_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1"]

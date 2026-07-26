@@ -215,6 +215,12 @@ fn device_activations() -> bool {
         .unwrap_or(false)
 }
 
+fn cuda_required() -> bool {
+    std::env::var("SMID_REQUIRE_CUDA")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
 /// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
 /// kernel. Off by default: the engine dispatches each folded node
 /// per-node (the validated path — per-node symbols are always emitted).
@@ -507,6 +513,11 @@ impl Engine {
                 return Ok(engine);
             }
             Err(e) => {
+                if cuda_required() {
+                    anyhow::bail!(
+                        "SMID_REQUIRE_CUDA=1 but CUDA engine initialization failed: {e:#}"
+                    );
+                }
                 tracing::warn!(
                     "CUDA compile path failed: {}. Falling back to CPU reference.",
                     e

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     extract::State,
     response::{sse::Event, IntoResponse, Response, Sse},
@@ -49,17 +49,17 @@ pub struct AppState {
 /// Phase 1: loads the `.smid` binary, compiles an Engine, starts the
 /// scheduler loop with real forward passes, and serves the OpenAI-compatible API.
 pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive>) -> Result<()> {
-    let (archive, model_id, kernel_count, weight_count) = match binary {
+    let (model_id, kernel_count, weight_count) = match binary {
         Some(ref b) => {
             let meta = b.metadata();
             let id = meta.model_name.to_string();
             let k = meta.kernel_entries.len();
             let w = meta.weight_entries.len();
-            (Some(id.clone()), id, k, w)
+            (id, k, w)
         }
         None => {
             warn!("no .smid binary provided; serving in stub mode");
-            (None, "smid-stub".to_string(), 0, 0)
+            ("smid-stub".to_string(), 0, 0)
         }
     };
 
@@ -103,24 +103,20 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
         warn!("no chat_template; messages will be joined with newlines");
     }
 
-    // Build an Engine from the binary (cpu fallback if no GPU).
-    let engine: Option<Arc<Engine>> = match archive
-        .as_ref()
-        .and_then(|id| binary.as_ref().map(|b| (id, b)))
-    {
-        Some((_, b)) => match Engine::from_binary(b) {
-            Ok(e) => {
-                info!("engine compiled: {} kernels available", e.num_kernels());
-                Some(Arc::new(e))
-            }
-            Err(e) => {
-                warn!(
-                    "failed to compile engine from binary: {}. using stub mode.",
-                    e
-                );
-                None
-            }
-        },
+    // A supplied binary must produce a real engine or the server must fail to
+    // start. Stub mode is reserved for an explicit `binary: None`; silently
+    // serving placeholders after artifact/CUDA initialization failure makes
+    // health checks and benchmark telemetry dishonest.
+    let engine: Option<Arc<Engine>> = match binary.as_ref() {
+        Some(model) => {
+            let engine = Engine::from_binary(model).context("initialize engine from binary")?;
+            info!(
+                "engine compiled: target={:?}, {} kernels available",
+                engine.target(),
+                engine.num_kernels()
+            );
+            Some(Arc::new(engine))
+        }
         None => None,
     };
 
@@ -535,6 +531,16 @@ mod tests {
     #[tokio::test]
     async fn health_ok() {
         let _ = health().await;
+    }
+
+    #[tokio::test]
+    async fn supplied_invalid_binary_fails_instead_of_serving_stub() {
+        let archive = smid_ir::binary::SmidBinaryArchive::empty();
+        let error = serve("127.0.0.1:0", Some(archive))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("initialize engine from binary"));
     }
 
     /// Build a minimal ByteLevel BPE tokenizer that maps each byte 33..=126
