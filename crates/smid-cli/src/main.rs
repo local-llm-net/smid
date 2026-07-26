@@ -2088,6 +2088,10 @@ async fn cmd_component_tests_kernels(upload_on_failure: bool, run_id: String) ->
         KernelCase::softmax(4, 16, 14),
         // Attention — the flash-attention device path + device K/V cache.
         KernelCase::attention_mha(2, 8, 4, 15),
+        // Attention growth — crosses the lazy 16-row device allocation.
+        // Distinct per-step K/V rows make failure to preserve old rows
+        // observable in the final reference comparison.
+        KernelCase::attention_gqa(4, 2, 8, 20, 16),
         // Fused MatMul→SiLU — the re-enabled (MatMul, Elementwise) fusion.
         // Launches `smid_fused_<head>` under SMID_FUSED_MATMUL=1; per-node
         // matmul+silu otherwise. m=1 is the decode shape (the hardest case

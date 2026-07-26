@@ -93,6 +93,8 @@ pub mod tag {
     pub const KERNEL_CONTRACT_ND: &str = "kernel:contract-nd";
     /// `kernel:softmax`
     pub const KERNEL_SOFTMAX: &str = "kernel:softmax";
+    /// `kernel:attention`
+    pub const KERNEL_ATTENTION: &str = "kernel:attention";
     /// `kernel:norm`
     pub const KERNEL_NORM: &str = "kernel:norm";
     /// `kernel:rope`
@@ -146,6 +148,7 @@ pub mod tag {
         KERNEL_CONTRACT_1D,
         KERNEL_CONTRACT_ND,
         KERNEL_SOFTMAX,
+        KERNEL_ATTENTION,
         KERNEL_NORM,
         KERNEL_ROPE,
         KERNEL_GATHER,

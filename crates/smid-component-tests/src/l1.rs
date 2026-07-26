@@ -586,8 +586,9 @@ impl KernelCase {
     // Attention (MHA + GQA, with KV cache, causal via the cache's
     // append-then-attend semantics). Standalone `Op::Attention` module
     // with three inputs (Q, K, V). The verifier runs the module
-    // `num_steps` times through `run_module_with_kv_cache` (feeding the
-    // same Q/K/V each step) to build a KV history, then compares the
+    // `num_steps` times through `run_module_with_kv_cache`, varying K/V
+    // deterministically each step to make cache-history loss observable,
+    // then compares the
     // final step's output against `reference::attention_step` which
     // accumulates the same history. Tolerance `atol=1e-3, rtol=1e-3` —
     // attention chains softmax (exp/sum) with a weighted sum over
@@ -645,7 +646,7 @@ impl KernelCase {
                 head_dim
             ),
             op_kind: "Attention".into(),
-            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
             shape: vec![
                 num_heads as u32,
                 num_kv_heads as u32,
@@ -704,6 +705,20 @@ fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
 fn bytes_to_f32_vec(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Deterministically vary an attention K/V input for one cache-building step.
+///
+/// Distinct history rows are important here: if every K/V row were identical,
+/// a broken device-cache growth copy could still produce a plausible final
+/// output. Keeping the derivation from a single captured base tensor also makes
+/// reproducers compact and deterministic.
+fn attention_history_row(base: &[f32], step: u32, slope: f32) -> Vec<f32> {
+    let step = step as f32;
+    base.iter()
+        .enumerate()
+        .map(|(i, &x)| x + step * (slope + (i % 7) as f32 * 0.001))
         .collect()
 }
 
@@ -899,8 +914,23 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             let steps = case.num_kv_steps.max(1);
             let mut cache = RequestKvCache::new();
             let mut last = Vec::new();
-            for _ in 0..steps {
-                last = engine.run_module_with_kv_cache(&inputs, case.position, &mut cache)?;
+            let base_k = inputs
+                .get(&case.module.inputs[2])
+                .expect("attention K input");
+            let base_v = inputs
+                .get(&case.module.inputs[3])
+                .expect("attention V input");
+            for step in 0..steps {
+                let mut step_inputs = inputs.clone();
+                step_inputs.insert(
+                    case.module.inputs[2],
+                    attention_history_row(base_k, step, 0.015),
+                );
+                step_inputs.insert(
+                    case.module.inputs[3],
+                    attention_history_row(base_v, step, -0.010),
+                );
+                last = engine.run_module_with_kv_cache(&step_inputs, case.position, &mut cache)?;
             }
             last
         }
@@ -1018,19 +1048,21 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             let q = bytes_to_f32_vec(&case.extra_input_bytes[0]);
             let k = bytes_to_f32_vec(&case.extra_input_bytes[1]);
             let v = bytes_to_f32_vec(&case.extra_input_bytes[2]);
-            // Mirror the engine: append the same K/V each step and
-            // attend over the accumulated history. The final step's
-            // output is the compared tensor.
+            // Mirror the engine: append the same deterministic sequence of
+            // distinct K/V rows and attend over the accumulated history. The
+            // final step's output is the compared tensor.
             let mut layer = reference::RefKvLayer::default();
             let mut last = Vec::new();
-            for _ in 0..steps.max(1) {
+            for step in 0..steps.max(1) {
+                let step_k = attention_history_row(&k, step as u32, 0.015);
+                let step_v = attention_history_row(&v, step as u32, -0.010);
                 last = reference::attention_step(
                     num_heads,
                     num_kv_heads,
                     head_dim,
                     &q,
-                    &k,
-                    &v,
+                    &step_k,
+                    &step_v,
                     &mut layer,
                 );
             }
@@ -1169,13 +1201,16 @@ mod tests {
     fn attention_cases_pass_on_cpu_path() {
         // MHA: 4 heads, head_dim 32, 3 cache steps.
         // GQA: 8 Q heads share 2 KV heads (group=4), head_dim 32, 4 steps.
+        // Growth: 20 steps crosses the device cache's 16-row initial
+        // allocation and verifies that distinct historical rows survive.
         let cases = vec![
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
+            KernelCase::attention_gqa(4, 2, 8, 20, 63),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 2);
-        assert_eq!(report.passed, 2);
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 3);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -1213,10 +1248,11 @@ mod tests {
             KernelCase::softmax(2, 32, 51),
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
+            KernelCase::attention_gqa(4, 2, 8, 20, 63),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 13);
-        assert_eq!(report.passed, 13);
+        assert_eq!(report.total, 14);
+        assert_eq!(report.passed, 14);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
