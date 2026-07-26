@@ -336,7 +336,13 @@ impl Scheduler {
                 }
 
                 // Phase 1: prefill (per-request).
-                for idx in 0..n_running {
+                // A successful prefill already computes the first completion
+                // token. Emit it in this scheduler tick and exclude that
+                // request from decode until the next tick. The old path set
+                // `last_token_id` and immediately decoded it below, silently
+                // dropping token 1 from every response.
+                let mut just_prefilled = vec![false; n_running];
+                for (idx, was_prefilled) in just_prefilled.iter_mut().enumerate() {
                     if self.running[idx].finished {
                         continue;
                     }
@@ -346,29 +352,46 @@ impl Scheduler {
                         let prompt_tokens = self.running[idx].prompt_tokens.clone();
                         let is_sp = self.running[idx].sampling.is_sampling();
                         let kv = &mut self.caches[idx];
-                        match eng.run_module_prefill_with_kv_cache(&prompt_tokens, 0, kv) {
-                            Ok(logits) if !logits.is_empty() => {
-                                let next = if is_sp {
-                                    let s = self.running[idx].sampling.clone();
-                                    crate::sampling::sample(&logits, &s, &mut self.running[idx].rng)
-                                } else {
-                                    crate::sampling::greedy_argmax(&logits)
-                                };
-                                self.running[idx].last_token_id = next;
-                            }
-                            Ok(_) => warn!("prefill empty for {:?}", self.running[idx].id),
-                            Err(e) => {
-                                warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
-                                let mut last = self.running[idx].last_token_id;
-                                for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                                    match run_one_step(eng, tok, pos as u32, &mut self.caches[idx])
-                                    {
-                                        Ok((next, _)) => last = next,
-                                        Err(_) => break,
-                                    }
+                        let first_completion =
+                            match eng.run_module_prefill_with_kv_cache(&prompt_tokens, 0, kv) {
+                                Ok(logits) if !logits.is_empty() => {
+                                    let next = if is_sp {
+                                        let s = self.running[idx].sampling.clone();
+                                        crate::sampling::sample(
+                                            &logits,
+                                            &s,
+                                            &mut self.running[idx].rng,
+                                        )
+                                    } else {
+                                        crate::sampling::greedy_argmax(&logits)
+                                    };
+                                    Some(next)
                                 }
-                                self.running[idx].last_token_id = last;
-                            }
+                                Ok(_) => {
+                                    warn!("prefill empty for {:?}", self.running[idx].id);
+                                    None
+                                }
+                                Err(e) => {
+                                    warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
+                                    let mut last = None;
+                                    for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                                        match run_one_step(
+                                            eng,
+                                            tok,
+                                            pos as u32,
+                                            &mut self.caches[idx],
+                                        ) {
+                                            Ok((next, _)) => last = Some(next),
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    last
+                                }
+                            };
+                        if let Some(next) = first_completion {
+                            self.running[idx].last_token_id = next;
+                            generated.push((idx, (next, next.to_string())));
+                            *was_prefilled = true;
                         }
                         self.running[idx].prefill_done = true;
                     }
@@ -376,11 +399,8 @@ impl Scheduler {
 
                 // Phase 2: batched decode.
                 let batch_indices: Vec<usize> = (0..n_running)
-                    .filter(|&i| !self.running[i].finished)
+                    .filter(|&i| !self.running[i].finished && !just_prefilled[i])
                     .collect();
-                if batch_indices.is_empty() {
-                    return;
-                }
 
                 if batch_indices.len() == 1 {
                     let idx = batch_indices[0];
@@ -412,7 +432,7 @@ impl Scheduler {
                         }
                     };
                     generated.push((idx, result));
-                } else {
+                } else if batch_indices.len() > 1 {
                     // True batched decode: m=N matmul, shared weight reads.
                     let token_ids: Vec<u32> = batch_indices
                         .iter()
@@ -636,6 +656,11 @@ fn run_one_step_sample(
 mod tests {
     use super::*;
     use crate::api::Message;
+    use smid_ir::{
+        ir::{IrModule, Node, NodeId},
+        ops::{DType, Gather, MatMul, Op, Reduce, ReduceOp},
+        TensorId,
+    };
 
     fn dummy_request(stream: bool) -> ChatCompletionRequest {
         ChatCompletionRequest {
@@ -766,6 +791,82 @@ mod tests {
             }
             other => panic!("expected Done last, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn prefill_emits_first_completion_before_decode() {
+        // token 0 embeds as +1, so the LM head selects token 2. Token 2
+        // embeds as -1, so the following decode selects token 0. This makes
+        // a one-token shift observable: the historical bug emitted 0 first.
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Gather(Gather {
+                        vocab_size: 3,
+                        embedding_dim: 1,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 3,
+                        k: 1,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("lm_head.weight".into()),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Reduce(Reduce {
+                        dim: 1,
+                        op: ReduceOp::Argmax,
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let mut engine = crate::engine::Engine::compile_cpu_fallback(&module).unwrap();
+        engine
+            .weights
+            .insert("model.embed_tokens.weight".into(), vec![1.0, 0.0, -1.0]);
+        engine
+            .weights
+            .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
+        let engine = Some(std::sync::Arc::new(engine));
+
+        let mut request = dummy_request(false);
+        request.max_tokens = Some(2);
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 2,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        sched.enqueue_with_prompt(request, vec![0]);
+        let batch = sched.step();
+
+        sched.generate_tokens(&batch, &engine);
+        assert_eq!(sched.running[0].generated, vec![(2, "2".into())]);
+        assert_eq!(sched.running[0].tokens_generated, 1);
+
+        sched.generate_tokens(&batch, &engine);
+        assert_eq!(
+            sched.running[0].generated,
+            vec![(2, "2".into()), (0, "0".into())]
+        );
+        assert_eq!(sched.running[0].tokens_generated, 2);
     }
 
     #[test]

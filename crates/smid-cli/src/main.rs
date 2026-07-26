@@ -2683,6 +2683,115 @@ async fn cmd_component_tests_compare_hf(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackedWeight {
+    name: String,
+    /// Checkpoint-native tensor order. Hugging Face linear weights are
+    /// `[out_features, in_features]`, i.e. `[n, k]` for our MatMul IR.
+    shape: Vec<u32>,
+}
+
+impl PackedWeight {
+    fn element_count(&self) -> Result<usize> {
+        self.shape.iter().try_fold(1usize, |count, &dim| {
+            count
+                .checked_mul(dim as usize)
+                .with_context(|| format!("weight {} element count overflow", self.name))
+        })
+    }
+
+    fn bf16_byte_size(&self) -> Result<u64> {
+        let elements = u64::try_from(self.element_count()?)
+            .with_context(|| format!("weight {} is too large", self.name))?;
+        elements
+            .checked_mul(2)
+            .with_context(|| format!("weight {} byte size overflow", self.name))
+    }
+}
+
+fn packed_weight_plan(module: &smid_ir::IrModule) -> Result<Vec<PackedWeight>> {
+    use smid_ir::ops::Op;
+
+    let mut plan = Vec::new();
+    let mut known_shapes = std::collections::HashMap::<String, Vec<u32>>::new();
+    let mut add = |name: &str, shape: Vec<u32>| -> Result<()> {
+        if let Some(previous) = known_shapes.get(name) {
+            if previous != &shape {
+                anyhow::bail!(
+                    "weight {name} is required with conflicting shapes {previous:?} and {shape:?}"
+                );
+            }
+            return Ok(());
+        }
+        known_shapes.insert(name.to_string(), shape.clone());
+        plan.push(PackedWeight {
+            name: name.to_string(),
+            shape,
+        });
+        Ok(())
+    };
+
+    for node in &module.nodes {
+        match &node.op {
+            Op::MatMul(m) if m.b_is_weight => {
+                let name = m.weight_name.as_deref().with_context(|| {
+                    format!(
+                        "weighted MatMul node {:?} has no checkpoint tensor name",
+                        node.id
+                    )
+                })?;
+                add(name, vec![m.n, m.k])?;
+            }
+            Op::Norm(n) => {
+                if let Some(name) = n.gamma_name.as_deref() {
+                    let dim = *n.normalized_shape.last().unwrap_or(&1);
+                    add(name, vec![dim])?;
+                }
+            }
+            Op::BiasAdd(b) => add(&b.bias_name, vec![b.dim])?,
+            Op::Gather(g) => add(
+                "model.embed_tokens.weight",
+                vec![g.vocab_size, g.embedding_dim],
+            )?,
+            _ => {}
+        }
+    }
+    Ok(plan)
+}
+
+fn validate_packed_weight_metadata(
+    plan: &[PackedWeight],
+    metas: &[smid_ingest::checkpoint::TensorMeta],
+) -> Result<()> {
+    for required in plan {
+        let meta = metas
+            .iter()
+            .find(|meta| meta.name == required.name)
+            .with_context(|| {
+                format!(
+                    "required checkpoint tensor '{}' is missing; refusing to emit a synthetic model",
+                    required.name
+                )
+            })?;
+        if meta.shape != required.shape {
+            anyhow::bail!(
+                "checkpoint tensor '{}' has shape {:?}, expected {:?}; refusing to emit a corrupt model",
+                required.name,
+                meta.shape,
+                required.shape
+            );
+        }
+        if !meta.supports_bf16_packing() {
+            anyhow::bail!(
+                "checkpoint tensor '{}' has unsupported dtype {:?}; expected BF16, F16, or F32",
+                required.name,
+                meta.dtype
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_compile(
     checkpoint: PathBuf,
     target: String,
@@ -2706,6 +2815,20 @@ async fn cmd_compile(
         module.inputs.len(),
         module.outputs.len(),
         module.nodes.len()
+    );
+
+    // Validate every required checkpoint tensor before analysis or CUDA
+    // codegen does expensive work. Missing, malformed, and unsupported
+    // tensors are hard errors: a compiler must never substitute synthetic
+    // values into a deployable model.
+    let packed_weights = packed_weight_plan(&module)?;
+    tracing::info!("memory-mapping safetensors shards");
+    let ckpt_cache = smid_ingest::checkpoint::CheckpointCache::open(&checkpoint)
+        .with_context(|| format!("open checkpoint cache at {}", checkpoint.display()))?;
+    validate_packed_weight_metadata(&packed_weights, ckpt_cache.metas())?;
+    tracing::info!(
+        "checkpoint preflight passed for {} packed tensors",
+        packed_weights.len()
     );
 
     // 2. Analyze → AnalysisBundle + collect weights for constant-folding.
@@ -2917,98 +3040,34 @@ async fn cmd_compile(
     //   [32+payload_len..]      raw_data: IR + weights + kernels
     let ir_bytes = smid_ir::archive::serialize(&module)?;
     let ir_size = ir_bytes.len() as u64;
-    use smid_ir::ops::Op;
-
-    // First pass (no I/O): walk the module and fill in every
+    // First pass (no I/O): walk the canonical weight plan and fill in every
     // WeightEntry / KernelEntry with its raw_data-relative offset
-    // and size, computed from `n * k * 4` (or kernel file size).
+    // and size (plus each kernel file size).
     // Once these are populated, the rkyv payload size is fixed —
     // we don't need to know the weight bytes to encode the metadata.
     smid_binary.ir_offset = 0;
     smid_binary.ir_size = ir_size;
     let mut weight_offset = ir_size;
     let weight_data_offset = weight_offset;
-    let mut packed_names = std::collections::HashSet::<String>::new();
     // Weights land in the .smid binary as bf16 (`u16` LE bits), 2
     // bytes per element. Mistral-7B drops from a 29 GB f32 file to
     // ~14 GB, matching the source safetensors size — and the engine's
     // bf16 matmul kernel consumes bf16 weights directly anyway, so
     // there's no precision drop vs the previous f32 pipeline (the
     // f32 form was already being rounded to bf16 at GPU upload time).
-    let record_entry =
-        |name: &str,
-         shape: Vec<u32>,
-         byte_size: u64,
-         smid_binary: &mut smid_ir::binary::SmidBinary,
-         weight_offset: &mut u64,
-         packed_names: &mut std::collections::HashSet<String>| {
-            if packed_names.contains(name) {
-                return;
-            }
-            smid_binary
-                .weight_entries
-                .push(smid_ir::binary::WeightEntry {
-                    name: name.to_string(),
-                    hash: [0u8; 32],
-                    shape,
-                    dtype: smid_ir::ops::DType::Bf16,
-                    offset: *weight_offset,
-                    size: byte_size,
-                });
-            *weight_offset += byte_size;
-            packed_names.insert(name.to_string());
-        };
-    for node in &module.nodes {
-        match &node.op {
-            Op::MatMul(m) if m.b_is_weight => {
-                if let Some(wn) = m.weight_name.as_ref() {
-                    let size = (m.k as u64) * (m.n as u64) * 2;
-                    record_entry(
-                        wn,
-                        vec![m.k, m.n],
-                        size,
-                        &mut smid_binary,
-                        &mut weight_offset,
-                        &mut packed_names,
-                    );
-                }
-            }
-            Op::Norm(n) => {
-                if let Some(gn) = n.gamma_name.as_ref() {
-                    let dim = *n.normalized_shape.last().unwrap_or(&1) as u64;
-                    record_entry(
-                        gn,
-                        vec![dim as u32],
-                        dim * 2,
-                        &mut smid_binary,
-                        &mut weight_offset,
-                        &mut packed_names,
-                    );
-                }
-            }
-            Op::BiasAdd(b) => {
-                record_entry(
-                    &b.bias_name,
-                    vec![b.dim],
-                    (b.dim as u64) * 2,
-                    &mut smid_binary,
-                    &mut weight_offset,
-                    &mut packed_names,
-                );
-            }
-            Op::Gather(g) => {
-                let bytes = (g.vocab_size as u64) * (g.embedding_dim as u64) * 2;
-                record_entry(
-                    "model.embed_tokens.weight",
-                    vec![g.vocab_size, g.embedding_dim],
-                    bytes,
-                    &mut smid_binary,
-                    &mut weight_offset,
-                    &mut packed_names,
-                );
-            }
-            _ => {}
-        }
+    for weight in &packed_weights {
+        let byte_size = weight.bf16_byte_size()?;
+        smid_binary
+            .weight_entries
+            .push(smid_ir::binary::WeightEntry {
+                name: weight.name.clone(),
+                hash: [0u8; 32],
+                shape: weight.shape.clone(),
+                dtype: smid_ir::ops::DType::Bf16,
+                offset: weight_offset,
+                size: byte_size,
+            });
+        weight_offset += byte_size;
     }
     smid_binary.weight_data_offset = weight_data_offset;
     smid_binary.weight_data_size = weight_offset - weight_data_offset;
@@ -3068,24 +3127,10 @@ async fn cmd_compile(
     // f32 bytes straight to the output. Loop matches the first pass
     // by name (deduped) so offsets stay aligned with what the
     // metadata records.
-    tracing::info!("preloading safetensors shards into RAM");
-    let ckpt_cache = smid_ingest::checkpoint::CheckpointCache::open(&checkpoint).ok();
-    if ckpt_cache.is_some() {
-        tracing::info!("shard cache live; weight stream will reuse it");
-    } else {
-        tracing::warn!(
-            "shard cache unavailable (non-safetensors checkpoint?); weight stream will re-read"
-        );
-    }
-    let mut written_names = std::collections::HashSet::<String>::new();
-    let write_weight = |name: &str,
-                        expected_len: usize,
-                        written_names: &mut std::collections::HashSet<String>,
+    tracing::info!("shard cache live; weight stream will reuse it");
+    let write_weight = |weight: &PackedWeight,
                         w: &mut std::io::BufWriter<std::fs::File>|
      -> Result<()> {
-        if written_names.contains(name) {
-            return Ok(());
-        }
         // bf16 path: when source safetensors are already bf16 the
         // cache returns the bytes by zero-copy; we just dump them
         // into the .smid stream. For f32/f16 sources the cache
@@ -3093,74 +3138,24 @@ async fn cmd_compile(
         // bf16 weight reader on the other side reinterprets these
         // bytes as `__nv_bfloat16` (GPU) or expands to f32 via
         // `bf16_bits_to_f32` (CPU).
-        let bf16_bytes: Option<Vec<u8>> = ckpt_cache
-            .as_ref()
-            .and_then(|c| c.load_tensor_bf16_bytes(name).ok());
-        let bytes: Vec<u8> = match bf16_bytes {
-            Some(b) => b,
-            None => {
-                tracing::warn!(
-                    "could not load bf16 view of weight {}; falling back to synthetic.",
-                    name
-                );
-                // Synthetic small fill rounded to bf16.
-                let mut out = Vec::with_capacity(expected_len * 2);
-                for i in 0..expected_len {
-                    let v = ((i % 17) as f32 - 8.0) * 0.01;
-                    let bits = v.to_bits();
-                    let packed: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
-                        ((bits >> 16) as u16) | 0x0040
-                    } else {
-                        let rounding_bias = 0x7fff + ((bits >> 16) & 1);
-                        ((bits + rounding_bias) >> 16) as u16
-                    };
-                    out.extend_from_slice(&packed.to_le_bytes());
-                }
-                out
-            }
-        };
+        let bytes = ckpt_cache
+            .load_tensor_bf16_bytes(&weight.name)
+            .with_context(|| format!("load required checkpoint tensor '{}'", weight.name))?;
+        let expected_bytes = usize::try_from(weight.bf16_byte_size()?)
+            .with_context(|| format!("weight {} is too large for this host", weight.name))?;
+        if bytes.len() != expected_bytes {
+            anyhow::bail!(
+                "checkpoint tensor '{}' produced {} bf16 bytes, expected {}; refusing to emit a corrupt model",
+                weight.name,
+                bytes.len(),
+                expected_bytes
+            );
+        }
         w.write_all(&bytes)?;
-        written_names.insert(name.to_string());
         Ok(())
     };
-    for node in &module.nodes {
-        match &node.op {
-            Op::MatMul(m) if m.b_is_weight => {
-                if let Some(wn) = m.weight_name.as_ref() {
-                    write_weight(
-                        wn,
-                        (m.k as usize) * (m.n as usize),
-                        &mut written_names,
-                        &mut out_writer,
-                    )?;
-                }
-            }
-            Op::Norm(n) => {
-                if let Some(gn) = n.gamma_name.as_ref() {
-                    let dim = *n.normalized_shape.last().unwrap_or(&1) as usize;
-                    write_weight(gn, dim, &mut written_names, &mut out_writer)?;
-                }
-            }
-            Op::BiasAdd(b) => {
-                write_weight(
-                    &b.bias_name,
-                    b.dim as usize,
-                    &mut written_names,
-                    &mut out_writer,
-                )?;
-            }
-            Op::Gather(g) => {
-                let vocab = g.vocab_size as usize;
-                let dim = g.embedding_dim as usize;
-                write_weight(
-                    "model.embed_tokens.weight",
-                    vocab * dim,
-                    &mut written_names,
-                    &mut out_writer,
-                )?;
-            }
-            _ => {}
-        }
+    for weight in &packed_weights {
+        write_weight(weight, &mut out_writer)?;
     }
 
     // Kernels
@@ -3741,6 +3736,106 @@ async fn cmd_lora() -> Result<()> {
     println!("See docs/roadmap/phase-4-lora-prod.md for the implementation plan.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod compile_weight_tests {
+    use super::{packed_weight_plan, validate_packed_weight_metadata};
+    use smid_ir::{
+        ir::{IrModule, Node, NodeId},
+        ops::{DType, Gather, MatMul, Op},
+        TensorId,
+    };
+
+    fn node(id: u32, op: Op) -> Node {
+        Node {
+            id: NodeId(id),
+            op,
+            inputs: vec![],
+            outputs: vec![TensorId(id)],
+        }
+    }
+
+    fn weighted_matmul(name: Option<&str>, n: u32, k: u32) -> Op {
+        Op::MatMul(MatMul {
+            m: 1,
+            n,
+            k,
+            a_dtype: DType::F32,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::F32,
+            b_is_weight: true,
+            weight_name: name.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn plan_records_checkpoint_native_linear_shape_and_deduplicates() {
+        let module = IrModule {
+            inputs: vec![],
+            outputs: vec![],
+            nodes: vec![
+                node(0, weighted_matmul(Some("lm_head.weight"), 32_000, 4_096)),
+                node(1, weighted_matmul(Some("lm_head.weight"), 32_000, 4_096)),
+                node(
+                    2,
+                    Op::Gather(Gather {
+                        vocab_size: 32_000,
+                        embedding_dim: 4_096,
+                    }),
+                ),
+            ],
+        };
+
+        let plan = packed_weight_plan(&module).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].name, "lm_head.weight");
+        assert_eq!(plan[0].shape, vec![32_000, 4_096]);
+        assert_eq!(plan[1].name, "model.embed_tokens.weight");
+        assert_eq!(plan[1].shape, vec![32_000, 4_096]);
+        assert_eq!(plan[0].bf16_byte_size().unwrap(), 262_144_000);
+    }
+
+    #[test]
+    fn plan_rejects_unnamed_or_conflicting_checkpoint_weights() {
+        let unnamed = IrModule {
+            inputs: vec![],
+            outputs: vec![],
+            nodes: vec![node(0, weighted_matmul(None, 8, 4))],
+        };
+        assert!(packed_weight_plan(&unnamed)
+            .unwrap_err()
+            .to_string()
+            .contains("has no checkpoint tensor name"));
+
+        let conflicting = IrModule {
+            inputs: vec![],
+            outputs: vec![],
+            nodes: vec![
+                node(0, weighted_matmul(Some("shared.weight"), 8, 4)),
+                node(1, weighted_matmul(Some("shared.weight"), 16, 4)),
+            ],
+        };
+        assert!(packed_weight_plan(&conflicting)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting shapes"));
+    }
+
+    #[test]
+    fn metadata_preflight_rejects_missing_required_tensor() {
+        let module = IrModule {
+            inputs: vec![],
+            outputs: vec![],
+            nodes: vec![node(0, weighted_matmul(Some("required.weight"), 8, 4))],
+        };
+        let plan = packed_weight_plan(&module).unwrap();
+        let error = validate_packed_weight_metadata(&plan, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("required checkpoint tensor 'required.weight' is missing"));
+        assert!(error.contains("refusing to emit a synthetic model"));
+    }
 }
 
 #[cfg(test)]

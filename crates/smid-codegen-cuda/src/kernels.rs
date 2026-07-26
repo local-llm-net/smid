@@ -870,9 +870,10 @@ fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
     format!(
         "#include <math.h>\n\
 \n\
-__global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem) {{\n\
+__global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t nelem, uint32_t row_size) {{\n\
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
     if (i >= nelem) return;\n\
+    uint32_t row = i / row_size;\n\
     uint32_t head_start = (i / {head_dim}u) * {head_dim}u;\n\
     uint32_t j = i - head_start;\n\
     uint32_t half = {head_dim}u / 2u;\n\
@@ -880,7 +881,7 @@ __global__ void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem)
     float x0 = x[head_start + pair_idx];\n\
     float x1 = x[head_start + half + pair_idx];\n\
     float freq = powf({rope_theta:e}f, -2.0f * (float)pair_idx / (float){head_dim}u);\n\
-    float angle = (float)pos * freq;\n\
+    float angle = (float)(base_pos + row) * freq;\n\
     float cs = cosf(angle);\n\
     float sn = sinf(angle);\n\
     if (j < half) {{\n\
@@ -1249,7 +1250,24 @@ pub fn emit_lut_matmul_kernel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smid_ir::ops::{DType, MatMul};
+    use smid_ir::ops::{DType, MatMul, RotaryPositionEmbedding};
+
+    #[test]
+    fn rope_kernel_uses_absolute_position_per_prefill_row() {
+        let kernel = emit_rope_kernel(
+            &RotaryPositionEmbedding {
+                num_heads: 28,
+                head_dim: 128,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 32_768,
+            },
+            "test_rope",
+        );
+        assert!(kernel.contains("uint32_t base_pos, uint32_t nelem, uint32_t row_size"));
+        assert!(kernel.contains("uint32_t row = i / row_size;"));
+        assert!(kernel.contains("(float)(base_pos + row) * freq"));
+        assert!(!kernel.contains("(float)pos * freq"));
+    }
 
     #[test]
     fn tensorcore_kernel_emitted_for_aligned_fp16() {

@@ -1291,14 +1291,16 @@ impl Engine {
     }
 
     /// Device RoPE. Kernel signature:
-    /// `(const float* x, float* out, uint32_t pos, uint32_t nelem)`. The
-    /// per-head `head_dim` is baked into the kernel as a literal, so the
-    /// host-side launch needs only the element count.
+    /// `(const float* x, float* out, uint32_t base_pos, uint32_t nelem,
+    /// uint32_t row_size)`. The kernel derives each element's prompt row and
+    /// rotates it at `base_pos + row`; decode has one row and therefore keeps
+    /// the historical behavior.
     fn exec_rope_dev(
         &self,
         node_id: NodeId,
         a: &Activation,
         position: u32,
+        row_size: usize,
         dev_act: bool,
     ) -> Result<Activation> {
         use cudarc::driver::LaunchAsync;
@@ -1311,6 +1313,14 @@ impl Engine {
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
         let n = a.len();
+        if row_size == 0 || n % row_size != 0 {
+            anyhow::bail!(
+                "exec_rope_dev: input length {} is not divisible by row size {} for node {:?}",
+                n,
+                row_size,
+                node_id
+            );
+        }
         let mut out_dev = dev.alloc_zeros::<f32>(n)?;
         let block = 256u32;
         let grid_x = (n as u32).div_ceil(block);
@@ -1320,8 +1330,10 @@ impl Engine {
             shared_mem_bytes: 0,
         };
         unsafe {
-            func.clone()
-                .launch(cfg, (a_ref, &mut out_dev, position, n as u32))?;
+            func.clone().launch(
+                cfg,
+                (a_ref, &mut out_dev, position, n as u32, row_size as u32),
+            )?;
         }
         self.finish_dev_matmul(dev, out_dev, dev_act)
     }
@@ -2670,17 +2682,27 @@ impl Engine {
                     // `tokens_generated` as `position` via the
                     // run_module_at_position entry point. For prefill,
                     // each row's position is `position + row_idx`.
+                    let row_size = rope.num_heads as usize * rope.head_dim as usize;
+                    if row_size == 0 || in0.len() % row_size != 0 {
+                        anyhow::bail!(
+                            "RoPE node {:?}: input length {} is not divisible by row size {}",
+                            node.id,
+                            in0.len(),
+                            row_size
+                        );
+                    }
+                    let rope_rows = in0.len() / row_size;
                     if dev_act && has_cuda_kernel(node.id) {
-                        self.exec_rope_dev(node.id, in0, position, dev_act)?
+                        self.exec_rope_dev(node.id, in0, position, row_size, dev_act)?
                     } else {
                         let h = in0.host_view(dev)?;
-                        if actual_m > 1 {
+                        if rope_rows > 1 {
                             Activation::Host(run_rope_seq_cpu(
                                 &h,
                                 rope.head_dim as usize,
                                 position,
                                 rope.rope_theta,
-                                actual_m,
+                                rope_rows,
                             ))
                         } else {
                             Activation::Host(run_rope_cpu(
@@ -3845,6 +3867,16 @@ mod tests {
             run_last_dim_slice_cpu(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 4, 1, 2),
             vec![1.0, 2.0, 5.0, 6.0]
         );
+    }
+
+    #[test]
+    fn rope_prefill_advances_absolute_position_per_row() {
+        let input = vec![1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
+        let output = run_rope_seq_cpu(&input, 4, 3, 10_000.0, 2);
+        let mut expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0);
+        expected.extend(run_rope_cpu(&input[4..], 4, 4, 10_000.0));
+        assert_eq!(output, expected);
+        assert_ne!(&output[..4], &output[4..]);
     }
 
     #[test]

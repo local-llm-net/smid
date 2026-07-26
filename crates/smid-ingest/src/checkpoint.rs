@@ -30,6 +30,17 @@ pub struct TensorMeta {
     pub file: PathBuf,
 }
 
+impl TensorMeta {
+    /// Whether this source dtype can be packed into the bf16 representation
+    /// used for weights in a `.smid` artifact.
+    pub fn supports_bf16_packing(&self) -> bool {
+        matches!(
+            self.dtype,
+            safetensors::Dtype::BF16 | safetensors::Dtype::F16 | safetensors::Dtype::F32
+        )
+    }
+}
+
 /// Inspect a checkpoint directory and determine its format.
 pub fn inspect_checkpoint(path: &Path) -> Result<CheckpointFormat> {
     // safetensors detection: sharded (index.json) or single-file
@@ -91,7 +102,12 @@ pub fn load_safetensors_meta(path: &Path) -> Result<Vec<TensorMeta>> {
 }
 
 fn read_safetensors_file(path: &Path) -> Result<Vec<TensorMeta>> {
-    let data = std::fs::read(path)?;
+    // Metadata inspection must not allocate a full copy of a multi-GB shard.
+    // mmap keeps peak RSS proportional to the header/pages actually touched.
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open safetensors shard {}", path.display()))?;
+    let data = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("mmap safetensors shard {}", path.display()))?;
     let tensors = SafeTensors::deserialize(&data)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let mut metas = Vec::with_capacity(tensors.names().len());
@@ -129,7 +145,10 @@ pub fn load_tensor_f32(checkpoint_path: &Path, name: &str) -> Result<Vec<f32>> {
         .find(|m| m.name == name)
         .with_context(|| format!("tensor '{}' not found in checkpoint", name))?;
 
-    let data = std::fs::read(&meta.file)?;
+    let file = std::fs::File::open(&meta.file)
+        .with_context(|| format!("open safetensors shard {}", meta.file.display()))?;
+    let data = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("mmap safetensors shard {}", meta.file.display()))?;
     let tensors = SafeTensors::deserialize(&data)?;
     let view = tensors.tensor(name)?;
     convert_view_to_f32(&view)
