@@ -539,16 +539,38 @@ fn emit_gather_kernel(g: &Gather, name: &str) -> String {
 fn emit_reduce_kernel(r: &Reduce, name: &str) -> String {
     match r.op {
         ReduceOp::Argmax => format!(
-            "__global__ void {name}(const float* in, uint32_t* out, uint32_t dim) {{
-    uint32_t row = blockIdx.x;
-    if (row >= dim) return;
+            "__global__ void {name}(const float* in, float* out, uint32_t row_size, uint32_t row_start, uint32_t rows) {{
+    uint32_t out_row = blockIdx.x;
+    if (out_row >= rows) return;
+    uint32_t row = row_start + out_row;
+    uint32_t tid = threadIdx.x;
     float best = -INFINITY;
     uint32_t best_idx = 0;
-    for (uint32_t i = 0; i < dim; ++i) {{
-        float v = in[row * dim + i];
+    for (uint32_t i = tid; i < row_size; i += blockDim.x) {{
+        float v = in[row * row_size + i];
         if (v > best) {{ best = v; best_idx = i; }}
     }}
-    out[row] = best_idx;
+
+    extern __shared__ unsigned char smem[];
+    float* values = reinterpret_cast<float*>(smem);
+    uint32_t* indices = reinterpret_cast<uint32_t*>(values + blockDim.x);
+    values[tid] = best;
+    indices[tid] = best_idx;
+    __syncthreads();
+
+    for (uint32_t offset = blockDim.x / 2; offset > 0; offset >>= 1) {{
+        if (tid < offset) {{
+            float candidate = values[tid + offset];
+            uint32_t candidate_idx = indices[tid + offset];
+            if (candidate > values[tid] ||
+                (candidate == values[tid] && candidate_idx < indices[tid])) {{
+                values[tid] = candidate;
+                indices[tid] = candidate_idx;
+            }}
+        }}
+        __syncthreads();
+    }}
+    if (tid == 0) out[out_row] = static_cast<float>(indices[0]);
 }}\n",
             name = name
         ),

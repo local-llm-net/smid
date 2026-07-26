@@ -14,8 +14,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use smid_ir::{
     ir::{Node, NodeId},
     ops::{
-        Attention, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, RotaryPositionEmbedding,
-        Softmax,
+        Attention, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, Reduce, ReduceOp,
+        RotaryPositionEmbedding, Softmax,
     },
     IrModule, TensorId,
 };
@@ -582,6 +582,51 @@ impl KernelCase {
         }
     }
 
+    /// Row-wise greedy argmax over a `(rows, dim)` logits tensor. A dummy
+    /// first module input carries the runtime row count while the real logits
+    /// are the second input, matching model execution where token IDs define
+    /// `actual_m` before Gather expands them.
+    pub fn argmax(rows: usize, dim: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut logits = (0..rows * dim)
+            .map(|_| (rng.f32() - 0.5) * 8.0)
+            .collect::<Vec<_>>();
+        // Give each row a unique, known maximum and avoid accidental ties.
+        for row in 0..rows {
+            logits[row * dim + ((row * 97 + 13) % dim)] = 100.0 + row as f32;
+        }
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Reduce(Reduce {
+                    dim: 1,
+                    op: ReduceOp::Argmax,
+                }),
+                inputs: vec![TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        Self {
+            name: format!("argmax-{rows}x{dim}-seed{seed}"),
+            op_kind: "Argmax".into(),
+            tag: smid_orchestrate::tag::KERNEL_REDUCE.into(),
+            shape: vec![rows as u32, dim as u32],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&vec![0.0; rows]),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 0.0,
+            rtol: 0.0,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![f32_slice_to_bytes(&logits)],
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
     // -------------------------------------------------------------------
     // Attention (MHA + GQA, with KV cache, causal via the cache's
     // append-then-attend semantics). Standalone `Op::Attention` module
@@ -875,6 +920,28 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         .map(|v| v == "1")
         .unwrap_or(false);
     let is_bf16_case = matches!(case.op_kind.as_str(), "MatMulBf16W" | "MatMulBf16AB");
+    let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
+    if strict && !is_bf16_case {
+        anyhow::ensure!(dev_act, "L1 strict mode requires SMID_DEVICE_ACTIVATIONS=1");
+        anyhow::ensure!(
+            engine.cuda_dev().is_some(),
+            "L1 strict mode: {} did not initialize a CUDA device",
+            case.name
+        );
+        let missing = case
+            .module
+            .nodes
+            .iter()
+            .filter(|node| !engine.has_compiled_kernel(node.id))
+            .map(|node| node.id.0)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            missing.is_empty(),
+            "L1 strict mode: {} is missing CUDA kernels for node IDs {:?}",
+            case.name,
+            missing
+        );
+    }
     if dev_act && engine.cuda_dev().is_some() && !is_bf16_case {
         engine.upload_device_resources(&case.module, Some(case.num_kv_steps.max(1)))?;
     }
@@ -1037,6 +1104,25 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             let nelem = x.len();
             reference::softmax_f32(&x, dim, nelem)
         }
+        "Argmax" => {
+            let rows = case.shape[0] as usize;
+            let dim = case.shape[1] as usize;
+            let logits = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let mut output = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let values = &logits[row * dim..(row + 1) * dim];
+                let mut best = f32::NEG_INFINITY;
+                let mut best_index = 0usize;
+                for (index, &value) in values.iter().enumerate() {
+                    if value > best {
+                        best = value;
+                        best_index = index;
+                    }
+                }
+                output.push(best_index as f32);
+            }
+            output
+        }
         "Attention" => {
             // shape = [num_heads, num_kv_heads, head_dim, num_steps]
             let num_heads = case.shape[0] as usize;
@@ -1198,6 +1284,19 @@ mod tests {
     }
 
     #[test]
+    fn argmax_cases_pass_on_cpu_path() {
+        let cases = vec![
+            KernelCase::argmax(1, 257, 53),
+            KernelCase::argmax(4, 257, 54),
+        ];
+        let report = run_kernel_verifier("rtest", cases).unwrap();
+        assert_eq!(report.total, 2);
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 0);
+        assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
     fn attention_cases_pass_on_cpu_path() {
         // MHA: 4 heads, head_dim 32, 3 cache steps.
         // GQA: 8 Q heads share 2 KV heads (group=4), head_dim 32, 4 steps.
@@ -1262,13 +1361,14 @@ mod tests {
             KernelCase::elementwise_add(32, 44),
             KernelCase::elementwise_mul(32, 45),
             KernelCase::softmax(2, 32, 51),
+            KernelCase::argmax(4, 257, 53),
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 14);
-        assert_eq!(report.passed, 14);
+        assert_eq!(report.total, 15);
+        assert_eq!(report.passed, 15);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

@@ -845,6 +845,10 @@ impl Engine {
                     Op::Softmax(_)
                     | Op::Elementwise(_)
                     | Op::LastDimSlice(_)
+                    | Op::Reduce(smid_ir::ops::Reduce {
+                        op: smid_ir::ops::ReduceOp::Argmax,
+                        ..
+                    })
                     | Op::Attention(_) => {
                         kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                     }
@@ -1302,6 +1306,58 @@ impl Engine {
                 .launch(cfg, (a_ref, &mut out_dev, dim as u32))?;
         }
         self.finish_dev_matmul(dev, out_dev, dev_act)
+    }
+
+    /// Device row-wise argmax. The logits remain device-resident and only the
+    /// resulting f32 token indices (one per requested row) cross back to the
+    /// host. `row_start` lets multi-token prefill reduce only its final row.
+    fn exec_argmax_dev(
+        &self,
+        node_id: NodeId,
+        input: &Activation,
+        row_size: usize,
+        row_start: usize,
+        rows: usize,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_argmax_dev: no CUDA device for node {:?}", node_id);
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!("exec_argmax_dev: no CUDA kernel for node {:?}", node_id);
+        };
+        anyhow::ensure!(row_size > 0, "exec_argmax_dev: row size must be positive");
+        anyhow::ensure!(rows > 0, "exec_argmax_dev: row count must be positive");
+        let end = row_start
+            .checked_add(rows)
+            .context("exec_argmax_dev: row range overflow")?;
+        let available_rows = input.len() / row_size;
+        anyhow::ensure!(
+            end <= available_rows,
+            "exec_argmax_dev: rows {row_start}..{end} exceed {available_rows} available rows"
+        );
+
+        let input_dev = input.device_arc(dev)?;
+        let mut output = dev.alloc_zeros::<f32>(rows)?;
+        let block = 256u32;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: block * 8,
+        };
+        unsafe {
+            func.clone().launch(
+                cfg,
+                (
+                    input_dev.as_ref(),
+                    &mut output,
+                    row_size as u32,
+                    row_start as u32,
+                    rows as u32,
+                ),
+            )?;
+        }
+        Ok(Activation::Host(dev.dtoh_sync_copy(&output)?))
     }
 
     /// Device Elementwise (unary or binary). Kernel signatures:
@@ -2797,38 +2853,36 @@ impl Engine {
                     // needed to populate the KV cache but only the
                     // final position drives next-token sampling.
                     //
-                    // Stays on host: the small index vector drives
-                    // sampling and is the flag-on exit dtoh point.
-                    let h = in0.host_view(dev)?;
-                    let s: &[f32] = &h;
                     match r.op {
                         smid_ir::ops::ReduceOp::Argmax => {
                             let is_prefill =
                                 matches!(kv_batch.as_ref(), Some(KvBatchRef::Single(_)));
-                            if actual_m > 1 && is_prefill {
-                                let row_size = s.len() / actual_m;
-                                let last_start = (actual_m - 1) * row_size;
-                                Activation::Host(run_argmax_cpu(
-                                    &s[last_start..last_start + row_size],
-                                    row_size,
-                                ))
+                            let (row_size, row_start, rows) =
+                                argmax_row_spec(in0.len(), actual_m, is_prefill)?;
+                            if dev_act && has_cuda_kernel(node.id) {
+                                self.exec_argmax_dev(node.id, in0, row_size, row_start, rows)?
                             } else {
-                                let row_size = if actual_m > 1 {
-                                    s.len() / actual_m
-                                } else {
-                                    s.len()
-                                };
-                                Activation::Host(run_argmax_cpu(s, row_size))
+                                let h = in0.host_view(dev)?;
+                                let s: &[f32] = &h;
+                                let start = row_start * row_size;
+                                let end = start + rows * row_size;
+                                Activation::Host(run_argmax_cpu(&s[start..end], row_size))
                             }
                         }
                         smid_ir::ops::ReduceOp::Sum => {
+                            let h = in0.host_view(dev)?;
+                            let s: &[f32] = &h;
                             Activation::Host(vec![s.iter().copied().sum()])
                         }
-                        smid_ir::ops::ReduceOp::Max => Activation::Host(vec![s
-                            .iter()
-                            .copied()
-                            .reduce(f32::max)
-                            .unwrap_or(f32::NEG_INFINITY)]),
+                        smid_ir::ops::ReduceOp::Max => {
+                            let h = in0.host_view(dev)?;
+                            let s: &[f32] = &h;
+                            Activation::Host(vec![s
+                                .iter()
+                                .copied()
+                                .reduce(f32::max)
+                                .unwrap_or(f32::NEG_INFINITY)])
+                        }
                     }
                 }
                 Op::RotaryPositionEmbedding(rope) => {
@@ -3608,6 +3662,29 @@ fn run_argmax_cpu(x: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
+/// Resolve the row geometry for the trailing model argmax.
+///
+/// Batched decode returns one token per row. Multi-token prefill executes all
+/// prompt rows to populate K/V but samples only the final row. A single-row
+/// decode is the degenerate `(row_size=input_len, row_start=0, rows=1)` case.
+fn argmax_row_spec(
+    input_len: usize,
+    actual_m: usize,
+    is_prefill: bool,
+) -> Result<(usize, usize, usize)> {
+    anyhow::ensure!(actual_m > 0, "argmax row count must be positive");
+    anyhow::ensure!(
+        input_len > 0 && input_len % actual_m == 0,
+        "argmax input length {input_len} is not divisible by row count {actual_m}"
+    );
+    let row_size = input_len / actual_m;
+    if actual_m > 1 && is_prefill {
+        Ok((row_size, actual_m - 1, 1))
+    } else {
+        Ok((row_size, 0, actual_m))
+    }
+}
+
 /// CPU reference: RoPE with HuggingFace Llama's split-half
 /// convention. For each head's `(head_dim,)` slice, rotate
 /// `(x[j], x[j + head_dim/2])` for `j in 0..head_dim/2`. This is
@@ -4068,6 +4145,21 @@ mod tests {
         );
         assert_eq!(device_kv_capacity_target(0, 1, 8).unwrap(), 8);
         assert!(device_kv_capacity_target(32_768, 32_769, 32_768).is_err());
+    }
+
+    #[test]
+    fn argmax_rows_distinguish_prefill_from_batched_decode() {
+        assert_eq!(argmax_row_spec(151_936, 1, false).unwrap(), (151_936, 0, 1));
+        assert_eq!(
+            argmax_row_spec(4 * 151_936, 4, false).unwrap(),
+            (151_936, 0, 4)
+        );
+        assert_eq!(
+            argmax_row_spec(20 * 151_936, 20, true).unwrap(),
+            (151_936, 19, 1)
+        );
+        assert!(argmax_row_spec(10, 0, false).is_err());
+        assert!(argmax_row_spec(10, 3, false).is_err());
     }
 
     #[test]

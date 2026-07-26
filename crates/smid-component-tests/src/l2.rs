@@ -494,6 +494,10 @@ fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFi
             | Op::BiasAdd(_)
             | Op::LastDimSlice(_)
             | Op::RotaryPositionEmbedding(_)
+            | Op::Reduce(Reduce {
+                op: ReduceOp::Argmax,
+                ..
+            })
             | Op::Attention(_) => true,
             Op::Gather(_)
             | Op::Reduce(_)

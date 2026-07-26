@@ -1463,7 +1463,7 @@ export SMID_STRICT_KERNELS=1
 # L2 compares the CPU reference with real device execution. Without this
 # flag, non-MatMul nodes retain host activations and can trivially agree with
 # the reference even though their CUDA kernels were loaded.
-if [ "$SMID_LAYER" = "L2" ]; then
+if [ "$SMID_LAYER" = "L1" ] || [ "$SMID_LAYER" = "L2" ]; then
   export SMID_DEVICE_ACTIVATIONS=1
 fi
 
@@ -2114,6 +2114,11 @@ async fn cmd_component_tests_kernels(
         KernelCase::elementwise_gelu(32, 13),
         // Softmax — expf on the device path (looser 1e-4 tol).
         KernelCase::softmax(4, 16, 14),
+        // Greedy sampling boundary — keep logits on device and return only
+        // one argmax index per row. 257 exercises a non-warp-aligned
+        // vocabulary width; four rows exercise batched decode.
+        KernelCase::argmax(1, 257, 17),
+        KernelCase::argmax(4, 257, 18),
         // Attention — the flash-attention device path + device K/V cache.
         KernelCase::attention_mha(2, 8, 4, 15),
         // Attention growth — crosses the lazy 16-row device allocation.
@@ -4530,6 +4535,15 @@ mod onstart_tests {
         assert!(s.contains("export SMID_STRICT_KERNELS=1"));
         assert!(s.contains("export SMID_DEVICE_ACTIVATIONS=1"));
         assert!(s.contains("component-tests fingerprint"));
+    }
+
+    #[test]
+    fn l1_onstart_requires_real_device_dispatch() {
+        let s = script(TestLayer::L1, "component-tests-kernels", "any-cuda-spot");
+        assert!(s.contains("export SMID_STRICT_KERNELS=1"));
+        assert!(s.contains("if [ \"$SMID_LAYER\" = \"L1\" ] || [ \"$SMID_LAYER\" = \"L2\" ]"));
+        assert!(s.contains("export SMID_DEVICE_ACTIVATIONS=1"));
+        assert!(s.contains("component-tests kernels"));
     }
 }
 

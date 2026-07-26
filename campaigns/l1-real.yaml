@@ -23,6 +23,7 @@ component_tags:
   - "kernel:rope"
   - "kernel:elementwise"
   - "kernel:softmax"
+  - "kernel:reduce"
   - "kernel:attention"
 max_cost_per_job_usd:     0.30
 max_cost_per_session_usd: 0.35
@@ -42,7 +43,7 @@ smid_binary_key: "artifacts/smid-binary/99/9994ee80a0f3bdb309d2f1fbc22f9259f8ae9
 # SMID_FUSED_MATMUL=1: GPU-launch the re-enabled (MatMul, Elementwise)
 # fused `smid_fused_<head>` kernel for the 2 fused-matmul-silu cases
 # (matmul output stays in registers for the SiLU epilogue, no HBM
-# round-trip). The other 11 cases run per-node as before.
+# round-trip). The other 13 cases run per-node as before.
 runtime_env:
   - "SMID_DEVICE_ACTIVATIONS=1"
   - "SMID_FUSED_MATMUL=1"

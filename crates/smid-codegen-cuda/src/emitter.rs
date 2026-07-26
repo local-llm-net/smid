@@ -586,6 +586,9 @@ mod tests {
         assert!(content.contains("rsqrtf("));
         assert!(content.contains("1.0f + expf(-v)")); // SiLU
         assert!(content.contains("best_idx")); // Argmax
+        assert!(content.contains("i += blockDim.x")); // parallel Argmax scan
+        assert!(content.contains("candidate_idx < indices[tid]")); // stable first tie
+        assert!(content.contains("out[out_row] = static_cast<float>")); // runtime f32 ABI
     }
 
     #[test]
