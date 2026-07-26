@@ -3378,7 +3378,8 @@ async fn cmd_bench(
     // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
     // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
     // baselines (now capped at 0.4 util) then fit alongside the resident engine.
-    if let Err(error) = wait_for_smid_health(port, std::time::Duration::from_secs(180)).await {
+    if let Err(error) = wait_for_smid_health(port, std::time::Duration::from_secs(180), true).await
+    {
         // Kill the child so its VRAM is released even if engine compilation
         // stalled. Baselines must not run when Smid itself was not measured.
         let _ = server_child.start_kill();
@@ -3494,13 +3495,21 @@ fn emit_benchmark_report(
     Ok(())
 }
 
-async fn wait_for_smid_health(port: u16, timeout: std::time::Duration) -> Result<()> {
+async fn wait_for_smid_health(
+    port: u16,
+    timeout: std::time::Duration,
+    require_release_ready: bool,
+) -> Result<()> {
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/health");
     let start = std::time::Instant::now();
+    let mut last_health = None;
     loop {
         if start.elapsed() > timeout {
-            anyhow::bail!("smid /health did not respond within {timeout:?}");
+            anyhow::bail!(
+                "smid /health did not become ready within {timeout:?}; last response: {}",
+                last_health.unwrap_or_else(|| "none".into())
+            );
         }
         if let Ok(r) = client
             .get(&url)
@@ -3509,7 +3518,19 @@ async fn wait_for_smid_health(port: u16, timeout: std::time::Duration) -> Result
             .await
         {
             if r.status().is_success() {
-                return Ok(());
+                match r.json::<serde_json::Value>().await {
+                    Ok(body)
+                        if !require_release_ready
+                            || (body["engine_ready"] == true
+                                && body["execution_target"] == "cuda"
+                                && body["tokenizer_ready"] == true
+                                && body["chat_template_ready"] == true) =>
+                    {
+                        return Ok(());
+                    }
+                    Ok(body) => last_health = Some(body.to_string()),
+                    Err(error) => last_health = Some(format!("invalid JSON: {error}")),
+                }
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -3611,7 +3632,7 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
                         tracing::warn!("smid server exited: {e}");
                     }
                 });
-                wait_for_smid_health(port, std::time::Duration::from_secs(15)).await?;
+                wait_for_smid_health(port, std::time::Duration::from_secs(15), false).await?;
                 let base_url = format!("http://127.0.0.1:{port}");
                 let questions = smid_eval::suites::builtin_questions();
                 let take = count.min(questions.len());

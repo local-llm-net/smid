@@ -196,8 +196,27 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
     Ok(())
 }
 
-async fn health() -> impl IntoResponse {
-    Json(json!({"status": "ok"}))
+fn health_payload(state: &AppState) -> serde_json::Value {
+    let execution_target = match state.engine.as_deref().map(Engine::target) {
+        Some(crate::engine::ExecutionTarget::Cuda) => "cuda",
+        Some(crate::engine::ExecutionTarget::Cpu) => "cpu",
+        None => "stub",
+    };
+    json!({
+        "status": "ok",
+        "model": state.model_id,
+        "engine_ready": state.engine.is_some(),
+        "execution_target": execution_target,
+        "kernel_count": state.engine.as_deref().map(Engine::num_kernels).unwrap_or(0),
+        "tokenizer_ready": state.tokenizer.is_some(),
+        "chat_template_ready": state.chat_format.has_template(),
+        "model_assets_required": state.require_model_assets,
+    })
+}
+
+async fn health(State(state): State<Arc<Mutex<AppState>>>) -> impl IntoResponse {
+    let state = state.lock().await;
+    Json(health_payload(&state))
 }
 
 async fn list_models(State(state): State<Arc<Mutex<AppState>>>) -> impl IntoResponse {
@@ -594,9 +613,24 @@ async fn validate_fingerprint(Json(req): Json<ValidateFingerprintRequest>) -> im
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn health_ok() {
-        let _ = health().await;
+    #[test]
+    fn health_reports_execution_and_asset_readiness() {
+        let state = AppState {
+            model_id: "test-model".into(),
+            binary: None,
+            engine: None,
+            scheduler: Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default()))),
+            tokenizer: None,
+            chat_format: Arc::new(ChatFormat::default()),
+            require_model_assets: false,
+        };
+        let health = health_payload(&state);
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["model"], "test-model");
+        assert_eq!(health["engine_ready"], false);
+        assert_eq!(health["execution_target"], "stub");
+        assert_eq!(health["tokenizer_ready"], false);
+        assert_eq!(health["chat_template_ready"], false);
     }
 
     #[tokio::test]
