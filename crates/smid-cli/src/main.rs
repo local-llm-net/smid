@@ -86,6 +86,16 @@ enum Commands {
         /// Bind address
         #[arg(long, default_value = "127.0.0.1:3000")]
         addr: String,
+        /// Maximum number of concurrent requests in the decode batch.
+        #[arg(long)]
+        max_batch_size: Option<usize>,
+        /// Total logical KV-cache capacity in tokens. Defaults to at least
+        /// one full model context window.
+        #[arg(long)]
+        kv_cache_tokens: Option<usize>,
+        /// Completion limit used when a request omits max_tokens.
+        #[arg(long)]
+        default_max_tokens: Option<u32>,
     },
     /// Run benchmarks against pinned baselines
     Bench {
@@ -438,7 +448,22 @@ async fn main() -> Result<()> {
             name,
             experimental_approx,
         } => cmd_compile(checkpoint, target, out, name, experimental_approx).await,
-        Commands::Serve { binary, addr } => cmd_serve(binary, addr).await,
+        Commands::Serve {
+            binary,
+            addr,
+            max_batch_size,
+            kv_cache_tokens,
+            default_max_tokens,
+        } => {
+            cmd_serve(
+                binary,
+                addr,
+                max_batch_size,
+                kv_cache_tokens,
+                default_max_tokens,
+            )
+            .await
+        }
         Commands::Bench {
             binary,
             baselines,
@@ -3188,7 +3213,13 @@ async fn cmd_compile(
     Ok(())
 }
 
-async fn cmd_serve(binary: PathBuf, addr: String) -> Result<()> {
+async fn cmd_serve(
+    binary: PathBuf,
+    addr: String,
+    max_batch_size: Option<usize>,
+    kv_cache_tokens: Option<usize>,
+    default_max_tokens: Option<u32>,
+) -> Result<()> {
     tracing::info!("serving binary: {} on {}", binary.display(), addr);
     // mmap instead of std::fs::read so a 14 GB+ .smid doesn't have
     // to fit in RAM as a Vec<u8> on top of the engine's own weight
@@ -3205,7 +3236,16 @@ async fn cmd_serve(binary: PathBuf, addr: String) -> Result<()> {
         archive.metadata().weight_entries.len()
     );
 
-    smid_runtime::server::serve(&addr, Some(archive)).await
+    smid_runtime::server::serve_with_config(
+        &addr,
+        Some(archive),
+        smid_runtime::server::ServeConfig {
+            max_batch_size,
+            kv_cache_tokens,
+            default_max_tokens,
+        },
+    )
+    .await
 }
 
 /// Spawn `smid serve --binary <binary> --addr <addr>` as a child process and

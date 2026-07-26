@@ -40,6 +40,8 @@ pub struct AppState {
     pub engine: Option<Arc<Engine>>,
     /// Continuous batching scheduler.
     pub scheduler: SchedulerHandle,
+    /// Scheduler completion default used for pre-admission context checks.
+    pub default_max_tokens: u32,
     /// Wakes the blocking scheduler when HTTP handlers enqueue work.
     scheduler_wake: Arc<SchedulerWake>,
     /// Tokenizer loaded from the binary's embedded `tokenizer.json`.
@@ -54,6 +56,45 @@ pub struct AppState {
     /// Fail closed on prompt-formatting/tokenization errors. Enabled by
     /// release campaigns through `SMID_REQUIRE_MODEL_ASSETS=1`.
     pub require_model_assets: bool,
+}
+
+/// Serving-time scheduler policy overrides.
+#[derive(Debug, Clone, Default)]
+pub struct ServeConfig {
+    /// Maximum number of concurrent scheduler requests.
+    pub max_batch_size: Option<usize>,
+    /// Total logical KV-cache capacity in tokens.
+    pub kv_cache_tokens: Option<usize>,
+    /// Default completion limit when the request omits `max_tokens`.
+    pub default_max_tokens: Option<u32>,
+}
+
+impl ServeConfig {
+    fn scheduler_config(&self, model_context: Option<u32>) -> Result<SchedulerConfig> {
+        let mut config = SchedulerConfig::for_model_context(model_context);
+        if let Some(max_batch_size) = self.max_batch_size {
+            anyhow::ensure!(
+                max_batch_size > 0,
+                "max batch size must be greater than zero"
+            );
+            config.max_batch_size = max_batch_size;
+        }
+        if let Some(default_max_tokens) = self.default_max_tokens {
+            anyhow::ensure!(
+                default_max_tokens > 0,
+                "default max tokens must be greater than zero"
+            );
+            config.default_max_tokens = default_max_tokens;
+        }
+        if let Some(kv_cache_tokens) = self.kv_cache_tokens {
+            anyhow::ensure!(
+                kv_cache_tokens > 0,
+                "KV cache token capacity must be greater than zero"
+            );
+            config.num_cache_pages = kv_cache_tokens.div_ceil(config.page_size);
+        }
+        Ok(config)
+    }
 }
 
 fn model_assets_required() -> bool {
@@ -230,6 +271,15 @@ fn start_scheduler_loop(
 /// Phase 1: loads the `.smid` binary, compiles an Engine, starts the
 /// scheduler loop with real forward passes, and serves the OpenAI-compatible API.
 pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive>) -> Result<()> {
+    serve_with_config(addr, binary, ServeConfig::default()).await
+}
+
+/// Start the runtime with explicit serving policy overrides.
+pub async fn serve_with_config(
+    addr: &str,
+    binary: Option<smid_ir::binary::SmidBinaryArchive>,
+    serve_config: ServeConfig,
+) -> Result<()> {
     let (model_id, kernel_count, weight_count) = match binary {
         Some(ref b) => {
             let meta = b.metadata();
@@ -309,7 +359,20 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
         None => None,
     };
 
-    let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+    let model_context = engine.as_deref().and_then(Engine::max_context_tokens);
+    let scheduler_config = serve_config.scheduler_config(model_context)?;
+    info!(
+        "scheduler configured: max_batch_size={}, default_max_tokens={}, cache_pages={}x{} ({} tokens)",
+        scheduler_config.max_batch_size,
+        scheduler_config.default_max_tokens,
+        scheduler_config.num_cache_pages,
+        scheduler_config.page_size,
+        scheduler_config
+            .num_cache_pages
+            .saturating_mul(scheduler_config.page_size),
+    );
+    let default_max_tokens = scheduler_config.default_max_tokens;
+    let scheduler = Arc::new(Mutex::new(Scheduler::new(scheduler_config)));
     let scheduler_wake = Arc::new(SchedulerWake::default());
     // Inference contains synchronous CPU work and synchronous CUDA launches.
     // Keep it off Tokio's async worker threads, and retain the guard for the
@@ -322,6 +385,7 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
         binary,
         engine,
         scheduler,
+        default_max_tokens,
         scheduler_wake,
         tokenizer,
         chat_format,
@@ -372,6 +436,8 @@ fn scheduler_health_payload(stats: SchedulerStats) -> serde_json::Value {
         "cache_pages_used": stats.cache_pages_used,
         "cache_pages_total": stats.cache_pages_total,
         "cache_page_size": stats.cache_page_size,
+        "max_batch_size": stats.max_batch_size,
+        "default_max_tokens": stats.default_max_tokens,
         "cache_tokens_capacity": stats
             .cache_pages_total
             .saturating_mul(stats.cache_page_size),
@@ -417,6 +483,7 @@ async fn chat_completions(
         require_model_assets,
         model_id,
         context_limit,
+        default_max_tokens,
     ) = {
         let state = state.lock().await;
         (
@@ -427,6 +494,7 @@ async fn chat_completions(
             state.require_model_assets,
             state.model_id.clone(),
             state.engine.as_deref().and_then(Engine::max_context_tokens),
+            state.default_max_tokens,
         )
     };
     if let Err(message) = validate_model_selection(&req.model, &model_id) {
@@ -460,9 +528,7 @@ async fn chat_completions(
     if require_model_assets && prompt_tokens.is_empty() {
         return model_input_error("tokenizer produced an empty prompt".into());
     }
-    let completion_tokens = req
-        .max_tokens
-        .unwrap_or_else(|| SchedulerConfig::default().default_max_tokens);
+    let completion_tokens = req.max_tokens.unwrap_or(default_max_tokens);
     if let Err(message) =
         validate_context_window(prompt_tokens.len(), completion_tokens, context_limit)
     {
@@ -906,6 +972,7 @@ mod tests {
             binary: None,
             engine: None,
             scheduler: Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default()))),
+            default_max_tokens: SchedulerConfig::default().default_max_tokens,
             scheduler_wake: Arc::new(SchedulerWake::default()),
             tokenizer: None,
             chat_format: Arc::new(ChatFormat::default()),
@@ -920,6 +987,8 @@ mod tests {
                 cache_pages_used: 3,
                 cache_pages_total: 256,
                 cache_page_size: 16,
+                max_batch_size: 16,
+                default_max_tokens: 256,
             }),
         );
         assert_eq!(health["status"], "ok");
@@ -934,6 +1003,8 @@ mod tests {
         assert_eq!(health["scheduler"]["cache_pages_used"], 3);
         assert_eq!(health["scheduler"]["cache_pages_total"], 256);
         assert_eq!(health["scheduler"]["cache_tokens_capacity"], 4096);
+        assert_eq!(health["scheduler"]["max_batch_size"], 16);
+        assert_eq!(health["scheduler"]["default_max_tokens"], 256);
     }
 
     #[tokio::test]
@@ -982,6 +1053,38 @@ mod tests {
         let error = validate_model_selection("other-model", "Qwen/Qwen2.5-7B").unwrap_err();
         assert!(error.contains("other-model"));
         assert!(error.contains("Qwen/Qwen2.5-7B"));
+    }
+
+    #[test]
+    fn serve_config_applies_validated_scheduler_overrides() {
+        let config = ServeConfig {
+            max_batch_size: Some(4),
+            kv_cache_tokens: Some(10_000),
+            default_max_tokens: Some(512),
+        }
+        .scheduler_config(Some(32_768))
+        .unwrap();
+        assert_eq!(config.max_batch_size, 4);
+        assert_eq!(config.default_max_tokens, 512);
+        assert_eq!(config.page_size, 16);
+        assert_eq!(config.num_cache_pages, 625);
+
+        for invalid in [
+            ServeConfig {
+                max_batch_size: Some(0),
+                ..ServeConfig::default()
+            },
+            ServeConfig {
+                kv_cache_tokens: Some(0),
+                ..ServeConfig::default()
+            },
+            ServeConfig {
+                default_max_tokens: Some(0),
+                ..ServeConfig::default()
+            },
+        ] {
+            assert!(invalid.scheduler_config(Some(32_768)).is_err());
+        }
     }
 
     #[tokio::test]

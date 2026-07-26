@@ -141,6 +141,10 @@ pub struct SchedulerStats {
     pub cache_pages_total: usize,
     /// Tokens represented by each logical page.
     pub cache_page_size: usize,
+    /// Maximum concurrent request slots.
+    pub max_batch_size: usize,
+    /// Completion limit applied when a request does not provide one.
+    pub default_max_tokens: u32,
 }
 
 /// Configuration for the scheduler.
@@ -164,6 +168,19 @@ impl Default for SchedulerConfig {
             num_cache_pages: 256,
             page_size: 16,
         }
+    }
+}
+
+impl SchedulerConfig {
+    /// Default configuration expanded so at least one request can consume the
+    /// model's full declared context window.
+    pub fn for_model_context(max_context_tokens: Option<u32>) -> Self {
+        let mut config = Self::default();
+        if let Some(tokens) = max_context_tokens {
+            let required_pages = (tokens as usize).div_ceil(config.page_size);
+            config.num_cache_pages = config.num_cache_pages.max(required_pages);
+        }
+        config
     }
 }
 
@@ -720,6 +737,8 @@ impl Scheduler {
             cache_pages_used: self.cache.used_pages(),
             cache_pages_total: self.cache.total_pages(),
             cache_page_size: self.config.page_size,
+            max_batch_size: self.config.max_batch_size,
+            default_max_tokens: self.config.default_max_tokens,
         }
     }
 
@@ -998,7 +1017,23 @@ mod tests {
                 cache_pages_used: 2,
                 cache_pages_total: 4,
                 cache_page_size: 2,
+                max_batch_size: 2,
+                default_max_tokens: 10,
             }
+        );
+    }
+
+    #[test]
+    fn model_context_expands_default_logical_cache_capacity() {
+        let default = SchedulerConfig::for_model_context(None);
+        assert_eq!(default.num_cache_pages * default.page_size, 256 * 16);
+
+        let long_context = SchedulerConfig::for_model_context(Some(32_768));
+        assert_eq!(long_context.page_size, 16);
+        assert_eq!(long_context.num_cache_pages, 2_048);
+        assert_eq!(
+            long_context.num_cache_pages * long_context.page_size,
+            32_768
         );
     }
 
