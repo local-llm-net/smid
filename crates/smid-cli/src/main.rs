@@ -2870,15 +2870,20 @@ async fn cmd_compile(
     );
 
     // 3. Resolve CUDA target (needed for selection cost model).
-    let cuda_target = smid_codegen_cuda::CudaTarget::from_sku(&target).unwrap_or_else(|| {
-        tracing::warn!("unknown target '{}', defaulting to A100", target);
-        smid_codegen_cuda::CudaTarget::from_sku("a100").unwrap()
-    });
+    let cuda_target = smid_codegen_cuda::CudaTarget::from_sku(&target).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported CUDA target `{target}`; expected h100-sxm-80gb, h200-sxm-141gb, \
+             a100-sxm-40gb, a100-sxm-80gb, l40s, or an sm_80/sm_89/sm_90 alias"
+        )
+    })?;
 
     // 4. Select → SelectionResult.
     let catalog = smid_algorithms::default_catalog();
     let target_desc = smid_algorithms::algorithm::Target {
-        id: target.clone(),
+        // Algorithm applicability uses canonical SKU IDs. Without this,
+        // accepted aliases such as `h100` or `sm_90` miss H100-specific
+        // cuBLASLt candidates despite having the right bandwidth/SM.
+        id: cuda_target.name.clone(),
         hbm_bandwidth_gb_s: cuda_target.hbm_bandwidth_gb_s,
     };
     let sel_ctx = smid_algorithms::algorithm::Context {
