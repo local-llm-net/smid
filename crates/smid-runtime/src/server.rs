@@ -208,9 +208,21 @@ async fn chat_completions(
         prompt_tokens.len()
     );
 
+    let stop_token_ids: Vec<u32> = tokenizer
+        .as_ref()
+        .zip(chat_format.eos_token.as_deref())
+        .and_then(|(tk, token)| tk.token_to_id(token))
+        .into_iter()
+        .collect();
+    if chat_format.eos_token.is_some() && stop_token_ids.is_empty() {
+        warn!(
+            "configured eos_token is absent from tokenizer vocabulary; generation will use max_tokens"
+        );
+    }
+
     let (id, rx) = {
         let mut sched = sched_handle.lock().await;
-        sched.enqueue_with_prompt(req, prompt_tokens)
+        sched.enqueue_with_prompt_and_stops(req, prompt_tokens, stop_token_ids)
     };
 
     if let Some(rx) = rx {

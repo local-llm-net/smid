@@ -93,6 +93,10 @@ pub struct ScheduledRequest {
     /// from the request id). Lives on the request so each step uses
     /// the same chain — same seed → same response across replays.
     pub rng: fastrand::Rng,
+    /// Token IDs that terminate generation with `finish_reason=stop`.
+    /// Resolved from the model's bundled tokenizer configuration by
+    /// the HTTP layer. Empty for synthetic/plumbing callers.
+    pub stop_token_ids: Vec<u32>,
 }
 
 /// Batch of requests scheduled for a single forward pass.
@@ -181,6 +185,19 @@ impl Scheduler {
         request: ChatCompletionRequest,
         prompt_tokens: Vec<u32>,
     ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
+        self.enqueue_with_prompt_and_stops(request, prompt_tokens, Vec::new())
+    }
+
+    /// Enqueue with a pre-encoded prompt and model-specific terminal
+    /// token IDs. The stop set is request-local so future API-level
+    /// stop controls can be merged without changing scheduler-global
+    /// state.
+    pub fn enqueue_with_prompt_and_stops(
+        &mut self,
+        request: ChatCompletionRequest,
+        prompt_tokens: Vec<u32>,
+        stop_token_ids: Vec<u32>,
+    ) -> (RequestId, Option<mpsc::Receiver<StreamEvent>>) {
         let id = RequestId(self.next_id);
         self.next_id += 1;
 
@@ -229,6 +246,7 @@ impl Scheduler {
             generated: Vec::new(),
             sampling,
             rng,
+            stop_token_ids,
         };
 
         self.queue.push_back(req);
@@ -397,40 +415,60 @@ impl Scheduler {
                     }
                 }
 
-                // Phase 2: batched decode.
-                let batch_indices: Vec<usize> = (0..n_running)
+                // Phase 2: decode. Sampling requests need full logits plus
+                // their request-scoped RNG, while the batched engine entry
+                // returns greedy token IDs. Keep greedy requests together
+                // for the m=N throughput win and execute sampled requests
+                // individually so concurrency never changes API semantics.
+                let decode_indices: Vec<usize> = (0..n_running)
                     .filter(|&i| !self.running[i].finished && !just_prefilled[i])
                     .collect();
+                let (sample_indices, batch_indices): (Vec<_>, Vec<_>) = decode_indices
+                    .into_iter()
+                    .partition(|&i| self.running[i].sampling.is_sampling());
 
-                if batch_indices.len() == 1 {
-                    let idx = batch_indices[0];
+                for idx in sample_indices {
                     let input_token = self.running[idx].last_token_id;
                     let position = self.running[idx].prompt_tokens.len() as u32
                         + self.running[idx].tokens_generated;
-                    let is_sp = self.running[idx].sampling.is_sampling();
-                    let step_result = if is_sp {
-                        let s = self.running[idx].sampling.clone();
-                        run_one_step_sample(
-                            eng,
-                            input_token,
-                            position,
-                            &mut self.caches[idx],
-                            &s,
-                            &mut self.running[idx].rng,
-                        )
-                    } else {
-                        run_one_step(eng, input_token, position, &mut self.caches[idx])
-                    };
+                    let sampling = self.running[idx].sampling.clone();
+                    let step_result = run_one_step_sample(
+                        eng,
+                        input_token,
+                        position,
+                        &mut self.caches[idx],
+                        &sampling,
+                        &mut self.running[idx].rng,
+                    );
                     let result = match step_result {
                         Ok((next, s)) => (next, s),
                         Err(e) => {
-                            warn!("step failed for {:?}: {}", self.running[idx].id, e);
+                            warn!("sampled step failed for {:?}: {}", self.running[idx].id, e);
                             (
                                 input_token,
                                 format!("[err_{}]>", self.running[idx].tokens_generated),
                             )
                         }
                     };
+                    generated.push((idx, result));
+                }
+
+                if batch_indices.len() == 1 {
+                    let idx = batch_indices[0];
+                    let input_token = self.running[idx].last_token_id;
+                    let position = self.running[idx].prompt_tokens.len() as u32
+                        + self.running[idx].tokens_generated;
+                    let result =
+                        match run_one_step(eng, input_token, position, &mut self.caches[idx]) {
+                            Ok((next, s)) => (next, s),
+                            Err(e) => {
+                                warn!("step failed for {:?}: {}", self.running[idx].id, e);
+                                (
+                                    input_token,
+                                    format!("[err_{}]>", self.running[idx].tokens_generated),
+                                )
+                            }
+                        };
                     generated.push((idx, result));
                 } else if batch_indices.len() > 1 {
                     // True batched decode: m=N matmul, shared weight reads.
@@ -514,19 +552,24 @@ impl Scheduler {
                     fallback_str: token_str,
                 });
             }
-            if req.tokens_generated >= req.max_tokens {
+            if req.stop_token_ids.contains(&next_token) {
+                req.finished = true;
+                req.finish_reason = Some("stop".into());
+            } else if req.tokens_generated >= req.max_tokens {
                 req.finished = true;
                 req.finish_reason = Some("length".into());
             }
-            let needed_pages = (req.tokens_generated as usize).div_ceil(self.config.page_size);
-            while req.cache_pages.len() < needed_pages {
-                if let Some(page) = self.cache.alloc() {
-                    req.cache_pages.push(page);
-                } else {
-                    warn!("KV cache exhausted for {:?}", req.id);
-                    req.finished = true;
-                    req.finish_reason = Some("cache_exhausted".into());
-                    break;
+            if !req.finished {
+                let needed_pages = (req.tokens_generated as usize).div_ceil(self.config.page_size);
+                while req.cache_pages.len() < needed_pages {
+                    if let Some(page) = self.cache.alloc() {
+                        req.cache_pages.push(page);
+                    } else {
+                        warn!("KV cache exhausted for {:?}", req.id);
+                        req.finished = true;
+                        req.finish_reason = Some("cache_exhausted".into());
+                        break;
+                    }
                 }
             }
         }
@@ -678,6 +721,58 @@ mod tests {
         }
     }
 
+    fn tiny_lm_engine() -> std::sync::Arc<crate::engine::Engine> {
+        // token 0 embeds as +1 and produces logits [-1, 0, +1].
+        // token 2 embeds as -1 and reverses that distribution.
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Gather(Gather {
+                        vocab_size: 3,
+                        embedding_dim: 1,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 3,
+                        k: 1,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("lm_head.weight".into()),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Reduce(Reduce {
+                        dim: 1,
+                        op: ReduceOp::Argmax,
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let mut engine = crate::engine::Engine::compile_cpu_fallback(&module).unwrap();
+        engine
+            .weights
+            .insert("model.embed_tokens.weight".into(), vec![1.0, 0.0, -1.0]);
+        engine
+            .weights
+            .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
+        std::sync::Arc::new(engine)
+    }
+
     #[test]
     fn enqueue_and_step() {
         let mut sched = Scheduler::new(SchedulerConfig {
@@ -794,57 +889,73 @@ mod tests {
     }
 
     #[test]
+    fn configured_stop_token_finishes_before_max_tokens() {
+        let mut request = dummy_request(false);
+        request.max_tokens = Some(8);
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 8,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        sched.enqueue_with_prompt_and_stops(request, Vec::new(), vec![0]);
+        let batch = sched.step();
+
+        // The stub path emits token id 0, which is configured as EOS.
+        sched.generate_tokens(&batch, &None);
+        assert!(sched.running[0].finished);
+        assert_eq!(sched.running[0].tokens_generated, 1);
+        assert_eq!(sched.running[0].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn sampled_request_keeps_sampling_semantics_beside_greedy_peer() {
+        let engine = Some(tiny_lm_engine());
+        let sampling = crate::sampling::SamplingConfig {
+            temperature: 10.0,
+            top_k: None,
+            top_p: None,
+            seed: None,
+        };
+        let (seed, expected) = (0u64..100)
+            .find_map(|seed| {
+                let mut rng = fastrand::Rng::with_seed(seed);
+                let token = crate::sampling::sample(&[-1.0, 0.0, 1.0], &sampling, &mut rng);
+                (token != 2).then_some((seed, token))
+            })
+            .expect("at least one deterministic seed should sample a non-argmax token");
+
+        let mut sampled = dummy_request(false);
+        sampled.temperature = Some(sampling.temperature);
+        sampled.seed = Some(seed);
+        let greedy = dummy_request(false);
+
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        sched.enqueue(sampled);
+        sched.enqueue(greedy);
+        let batch = sched.step();
+        for request in &mut sched.running {
+            request.prefill_done = true;
+            request.last_token_id = 0;
+        }
+
+        sched.generate_tokens(&batch, &engine);
+        assert_eq!(sched.running[0].generated[0].0, expected);
+        assert_ne!(sched.running[0].generated[0].0, 2);
+        assert_eq!(sched.running[1].generated[0].0, 2);
+    }
+
+    #[test]
     fn prefill_emits_first_completion_before_decode() {
         // token 0 embeds as +1, so the LM head selects token 2. Token 2
         // embeds as -1, so the following decode selects token 0. This makes
         // a one-token shift observable: the historical bug emitted 0 first.
-        let module = IrModule {
-            inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(3)],
-            nodes: vec![
-                Node {
-                    id: NodeId(0),
-                    op: Op::Gather(Gather {
-                        vocab_size: 3,
-                        embedding_dim: 1,
-                    }),
-                    inputs: vec![TensorId(0)],
-                    outputs: vec![TensorId(1)],
-                },
-                Node {
-                    id: NodeId(1),
-                    op: Op::MatMul(MatMul {
-                        m: 1,
-                        n: 3,
-                        k: 1,
-                        a_dtype: DType::F32,
-                        b_dtype: DType::F32,
-                        c_dtype: DType::F32,
-                        b_is_weight: true,
-                        weight_name: Some("lm_head.weight".into()),
-                    }),
-                    inputs: vec![TensorId(1)],
-                    outputs: vec![TensorId(2)],
-                },
-                Node {
-                    id: NodeId(2),
-                    op: Op::Reduce(Reduce {
-                        dim: 1,
-                        op: ReduceOp::Argmax,
-                    }),
-                    inputs: vec![TensorId(2)],
-                    outputs: vec![TensorId(3)],
-                },
-            ],
-        };
-        let mut engine = crate::engine::Engine::compile_cpu_fallback(&module).unwrap();
-        engine
-            .weights
-            .insert("model.embed_tokens.weight".into(), vec![1.0, 0.0, -1.0]);
-        engine
-            .weights
-            .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
-        let engine = Some(std::sync::Arc::new(engine));
+        let engine = Some(tiny_lm_engine());
 
         let mut request = dummy_request(false);
         request.max_tokens = Some(2);
