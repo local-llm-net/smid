@@ -259,18 +259,15 @@ fn op_label(op: &smid_ir::ops::Op) -> &'static str {
 /// must register with `load_ptx` so those fused kernels are resolvable
 /// later via `dev.get_func`. Built once at CUDA compile time (task #63).
 ///
-/// Today the engine registers the fused symbols but still dispatches
-/// per-node on the CPU path — the GPU launch of fused kernels is gated
-/// on device-resident activations (workstream B), since with
-/// host-resident `Vec<f32>` activations a pure-elementwise fused kernel
-/// would pay htod+dtoh for a chain the CPU already holds. Only
-/// `(Elementwise, Elementwise)` groups form for now; see
-/// `smid_codegen_cuda::fusion::can_fuse_edge` for why matmul-containing
-/// fusion is held.
+/// The engine registers fused symbols but still dispatches per-node on the
+/// CPU path. GPU fused launch is gated on device-resident activations because
+/// a host-resident chain would pay htod+dtoh around otherwise cheap work.
 #[derive(Debug, Clone)]
 pub struct FusionIndex {
     /// All fusion groups (one per emitted kernel), in emission order.
     pub groups: Vec<smid_codegen_cuda::fusion::FusionGroup>,
+    /// Multi-node group head → index in [`Self::groups`].
+    pub head_to_group: HashMap<NodeId, usize>,
     /// Node → head of its group (head == node for singletons).
     pub node_to_head: HashMap<NodeId, NodeId>,
     /// Heads of multi-node groups — each emits a `smid_fused_<head>`
@@ -285,12 +282,14 @@ pub struct FusionIndex {
 /// entries — the `smid_fused_<id>` resolver requested by task #63.
 pub fn build_fusion_index(module: &IrModule) -> FusionIndex {
     let groups = smid_codegen_cuda::fusion::fuse_module(module);
+    let mut head_to_group = HashMap::new();
     let mut node_to_head = HashMap::new();
     let mut multi_node_heads = std::collections::HashSet::new();
-    for g in &groups {
+    for (group_index, g) in groups.iter().enumerate() {
         let head = g.nodes[0];
         if g.nodes.len() > 1 {
             multi_node_heads.insert(head);
+            head_to_group.insert(head, group_index);
         }
         for &nid in &g.nodes {
             node_to_head.insert(nid, head);
@@ -298,6 +297,7 @@ pub fn build_fusion_index(module: &IrModule) -> FusionIndex {
     }
     FusionIndex {
         groups,
+        head_to_group,
         node_to_head,
         multi_node_heads,
     }
@@ -307,6 +307,12 @@ pub fn build_fusion_index(module: &IrModule) -> FusionIndex {
 pub struct Engine {
     /// Original IR module.
     module: IrModule,
+    /// Immutable fusion topology, computed once with the compiled module.
+    ///
+    /// Generation executes the same graph once per token. Rebuilding this
+    /// index in every decode step repeated graph walks and hash allocations
+    /// even when fusion was disabled.
+    fusion_index: FusionIndex,
     /// Compiled kernel per node.
     kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
     /// Whether this engine targets GPU (CUDA) or CPU.
@@ -863,6 +869,7 @@ impl Engine {
         let _ = Box::leak(Box::new(tmp));
         Ok(Self {
             module: module.clone(),
+            fusion_index,
             kernels,
             target: ExecutionTarget::Cuda,
             _cpu_lib: None,
@@ -1764,6 +1771,7 @@ impl Engine {
             // No compiler: use pure CPU fallback.
             return Ok(Self {
                 module: module.clone(),
+                fusion_index: build_fusion_index(module),
                 kernels: HashMap::new(),
                 target: ExecutionTarget::Cpu,
                 _cpu_lib: None,
@@ -1805,6 +1813,7 @@ impl Engine {
                 let _ = Box::leak(Box::new(tmp));
                 Ok(Self {
                     module: module.clone(),
+                    fusion_index: build_fusion_index(module),
                     kernels,
                     target: ExecutionTarget::Cpu,
                     _cpu_lib: Some(lib),
@@ -1824,6 +1833,7 @@ impl Engine {
                 // Fallback to pure CPU reference implementations.
                 Ok(Self {
                     module: module.clone(),
+                    fusion_index: build_fusion_index(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cpu,
                     _cpu_lib: None,
@@ -1871,6 +1881,7 @@ impl Engine {
                 );
                 return Ok(Self {
                     module: module.clone(),
+                    fusion_index: build_fusion_index(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
                     _cpu_lib: None,
@@ -1900,6 +1911,7 @@ impl Engine {
                 );
                 return Ok(Self {
                     module: module.clone(),
+                    fusion_index: build_fusion_index(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
                     _cpu_lib: None,
@@ -1955,6 +1967,7 @@ impl Engine {
 
         Ok(Self {
             module: module.clone(),
+            fusion_index,
             kernels,
             target: ExecutionTarget::Cuda,
             _cpu_lib: None,
@@ -2130,6 +2143,7 @@ impl Engine {
 
         Ok(Self {
             module: module.clone(),
+            fusion_index: build_fusion_index(module),
             kernels,
             target: ExecutionTarget::Cpu,
             _cpu_lib: Some(lib),
@@ -2580,11 +2594,10 @@ impl Engine {
             matches!(self.kernels.get(&nid), Some(KernelEntry::Cuda { .. }))
         };
 
-        // Fusion index for the fused matmul+epilogue launch. Computed once
-        // per step (pure; `build_fusion_index` is a no-GPU pass). Cached on
-        // the Engine struct as a follow-up — for now the per-step cost is
-        // negligible next to the CUDA launches in the loop below.
-        let fusion_index = build_fusion_index(&self.module);
+        // Fusion topology is immutable for the lifetime of a compiled engine;
+        // reuse the compile-time index instead of rebuilding graph/hash state
+        // for every generated token.
+        let fusion_index = &self.fusion_index;
         let fused_on = fused_matmul_epilogue() && dev_act && dev.is_some();
 
         let mut tensors: HashMap<TensorId, Activation> = HashMap::new();
@@ -2620,11 +2633,12 @@ impl Engine {
             // skip the folded tail. `None` → per-node fallback (safe; the
             // per-node `smid_kernel_<id>` symbols are always emitted).
             if fused_on && fusion_index.multi_node_heads.contains(&node.id) {
-                let group = fusion_index
-                    .groups
-                    .iter()
-                    .find(|g| g.nodes[0] == node.id)
-                    .expect("multi_node_heads entry has a group");
+                let group_index = fusion_index
+                    .head_to_group
+                    .get(&node.id)
+                    .copied()
+                    .expect("multi_node_heads entry has a group index");
+                let group = &fusion_index.groups[group_index];
                 if let Some(outs) = self.exec_fused_dev(group, &tensors, dev_act)? {
                     // Materialise the group's external outputs.
                     let mut last_out = Activation::Host(Vec::new());
@@ -4655,6 +4669,7 @@ mod tests {
         // One fused group covering all three nodes, headed by node 0.
         assert_eq!(idx.multi_node_heads.len(), 1);
         assert!(idx.multi_node_heads.contains(&NodeId(0)));
+        assert_eq!(idx.head_to_group.get(&NodeId(0)), Some(&0));
         assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(2)), Some(&NodeId(0)));
@@ -4689,6 +4704,7 @@ mod tests {
         };
         let idx = build_fusion_index(&module);
         assert!(idx.multi_node_heads.is_empty());
+        assert!(idx.head_to_group.is_empty());
         assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(1)));
     }
