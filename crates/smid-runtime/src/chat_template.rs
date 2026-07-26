@@ -54,48 +54,31 @@ impl ChatFormat {
         !self.template.is_empty()
     }
 
-    /// Render the chat template over the given messages. Falls back to
-    /// a flat join when the template is missing or the renderer errors
-    /// out.
-    pub fn render(&self, messages: &[Message]) -> String {
+    /// Check that a bundled template can be installed by minijinja.
+    /// This catches malformed production artifacts at server startup,
+    /// before a health check can claim that the model is ready.
+    pub fn validate(&self) -> Result<(), minijinja::Error> {
         if !self.has_template() {
-            return fallback_join(messages);
+            return Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "missing chat_template",
+            ));
         }
         let mut env = Environment::new();
-        // The HF Llama-3 / Mistral / Qwen templates use `strftime_now`,
-        // `raise_exception`, and a few jinja-extension helpers. We
-        // register safe no-op shims so the templates still render
-        // instead of raising. None of the shims affect the assistant's
-        // generation — they only stop the template from blowing up.
-        env.add_function(
-            "raise_exception",
-            |msg: String| -> Result<String, minijinja::Error> {
-                Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    msg,
-                ))
-            },
-        );
-        env.add_function(
-            "strftime_now",
-            |_fmt: String| -> Result<String, minijinja::Error> {
-                // Returning empty is fine for greeting generation; this is
-                // only consulted by templates that thread the date into the
-                // system prompt.
-                Ok(String::new())
-            },
-        );
-        if let Err(e) = env.add_template("chat", &self.template) {
-            warn!("chat_template install failed: {}. using fallback.", e);
-            return fallback_join(messages);
-        }
-        let tmpl = match env.get_template("chat") {
-            Ok(t) => t,
-            Err(e) => {
-                warn!("chat_template lookup failed: {}. using fallback.", e);
-                return fallback_join(messages);
-            }
-        };
+        install_helpers(&mut env);
+        env.add_template("chat", &self.template)?;
+        Ok(())
+    }
+
+    /// Render without fallback. Production serving uses this entry point
+    /// so an invalid message/template combination becomes an HTTP error
+    /// instead of silently changing the model input.
+    pub fn try_render(&self, messages: &[Message]) -> Result<String, minijinja::Error> {
+        self.validate()?;
+        let mut env = Environment::new();
+        install_helpers(&mut env);
+        env.add_template("chat", &self.template)?;
+        let tmpl = env.get_template("chat")?;
         let messages_val: Vec<Value> = messages
             .iter()
             .map(|m| {
@@ -111,7 +94,17 @@ impl ChatFormat {
             eos_token => self.eos_token.clone().unwrap_or_default(),
             add_generation_prompt => true,
         };
-        match tmpl.render(ctx) {
+        tmpl.render(ctx)
+    }
+
+    /// Render the chat template over the given messages. Falls back to
+    /// a flat join when the template is missing or the renderer errors
+    /// out.
+    pub fn render(&self, messages: &[Message]) -> String {
+        if !self.has_template() {
+            return fallback_join(messages);
+        }
+        match self.try_render(messages) {
             Ok(s) => s,
             Err(e) => {
                 warn!("chat_template render failed: {}. using fallback.", e);
@@ -119,6 +112,29 @@ impl ChatFormat {
             }
         }
     }
+}
+
+fn install_helpers(env: &mut Environment<'_>) {
+    // The HF Llama-3 / Mistral / Qwen templates use `strftime_now`
+    // and `raise_exception`. These shims provide the expected interface
+    // without granting templates host capabilities.
+    env.add_function(
+        "raise_exception",
+        |msg: String| -> Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                msg,
+            ))
+        },
+    );
+    env.add_function(
+        "strftime_now",
+        |_fmt: String| -> Result<String, minijinja::Error> {
+            // Returning empty is deterministic and avoids injecting the
+            // server clock into quality/performance comparisons.
+            Ok(String::new())
+        },
+    );
 }
 
 fn fallback_join(messages: &[Message]) -> String {
@@ -169,6 +185,7 @@ mod tests {
         let fmt = ChatFormat::default();
         let rendered = fmt.render(&[msg("user", "hello"), msg("assistant", "hi")]);
         assert_eq!(rendered, "hello\nhi");
+        assert!(fmt.try_render(&[msg("user", "hello")]).is_err());
     }
 
     #[test]
@@ -223,6 +240,7 @@ mod tests {
         let template = "{{ raise_exception('boom') }}";
         let cfg = serde_json::json!({"chat_template": template});
         let fmt = ChatFormat::parse(cfg.to_string().as_bytes()).unwrap();
+        assert!(fmt.try_render(&[msg("user", "hi")]).is_err());
         let rendered = fmt.render(&[msg("user", "hi")]);
         assert_eq!(rendered, "hi");
     }

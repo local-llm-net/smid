@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axum::{
     extract::State,
+    http::StatusCode,
     response::{sse::Event, IntoResponse, Response, Sse},
     routing::{get, post},
     Json, Router,
@@ -42,6 +43,33 @@ pub struct AppState {
     /// `tokenizer_config.json`. Falls back to a flat join when no
     /// template was bundled.
     pub chat_format: Arc<ChatFormat>,
+    /// Fail closed on prompt-formatting/tokenization errors. Enabled by
+    /// release campaigns through `SMID_REQUIRE_MODEL_ASSETS=1`.
+    pub require_model_assets: bool,
+}
+
+fn model_assets_required() -> bool {
+    std::env::var("SMID_REQUIRE_MODEL_ASSETS")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
+fn validate_required_model_assets(
+    required: bool,
+    binary_supplied: bool,
+    tokenizer_available: bool,
+    chat_format: &ChatFormat,
+) -> Result<()> {
+    if !required || !binary_supplied {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        tokenizer_available,
+        "SMID_REQUIRE_MODEL_ASSETS=1 but binary has no parseable tokenizer"
+    );
+    chat_format
+        .validate()
+        .context("SMID_REQUIRE_MODEL_ASSETS=1 but binary has no valid chat template")
 }
 
 /// Start the Smid runtime server.
@@ -103,6 +131,14 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
         warn!("no chat_template; messages will be joined with newlines");
     }
 
+    let require_model_assets = model_assets_required();
+    validate_required_model_assets(
+        require_model_assets,
+        binary.is_some(),
+        tokenizer.is_some(),
+        &chat_format,
+    )?;
+
     // A supplied binary must produce a real engine or the server must fail to
     // start. Stub mode is reserved for an explicit `binary: None`; silently
     // serving placeholders after artifact/CUDA initialization failure makes
@@ -144,6 +180,7 @@ pub async fn serve(addr: &str, binary: Option<smid_ir::binary::SmidBinaryArchive
         scheduler,
         tokenizer,
         chat_format,
+        require_model_assets,
     }));
 
     let app = Router::new()
@@ -178,24 +215,37 @@ async fn chat_completions(
     State(state): State<Arc<Mutex<AppState>>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    let (sched_handle, tokenizer, chat_format) = {
+    let (sched_handle, tokenizer, chat_format, require_model_assets) = {
         let state = state.lock().await;
         (
             state.scheduler.clone(),
             state.tokenizer.clone(),
             state.chat_format.clone(),
+            state.require_model_assets,
         )
     };
 
     // Render the model's bundled chat template over the request
     // messages. When the binary was built without a tokenizer_config the
     // ChatFormat default just joins on newlines.
-    let prompt: String = chat_format.render(&req.messages);
+    let prompt: String = if require_model_assets {
+        match chat_format.try_render(&req.messages) {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                return model_input_error(format!("chat template rendering failed: {e}"));
+            }
+        }
+    } else {
+        chat_format.render(&req.messages)
+    };
 
     let prompt_tokens: Vec<u32> = match tokenizer.as_ref() {
         Some(tk) => match tk.encode(prompt.as_str(), true) {
             Ok(enc) => enc.get_ids().to_vec(),
             Err(e) => {
+                if require_model_assets {
+                    return model_input_error(format!("tokenizer encoding failed: {e}"));
+                }
                 warn!("tokenizer.encode failed: {}. seeding from BOS.", e);
                 Vec::new()
             }
@@ -230,6 +280,19 @@ async fn chat_completions(
     } else {
         blocking_response(id.0, sched_handle, tokenizer).await
     }
+}
+
+fn model_input_error(message: String) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": "model_input_error"
+            }
+        })),
+    )
+        .into_response()
 }
 
 async fn blocking_response(
@@ -553,6 +616,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("initialize engine from binary"));
+    }
+
+    #[test]
+    fn required_model_assets_fail_closed() {
+        let missing_tokenizer =
+            validate_required_model_assets(true, true, false, &ChatFormat::default())
+                .unwrap_err()
+                .to_string();
+        assert!(missing_tokenizer.contains("no parseable tokenizer"));
+
+        let malformed = ChatFormat {
+            template: "{{".into(),
+            ..ChatFormat::default()
+        };
+        let invalid_template = validate_required_model_assets(true, true, true, &malformed)
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_template.contains("no valid chat template"));
+
+        assert!(validate_required_model_assets(false, true, false, &ChatFormat::default()).is_ok());
+        assert!(validate_required_model_assets(true, false, false, &ChatFormat::default()).is_ok());
     }
 
     /// Build a minimal ByteLevel BPE tokenizer that maps each byte 33..=126
