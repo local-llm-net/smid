@@ -99,6 +99,9 @@ enum Commands {
         /// Maximum aggregate prompt tokens processed in one prefill pass.
         #[arg(long)]
         max_prefill_tokens_per_pass: Option<usize>,
+        /// Maximum requests allowed to wait behind the active batch.
+        #[arg(long)]
+        max_queued_requests: Option<usize>,
     },
     /// Run benchmarks against pinned baselines
     Bench {
@@ -462,6 +465,7 @@ async fn main() -> Result<()> {
             kv_cache_tokens,
             default_max_tokens,
             max_prefill_tokens_per_pass,
+            max_queued_requests,
         } => {
             cmd_serve(
                 binary,
@@ -470,6 +474,7 @@ async fn main() -> Result<()> {
                 kv_cache_tokens,
                 default_max_tokens,
                 max_prefill_tokens_per_pass,
+                max_queued_requests,
             )
             .await
         }
@@ -3310,6 +3315,7 @@ async fn cmd_serve(
     kv_cache_tokens: Option<usize>,
     default_max_tokens: Option<u32>,
     max_prefill_tokens_per_pass: Option<usize>,
+    max_queued_requests: Option<usize>,
 ) -> Result<()> {
     tracing::info!("serving binary: {} on {}", binary.display(), addr);
     // mmap instead of std::fs::read so a 14 GB+ .smid doesn't have
@@ -3335,6 +3341,7 @@ async fn cmd_serve(
             kv_cache_tokens,
             default_max_tokens,
             max_prefill_tokens_per_pass,
+            max_queued_requests,
         },
     )
     .await

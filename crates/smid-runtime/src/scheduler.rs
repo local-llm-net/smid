@@ -130,6 +130,8 @@ pub struct Batch {
 pub struct SchedulerStats {
     /// Requests waiting for admission.
     pub queued_requests: usize,
+    /// Encoded prompt tokens retained by requests waiting for admission.
+    pub queued_prompt_tokens: usize,
     /// Requests occupying a batch slot, including terminal requests awaiting
     /// the next eviction/drain pass.
     pub running_requests: usize,
@@ -147,6 +149,14 @@ pub struct SchedulerStats {
     pub default_max_tokens: u32,
     /// Aggregate prompt rows allowed in one prefill model pass.
     pub max_prefill_tokens_per_pass: usize,
+    /// Maximum requests allowed to wait for an execution slot.
+    pub max_queued_requests: usize,
+    /// Requests rejected because the admission queue was full.
+    pub rejected_requests_total: u64,
+    /// Live sequence rows represented by the per-request model KV caches.
+    pub resident_kv_tokens: usize,
+    /// Sequence-row capacity currently allocated by device KV caches.
+    pub device_kv_allocated_tokens: usize,
 }
 
 /// Configuration for the scheduler.
@@ -189,6 +199,30 @@ impl SchedulerConfig {
 /// Default aggregate prompt rows allowed in one prefill model pass.
 pub const DEFAULT_MAX_PREFILL_TOKENS_PER_PASS: usize = 2048;
 
+/// Default number of requests allowed to wait behind the active batch.
+pub const DEFAULT_MAX_QUEUED_REQUESTS: usize = 256;
+
+/// A request could not enter the bounded scheduler admission queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerOverloaded {
+    /// Current number of queued requests.
+    pub queued_requests: usize,
+    /// Configured queue ceiling.
+    pub max_queued_requests: usize,
+}
+
+impl std::fmt::Display for SchedulerOverloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "scheduler queue is full ({}/{} requests)",
+            self.queued_requests, self.max_queued_requests
+        )
+    }
+}
+
+impl std::error::Error for SchedulerOverloaded {}
+
 /// The continuous batching scheduler.
 ///
 /// Owns the request queue, KV cache, and batch composition logic.
@@ -198,6 +232,7 @@ pub const DEFAULT_MAX_PREFILL_TOKENS_PER_PASS: usize = 2048;
 pub struct Scheduler {
     config: SchedulerConfig,
     max_prefill_tokens_per_pass: usize,
+    max_queued_requests: usize,
     queue: VecDeque<ScheduledRequest>,
     running: Vec<ScheduledRequest>,
     /// Per-request KV caches, parallel to `running`.
@@ -205,18 +240,36 @@ pub struct Scheduler {
     finished: std::collections::HashMap<RequestId, ScheduledRequest>,
     cache: PagedKvCache,
     next_id: u64,
+    rejected_requests_total: u64,
 }
 
 impl Scheduler {
     /// Create an empty scheduler with the supplied batching and cache limits.
     pub fn new(config: SchedulerConfig) -> Self {
-        Self::new_with_prefill_token_budget(config, DEFAULT_MAX_PREFILL_TOKENS_PER_PASS)
+        Self::new_with_limits(
+            config,
+            DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
+            DEFAULT_MAX_QUEUED_REQUESTS,
+        )
     }
 
     /// Create a scheduler with an explicit aggregate prefill-row budget.
     pub fn new_with_prefill_token_budget(
         config: SchedulerConfig,
         max_prefill_tokens_per_pass: usize,
+    ) -> Self {
+        Self::new_with_limits(
+            config,
+            max_prefill_tokens_per_pass,
+            DEFAULT_MAX_QUEUED_REQUESTS,
+        )
+    }
+
+    /// Create a scheduler with explicit prefill and admission limits.
+    pub fn new_with_limits(
+        config: SchedulerConfig,
+        max_prefill_tokens_per_pass: usize,
+        max_queued_requests: usize,
     ) -> Self {
         assert!(
             config.page_size > 0,
@@ -226,16 +279,22 @@ impl Scheduler {
             max_prefill_tokens_per_pass > 0,
             "scheduler prefill token budget must be greater than zero"
         );
+        assert!(
+            max_queued_requests > 0,
+            "scheduler queue limit must be greater than zero"
+        );
         let cache = PagedKvCache::new(config.num_cache_pages, config.page_size);
         Self {
             config,
             max_prefill_tokens_per_pass,
+            max_queued_requests,
             queue: VecDeque::new(),
             running: Vec::new(),
             caches: Vec::new(),
             finished: std::collections::HashMap::new(),
             cache,
             next_id: 0,
+            rejected_requests_total: 0,
         }
     }
 
@@ -271,6 +330,28 @@ impl Scheduler {
         prompt_tokens: Vec<u32>,
         stop_sequences: Vec<Vec<u32>>,
     ) -> (RequestId, Option<mpsc::UnboundedReceiver<StreamEvent>>) {
+        self.try_enqueue_with_prompt_and_stops(request, prompt_tokens, stop_sequences)
+            .expect("scheduler admission queue is full")
+    }
+
+    /// Attempt to enqueue a request without exceeding the configured
+    /// admission ceiling. The capacity check and insertion happen while the
+    /// caller holds the scheduler lock, so concurrent HTTP handlers cannot
+    /// over-admit between observation and insertion.
+    pub fn try_enqueue_with_prompt_and_stops(
+        &mut self,
+        request: ChatCompletionRequest,
+        prompt_tokens: Vec<u32>,
+        stop_sequences: Vec<Vec<u32>>,
+    ) -> Result<(RequestId, Option<mpsc::UnboundedReceiver<StreamEvent>>), SchedulerOverloaded>
+    {
+        if self.queue.len() >= self.max_queued_requests {
+            self.rejected_requests_total = self.rejected_requests_total.saturating_add(1);
+            return Err(SchedulerOverloaded {
+                queued_requests: self.queue.len(),
+                max_queued_requests: self.max_queued_requests,
+            });
+        }
         let id = RequestId(self.next_id);
         self.next_id += 1;
 
@@ -335,7 +416,7 @@ impl Scheduler {
             id,
             self.queue.len()
         );
-        (id, rx)
+        Ok((id, rx))
     }
 
     /// Compose the batch for the next forward pass.
@@ -800,8 +881,50 @@ impl Scheduler {
 
     /// Return an internally consistent scheduler pressure snapshot.
     pub fn stats(&self) -> SchedulerStats {
+        let resident_kv_tokens = self
+            .caches
+            .iter()
+            .map(|cache| {
+                let host_rows = cache
+                    .layers
+                    .values()
+                    .map(|layer| layer.step_count as usize)
+                    .max()
+                    .unwrap_or(0);
+                let device_rows = cache
+                    .device
+                    .as_ref()
+                    .and_then(|device| {
+                        device
+                            .layers
+                            .values()
+                            .map(|layer| layer.step_count as usize)
+                            .max()
+                    })
+                    .unwrap_or(0);
+                host_rows.max(device_rows)
+            })
+            .fold(0usize, usize::saturating_add);
+        let device_kv_allocated_tokens = self
+            .caches
+            .iter()
+            .filter_map(|cache| cache.device.as_ref())
+            .map(|device| {
+                device
+                    .layers
+                    .values()
+                    .map(|layer| layer.capacity_rows as usize)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .fold(0usize, usize::saturating_add);
         SchedulerStats {
             queued_requests: self.queue.len(),
+            queued_prompt_tokens: self
+                .queue
+                .iter()
+                .map(|request| request.prompt_tokens.len())
+                .fold(0usize, usize::saturating_add),
             running_requests: self.running.len(),
             finished_requests: self.finished.len(),
             cache_pages_used: self.cache.used_pages(),
@@ -810,6 +933,10 @@ impl Scheduler {
             max_batch_size: self.config.max_batch_size,
             default_max_tokens: self.config.default_max_tokens,
             max_prefill_tokens_per_pass: self.max_prefill_tokens_per_pass,
+            max_queued_requests: self.max_queued_requests,
+            rejected_requests_total: self.rejected_requests_total,
+            resident_kv_tokens,
+            device_kv_allocated_tokens,
         }
     }
 
@@ -1145,6 +1272,7 @@ mod tests {
             sched.stats(),
             SchedulerStats {
                 queued_requests: 0,
+                queued_prompt_tokens: 0,
                 running_requests: 2,
                 finished_requests: 0,
                 cache_pages_used: 2,
@@ -1153,6 +1281,10 @@ mod tests {
                 max_batch_size: 2,
                 default_max_tokens: 10,
                 max_prefill_tokens_per_pass: DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
+                max_queued_requests: DEFAULT_MAX_QUEUED_REQUESTS,
+                rejected_requests_total: 0,
+                resident_kv_tokens: 0,
+                device_kv_allocated_tokens: 0,
             }
         );
     }
@@ -1193,6 +1325,84 @@ mod tests {
         let batch = sched.step();
         assert_eq!(batch.requests.len(), 1);
         assert_eq!(batch.requests[0], id2);
+    }
+
+    #[test]
+    fn bounded_admission_rejects_atomically_and_reports_pressure() {
+        let mut sched = Scheduler::new_with_limits(
+            SchedulerConfig {
+                max_batch_size: 1,
+                default_max_tokens: 10,
+                num_cache_pages: 4,
+                page_size: 2,
+            },
+            DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
+            2,
+        );
+
+        let (first, _) = sched
+            .try_enqueue_with_prompt_and_stops(dummy_request(false), vec![1, 2, 3], Vec::new())
+            .unwrap();
+        let (second, _) = sched
+            .try_enqueue_with_prompt_and_stops(dummy_request(false), vec![4, 5], Vec::new())
+            .unwrap();
+        let error = sched
+            .try_enqueue_with_prompt_and_stops(dummy_request(false), vec![6], Vec::new())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SchedulerOverloaded {
+                queued_requests: 2,
+                max_queued_requests: 2,
+            }
+        );
+
+        let stats = sched.stats();
+        assert_eq!(stats.queued_requests, 2);
+        assert_eq!(stats.queued_prompt_tokens, 5);
+        assert_eq!(stats.max_queued_requests, 2);
+        assert_eq!(stats.rejected_requests_total, 1);
+
+        assert!(sched.cancel(first));
+        let (after_rejection, _) = sched
+            .try_enqueue_with_prompt_and_stops(dummy_request(false), vec![7], Vec::new())
+            .unwrap();
+        assert_eq!(second, RequestId(1));
+        assert_eq!(after_rejection, RequestId(2));
+    }
+
+    #[test]
+    fn stats_track_live_model_cache_rows() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 1,
+            default_max_tokens: 10,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        sched.enqueue_with_prompt(dummy_request(false), vec![1, 2]);
+        sched.enqueue_with_prompt(dummy_request(false), vec![3, 4, 5]);
+        sched.step();
+        sched.caches[0].layers.insert(
+            0,
+            crate::engine::LayerCache {
+                k: Vec::new(),
+                v: Vec::new(),
+                step_count: 2,
+            },
+        );
+        sched.caches[0].layers.insert(
+            1,
+            crate::engine::LayerCache {
+                k: Vec::new(),
+                v: Vec::new(),
+                step_count: 2,
+            },
+        );
+
+        let stats = sched.stats();
+        assert_eq!(stats.resident_kv_tokens, 2);
+        assert_eq!(stats.device_kv_allocated_tokens, 0);
+        assert_eq!(stats.queued_prompt_tokens, 3);
     }
 
     #[test]

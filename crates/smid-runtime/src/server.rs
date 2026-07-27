@@ -8,7 +8,7 @@ use std::sync::{
 use anyhow::{Context, Result};
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header::RETRY_AFTER, HeaderValue, StatusCode},
     response::{sse::Event, IntoResponse, Response, Sse},
     routing::{get, post},
     Json, Router,
@@ -69,6 +69,8 @@ pub struct ServeConfig {
     pub default_max_tokens: Option<u32>,
     /// Maximum aggregate prompt rows in one prefill model pass.
     pub max_prefill_tokens_per_pass: Option<usize>,
+    /// Maximum requests allowed to wait behind the active batch.
+    pub max_queued_requests: Option<usize>,
 }
 
 impl ServeConfig {
@@ -99,6 +101,12 @@ impl ServeConfig {
             anyhow::ensure!(
                 max_prefill_tokens_per_pass > 0,
                 "max prefill tokens per pass must be greater than zero"
+            );
+        }
+        if let Some(max_queued_requests) = self.max_queued_requests {
+            anyhow::ensure!(
+                max_queued_requests > 0,
+                "max queued requests must be greater than zero"
             );
         }
         Ok(config)
@@ -372,9 +380,13 @@ pub async fn serve_with_config(
     let max_prefill_tokens_per_pass = serve_config
         .max_prefill_tokens_per_pass
         .unwrap_or(crate::scheduler::DEFAULT_MAX_PREFILL_TOKENS_PER_PASS);
+    let max_queued_requests = serve_config
+        .max_queued_requests
+        .unwrap_or(crate::scheduler::DEFAULT_MAX_QUEUED_REQUESTS);
     info!(
-        "scheduler configured: max_batch_size={}, max_prefill_tokens_per_pass={}, default_max_tokens={}, cache_pages={}x{} ({} tokens)",
+        "scheduler configured: max_batch_size={}, max_queued_requests={}, max_prefill_tokens_per_pass={}, default_max_tokens={}, cache_pages={}x{} ({} tokens)",
         scheduler_config.max_batch_size,
+        max_queued_requests,
         max_prefill_tokens_per_pass,
         scheduler_config.default_max_tokens,
         scheduler_config.num_cache_pages,
@@ -384,9 +396,10 @@ pub async fn serve_with_config(
             .saturating_mul(scheduler_config.page_size),
     );
     let default_max_tokens = scheduler_config.default_max_tokens;
-    let scheduler = Arc::new(Mutex::new(Scheduler::new_with_prefill_token_budget(
+    let scheduler = Arc::new(Mutex::new(Scheduler::new_with_limits(
         scheduler_config,
         max_prefill_tokens_per_pass,
+        max_queued_requests,
     )));
     let scheduler_wake = Arc::new(SchedulerWake::default());
     // Inference contains synchronous CPU work and synchronous CUDA launches.
@@ -446,6 +459,7 @@ fn scheduler_health_payload(stats: SchedulerStats) -> serde_json::Value {
     json!({
         "busy": false,
         "queued_requests": stats.queued_requests,
+        "queued_prompt_tokens": stats.queued_prompt_tokens,
         "running_requests": stats.running_requests,
         "finished_requests": stats.finished_requests,
         "cache_pages_used": stats.cache_pages_used,
@@ -454,6 +468,10 @@ fn scheduler_health_payload(stats: SchedulerStats) -> serde_json::Value {
         "max_batch_size": stats.max_batch_size,
         "default_max_tokens": stats.default_max_tokens,
         "max_prefill_tokens_per_pass": stats.max_prefill_tokens_per_pass,
+        "max_queued_requests": stats.max_queued_requests,
+        "rejected_requests_total": stats.rejected_requests_total,
+        "resident_kv_tokens": stats.resident_kv_tokens,
+        "device_kv_allocated_tokens": stats.device_kv_allocated_tokens,
         "cache_tokens_capacity": stats
             .cache_pages_total
             .saturating_mul(stats.cache_page_size),
@@ -594,9 +612,17 @@ async fn chat_completions(
         }
     }
 
-    let (id, rx) = {
+    let admission = {
         let mut sched = sched_handle.lock().await;
-        sched.enqueue_with_prompt_and_stops(req, prompt_tokens, stop_sequences)
+        sched.try_enqueue_with_prompt_and_stops(req, prompt_tokens, stop_sequences)
+    };
+    let (id, rx) = match admission {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            return overloaded_error(format!(
+                "{error}; retry after an in-flight request completes"
+            ));
+        }
     };
     scheduler_wake.notify();
 
@@ -613,6 +639,14 @@ fn model_input_error(message: String) -> Response {
         message,
         "model_input_error",
     )
+}
+
+fn overloaded_error(message: String) -> Response {
+    let mut response = api_error(StatusCode::TOO_MANY_REQUESTS, message, "server_overloaded");
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 
 fn api_error(status: StatusCode, message: String, error_type: &'static str) -> Response {
@@ -998,6 +1032,7 @@ mod tests {
             &state,
             Some(SchedulerStats {
                 queued_requests: 2,
+                queued_prompt_tokens: 17,
                 running_requests: 1,
                 finished_requests: 0,
                 cache_pages_used: 3,
@@ -1006,6 +1041,10 @@ mod tests {
                 max_batch_size: 16,
                 default_max_tokens: 256,
                 max_prefill_tokens_per_pass: crate::scheduler::DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
+                max_queued_requests: crate::scheduler::DEFAULT_MAX_QUEUED_REQUESTS,
+                rejected_requests_total: 3,
+                resident_kv_tokens: 11,
+                device_kv_allocated_tokens: 16,
             }),
         );
         assert_eq!(health["status"], "ok");
@@ -1015,6 +1054,7 @@ mod tests {
         assert_eq!(health["tokenizer_ready"], false);
         assert_eq!(health["chat_template_ready"], false);
         assert_eq!(health["scheduler"]["queued_requests"], 2);
+        assert_eq!(health["scheduler"]["queued_prompt_tokens"], 17);
         assert_eq!(health["scheduler"]["busy"], false);
         assert_eq!(health["scheduler"]["running_requests"], 1);
         assert_eq!(health["scheduler"]["cache_pages_used"], 3);
@@ -1023,6 +1063,10 @@ mod tests {
         assert_eq!(health["scheduler"]["max_batch_size"], 16);
         assert_eq!(health["scheduler"]["default_max_tokens"], 256);
         assert_eq!(health["scheduler"]["max_prefill_tokens_per_pass"], 2048);
+        assert_eq!(health["scheduler"]["max_queued_requests"], 256);
+        assert_eq!(health["scheduler"]["rejected_requests_total"], 3);
+        assert_eq!(health["scheduler"]["resident_kv_tokens"], 11);
+        assert_eq!(health["scheduler"]["device_kv_allocated_tokens"], 16);
     }
 
     #[tokio::test]
@@ -1080,6 +1124,7 @@ mod tests {
             kv_cache_tokens: Some(10_000),
             default_max_tokens: Some(512),
             max_prefill_tokens_per_pass: Some(1024),
+            max_queued_requests: Some(32),
         }
         .scheduler_config(Some(32_768))
         .unwrap();
@@ -1105,9 +1150,55 @@ mod tests {
                 max_prefill_tokens_per_pass: Some(0),
                 ..ServeConfig::default()
             },
+            ServeConfig {
+                max_queued_requests: Some(0),
+                ..ServeConfig::default()
+            },
         ] {
             assert!(invalid.scheduler_config(Some(32_768)).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn full_admission_queue_returns_too_many_requests() {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new_with_limits(
+            SchedulerConfig::default(),
+            crate::scheduler::DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
+            1,
+        )));
+        let request = || ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![Message {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            stream: true,
+            max_tokens: Some(1),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop: None,
+        };
+        scheduler.lock().await.enqueue(request());
+        let state = Arc::new(Mutex::new(AppState {
+            model_id: "test-model".into(),
+            binary: None,
+            engine: None,
+            scheduler: scheduler.clone(),
+            default_max_tokens: 1,
+            scheduler_wake: Arc::new(SchedulerWake::default()),
+            tokenizer: None,
+            chat_format: Arc::new(ChatFormat::default()),
+            require_model_assets: false,
+        }));
+
+        let response = chat_completions(State(state), Json(request())).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "1");
+        let stats = scheduler.lock().await.stats();
+        assert_eq!(stats.queued_requests, 1);
+        assert_eq!(stats.rejected_requests_total, 1);
     }
 
     #[tokio::test]
