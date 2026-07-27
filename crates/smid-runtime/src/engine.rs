@@ -9,7 +9,11 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use cudarc::driver::DeviceSlice;
 use smid_codegen_cuda::fusion::is_executable_matmul_epilogue;
-use smid_ir::{ir::NodeId, ops::Op, IrModule, TensorId};
+use smid_ir::{
+    ir::NodeId,
+    ops::{Op, RopeScaling},
+    IrModule, TensorId,
+};
 
 /// A compiled kernel entry point.
 #[derive(Debug)]
@@ -2159,7 +2163,8 @@ impl Engine {
 
     /// Device RoPE. Kernel signature:
     /// `(const float* x, float* out, uint32_t base_pos,
-    /// uint32_t position_stride, uint32_t nelem, uint32_t row_size)`. The
+    /// uint32_t position_stride, uint32_t use_long, uint32_t nelem,
+    /// uint32_t row_size)`. The
     /// kernel rotates each row at `base_pos + row * position_stride`.
     fn exec_rope_dev(
         &self,
@@ -2167,8 +2172,8 @@ impl Engine {
         a: &Activation,
         position: u32,
         position_stride: u32,
+        use_long: bool,
         row_size: usize,
-        dev_act: bool,
     ) -> Result<Activation> {
         use cudarc::driver::LaunchAsync;
         let Some(dev) = self._cuda_dev.as_ref() else {
@@ -2205,12 +2210,13 @@ impl Engine {
                     &mut out_dev,
                     position,
                     position_stride,
+                    u32::from(use_long),
                     n as u32,
                     row_size as u32,
                 ),
             )?;
         }
-        self.finish_dev_matmul(dev, out_dev, dev_act)
+        self.finish_dev_matmul(dev, out_dev, true)
     }
 
     /// Device RoPE for independently aged decode requests.
@@ -2222,6 +2228,7 @@ impl Engine {
         node_id: NodeId,
         a: &Activation,
         positions: &cudarc::driver::CudaSlice<u32>,
+        use_long: bool,
         row_size: usize,
         dev_act: bool,
     ) -> Result<Activation> {
@@ -2262,7 +2269,14 @@ impl Engine {
         unsafe {
             func.launch(
                 cfg,
-                (input.as_ref(), &mut output, positions, nelem, row_size),
+                (
+                    input.as_ref(),
+                    &mut output,
+                    positions,
+                    u32::from(use_long),
+                    nelem,
+                    row_size,
+                ),
             )?;
         }
         self.finish_dev_matmul(dev, output, dev_act)
@@ -4142,6 +4156,7 @@ impl Engine {
                     // run_module_at_position entry point. For prefill,
                     // each row's position is `position + row_idx`.
                     let row_size = rope.num_heads as usize * rope.head_dim as usize;
+                    validate_rope_scaling(&rope.scaling, rope.head_dim as usize)?;
                     if row_size == 0 || in0.len() % row_size != 0 {
                         anyhow::bail!(
                             "RoPE node {:?}: input length {} is not divisible by row size {}",
@@ -4159,6 +4174,14 @@ impl Engine {
                             positions.len(),
                             rope_rows
                         );
+                        let sequence_length = positions
+                            .iter()
+                            .copied()
+                            .max()
+                            .context("RoPE positions must not be empty")?
+                            .checked_add(1)
+                            .context("RoPE sequence length overflow")?;
+                        let use_long = rope_uses_long(&rope.scaling, sequence_length);
                         if dev_act && has_cuda_kernel(node.id) {
                             self.exec_rope_positions_dev(
                                 node.id,
@@ -4166,6 +4189,7 @@ impl Engine {
                                 row_positions_dev
                                     .as_deref()
                                     .expect("explicit positions uploaded"),
+                                use_long,
                                 row_size,
                                 dev_act,
                             )?
@@ -4176,35 +4200,51 @@ impl Engine {
                                 rope.head_dim as usize,
                                 positions,
                                 rope.rope_theta,
+                                &rope.scaling,
                             )?)
                         }
-                    } else if dev_act && has_cuda_kernel(node.id) {
-                        self.exec_rope_dev(
-                            node.id,
-                            in0,
-                            position,
-                            position_stride,
-                            row_size,
-                            dev_act,
-                        )?
                     } else {
-                        let h = in0.host_view(dev)?;
-                        if rope_rows > 1 {
-                            Activation::Host(run_rope_seq_cpu(
-                                &h,
-                                rope.head_dim as usize,
+                        let last_row = u32::try_from(rope_rows.saturating_sub(1))
+                            .context("RoPE row count exceeds u32")?;
+                        let max_position = last_row
+                            .checked_mul(position_stride)
+                            .and_then(|offset| position.checked_add(offset))
+                            .context("RoPE position range overflow")?;
+                        let sequence_length = max_position
+                            .checked_add(1)
+                            .context("RoPE sequence length overflow")?;
+                        let use_long = rope_uses_long(&rope.scaling, sequence_length);
+                        if dev_act && has_cuda_kernel(node.id) {
+                            self.exec_rope_dev(
+                                node.id,
+                                in0,
                                 position,
                                 position_stride,
-                                rope.rope_theta,
-                                rope_rows,
-                            ))
+                                use_long,
+                                row_size,
+                            )?
                         } else {
-                            Activation::Host(run_rope_cpu(
-                                &h,
-                                rope.head_dim as usize,
-                                position,
-                                rope.rope_theta,
-                            ))
+                            let h = in0.host_view(dev)?;
+                            if rope_rows > 1 {
+                                Activation::Host(run_rope_seq_cpu(
+                                    &h,
+                                    rope.head_dim as usize,
+                                    position,
+                                    position_stride,
+                                    rope.rope_theta,
+                                    rope_rows,
+                                    &rope.scaling,
+                                ))
+                            } else {
+                                Activation::Host(run_rope_cpu(
+                                    &h,
+                                    rope.head_dim as usize,
+                                    position,
+                                    rope.rope_theta,
+                                    &rope.scaling,
+                                    use_long,
+                                ))
+                            }
                         }
                     }
                 }
@@ -5245,7 +5285,69 @@ fn argmax_row_spec(
 /// `(x[2j], x[2j+1])`, which is the GPT-NeoX / OPT convention —
 /// wrong for Llama-family. Every paid L3 run before this commit
 /// rotated Q and K incorrectly across all 30 layers.
-fn run_rope_cpu(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f32> {
+fn rope_uses_long(scaling: &RopeScaling, sequence_length: u32) -> bool {
+    matches!(
+        scaling,
+        RopeScaling::LongRope(longrope)
+            if sequence_length > longrope.original_max_position_embeddings
+    )
+}
+
+fn validate_rope_scaling(scaling: &RopeScaling, head_dim: usize) -> Result<()> {
+    if let RopeScaling::LongRope(longrope) = scaling {
+        anyhow::ensure!(
+            head_dim % 2 == 0,
+            "LongRoPE requires an even head dimension"
+        );
+        let expected = head_dim / 2;
+        anyhow::ensure!(
+            longrope.original_max_position_embeddings > 1,
+            "LongRoPE original context length must be greater than one"
+        );
+        anyhow::ensure!(
+            longrope.short_factors.len() == expected && longrope.long_factors.len() == expected,
+            "LongRoPE requires {expected} short and long factors, got {} and {}",
+            longrope.short_factors.len(),
+            longrope.long_factors.len()
+        );
+        anyhow::ensure!(
+            longrope
+                .short_factors
+                .iter()
+                .chain(&longrope.long_factors)
+                .all(|factor| factor.is_finite() && *factor > 0.0),
+            "LongRoPE factors must be finite and greater than zero"
+        );
+        anyhow::ensure!(
+            longrope.attention_factor.is_finite() && longrope.attention_factor > 0.0,
+            "LongRoPE attention factor must be finite and greater than zero"
+        );
+    }
+    Ok(())
+}
+
+fn rope_pair_parameters(scaling: &RopeScaling, pair: usize, use_long: bool) -> (f32, f32) {
+    match scaling {
+        RopeScaling::None => (1.0, 1.0),
+        RopeScaling::LongRope(longrope) => (
+            if use_long {
+                longrope.long_factors[pair]
+            } else {
+                longrope.short_factors[pair]
+            },
+            longrope.attention_factor,
+        ),
+    }
+}
+
+fn run_rope_cpu(
+    x: &[f32],
+    head_dim: usize,
+    pos: u32,
+    rope_theta: f32,
+    scaling: &RopeScaling,
+    use_long: bool,
+) -> Vec<f32> {
     let mut out = x.to_vec();
     let half = head_dim / 2;
     let num_elements = out.len();
@@ -5254,9 +5356,10 @@ fn run_rope_cpu(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f3
             break;
         }
         for j in 0..half {
-            let freq = 1.0 / rope_theta.powf((2 * j) as f32 / head_dim as f32);
-            let cos = (pos as f32 * freq).cos();
-            let sin = (pos as f32 * freq).sin();
+            let (factor, attention_factor) = rope_pair_parameters(scaling, j, use_long);
+            let freq = 1.0 / (factor * rope_theta.powf((2 * j) as f32 / head_dim as f32));
+            let cos = (pos as f32 * freq).cos() * attention_factor;
+            let sin = (pos as f32 * freq).sin() * attention_factor;
             let x0 = out[head_start + j];
             let x1 = out[head_start + half + j];
             out[head_start + j] = x0 * cos - x1 * sin;
@@ -5277,10 +5380,13 @@ fn run_rope_seq_cpu(
     position_stride: u32,
     rope_theta: f32,
     num_rows: usize,
+    scaling: &RopeScaling,
 ) -> Vec<f32> {
     let mut out = x.to_vec();
     let half = head_dim / 2;
     let row_size = out.len() / num_rows.max(1);
+    let max_position = base_pos + (num_rows.saturating_sub(1) as u32) * position_stride;
+    let use_long = rope_uses_long(scaling, max_position + 1);
     for row in 0..num_rows {
         let pos = base_pos + row as u32 * position_stride;
         let row_start = row * row_size;
@@ -5290,9 +5396,10 @@ fn run_rope_seq_cpu(
             }
             let base = row_start + head_start;
             for j in 0..half {
-                let freq = 1.0 / rope_theta.powf((2 * j) as f32 / head_dim as f32);
-                let cos = (pos as f32 * freq).cos();
-                let sin = (pos as f32 * freq).sin();
+                let (factor, attention_factor) = rope_pair_parameters(scaling, j, use_long);
+                let freq = 1.0 / (factor * rope_theta.powf((2 * j) as f32 / head_dim as f32));
+                let cos = (pos as f32 * freq).cos() * attention_factor;
+                let sin = (pos as f32 * freq).sin() * attention_factor;
                 let x0 = out[base + j];
                 let x1 = out[base + half + j];
                 out[base + j] = x0 * cos - x1 * sin;
@@ -5308,6 +5415,7 @@ fn run_rope_positions_cpu(
     head_dim: usize,
     positions: &[u32],
     rope_theta: f32,
+    scaling: &RopeScaling,
 ) -> Result<Vec<f32>> {
     anyhow::ensure!(!positions.is_empty(), "RoPE positions must not be empty");
     anyhow::ensure!(
@@ -5317,6 +5425,14 @@ fn run_rope_positions_cpu(
         positions.len()
     );
     let row_size = x.len() / positions.len();
+    let sequence_length = positions
+        .iter()
+        .copied()
+        .max()
+        .context("RoPE positions must not be empty")?
+        .checked_add(1)
+        .context("RoPE sequence length overflow")?;
+    let use_long = rope_uses_long(scaling, sequence_length);
     let mut out = Vec::with_capacity(x.len());
     for (row, &position) in positions.iter().enumerate() {
         let start = row * row_size;
@@ -5325,6 +5441,8 @@ fn run_rope_positions_cpu(
             head_dim,
             position,
             rope_theta,
+            scaling,
+            use_long,
         ));
     }
     Ok(out)
@@ -5898,16 +6016,56 @@ mod tests {
     #[test]
     fn rope_prefill_advances_absolute_position_per_row() {
         let input = vec![1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
-        let output = run_rope_seq_cpu(&input, 4, 3, 1, 10_000.0, 2);
-        let mut expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0);
-        expected.extend(run_rope_cpu(&input[4..], 4, 4, 10_000.0));
+        let output = run_rope_seq_cpu(&input, 4, 3, 1, 10_000.0, 2, &RopeScaling::None);
+        let mut expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0, &RopeScaling::None, false);
+        expected.extend(run_rope_cpu(
+            &input[4..],
+            4,
+            4,
+            10_000.0,
+            &RopeScaling::None,
+            false,
+        ));
         assert_eq!(output, expected);
         assert_ne!(&output[..4], &output[4..]);
 
-        let same_position = run_rope_seq_cpu(&input, 4, 3, 0, 10_000.0, 2);
-        let mut same_expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0);
-        same_expected.extend(run_rope_cpu(&input[4..], 4, 3, 10_000.0));
+        let same_position = run_rope_seq_cpu(&input, 4, 3, 0, 10_000.0, 2, &RopeScaling::None);
+        let mut same_expected =
+            run_rope_cpu(&input[..4], 4, 3, 10_000.0, &RopeScaling::None, false);
+        same_expected.extend(run_rope_cpu(
+            &input[4..],
+            4,
+            3,
+            10_000.0,
+            &RopeScaling::None,
+            false,
+        ));
         assert_eq!(same_position, same_expected);
+    }
+
+    #[test]
+    fn longrope_selects_one_schedule_from_the_invocation_sequence_length() {
+        let scaling = RopeScaling::LongRope(smid_ir::ops::LongRopeScaling {
+            original_max_position_embeddings: 4,
+            short_factors: vec![1.0, 2.0],
+            long_factors: vec![4.0, 8.0],
+            attention_factor: 1.5,
+        });
+        let input = vec![1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
+        // The invocation spans positions 3 and 4, so max(position)+1 is 5.
+        // Transformers updates one inverse-frequency schedule for the whole
+        // forward; both rows must therefore use the long factors.
+        let output = run_rope_seq_cpu(&input, 4, 3, 1, 10_000.0, 2, &scaling);
+        let mut expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0, &scaling, true);
+        expected.extend(run_rope_cpu(&input[4..], 4, 4, 10_000.0, &scaling, true));
+        assert_eq!(output, expected);
+        assert_ne!(
+            &output[..4],
+            run_rope_cpu(&input[..4], 4, 3, 10_000.0, &scaling, false)
+        );
+
+        let explicit = run_rope_positions_cpu(&input, 4, &[3, 4], 10_000.0, &scaling).unwrap();
+        assert_eq!(explicit, expected);
     }
 
     #[test]
@@ -5917,6 +6075,12 @@ mod tests {
             ops::RotaryPositionEmbedding,
         };
 
+        let scaling = RopeScaling::LongRope(smid_ir::ops::LongRopeScaling {
+            original_max_position_embeddings: 8,
+            short_factors: vec![1.0, 2.0],
+            long_factors: vec![4.0, 8.0],
+            attention_factor: 1.25,
+        });
         let module = IrModule {
             inputs: vec![TensorId(0), TensorId(1)],
             outputs: vec![TensorId(2)],
@@ -5927,6 +6091,7 @@ mod tests {
                     head_dim: 4,
                     max_position_embeddings: 64,
                     rope_theta: 10_000.0,
+                    scaling: scaling.clone(),
                 }),
                 inputs: vec![TensorId(1)],
                 outputs: vec![TensorId(2)],
@@ -5947,7 +6112,7 @@ mod tests {
                 |_, _, _| {},
             )
             .unwrap();
-        let expected = run_rope_positions_cpu(&values, 4, &positions, 10_000.0).unwrap();
+        let expected = run_rope_positions_cpu(&values, 4, &positions, 10_000.0, &scaling).unwrap();
         assert_eq!(output, expected);
     }
 

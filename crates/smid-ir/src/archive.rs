@@ -26,10 +26,12 @@ pub const RKYV_MAJOR: u32 = 0;
 /// - v4: `Attention.window_size` for architecture-correct local attention.
 /// - v5: `Op::BiasAdd` for learned linear biases used by Qwen-family models.
 /// - v6: `Op::LastDimSlice` for Phi-3 fused checkpoint projections.
+/// - v7: normalization offsets and attention/logit scaling metadata.
+/// - v8: `RotaryPositionEmbedding.scaling` for Phi-3 LongRoPE.
 ///
 /// Old `.smid` binaries below the current version won't parse;
 /// recompile from the checkpoint.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.
@@ -267,6 +269,50 @@ mod tests {
         let rebuilt = archive.to_bytes();
         let archive2 = IrArchive::parse(&rebuilt).unwrap();
         assert_eq!(archive2.module().inputs.len(), 1);
+    }
+
+    #[test]
+    fn longrope_schema_roundtrip_preserves_factor_schedules() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                    num_heads: 1,
+                    head_dim: 4,
+                    rope_theta: 10_000.0,
+                    max_position_embeddings: 16,
+                    scaling: RopeScaling::LongRope(LongRopeScaling {
+                        original_max_position_embeddings: 8,
+                        short_factors: vec![1.0, 2.0],
+                        long_factors: vec![4.0, 8.0],
+                        attention_factor: 1.25,
+                    }),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let bytes = serialize(&module).unwrap();
+        let archive = IrArchive::parse(&bytes).unwrap();
+        let decoded = rkyv::deserialize::<IrModule, rkyv::rancor::Error>(archive.module()).unwrap();
+        let Op::RotaryPositionEmbedding(rope) = &decoded.nodes[0].op else {
+            panic!("expected RoPE node");
+        };
+        let RopeScaling::LongRope(LongRopeScaling {
+            original_max_position_embeddings,
+            short_factors,
+            long_factors,
+            attention_factor,
+        }) = &rope.scaling
+        else {
+            panic!("expected LongRoPE scaling");
+        };
+        assert_eq!(*original_max_position_embeddings, 8);
+        assert_eq!(short_factors, &[1.0, 2.0]);
+        assert_eq!(long_factors, &[4.0, 8.0]);
+        assert_eq!(*attention_factor, 1.25);
     }
 
     #[test]

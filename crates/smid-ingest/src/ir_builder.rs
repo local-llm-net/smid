@@ -3,8 +3,8 @@
 use smid_ir::{
     ir::{IrModule, Node, NodeId},
     ops::{
-        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, LastDimSlice, MatMul,
-        Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding,
+        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, LastDimSlice,
+        LongRopeScaling, MatMul, Norm, Op, Reduce, ReduceOp, RopeScaling, RotaryPositionEmbedding,
     },
     TensorId,
 };
@@ -64,6 +64,8 @@ pub struct ModelConfig {
     pub attention_bias: bool,
     /// Qwen: RoPE theta base.
     pub rope_theta: f32,
+    /// Optional checkpoint-defined RoPE frequency scaling.
+    pub rope_scaling: RopeScaling,
     /// When true, the LM head shares weights with the token embedding
     /// table (Llama-3 doesn't, SmolLM2/Phi/Gemma do). At weight-load
     /// time the IR builder rewrites the LM-head MatMul to point at
@@ -127,6 +129,142 @@ pub enum ModelConfigError {
     },
 }
 
+fn parse_rope_scaling(
+    architecture: Architecture,
+    config_json: Option<&serde_json::Value>,
+    head_dim: u32,
+    max_position_embeddings: u32,
+) -> Result<RopeScaling, ModelConfigError> {
+    let Some(value) = config_json.and_then(|config| config.get("rope_scaling")) else {
+        return Ok(RopeScaling::None);
+    };
+    if value.is_null() {
+        return Ok(RopeScaling::None);
+    }
+    if architecture != Architecture::Phi {
+        return Err(ModelConfigError::UnsupportedConfig {
+            feature: format!("{architecture:?} RoPE scaling"),
+        });
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+            feature: "Phi RoPE scaling must be an object".into(),
+        })?;
+    let rope_type = object
+        .get("rope_type")
+        .or_else(|| object.get("type"))
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+            feature: "Phi RoPE scaling is missing string field `rope_type` or `type`".into(),
+        })?;
+    if object
+        .get("rope_type")
+        .and_then(|value| value.as_str())
+        .zip(object.get("type").and_then(|value| value.as_str()))
+        .is_some_and(|(modern, legacy)| modern != legacy)
+    {
+        return Err(ModelConfigError::UnsupportedConfig {
+            feature: "Phi RoPE scaling has conflicting `rope_type` and `type` values".into(),
+        });
+    }
+    if rope_type != "longrope" {
+        return Err(ModelConfigError::UnsupportedConfig {
+            feature: format!("Phi RoPE scaling type `{rope_type}`"),
+        });
+    }
+    if head_dim % 2 != 0 {
+        return Err(ModelConfigError::UnsupportedConfig {
+            feature: "Phi LongRoPE requires an even head_dim".into(),
+        });
+    }
+
+    let original_max_position_embeddings = config_json
+        .and_then(|config| config.get("original_max_position_embeddings"))
+        .or_else(|| object.get("original_max_position_embeddings"))
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value > 1)
+        .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+            feature: "Phi LongRoPE requires original_max_position_embeddings greater than one"
+                .into(),
+        })?;
+
+    let factor_count = (head_dim / 2) as usize;
+    let parse_factors = |name: &'static str| -> Result<Vec<f32>, ModelConfigError> {
+        let factors = object
+            .get(name)
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                feature: format!("Phi LongRoPE requires array field `{name}`"),
+            })?;
+        if factors.len() != factor_count {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: format!(
+                    "Phi LongRoPE `{name}` has {} entries; expected {factor_count}",
+                    factors.len()
+                ),
+            });
+        }
+        factors
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let factor = value.as_f64().map(|value| value as f32).ok_or_else(|| {
+                    ModelConfigError::UnsupportedConfig {
+                        feature: format!("Phi LongRoPE `{name}[{index}]` must be numeric"),
+                    }
+                })?;
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(ModelConfigError::UnsupportedConfig {
+                        feature: format!(
+                            "Phi LongRoPE `{name}[{index}]` must be finite and greater than zero"
+                        ),
+                    });
+                }
+                Ok(factor)
+            })
+            .collect()
+    };
+    let short_factors = parse_factors("short_factor")?;
+    let long_factors = parse_factors("long_factor")?;
+
+    let extension_factor = match object.get("factor") {
+        Some(value) => value.as_f64().map(|value| value as f32).ok_or_else(|| {
+            ModelConfigError::UnsupportedConfig {
+                feature: "Phi LongRoPE `factor` must be numeric".into(),
+            }
+        })?,
+        None => max_position_embeddings as f32 / original_max_position_embeddings as f32,
+    };
+    if !extension_factor.is_finite() || extension_factor <= 0.0 {
+        return Err(ModelConfigError::UnsupportedConfig {
+            feature: "Phi LongRoPE `factor` must be finite and greater than zero".into(),
+        });
+    }
+    let attention_factor = if let Some(value) = object.get("attention_factor") {
+        value
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                feature: "Phi LongRoPE `attention_factor` must be finite and greater than zero"
+                    .into(),
+            })?
+    } else if extension_factor <= 1.0 {
+        1.0
+    } else {
+        (1.0 + extension_factor.ln() / (original_max_position_embeddings as f32).ln()).sqrt()
+    };
+
+    Ok(RopeScaling::LongRope(LongRopeScaling {
+        original_max_position_embeddings,
+        short_factors,
+        long_factors,
+        attention_factor,
+    }))
+}
+
 impl ModelConfig {
     /// Infer config from checkpoint metadata and optional config.json.
     pub fn from_meta(
@@ -157,15 +295,6 @@ impl ModelConfig {
             }
             None => return Err(ModelConfigError::MissingModelType),
         };
-        if config_json
-            .and_then(|config| config.get("rope_scaling"))
-            .is_some_and(|value| !value.is_null())
-        {
-            return Err(ModelConfigError::UnsupportedConfig {
-                feature: format!("{architecture:?} RoPE scaling"),
-            });
-        }
-
         let embed = metas
             .iter()
             .find(|m| m.name.contains("embed_tokens.weight"))
@@ -403,6 +532,8 @@ impl ModelConfig {
                 feature: "max_position_embeddings must be greater than zero".into(),
             });
         }
+        let rope_scaling =
+            parse_rope_scaling(architecture, config_json, head_dim, max_position_embeddings)?;
 
         let rms_norm_eps = config_json
             .and_then(|c| c.get("rms_norm_eps"))
@@ -442,6 +573,7 @@ impl ModelConfig {
             final_logit_softcap,
             attention_bias,
             rope_theta,
+            rope_scaling,
             tie_word_embeddings,
         })
     }
@@ -890,6 +1022,7 @@ fn build_transformer_block(
             head_dim,
             rope_theta: config.rope_theta,
             max_position_embeddings: config.max_position_embeddings,
+            scaling: config.rope_scaling.clone(),
         }),
         vec![q_out],
         vec![q_rope],
@@ -903,6 +1036,7 @@ fn build_transformer_block(
             head_dim,
             rope_theta: config.rope_theta,
             max_position_embeddings: config.max_position_embeddings,
+            scaling: config.rope_scaling.clone(),
         }),
         vec![k_out],
         vec![k_rope],
@@ -1255,6 +1389,7 @@ mod tests {
             final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
+            rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();
@@ -1281,6 +1416,7 @@ mod tests {
             final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
+            rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();
@@ -1528,6 +1664,7 @@ mod tests {
             final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
+            rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();
@@ -1598,6 +1735,48 @@ mod tests {
         module.validate_ssa().unwrap();
         assert_eq!(config.architecture, Architecture::Phi);
 
+        let longrope = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "phi3",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "intermediate_size": 128,
+                "max_position_embeddings": 8192,
+                "original_max_position_embeddings": 4096,
+                "rope_scaling": {
+                    "type": "longrope",
+                    "short_factor": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                    "long_factor": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+                }
+            })),
+        )
+        .unwrap();
+        let expected_attention_factor = (1.0f32 + 2.0f32.ln() / 4096.0f32.ln()).sqrt();
+        match &longrope.rope_scaling {
+            RopeScaling::LongRope(LongRopeScaling {
+                original_max_position_embeddings,
+                short_factors,
+                long_factors,
+                attention_factor,
+            }) => {
+                assert_eq!(*original_max_position_embeddings, 4096);
+                assert_eq!(short_factors, &vec![1.0; 8]);
+                assert_eq!(long_factors, &vec![2.0; 8]);
+                assert!((attention_factor - expected_attention_factor).abs() < 1e-6);
+            }
+            RopeScaling::None => panic!("expected LongRoPE config"),
+        }
+        let module = build_model_ir(&longrope, &metas).unwrap();
+        assert!(module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::RotaryPositionEmbedding(rope) => Some(&rope.scaling),
+                _ => None,
+            })
+            .all(|scaling| matches!(scaling, RopeScaling::LongRope(_))));
+
         let error = ModelConfig::from_meta(
             &metas,
             Some(&serde_json::json!({
@@ -1605,11 +1784,17 @@ mod tests {
                 "num_attention_heads": 4,
                 "num_key_value_heads": 2,
                 "intermediate_size": 128,
-                "rope_scaling": {"type": "longrope"}
+                "max_position_embeddings": 8192,
+                "original_max_position_embeddings": 4096,
+                "rope_scaling": {
+                    "rope_type": "longrope",
+                    "short_factor": [1.0],
+                    "long_factor": [2.0]
+                }
             })),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("RoPE scaling"));
+        assert!(error.to_string().contains("expected 8"));
     }
 
     #[test]
@@ -1827,6 +2012,7 @@ mod tests {
                 final_logit_softcap: 0.0,
                 attention_bias: false,
                 rope_theta: 10000.0,
+                rope_scaling: RopeScaling::None,
                 tie_word_embeddings: false,
             };
             let module = build_model_ir(&config, &[]).unwrap();
@@ -1877,6 +2063,7 @@ mod tests {
             final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
+            rope_scaling: RopeScaling::None,
             tie_word_embeddings: true,
         };
         let module = build_model_ir(&cfg_tied, &[]).unwrap();
@@ -1951,6 +2138,7 @@ mod tests {
             final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
+            rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let head_dim = config.hidden_size / config.num_heads;
@@ -2009,6 +2197,7 @@ mod tests {
             final_logit_softcap: 0.0,
             attention_bias: false,
             rope_theta: 10000.0,
+            rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();

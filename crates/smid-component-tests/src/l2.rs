@@ -267,6 +267,7 @@ impl ModuleCase {
                     head_dim,
                     rope_theta: 10000.0,
                     max_position_embeddings: 4096,
+                    scaling: smid_ir::ops::RopeScaling::None,
                 }),
                 inputs: vec![TensorId(0)],
                 outputs: vec![TensorId(1)],

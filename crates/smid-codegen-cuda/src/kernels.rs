@@ -6,7 +6,7 @@
 
 use smid_ir::ops::{
     Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, KvRead, KvWrite, LastDimSlice,
-    MatMul, Norm, Op, Reduce, ReduceOp, RotaryPositionEmbedding, Sample, Softmax,
+    MatMul, Norm, Op, Reduce, ReduceOp, RopeScaling, RotaryPositionEmbedding, Sample, Softmax,
 };
 
 /// Map a `DType` to its CUDA C type name.
@@ -1093,10 +1093,38 @@ fn emit_rope_kernel_impl(
     // budget at `max_position_embeddings ≥ 4096` and (b) were never
     // populated by host-side code. The inline `powf` + `cosf`/`sinf`
     // path below is correct and bounded by FLOPs, not memory.
+    let (factor_tables, factor_expr, attention_factor) = match &r.scaling {
+        RopeScaling::None => (String::new(), "1.0f".to_owned(), 1.0),
+        RopeScaling::LongRope(scaling) => {
+            let format_factors = |factors: &[f32]| {
+                factors
+                    .iter()
+                    .map(|factor| format!("{factor:.9e}f"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            (
+                format!(
+                    "__device__ const float {name}_short_factors[{count}] = {{{short}}};\n\
+__device__ const float {name}_long_factors[{count}] = {{{long}}};\n\n",
+                    name = name,
+                    count = scaling.short_factors.len(),
+                    short = format_factors(&scaling.short_factors),
+                    long = format_factors(&scaling.long_factors),
+                ),
+                format!(
+                    "(use_long ? {name}_long_factors[pair_idx] : \
+                     {name}_short_factors[pair_idx])"
+                ),
+                scaling.attention_factor,
+            )
+        }
+    };
     format!(
         "#include <math.h>\n\
 \n\
-__global__ void {name}(const float* x, float* out, {position_args}, uint32_t nelem, uint32_t row_size) {{\n\
+{factor_tables}\
+__global__ void {name}(const float* x, float* out, {position_args}, uint32_t use_long, uint32_t nelem, uint32_t row_size) {{\n\
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
     if (i >= nelem) return;\n\
     uint32_t row = i / row_size;\n\
@@ -1106,10 +1134,11 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t nel
     uint32_t pair_idx = (j < half) ? j : (j - half);\n\
     float x0 = x[head_start + pair_idx];\n\
     float x1 = x[head_start + half + pair_idx];\n\
-    float freq = powf({rope_theta:e}f, -2.0f * (float)pair_idx / (float){head_dim}u);\n\
+    float factor = {factor_expr};\n\
+    float freq = powf({rope_theta:e}f, -2.0f * (float)pair_idx / (float){head_dim}u) / factor;\n\
     float angle = (float)({position_expr}) * freq;\n\
-    float cs = cosf(angle);\n\
-    float sn = sinf(angle);\n\
+    float cs = cosf(angle) * {attention_factor:e}f;\n\
+    float sn = sinf(angle) * {attention_factor:e}f;\n\
     if (j < half) {{\n\
         out[i] = x0 * cs - x1 * sn;\n\
     }} else {{\n\
@@ -1119,6 +1148,9 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t nel
         name = name,
         position_args = position_args,
         position_expr = position_expr,
+        factor_tables = factor_tables,
+        factor_expr = factor_expr,
+        attention_factor = attention_factor,
         head_dim = r.head_dim,
         rope_theta = r.rope_theta,
     )
@@ -1502,11 +1534,12 @@ mod tests {
                 head_dim: 128,
                 rope_theta: 1_000_000.0,
                 max_position_embeddings: 32_768,
+                scaling: RopeScaling::None,
             },
             "test_rope",
         );
         assert!(kernel.contains(
-            "uint32_t base_pos, uint32_t position_stride, uint32_t nelem, uint32_t row_size"
+            "uint32_t base_pos, uint32_t position_stride, uint32_t use_long, uint32_t nelem, uint32_t row_size"
         ));
         assert!(kernel.contains("uint32_t row = i / row_size;"));
         assert!(kernel.contains("(float)(base_pos + row * position_stride) * freq"));
@@ -1518,12 +1551,38 @@ mod tests {
                 head_dim: 128,
                 rope_theta: 1_000_000.0,
                 max_position_embeddings: 32_768,
+                scaling: RopeScaling::None,
             },
             "test_rope_positions",
         );
         assert!(explicit.contains("const uint32_t* positions"));
         assert!(explicit.contains("(float)(positions[row]) * freq"));
         assert!(!explicit.contains("base_pos + row * position_stride"));
+    }
+
+    #[test]
+    fn longrope_kernel_embeds_both_factor_schedules_and_attention_scale() {
+        let kernel = emit_rope_kernel(
+            &RotaryPositionEmbedding {
+                num_heads: 1,
+                head_dim: 4,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 16,
+                scaling: RopeScaling::LongRope(smid_ir::ops::LongRopeScaling {
+                    original_max_position_embeddings: 8,
+                    short_factors: vec![1.0, 2.0],
+                    long_factors: vec![4.0, 8.0],
+                    attention_factor: 1.25,
+                }),
+            },
+            "test_longrope",
+        );
+        assert!(kernel.contains("test_longrope_short_factors[2]"));
+        assert!(kernel.contains("test_longrope_long_factors[2]"));
+        assert!(kernel.contains("use_long ? test_longrope_long_factors[pair_idx]"));
+        assert!(kernel.contains("/ factor"));
+        assert!(kernel.contains("cosf(angle) * 1.25"));
+        assert!(kernel.contains("sinf(angle) * 1.25"));
     }
 
     #[test]

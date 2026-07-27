@@ -66,7 +66,7 @@ validated on silicon · 🟠 scaffold / registered-but-disabled · ⚪ catalog o
 
 | Technique | Status | Note |
 |---|---|---|
-| Ingest → IR (Llama/Mistral/Qwen2.5/Phi-3/Gemma-2, RoPE, sliding-window) | 🟡 | Mistral window, Qwen biases, Phi fused layouts, and Gemma 2 attention/scaling/norm policy execute locally/on emitted CUDA; LongRoPE and checkpoint/silicon matrix remain |
+| Ingest → IR (Llama/Mistral/Qwen2.5/Phi-3/Gemma-2, RoPE, sliding-window) | 🟡 | Mistral window, Qwen biases, Phi fused layouts/LongRoPE, and Gemma 2 attention/scaling/norm policy execute locally/on emitted CUDA; real-checkpoint/silicon matrix remains |
 | Weight-structure analysis (low-rank/sparse/outlier per tile) | ✅ | content-addressed by weight hash |
 | Constant-folded weight-specialized matmul | ✅ | the core Phase-1 kernel |
 | Megakernel fusion (transformer block → one kernel) | ✅ | validated at L1 |

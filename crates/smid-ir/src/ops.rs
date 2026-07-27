@@ -300,4 +300,31 @@ pub struct RotaryPositionEmbedding {
     pub rope_theta: f32,
     /// Maximum sequence length for precomputed frequency table.
     pub max_position_embeddings: u32,
+    /// Optional checkpoint-defined rotary frequency scaling.
+    pub scaling: RopeScaling,
+}
+
+/// Checkpoint-defined RoPE frequency scaling.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub enum RopeScaling {
+    /// Standard RoPE with one geometric frequency schedule.
+    None,
+    /// Phi-3 LongRoPE. One factor per rotary pair is selected for the entire
+    /// forward from the invocation's maximum sequence length.
+    LongRope(LongRopeScaling),
+}
+
+/// Phi-3 LongRoPE parameters.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct LongRopeScaling {
+    /// Original context length used during pretraining.
+    pub original_max_position_embeddings: u32,
+    /// Per-pair divisors used within the original context length.
+    pub short_factors: Vec<f32>,
+    /// Per-pair divisors used beyond the original context length.
+    pub long_factors: Vec<f32>,
+    /// Multiplicative scale applied to both cosine and sine.
+    pub attention_factor: f32,
 }

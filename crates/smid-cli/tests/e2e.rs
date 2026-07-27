@@ -12,6 +12,7 @@ use smid_codegen_cpu::emitter::emit as emit_cpu;
 use smid_codegen_cuda::emitter::emit_and_compile as emit_gpu;
 use smid_ingest::ir_builder::{build_model_ir, Architecture, ModelConfig};
 use smid_ir::archive::{serialize, IrArchive};
+use smid_ir::ops::RopeScaling;
 use smid_selection::optimizer::select;
 
 #[test]
@@ -34,6 +35,7 @@ fn e2e_pipeline_smoke() {
         final_logit_softcap: 0.0,
         attention_bias: false,
         rope_theta: 10000.0,
+        rope_scaling: RopeScaling::None,
         tie_word_embeddings: false,
     };
     let module = build_model_ir(&config, &[]).unwrap();

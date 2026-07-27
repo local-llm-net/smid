@@ -9,7 +9,7 @@
 
 use smid_ir::ops::{
     BiasAdd, DType, ElementwiseExpr, Gather, LastDimSlice, MatMul, Norm, Op, Reduce, ReduceOp,
-    RotaryPositionEmbedding, Softmax,
+    RopeScaling, RotaryPositionEmbedding, Softmax,
 };
 
 use crate::target::{CpuArch, CpuTarget};
@@ -239,30 +239,55 @@ fn emit_amx_elementwise_kernel(e: &smid_ir::ops::Elementwise, name: &str) -> Str
 }
 
 fn emit_amx_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
-    let half_dim = r.head_dim / 2;
+    let (factor_tables, factor_expr, attention_factor) = match &r.scaling {
+        RopeScaling::None => (String::new(), "1.0f".to_owned(), 1.0),
+        RopeScaling::LongRope(scaling) => {
+            let format_factors = |factors: &[f32]| {
+                factors
+                    .iter()
+                    .map(|factor| format!("{factor:.9e}f"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            (
+                format!(
+                    "static const float {name}_short_factors[{count}] = {{{short}}};\n\
+static const float {name}_long_factors[{count}] = {{{long}}};\n",
+                    name = name,
+                    count = scaling.short_factors.len(),
+                    short = format_factors(&scaling.short_factors),
+                    long = format_factors(&scaling.long_factors),
+                ),
+                format!("(use_long ? {name}_long_factors[pair] : {name}_short_factors[pair])"),
+                scaling.attention_factor,
+            )
+        }
+    };
     format!(
         "#include <math.h>\n\
-static float {name}_cos[{max_pos}][{half_dim}];\n\
-static float {name}_sin[{max_pos}][{half_dim}];\n\
-\n\
-void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem) {{\n\
+{factor_tables}\
+void {name}(const float* x, float* out, uint32_t pos, uint32_t use_long, uint32_t nelem) {{\n\
     for (uint32_t i = 0; i < nelem; ++i) {{\n\
         uint32_t d = i % {head_dim};\n\
-        uint32_t pair = d / 2;\n\
-        if (d % 2 == 0 && i + 1 < nelem) {{\n\
-            float x0 = x[i];\n\
-            float x1 = x[i + 1];\n\
-            float cs = {name}_cos[pos][pair];\n\
-            float sn = {name}_sin[pos][pair];\n\
-            out[i] = x0 * cs - x1 * sn;\n\
-            out[i + 1] = x1 * cs + x0 * sn;\n\
-        }}\n\
+        uint32_t half = {head_dim}u / 2u;\n\
+        uint32_t pair = d < half ? d : d - half;\n\
+        uint32_t head_start = (i / {head_dim}u) * {head_dim}u;\n\
+        float x0 = x[head_start + pair];\n\
+        float x1 = x[head_start + half + pair];\n\
+        float factor = {factor_expr};\n\
+        float freq = 1.0f / (factor * powf({rope_theta:e}f, 2.0f * (float)pair / (float){head_dim}u));\n\
+        float angle = (float)pos * freq;\n\
+        float cs = cosf(angle) * {attention_factor:e}f;\n\
+        float sn = sinf(angle) * {attention_factor:e}f;\n\
+        out[i] = d < half ? x0 * cs - x1 * sn : x1 * cs + x0 * sn;\n\
     }}\n\
 }}\n",
         name = name,
-        max_pos = r.max_position_embeddings,
-        half_dim = half_dim,
-        head_dim = r.head_dim
+        factor_tables = factor_tables,
+        factor_expr = factor_expr,
+        attention_factor = attention_factor,
+        head_dim = r.head_dim,
+        rope_theta = r.rope_theta,
     )
 }
 
@@ -649,30 +674,7 @@ fn emit_sve2_reduce_kernel(r: &Reduce, name: &str) -> String {
 }
 
 fn emit_sve2_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
-    let half_dim = r.head_dim / 2;
-    format!(
-        "#include <arm_sve.h>\n\
-#include <math.h>\n\
-static float {name}_cos[{max_pos}][{half_dim}];\n\
-static float {name}_sin[{max_pos}][{half_dim}];\n\
-\n\
-void {name}(const float* x, float* out, uint32_t pos, uint32_t nelem) {{\n\
-    uint32_t i = 0;\n\
-    while (i < nelem) {{\n\
-        svbool_t pg = svwhilelt_b32(i, nelem);\n\
-        svfloat32_t xv = svld1_f32(pg, &x[i]);\n\
-        // SVE2 pairwise rotation: apply cos/sin within each pair\n\
-        svfloat32_t cs = svld1_f32(pg, &{name}_cos[pos][0]);\n\
-        svfloat32_t sn = svld1_f32(pg, &{name}_sin[pos][0]);\n\
-        svfloat32_t rotated = svmla_f32_x(pg, svmul_f32_x(pg, xv, cs), sn, xv);\n\
-        svst1_f32(pg, &out[i], rotated);\n\
-        i += svcntw();\n\
-    }}\n\
-}}\n",
-        name = name,
-        max_pos = r.max_position_embeddings,
-        half_dim = half_dim,
-    )
+    emit_amx_rope_kernel(r, name)
 }
 
 fn emit_sve2_kv_read_kernel(_k: &smid_ir::ops::KvRead, name: &str) -> String {
@@ -1041,6 +1043,29 @@ mod tests {
         let kernel = emit_cpu_kernel(&op, "test_norm", &target);
         assert!(kernel.contains("inv_rms"));
         assert!(kernel.contains("sqrtf"));
+    }
+
+    #[test]
+    fn cpu_longrope_uses_split_half_and_both_factor_schedules() {
+        let op = Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+            num_heads: 1,
+            head_dim: 4,
+            rope_theta: 10_000.0,
+            max_position_embeddings: 16,
+            scaling: RopeScaling::LongRope(smid_ir::ops::LongRopeScaling {
+                original_max_position_embeddings: 8,
+                short_factors: vec![1.0, 2.0],
+                long_factors: vec![4.0, 8.0],
+                attention_factor: 1.25,
+            }),
+        });
+        let kernel = emit_cpu_kernel(&op, "test_longrope", &CpuTarget::turin());
+        assert!(kernel.contains("test_longrope_short_factors[2]"));
+        assert!(kernel.contains("test_longrope_long_factors[2]"));
+        assert!(kernel.contains("uint32_t use_long"));
+        assert!(kernel.contains("head_start + half + pair"));
+        assert!(kernel.contains("cosf(angle) * 1.25"));
+        assert!(!kernel.contains("_cos[pos]"));
     }
 
     #[test]

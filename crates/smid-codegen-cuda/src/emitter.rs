@@ -962,6 +962,7 @@ mod tests {
                         head_dim: 32,
                         rope_theta: 10_000.0,
                         max_position_embeddings: 2048,
+                        scaling: smid_ir::ops::RopeScaling::None,
                     }),
                     inputs: vec![TensorId(0)],
                     outputs: vec![TensorId(3)],

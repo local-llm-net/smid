@@ -28,7 +28,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 | Llama 1 / 2 / 3 | `llama` | Core dense path implemented; non-null RoPE scaling (including Llama 3.1/3.3 variants) fails closed pending an explicit scaled-RoPE IR contract |
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
 | Qwen 2 / 2.5 | `qwen` | Dense path including Q/K/V projection biases implemented in IR, CPU execution, emitted CUDA, and binary packaging; checkpoint/silicon validation remains |
-| Phi 3 / 3.5 | `phi3` | Fused QKV and gate/up checkpoint layouts execute via exact final-dimension slices on CPU/emitted CUDA; LongRoPE configs fail closed pending scaling support |
+| Phi 3 / 3.5 | `phi3` | Fused QKV and gate/up checkpoint layouts plus LongRoPE short/long per-pair schedules and attention scaling execute on the Rust CPU runtime and emitted CPU/CUDA kernels; real-checkpoint and silicon validation remains |
 | Gemma 2 | `gemma2` | Executable lowering implements explicit head dimensions, alternating sliding/full attention, checkpoint-defined score scaling and softcaps, GELU-tanh MLPs, scaled embeddings, four-norm residual blocks, `1 + gamma` RMSNorm, and final-logit softcapping; checkpoint/silicon validation remains |
 | DeepSeek V2 / V3 | `deepseek` | Partial: dense Llama-shaped layers only; MLA and MoE remain |
 | Mixtral | — | Not supported yet; MoE routing is required |
