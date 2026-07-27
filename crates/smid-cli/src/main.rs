@@ -3485,7 +3485,7 @@ async fn cmd_bench(
     let protocol = benchmark_protocol_for_target(&target)?;
     let _ = parse_benchmark_baselines(&baselines, "__validation_only__")?;
     validate_mmlu_floor(min_smid_mmlu)?;
-    let require_fused_matmul_bias = parse_required_env_flag("SMID_REQUIRE_FUSED_MATMUL_BIAS")?;
+    let required_fusions = required_fusion_health_from_env()?;
 
     // Parse the .smid binary ONLY to extract the embedded model name (we
     // don't keep the 15+ GB of weights in memory — both this metadata probe
@@ -3545,28 +3545,15 @@ async fn cmd_bench(
                 );
             }
         };
-    let initial_fused_matmul_bias_launches = if require_fused_matmul_bias {
-        match validate_fused_matmul_bias_health(&initial_health) {
-            Ok(launches) => {
-                tracing::info!(
-                    groups = initial_health["fusion_plan"]["matmul_bias_groups"]
-                        .as_u64()
-                        .unwrap_or(0),
-                    initial_launches = launches,
-                    "required fused MatMul+Bias benchmark contract is armed"
-                );
-                Some(launches)
-            }
-            Err(error) => {
-                let _ = server_child.start_kill();
-                let _ = server_child.wait().await;
-                anyhow::bail!(
-                    "Smid fusion health check failed before measurement ({error}); refusing baseline-only benchmark"
-                );
-            }
+    let armed_fusions = match arm_required_fusion_health(&initial_health, &required_fusions) {
+        Ok(armed) => armed,
+        Err(error) => {
+            let _ = server_child.start_kill();
+            let _ = server_child.wait().await;
+            anyhow::bail!(
+                "Smid fusion health check failed before measurement ({error}); refusing baseline-only benchmark"
+            );
         }
-    } else {
-        None
     };
     tracing::info!("smid server healthy on :{port} (engine compiled, GPU-resident)");
 
@@ -3578,25 +3565,16 @@ async fn cmd_bench(
     // isolated: measure smid → kill child (frees VRAM) → measure baselines
     // on a smid-free card → assemble the report from smid's saved RunResult.
     let measured = smid_bench::run_smid_benchmark(port, &model_name, &workload, &protocol).await;
-    let fusion_health_result =
-        if let (Ok(_), Some(initial_launches)) = (&measured, initial_fused_matmul_bias_launches) {
-            match wait_for_smid_health(port, std::time::Duration::from_secs(5), true).await {
-            Ok(health) => {
-                validate_fused_matmul_bias_growth(initial_launches, &health).map(|final_launches| {
-                    tracing::info!(
-                        initial_launches,
-                        final_launches,
-                        "required fused MatMul+Bias launch counter advanced"
-                    );
-                })
-            }
+    let fusion_health_result = if measured.is_ok() && !armed_fusions.is_empty() {
+        match wait_for_smid_health(port, std::time::Duration::from_secs(5), true).await {
+            Ok(health) => validate_required_fusion_growth(&health, &armed_fusions),
             Err(error) => Err(error.context(
                 "Smid fusion health became unavailable after an otherwise successful measurement",
             )),
         }
-        } else {
-            Ok(())
-        };
+    } else {
+        Ok(())
+    };
     // SIGKILL (not SIGTERM) the child: SIGTERM is ignored by a stalled
     // CUDA call (the same signal-ignored hang the L4 onstart hardened
     // against, commit 748dc63). `kill_on_drop=true` is the safety net
@@ -3705,30 +3683,119 @@ fn parse_required_env_flag(name: &str) -> Result<bool> {
     }
 }
 
-fn validate_fused_matmul_bias_health(health: &serde_json::Value) -> Result<u64> {
-    let groups = health["fusion_plan"]["matmul_bias_groups"]
-        .as_u64()
-        .context("health.fusion_plan.matmul_bias_groups is missing or not an unsigned integer")?;
-    anyhow::ensure!(
-        groups > 0,
-        "compiled model has no weighted MatMul+Bias fusion groups"
-    );
-    health["cuda_launches"]["fused_matmul_bias"]
-        .as_u64()
-        .context("health.cuda_launches.fused_matmul_bias is missing or not an unsigned integer")
+#[derive(Debug, Clone, Copy)]
+struct RequiredFusionHealth {
+    env_name: &'static str,
+    label: &'static str,
+    plan_field: &'static str,
+    launch_field: &'static str,
 }
 
-fn validate_fused_matmul_bias_growth(
+const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 2] = [
+    RequiredFusionHealth {
+        env_name: "SMID_REQUIRE_FUSED_MATMUL_ELEMENTWISE",
+        label: "MatMul+Elementwise",
+        plan_field: "matmul_elementwise_groups",
+        launch_field: "fused_matmul_elementwise",
+    },
+    RequiredFusionHealth {
+        env_name: "SMID_REQUIRE_FUSED_MATMUL_BIAS",
+        label: "MatMul+Bias",
+        plan_field: "matmul_bias_groups",
+        launch_field: "fused_matmul_bias",
+    },
+];
+
+#[derive(Debug, Clone, Copy)]
+struct ArmedFusionHealth {
+    requirement: RequiredFusionHealth,
     initial_launches: u64,
+}
+
+fn required_fusion_health_from_env() -> Result<Vec<RequiredFusionHealth>> {
+    REQUIRED_FUSION_HEALTH
+        .iter()
+        .copied()
+        .filter_map(|requirement| {
+            parse_required_env_flag(requirement.env_name)
+                .map(|enabled| enabled.then_some(requirement))
+                .transpose()
+        })
+        .collect()
+}
+
+fn validate_fusion_health(
     health: &serde_json::Value,
-) -> Result<u64> {
-    let final_launches = validate_fused_matmul_bias_health(health)?;
+    requirement: RequiredFusionHealth,
+) -> Result<(u64, u64)> {
+    let groups = health["fusion_plan"][requirement.plan_field]
+        .as_u64()
+        .with_context(|| {
+            format!(
+                "health.fusion_plan.{} is missing or not an unsigned integer",
+                requirement.plan_field
+            )
+        })?;
     anyhow::ensure!(
-        final_launches > initial_launches,
-        "fused MatMul+Bias launch counter did not advance during measurement \
-         (before={initial_launches}, after={final_launches})"
+        groups > 0,
+        "compiled model has no weighted {} fusion groups",
+        requirement.label
     );
-    Ok(final_launches)
+    let launches = health["cuda_launches"][requirement.launch_field]
+        .as_u64()
+        .with_context(|| {
+            format!(
+                "health.cuda_launches.{} is missing or not an unsigned integer",
+                requirement.launch_field
+            )
+        })?;
+    Ok((groups, launches))
+}
+
+fn arm_required_fusion_health(
+    health: &serde_json::Value,
+    requirements: &[RequiredFusionHealth],
+) -> Result<Vec<ArmedFusionHealth>> {
+    requirements
+        .iter()
+        .copied()
+        .map(|requirement| {
+            let (groups, initial_launches) = validate_fusion_health(health, requirement)?;
+            tracing::info!(
+                fusion = requirement.label,
+                groups,
+                initial_launches,
+                "required fusion benchmark contract is armed"
+            );
+            Ok(ArmedFusionHealth {
+                requirement,
+                initial_launches,
+            })
+        })
+        .collect()
+}
+
+fn validate_required_fusion_growth(
+    health: &serde_json::Value,
+    armed: &[ArmedFusionHealth],
+) -> Result<()> {
+    for armed in armed {
+        let (_, final_launches) = validate_fusion_health(health, armed.requirement)?;
+        anyhow::ensure!(
+            final_launches > armed.initial_launches,
+            "fused {} launch counter did not advance during measurement \
+             (before={}, after={final_launches})",
+            armed.requirement.label,
+            armed.initial_launches
+        );
+        tracing::info!(
+            fusion = armed.requirement.label,
+            initial_launches = armed.initial_launches,
+            final_launches,
+            "required fusion launch counter advanced"
+        );
+    }
+    Ok(())
 }
 
 async fn wait_for_smid_health(
@@ -4716,54 +4783,73 @@ mod onstart_tests {
 #[cfg(test)]
 mod bench_config_tests {
     use super::{
-        benchmark_protocol_for_target, emit_benchmark_report, parse_benchmark_baselines,
-        parse_benchmark_workload, validate_fused_matmul_bias_growth,
-        validate_fused_matmul_bias_health, validate_mmlu_floor, validate_smid_measurement,
+        arm_required_fusion_health, benchmark_protocol_for_target, emit_benchmark_report,
+        parse_benchmark_baselines, parse_benchmark_workload, validate_fusion_health,
+        validate_mmlu_floor, validate_required_fusion_growth, validate_smid_measurement,
+        REQUIRED_FUSION_HEALTH,
     };
 
-    fn fusion_health(groups: u64, launches: u64) -> serde_json::Value {
+    fn fusion_health(
+        elementwise_groups: u64,
+        elementwise_launches: u64,
+        bias_groups: u64,
+        bias_launches: u64,
+    ) -> serde_json::Value {
         serde_json::json!({
             "fusion_plan": {
-                "matmul_bias_groups": groups,
+                "matmul_elementwise_groups": elementwise_groups,
+                "matmul_bias_groups": bias_groups,
             },
             "cuda_launches": {
-                "fused_matmul_bias": launches,
+                "fused_matmul_elementwise": elementwise_launches,
+                "fused_matmul_bias": bias_launches,
             },
         })
     }
 
     #[test]
-    fn fused_matmul_bias_acceptance_requires_static_topology_and_counter_growth() {
-        let before = fusion_health(84, 0);
-        assert_eq!(validate_fused_matmul_bias_health(&before).unwrap(), 0);
+    fn fusion_acceptance_requires_each_static_topology_and_counter_growth() {
+        let before = fusion_health(32, 0, 84, 7);
+        let armed = arm_required_fusion_health(&before, &REQUIRED_FUSION_HEALTH).unwrap();
+        assert_eq!(armed.len(), 2);
+        assert_eq!(armed[0].initial_launches, 0);
+        assert_eq!(armed[1].initial_launches, 7);
 
-        let after = fusion_health(84, 252);
-        assert_eq!(validate_fused_matmul_bias_growth(0, &after).unwrap(), 252);
+        let after = fusion_health(32, 96, 84, 259);
+        validate_required_fusion_growth(&after, &armed).unwrap();
 
-        let stalled = validate_fused_matmul_bias_growth(7, &fusion_health(84, 7))
+        let stalled = validate_required_fusion_growth(&fusion_health(32, 0, 84, 259), &armed)
             .unwrap_err()
             .to_string();
         assert!(stalled.contains("did not advance"));
-        assert!(stalled.contains("before=7, after=7"));
+        assert!(stalled.contains("MatMul+Elementwise"));
+        assert!(stalled.contains("before=0, after=0"));
     }
 
     #[test]
-    fn fused_matmul_bias_acceptance_fails_closed_on_missing_or_zero_telemetry() {
-        let zero_groups = validate_fused_matmul_bias_health(&fusion_health(0, 0))
+    fn fusion_acceptance_fails_closed_on_missing_or_zero_telemetry() {
+        let bias = REQUIRED_FUSION_HEALTH[1];
+        let zero_groups = validate_fusion_health(&fusion_health(1, 0, 0, 0), bias)
             .unwrap_err()
             .to_string();
         assert!(zero_groups.contains("no weighted MatMul+Bias fusion groups"));
 
-        let missing_plan = validate_fused_matmul_bias_health(&serde_json::json!({
+        let missing_plan = validate_fusion_health(
+            &serde_json::json!({
             "cuda_launches": {"fused_matmul_bias": 1}
-        }))
+            }),
+            bias,
+        )
         .unwrap_err()
         .to_string();
         assert!(missing_plan.contains("matmul_bias_groups is missing"));
 
-        let missing_counter = validate_fused_matmul_bias_health(&serde_json::json!({
-            "fusion_plan": {"matmul_bias_groups": 1}
-        }))
+        let missing_counter = validate_fusion_health(
+            &serde_json::json!({
+                "fusion_plan": {"matmul_bias_groups": 1}
+            }),
+            bias,
+        )
         .unwrap_err()
         .to_string();
         assert!(missing_counter.contains("fused_matmul_bias is missing"));

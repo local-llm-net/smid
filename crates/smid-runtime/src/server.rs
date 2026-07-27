@@ -460,6 +460,7 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
         json!({
             "tensorcore": engine.tensorcore_launch_count(),
             "fused": engine.fused_launch_count(),
+            "fused_matmul_elementwise": engine.fused_elementwise_launch_count(),
             "fused_matmul_bias": engine.fused_bias_launch_count(),
             "batched_kvwrite": engine.batched_kvwrite_launch_count(),
             "batched_attention": engine.batched_attention_launch_count(),

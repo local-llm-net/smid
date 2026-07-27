@@ -1511,6 +1511,18 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.name
         );
     }
+    if strict
+        && matches!(
+            case.op_kind.as_str(),
+            "FusedMatmulSilu" | "FusedMatmulSiluBf16AB"
+        )
+    {
+        anyhow::ensure!(
+            engine.fused_elementwise_launch_count() > 0,
+            "L1 strict mode: {} registered a fused MatMul+Elementwise kernel but never launched it",
+            case.name
+        );
+    }
     if strict && case.op_kind == "BatchedAttention" {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(

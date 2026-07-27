@@ -711,6 +711,8 @@ pub struct Engine {
     tensorcore_launches: std::sync::atomic::AtomicU64,
     /// Successful multi-node fused launches by this engine instance.
     fused_launches: std::sync::atomic::AtomicU64,
+    /// Successful weighted MatMul+unary-Elementwise fused launches.
+    fused_elementwise_launches: std::sync::atomic::AtomicU64,
     /// Successful weighted MatMul+learned-Bias fused launches.
     fused_bias_launches: std::sync::atomic::AtomicU64,
     /// Successful packed batched K/V append launches by this engine instance.
@@ -1454,6 +1456,7 @@ impl Engine {
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -1851,6 +1854,10 @@ impl Engine {
         }
         if bf16_aligned {
             self.tensorcore_launches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if elementwise.is_some() {
+            self.fused_elementwise_launches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if bias.is_some() {
@@ -2441,6 +2448,7 @@ impl Engine {
                 device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                 tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_launches: std::sync::atomic::AtomicU64::new(0),
+                fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2492,6 +2500,7 @@ impl Engine {
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2521,6 +2530,7 @@ impl Engine {
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2578,6 +2588,7 @@ impl Engine {
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2617,6 +2628,7 @@ impl Engine {
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2695,6 +2707,7 @@ impl Engine {
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2880,6 +2893,7 @@ impl Engine {
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4907,6 +4921,12 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Number of successful weighted MatMul+unary-Elementwise fused launches.
+    pub fn fused_elementwise_launch_count(&self) -> u64 {
+        self.fused_elementwise_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Number of successful weighted MatMul+learned-Bias fused launches.
     pub fn fused_bias_launch_count(&self) -> u64 {
         self.fused_bias_launches
@@ -6431,6 +6451,48 @@ mod tests {
                 multi_node_groups: 1,
                 matmul_elementwise_groups: 0,
                 matmul_bias_groups: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn fusion_plan_counts_weighted_matmul_elementwise() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 16,
+                        k: 16,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("gate_proj.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+            ],
+        };
+        let index = build_fusion_index(&module);
+        assert_eq!(
+            summarize_fusion_plan(&module, &index),
+            FusionPlanStats {
+                multi_node_groups: 1,
+                matmul_elementwise_groups: 1,
+                matmul_bias_groups: 0,
             }
         );
     }
