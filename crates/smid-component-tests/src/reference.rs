@@ -77,6 +77,17 @@ pub fn rms_norm_f32(x: &[f32], norm_size: usize, gamma: Option<&[f32]>) -> Vec<f
 /// `j in 0..head_dim/2` by `pos * freq` where
 /// `freq = 1 / theta^(2j / head_dim)`.
 pub fn rope_f32(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f32> {
+    rope_linear_f32(x, head_dim, pos, rope_theta, 1.0)
+}
+
+/// Split-half RoPE with uniform inverse-frequency interpolation.
+pub fn rope_linear_f32(
+    x: &[f32],
+    head_dim: usize,
+    pos: u32,
+    rope_theta: f32,
+    factor: f32,
+) -> Vec<f32> {
     let mut out = x.to_vec();
     let half = head_dim / 2;
     let n = out.len();
@@ -85,7 +96,7 @@ pub fn rope_f32(x: &[f32], head_dim: usize, pos: u32, rope_theta: f32) -> Vec<f3
             break;
         }
         for j in 0..half {
-            let freq = 1.0 / rope_theta.powf((2 * j) as f32 / head_dim as f32);
+            let freq = 1.0 / (factor * rope_theta.powf((2 * j) as f32 / head_dim as f32));
             let cos = (pos as f32 * freq).cos();
             let sin = (pos as f32 * freq).sin();
             let x0 = out[head_start + j];

@@ -2120,6 +2120,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         KernelCase::rms_norm(4, 8, true, 10),
         // RoPE — sinf/cosf rotation on the device path.
         KernelCase::rope(2, 8, 3, 10000.0, 11),
+        // Gemma 3 global-attention RoPE — distinct theta plus uniform
+        // factor-8 inverse-frequency interpolation.
+        KernelCase::rope_linear(2, 8, 37, 1_000_000.0, 8.0, 27),
         // Continuous batching with unrelated request ages. Keeps the model
         // body batched while applying each row's exact absolute position.
         KernelCase::rope_batched_irregular(2, 8, &[3, 11, 7], 10000.0, 24),
@@ -4329,7 +4332,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 23);
+        assert_eq!(cases.len(), 24);
         assert_eq!(
             cases
                 .iter()
@@ -4364,6 +4367,9 @@ mod onstart_tests {
             .iter()
             .any(|case| case.op_kind == "RaggedPrefillAttention"));
         assert!(cases.iter().any(|case| case.op_kind == "BatchedRoPE"));
+        assert!(cases
+            .iter()
+            .any(|case| case.name.starts_with("rope-linear-")));
     }
 
     #[tokio::test]

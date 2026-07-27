@@ -405,6 +405,27 @@ impl KernelCase {
         }
     }
 
+    /// Uniformly linearly-scaled RoPE, used by Gemma 3 full-attention layers.
+    pub fn rope_linear(
+        num_heads: usize,
+        head_dim: usize,
+        position: u32,
+        rope_theta: f32,
+        factor: f32,
+        seed: u64,
+    ) -> Self {
+        let mut case = Self::rope(num_heads, head_dim, position, rope_theta, seed);
+        let Op::RotaryPositionEmbedding(rope) = &mut case.module.nodes[0].op else {
+            unreachable!("rope constructor must emit a RoPE node");
+        };
+        rope.scaling =
+            smid_ir::ops::RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor });
+        case.name = format!(
+            "rope-linear-{num_heads}h{head_dim}d-pos{position}-theta{rope_theta}-factor{factor}-seed{seed}"
+        );
+        case
+    }
+
     /// Row-packed RoPE for independently aged continuous-batch requests.
     pub fn rope_batched_irregular(
         num_heads: usize,
@@ -1650,16 +1671,20 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             // Recover rope_theta from the IR (the case ctor wrote it
             // there); default to the Llama 10000.0 if the node isn't a
             // RoPE (defensive — should not happen for a RoPE case).
-            let theta = case
+            let rope = case
                 .module
                 .nodes
                 .iter()
                 .find_map(|n| match &n.op {
-                    Op::RotaryPositionEmbedding(r) => Some(r.rope_theta),
+                    Op::RotaryPositionEmbedding(r) => Some(r),
                     _ => None,
                 })
-                .unwrap_or(10000.0);
-            reference::rope_f32(&x, head_dim, case.position, theta)
+                .expect("RoPE case must contain a RoPE node");
+            let factor = match &rope.scaling {
+                smid_ir::ops::RopeScaling::Linear(linear) => linear.factor,
+                _ => 1.0,
+            };
+            reference::rope_linear_f32(&x, head_dim, case.position, rope.rope_theta, factor)
         }
         "BatchedRoPE" => {
             let batch_size = case.shape[0] as usize;
@@ -1918,11 +1943,12 @@ mod tests {
             KernelCase::rope(8, 128, 5, 10000.0, 32),
             // SmolLM2 uses rope_theta = 1000000.0.
             KernelCase::rope(4, 64, 7, 1_000_000.0, 33),
+            KernelCase::rope_linear(4, 64, 37, 1_000_000.0, 8.0, 35),
             KernelCase::rope_batched_irregular(4, 64, &[3, 11, 7], 1_000_000.0, 34),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 4);
-        assert_eq!(report.passed, 4);
+        assert_eq!(report.total, 5);
+        assert_eq!(report.passed, 5);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
