@@ -3486,6 +3486,7 @@ async fn cmd_bench(
     let _ = parse_benchmark_baselines(&baselines, "__validation_only__")?;
     validate_mmlu_floor(min_smid_mmlu)?;
     let required_fusions = required_fusion_health_from_env()?;
+    let max_host_weight_bytes = parse_optional_positive_u64_env("SMID_MAX_HOST_WEIGHT_BYTES")?;
 
     // Parse the .smid binary ONLY to extract the embedded model name (we
     // don't keep the 15+ GB of weights in memory — both this metadata probe
@@ -3545,6 +3546,16 @@ async fn cmd_bench(
                 );
             }
         };
+    if let Some(max_bytes) = max_host_weight_bytes {
+        if let Err(error) = validate_host_weight_residency(&initial_health, max_bytes) {
+            let _ = server_child.start_kill();
+            let _ = server_child.wait().await;
+            anyhow::bail!(
+                "Smid host-weight residency check failed before measurement ({error}); \
+                 refusing baseline-only benchmark"
+            );
+        }
+    }
     let armed_fusions = match arm_required_fusion_health(&initial_health, &required_fusions) {
         Ok(armed) => armed,
         Err(error) => {
@@ -3681,6 +3692,37 @@ fn parse_required_env_flag(name: &str) -> Result<bool> {
         Ok(value) => anyhow::bail!("{name} must be 0 or 1, got {value:?}"),
         Err(error) => Err(error).with_context(|| format!("read {name}")),
     }
+}
+
+fn parse_optional_positive_u64_env(name: &str) -> Result<Option<u64>> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(value) => {
+            let parsed = value
+                .parse::<u64>()
+                .with_context(|| format!("{name} must be a positive integer, got {value:?}"))?;
+            anyhow::ensure!(parsed > 0, "{name} must be greater than zero");
+            Ok(Some(parsed))
+        }
+        Err(error) => Err(error).with_context(|| format!("read {name}")),
+    }
+}
+
+fn validate_host_weight_residency(health: &serde_json::Value, max_bytes: u64) -> Result<u64> {
+    let actual_bytes = health["host_weight_bytes"].as_u64().with_context(|| {
+        "health.host_weight_bytes is missing or not an unsigned integer".to_string()
+    })?;
+    anyhow::ensure!(
+        actual_bytes <= max_bytes,
+        "retained host weights use {actual_bytes} bytes, exceeding \
+         SMID_MAX_HOST_WEIGHT_BYTES={max_bytes}"
+    );
+    tracing::info!(
+        actual_bytes,
+        max_bytes,
+        "host-weight residency benchmark contract passed"
+    );
+    Ok(actual_bytes)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4785,8 +4827,8 @@ mod bench_config_tests {
     use super::{
         arm_required_fusion_health, benchmark_protocol_for_target, emit_benchmark_report,
         parse_benchmark_baselines, parse_benchmark_workload, validate_fusion_health,
-        validate_mmlu_floor, validate_required_fusion_growth, validate_smid_measurement,
-        REQUIRED_FUSION_HEALTH,
+        validate_host_weight_residency, validate_mmlu_floor, validate_required_fusion_growth,
+        validate_smid_measurement, REQUIRED_FUSION_HEALTH,
     };
 
     fn fusion_health(
@@ -4853,6 +4895,37 @@ mod bench_config_tests {
         .unwrap_err()
         .to_string();
         assert!(missing_counter.contains("fused_matmul_bias is missing"));
+    }
+
+    #[test]
+    fn host_weight_acceptance_enforces_ceiling_and_fails_closed() {
+        let health = serde_json::json!({
+            "host_weight_bytes": 2_181_500_000_u64,
+            "host_weight_tensors": 86,
+        });
+        assert_eq!(
+            validate_host_weight_residency(&health, 2_250_000_000).unwrap(),
+            2_181_500_000
+        );
+
+        let exceeded = validate_host_weight_residency(&health, 2_000_000_000)
+            .unwrap_err()
+            .to_string();
+        assert!(exceeded.contains("2181500000 bytes"));
+        assert!(exceeded.contains("SMID_MAX_HOST_WEIGHT_BYTES=2000000000"));
+
+        let missing = validate_host_weight_residency(&serde_json::json!({}), u64::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("host_weight_bytes is missing"));
+
+        let malformed = validate_host_weight_residency(
+            &serde_json::json!({"host_weight_bytes": "2181500000"}),
+            u64::MAX,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(malformed.contains("not an unsigned integer"));
     }
 
     #[test]

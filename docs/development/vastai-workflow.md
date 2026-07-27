@@ -138,6 +138,16 @@ Use the Elementwise contract for gated-MLP families such as
 Llama/Mistral/Gemma and the Bias contract where learned projection biases are
 expected; the runtime environment is part of the dedup identity.
 
+Real-model campaigns can also set `SMID_MAX_HOST_WEIGHT_BYTES` to a positive
+integer. After the CUDA engine is ready and before measurement, the benchmark
+requires `/health.host_weight_bytes` to exist, be an unsigned integer, and not
+exceed that ceiling. This catches regressions that upload projection weights to
+the GPU but accidentally retain their full F32 host copies. For
+Qwen2.5-7B-Instruct, the required F32 embedding table alone is 2,179,989,504
+bytes, so use a ceiling above that irreducible floor rather than expecting zero
+host-weight residency. The runtime environment remains part of the dedup
+identity.
+
 ## REST API surface (provider impl target)
 
 The vast.ai REST base is `https://console.vast.ai/api/v0/`. Auth via `Authorization: Bearer <API_KEY>` or `?api_key=`.
