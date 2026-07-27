@@ -17,6 +17,10 @@ The Smid runtime is a thin Rust process that loads a `.smid` binary, exposes an 
 ## Lifecycle
 
 1. **Boot.** Memory-map the `.smid` file. Parse the rkyv header. Validate the magic + schema version. Spawn:
+   - Expand packaged BF16 weights for initialization, upload every CUDA-backed
+     projection once, then discard its redundant host F32 copy. Retain only
+     CPU-boundary/fallback tensors (embedding table, norm scales, biases, and
+     any projection without a device buffer).
    - Tokenizer worker(s).
    - KV cache allocator.
    - Per-request scheduler.
@@ -71,6 +75,9 @@ SSE. Tokens are emitted as they're sampled; each emission is one SSE event in Op
 ## Observability
 
 - **Metrics** (Prometheus): TTFT (time-to-first-token), inter-token latency p50/p95/p99, batch occupancy, KV-cache utilization, per-route request rate, queue depth, fingerprint-validation pass/fail.
+- **Health metadata:** `/health` reports retained host-weight bytes/tensors,
+  execution target, CUDA architecture, fusion/launch counters, and transient
+  device-output-pool utilization.
 - **Tracing** (OpenTelemetry over OTLP if configured): per-request spans through prefill / decode / sampling. We use `tracing::instrument` on the request handlers.
 - **Structured logs** (JSON via `tracing-subscriber`): per-request summary at completion (input length, output length, latency, sampling params, success/error).
 

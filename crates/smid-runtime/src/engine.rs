@@ -834,6 +834,19 @@ impl Engine {
         self.cuda_arch.as_deref()
     }
 
+    /// Host-resident model-weight bytes retained by this execution target.
+    pub fn host_weight_bytes(&self) -> usize {
+        self.weights
+            .values()
+            .map(|weight| weight.len().saturating_mul(std::mem::size_of::<f32>()))
+            .sum()
+    }
+
+    /// Number of host-resident model-weight tensors retained by this target.
+    pub fn host_weight_tensor_count(&self) -> usize {
+        self.weights.len()
+    }
+
     /// Current transient device-output cache utilization and lifetime counters.
     pub fn device_output_pool_stats(&self) -> DeviceOutputPoolStats {
         let pool = self
@@ -937,6 +950,35 @@ fn validate_binary_weights(module: &IrModule, weights: &HashMap<String, Vec<f32>
         }
     }
     Ok(())
+}
+
+fn required_cuda_host_weights(
+    module: &IrModule,
+    device_weight_nodes: &std::collections::HashSet<NodeId>,
+) -> std::collections::HashSet<String> {
+    let mut required = std::collections::HashSet::new();
+    for node in &module.nodes {
+        match &node.op {
+            Op::MatMul(matmul) if matmul.b_is_weight && !device_weight_nodes.contains(&node.id) => {
+                if let Some(name) = &matmul.weight_name {
+                    required.insert(name.clone());
+                }
+            }
+            Op::Norm(norm) => {
+                if let Some(name) = &norm.gamma_name {
+                    required.insert(name.clone());
+                }
+            }
+            Op::BiasAdd(bias) => {
+                required.insert(bias.bias_name.clone());
+            }
+            Op::Gather(_) if node.inputs.len() == 1 => {
+                required.insert("model.embed_tokens.weight".to_owned());
+            }
+            _ => {}
+        }
+    }
+    required
 }
 
 fn arithmetic_position_spec(positions: &[u32]) -> Option<(u32, u32)> {
@@ -1064,7 +1106,7 @@ impl Engine {
     pub fn from_binary(binary: &smid_ir::binary::SmidBinaryArchive) -> Result<Self> {
         let module = binary.ir_module()?;
         let raw_weights = binary
-            .weight_map_with_dtype()
+            .weight_slices_with_dtype()
             .context("read binary weight table")?;
 
         // Convert raw weight bytes to f32, honouring the stored dtype
@@ -1073,8 +1115,10 @@ impl Engine {
         // f32 here (lossless — bf16 → f32 is exact). Legacy f32-stored
         // binaries still load via the F32 arm.
         let mut weights: HashMap<String, Vec<f32>> = HashMap::new();
-        for (name, (dtype, bytes)) in &raw_weights {
-            let data = match dtype {
+        for weight in &raw_weights {
+            let name = &weight.name;
+            let bytes = weight.bytes;
+            let data = match weight.dtype {
                 smid_ir::ops::DType::F32 => {
                     if bytes.len() % 4 != 0 {
                         anyhow::bail!(
@@ -1119,6 +1163,9 @@ impl Engine {
             };
             weights.insert(name.clone(), data);
         }
+        // Release the borrowed descriptor view before CUDA initialization;
+        // the tensor bytes themselves were never cloned from the mmap.
+        drop(raw_weights);
         validate_binary_weights(&module, &weights)?;
 
         // Try CUDA first — the .smid binary has constant-folded `.cu`
@@ -1128,10 +1175,29 @@ impl Engine {
         // CPU path so dev iteration on macOS still works.
         match Self::compile_cuda_with_weights(&module, &weights) {
             Ok(mut engine) => {
+                let before_bytes = weights
+                    .values()
+                    .map(|weight| weight.len().saturating_mul(std::mem::size_of::<f32>()))
+                    .sum::<usize>();
+                let device_weight_nodes = engine
+                    .device_weights
+                    .keys()
+                    .chain(engine.device_weights_bf16.keys())
+                    .copied()
+                    .collect();
+                let required_host_weights =
+                    required_cuda_host_weights(&module, &device_weight_nodes);
+                weights.retain(|name, _| required_host_weights.contains(name));
+                let after_bytes = weights
+                    .values()
+                    .map(|weight| weight.len().saturating_mul(std::mem::size_of::<f32>()))
+                    .sum::<usize>();
                 engine.weights = weights;
                 tracing::info!(
-                    "engine compiled: cuda, {} kernels loaded",
-                    engine.kernels.len()
+                    "engine compiled: cuda, {} kernels loaded; retained {} of {} host weight bytes",
+                    engine.kernels.len(),
+                    after_bytes,
+                    before_bytes,
                 );
                 return Ok(engine);
             }
@@ -5864,7 +5930,7 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{Node, NodeId},
-        ops::{Attention, DType, Elementwise, ElementwiseExpr, MatMul, Op},
+        ops::{Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op},
         IrModule, TensorId,
     };
 
@@ -7087,6 +7153,8 @@ mod tests {
         let engine = Engine::from_binary(&archive).unwrap();
         assert_eq!(engine.weights.len(), 1);
         assert!(engine.weights.contains_key("proj.weight"));
+        assert_eq!(engine.host_weight_tensor_count(), 1);
+        assert_eq!(engine.host_weight_bytes(), 16 * std::mem::size_of::<f32>());
 
         // Run forward pass: input = [2.0, 3.0, 4.0, 5.0].
         //   matmul: input @ diag(1,2,3,4) = [2*1, 3*2, 4*3, 5*4] = [2, 6, 12, 20]
@@ -7109,6 +7177,89 @@ mod tests {
                 expect
             );
         }
+    }
+
+    #[test]
+    fn cuda_host_weight_retention_keeps_only_cpu_boundaries_and_fallbacks() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(5)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Gather(Gather {
+                        vocab_size: 4,
+                        embedding_dim: 4,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 4,
+                        k: 4,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("device.weight".into()),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 4,
+                        k: 4,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("fallback.weight".into()),
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+                Node {
+                    id: NodeId(3),
+                    op: Op::Norm(Norm {
+                        normalized_shape: vec![4],
+                        has_gamma: true,
+                        has_beta: false,
+                        gamma_name: Some("norm.weight".into()),
+                        epsilon: 1e-5,
+                        gamma_offset: 0.0,
+                    }),
+                    inputs: vec![TensorId(3)],
+                    outputs: vec![TensorId(4)],
+                },
+                Node {
+                    id: NodeId(4),
+                    op: Op::BiasAdd(BiasAdd {
+                        dim: 4,
+                        bias_name: "proj.bias".into(),
+                    }),
+                    inputs: vec![TensorId(4)],
+                    outputs: vec![TensorId(5)],
+                },
+            ],
+        };
+        let required =
+            required_cuda_host_weights(&module, &std::collections::HashSet::from([NodeId(1)]));
+        assert_eq!(
+            required,
+            std::collections::HashSet::from([
+                "model.embed_tokens.weight".to_owned(),
+                "fallback.weight".to_owned(),
+                "norm.weight".to_owned(),
+                "proj.bias".to_owned(),
+            ])
+        );
+        assert!(!required.contains("device.weight"));
     }
 
     #[test]

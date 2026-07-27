@@ -89,6 +89,17 @@ pub struct WeightEntry {
     pub size: u64,
 }
 
+/// A zero-copy view of one packed weight tensor.
+#[derive(Debug)]
+pub struct BorrowedWeight<'a> {
+    /// Tensor name.
+    pub name: String,
+    /// Stored element type.
+    pub dtype: DType,
+    /// Tensor bytes borrowed from the binary's raw-data section.
+    pub bytes: &'a [u8],
+}
+
 impl SmidBinary {
     /// Create a new empty binary.
     pub fn new(model_name: impl Into<String>) -> Self {
@@ -443,6 +454,47 @@ impl SmidBinaryArchive {
         Ok(map)
     }
 
+    /// Borrow each weight directly from the mmap/owned raw-data section,
+    /// retaining its stored dtype without cloning tensor bytes.
+    ///
+    /// Runtime initialization uses this view to avoid a full raw-weight copy
+    /// while expanding or uploading large checkpoints.
+    pub fn weight_slices_with_dtype(&self) -> Result<Vec<BorrowedWeight<'_>>, ArchiveError> {
+        let meta = self.metadata();
+        let raw = self.raw_data.as_slice();
+        let mut weights = Vec::with_capacity(meta.weight_entries.len());
+        let mut names = std::collections::HashSet::new();
+        for entry in meta.weight_entries.iter() {
+            let name = entry.name.to_string();
+            if !names.insert(name.clone()) {
+                return Err(ArchiveError::Deserialize(format!(
+                    "duplicate weight entry '{name}'"
+                )));
+            }
+            let off = entry.offset.to_native() as usize;
+            let size = entry.size.to_native() as usize;
+            let end = off.checked_add(size).ok_or_else(|| {
+                ArchiveError::Deserialize(format!(
+                    "weight '{name}' byte range overflows: offset={off} size={size}"
+                ))
+            })?;
+            if end > raw.len() {
+                return Err(ArchiveError::Deserialize(format!(
+                    "weight '{name}' is out of bounds: offset={off} size={size} raw_data_len={}",
+                    raw.len()
+                )));
+            }
+            let dtype = rkyv::deserialize::<crate::ops::DType, rkyv::rancor::Error>(&entry.dtype)
+                .map_err(|e| ArchiveError::Deserialize(format!("{e:?}")))?;
+            weights.push(BorrowedWeight {
+                name,
+                dtype,
+                bytes: &raw[off..end],
+            });
+        }
+        Ok(weights)
+    }
+
     /// Access the raw data section.
     pub fn raw_data(&self) -> &[u8] {
         self.raw_data.as_slice()
@@ -486,6 +538,27 @@ mod tests {
         assert_eq!(meta.kernel_entries[0].name.as_str(), "smid_kernel_0");
         assert_eq!(meta.weight_entries.len(), 1);
         assert_eq!(archive.raw_data(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn weight_slice_view_borrows_raw_data_without_cloning() {
+        let mut binary = SmidBinary::new("borrowed-weights");
+        binary.weight_entries.push(WeightEntry {
+            name: "weight".into(),
+            hash: [0u8; 32],
+            shape: vec![2],
+            dtype: DType::Bf16,
+            offset: 0,
+            size: 4,
+        });
+        let bytes = serialize_binary(&binary, &[0x80, 0x3f, 0x00, 0x40]).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let weights = archive.weight_slices_with_dtype().unwrap();
+        assert_eq!(weights.len(), 1);
+        assert_eq!(weights[0].name, "weight");
+        assert_eq!(weights[0].dtype, DType::Bf16);
+        assert_eq!(weights[0].bytes, archive.raw_data());
+        assert_eq!(weights[0].bytes.as_ptr(), archive.raw_data().as_ptr());
     }
 
     #[test]

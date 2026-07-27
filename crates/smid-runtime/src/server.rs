@@ -476,6 +476,8 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
         "fusion_plan": fusion_plan,
         "cuda_launches": cuda_launches,
         "kernel_count": state.engine.as_deref().map(Engine::num_kernels).unwrap_or(0),
+        "host_weight_bytes": state.engine.as_deref().map(Engine::host_weight_bytes).unwrap_or(0),
+        "host_weight_tensors": state.engine.as_deref().map(Engine::host_weight_tensor_count).unwrap_or(0),
         "tokenizer_ready": state.tokenizer.is_some(),
         "chat_template_ready": state.chat_format.has_template(),
         "model_assets_required": state.require_model_assets,
@@ -1088,6 +1090,8 @@ mod tests {
         assert_eq!(health["device_output_pool"], serde_json::Value::Null);
         assert_eq!(health["fusion_plan"], serde_json::Value::Null);
         assert_eq!(health["cuda_launches"], serde_json::Value::Null);
+        assert_eq!(health["host_weight_bytes"], 0);
+        assert_eq!(health["host_weight_tensors"], 0);
         assert_eq!(health["tokenizer_ready"], false);
         assert_eq!(health["chat_template_ready"], false);
         assert_eq!(health["scheduler"]["queued_requests"], 2);
