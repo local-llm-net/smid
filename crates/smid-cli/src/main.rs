@@ -2129,6 +2129,10 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Distinct per-step K/V rows make failure to preserve old rows
         // observable in the final reference comparison.
         KernelCase::attention_gqa(4, 2, 8, 20, 16),
+        // True multi-request decode — distinct rows and independent caches
+        // exercise the packed metadata ABI, the one-launch batched K/V
+        // append, and the batched GQA attention kernel.
+        KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 23),
         // Fused MatMul→SiLU — the re-enabled (MatMul, Elementwise) fusion.
         // Launches `smid_fused_<head>` under SMID_FUSED_MATMUL=1; per-node
         // matmul+silu otherwise. m=1 is the decode shape (the hardest case
@@ -4110,7 +4114,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 19);
+        assert_eq!(cases.len(), 20);
         assert_eq!(
             cases
                 .iter()
@@ -4137,6 +4141,7 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedMatmulSiluBf16AB"));
+        assert!(cases.iter().any(|case| case.op_kind == "BatchedAttention"));
     }
 
     #[tokio::test]

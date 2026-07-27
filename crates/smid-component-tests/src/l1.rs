@@ -810,6 +810,80 @@ impl KernelCase {
     ) -> Self {
         Self::attention(num_heads, num_kv_heads, head_dim, num_steps, seed)
     }
+
+    /// Batched GQA decode with one independent KV cache per request.
+    ///
+    /// Distinct Q/K/V rows make pointer aliasing, incorrect request strides,
+    /// and shared-history bugs visible in the reference comparison.
+    pub fn attention_batched_gqa(
+        batch_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        assert!(batch_size > 1, "batched attention needs at least two rows");
+        assert_eq!(num_heads % num_kv_heads, 0, "GQA heads must divide evenly");
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let q = (0..batch_size * num_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let k = (0..batch_size * num_kv_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let v = (0..batch_size * num_kv_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(3)],
+            outputs: vec![TensorId(4)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Attention(Attention {
+                    num_heads: num_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    cache_id: 0,
+                    window_size: 0,
+                    score_scale: (head_dim as f32).sqrt().recip(),
+                    score_softcap: 0.0,
+                }),
+                inputs: vec![TensorId(1), TensorId(2), TensorId(3)],
+                outputs: vec![TensorId(4)],
+            }],
+        };
+        Self {
+            name: format!(
+                "attention-batched-gqa-{}x{}h{}kvh{}d-steps{num_steps}-seed{seed}",
+                batch_size, num_heads, num_kv_heads, head_dim
+            ),
+            op_kind: "BatchedAttention".into(),
+            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            shape: vec![
+                batch_size as u32,
+                num_heads as u32,
+                num_kv_heads as u32,
+                head_dim as u32,
+                num_steps,
+            ],
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&vec![0.0; batch_size]),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-3,
+            rtol: 1e-3,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![
+                f32_slice_to_bytes(&q),
+                f32_slice_to_bytes(&k),
+                f32_slice_to_bytes(&v),
+            ],
+            position: 0,
+            num_kv_steps: num_steps,
+        }
+    }
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -1123,6 +1197,35 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             }
             last
         }
+        "BatchedAttention" => {
+            let batch_size = case.shape[0] as usize;
+            let steps = case.num_kv_steps.max(1);
+            let mut caches = vec![RequestKvCache::new(); batch_size];
+            let mut last = Vec::new();
+            let base_k = inputs
+                .get(&case.module.inputs[2])
+                .expect("batched attention K input");
+            let base_v = inputs
+                .get(&case.module.inputs[3])
+                .expect("batched attention V input");
+            for step in 0..steps {
+                let mut step_inputs = inputs.clone();
+                step_inputs.insert(
+                    case.module.inputs[2],
+                    attention_history_row(base_k, step, 0.015),
+                );
+                step_inputs.insert(
+                    case.module.inputs[3],
+                    attention_history_row(base_v, step, -0.010),
+                );
+                last = engine.run_module_with_batched_kv_caches(
+                    &step_inputs,
+                    case.position,
+                    &mut caches,
+                )?;
+            }
+            last
+        }
         // RoPE reads the absolute token position; thread it via the
         // position-aware entry point. All other ops ignore position.
         "RoPE" => engine.run_module_at_position(&inputs, case.position)?,
@@ -1144,6 +1247,18 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         anyhow::ensure!(
             engine.fused_launch_count() > 0,
             "L1 strict mode: {} registered a fused kernel but never launched it",
+            case.name
+        );
+    }
+    if strict && case.op_kind == "BatchedAttention" {
+        anyhow::ensure!(
+            engine.batched_kvwrite_launch_count() > 0,
+            "L1 strict mode: {} never launched the packed batched K/V writer",
+            case.name
+        );
+        anyhow::ensure!(
+            engine.batched_attention_launch_count() > 0,
+            "L1 strict mode: {} never launched batched attention",
             case.name
         );
     }
@@ -1296,6 +1411,38 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     &step_v,
                     &mut layer,
                 );
+            }
+            last
+        }
+        "BatchedAttention" => {
+            // shape = [batch, num_heads, num_kv_heads, head_dim, num_steps]
+            let batch_size = case.shape[0] as usize;
+            let num_heads = case.shape[1] as usize;
+            let num_kv_heads = case.shape[2] as usize;
+            let head_dim = case.shape[3] as usize;
+            let steps = case.shape[4] as usize;
+            let q = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let k = bytes_to_f32_vec(&case.extra_input_bytes[1]);
+            let v = bytes_to_f32_vec(&case.extra_input_bytes[2]);
+            let q_row = num_heads * head_dim;
+            let kv_row = num_kv_heads * head_dim;
+            let mut layers = vec![reference::RefKvLayer::default(); batch_size];
+            let mut last = Vec::new();
+            for step in 0..steps.max(1) {
+                let step_k = attention_history_row(&k, step as u32, 0.015);
+                let step_v = attention_history_row(&v, step as u32, -0.010);
+                last.clear();
+                for request in 0..batch_size {
+                    last.extend(reference::attention_step(
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        &q[request * q_row..(request + 1) * q_row],
+                        &step_k[request * kv_row..(request + 1) * kv_row],
+                        &step_v[request * kv_row..(request + 1) * kv_row],
+                        &mut layers[request],
+                    ));
+                }
             }
             last
         }
@@ -1452,10 +1599,11 @@ mod tests {
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
+            KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 3);
-        assert_eq!(report.passed, 3);
+        assert_eq!(report.total, 4);
+        assert_eq!(report.passed, 4);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -1526,11 +1674,12 @@ mod tests {
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
+            KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 17);
-        assert_eq!(report.passed, 17);
+        assert_eq!(report.total, 18);
+        assert_eq!(report.passed, 18);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

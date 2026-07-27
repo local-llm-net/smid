@@ -912,6 +912,10 @@ mod tests {
              (Engine::compile lists it in kernel_names); got {} bytes",
             cu.len()
         );
+        assert!(
+            cu.contains("smid_batched_kvwrite"),
+            "emit_and_compile_with_target must emit the batched K/V helper"
+        );
         assert!(cu.contains("smid_kernel_0"));
     }
 

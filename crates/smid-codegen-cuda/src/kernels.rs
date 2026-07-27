@@ -645,18 +645,24 @@ pub fn emit_kvwrite_helper() -> String {
     }
 }
 
-// Strided device-to-device copy: copies `size` elements from
-// `src + src_offset` to `dst + dst_offset`. Used by the batched
-// attention path to copy row i from the batch K/V tensor (which
-// is at device offset `i * row_size`) into the per-request KV
-// cache (at device offset `past_len * kv_row_elems`) without
-// going through host.
-__global__ void smid_strided_copy(float* dst, uint32_t dst_offset,
-                                   const float* src, uint32_t src_offset,
-                                   uint32_t size) {
+// Copy all batched decode K/V rows into their request-local caches in one
+// launch. `meta` uses the same four-word/request ABI as batched attention:
+// K pointer, V pointer, seq_len, past_len.
+__global__ void smid_batched_kvwrite(const float* k_in, const float* v_in,
+                                     const uint64_t* meta, uint32_t row_size,
+                                     uint32_t num_requests) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < size) {
-        dst[dst_offset + i] = src[src_offset + i];
+    uint32_t total = num_requests * row_size;
+    if (i < total) {
+        uint32_t req = i / row_size;
+        uint32_t elem = i % row_size;
+        uint32_t meta_base = req * 4u;
+        float* k_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base]);
+        float* v_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base + 1u]);
+        uint32_t past = (uint32_t)meta[meta_base + 3u];
+        uint32_t dst = past * row_size + elem;
+        k_cache[dst] = k_in[i];
+        v_cache[dst] = v_in[i];
     }
 }
 \n"
@@ -1677,5 +1683,12 @@ mod tests {
         assert!(kernel.contains("__global__ void smid_kvwrite("));
         assert!(kernel.contains("float* cache, uint32_t offset, const float* in, uint32_t size"));
         assert!(kernel.contains("cache[offset + i] = in[i];"));
+        assert!(kernel.contains("__global__ void smid_batched_kvwrite("));
+        assert!(kernel.contains("uint32_t total = num_requests * row_size"));
+        assert!(kernel.contains("uint32_t req = i / row_size"));
+        assert!(kernel.contains("uint32_t dst = past * row_size + elem"));
+        assert!(kernel.contains("k_cache[dst] = k_in[i]"));
+        assert!(kernel.contains("v_cache[dst] = v_in[i]"));
+        assert!(!kernel.contains("smid_strided_copy"));
     }
 }
