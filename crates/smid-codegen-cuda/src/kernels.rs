@@ -1119,6 +1119,24 @@ __device__ const float {name}_long_factors[{count}] = {{{long}}};\n\n",
                 scaling.attention_factor,
             )
         }
+        RopeScaling::Llama3(scaling) => {
+            let factors = scaling
+                .factors
+                .iter()
+                .map(|factor| format!("{factor:.9e}f"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "__device__ const float {name}_llama3_factors[{count}] = {{{factors}}};\n\n",
+                    name = name,
+                    count = scaling.factors.len(),
+                    factors = factors,
+                ),
+                format!("{name}_llama3_factors[pair_idx]"),
+                1.0,
+            )
+        }
     };
     format!(
         "#include <math.h>\n\
@@ -1583,6 +1601,27 @@ mod tests {
         assert!(kernel.contains("/ factor"));
         assert!(kernel.contains("cosf(angle) * 1.25"));
         assert!(kernel.contains("sinf(angle) * 1.25"));
+    }
+
+    #[test]
+    fn llama3_rope_kernel_embeds_piecewise_factors_without_attention_scale() {
+        let kernel = emit_rope_kernel(
+            &RotaryPositionEmbedding {
+                num_heads: 1,
+                head_dim: 4,
+                rope_theta: 500_000.0,
+                max_position_embeddings: 131_072,
+                scaling: RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
+                    factors: vec![1.0, 8.0],
+                }),
+            },
+            "test_llama3_rope",
+        );
+        assert!(kernel.contains("test_llama3_rope_llama3_factors[2]"));
+        assert!(kernel.contains("test_llama3_rope_llama3_factors[pair_idx]"));
+        assert!(!kernel.contains("_short_factors"));
+        assert!(!kernel.contains("_long_factors"));
+        assert!(kernel.contains("cosf(angle) * 1e0f"));
     }
 
     #[test]

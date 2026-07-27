@@ -4,7 +4,8 @@ use smid_ir::{
     ir::{IrModule, Node, NodeId},
     ops::{
         Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, LastDimSlice,
-        LongRopeScaling, MatMul, Norm, Op, Reduce, ReduceOp, RopeScaling, RotaryPositionEmbedding,
+        Llama3RopeScaling, LongRopeScaling, MatMul, Norm, Op, Reduce, ReduceOp, RopeScaling,
+        RotaryPositionEmbedding,
     },
     TensorId,
 };
@@ -134,17 +135,13 @@ fn parse_rope_scaling(
     config_json: Option<&serde_json::Value>,
     head_dim: u32,
     max_position_embeddings: u32,
+    rope_theta: f32,
 ) -> Result<RopeScaling, ModelConfigError> {
     let Some(value) = config_json.and_then(|config| config.get("rope_scaling")) else {
         return Ok(RopeScaling::None);
     };
     if value.is_null() {
         return Ok(RopeScaling::None);
-    }
-    if architecture != Architecture::Phi {
-        return Err(ModelConfigError::UnsupportedConfig {
-            feature: format!("{architecture:?} RoPE scaling"),
-        });
     }
     let object = value
         .as_object()
@@ -168,9 +165,80 @@ fn parse_rope_scaling(
             feature: "Phi RoPE scaling has conflicting `rope_type` and `type` values".into(),
         });
     }
-    if rope_type != "longrope" {
+    if architecture == Architecture::Llama && rope_type == "llama3" {
+        let number = |name: &'static str| -> Result<f64, ModelConfigError> {
+            object
+                .get(name)
+                .and_then(|value| value.as_f64())
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                    feature: format!("Llama3 RoPE requires finite numeric field `{name}`"),
+                })
+        };
+        let factor = number("factor")?;
+        let low_freq_factor = number("low_freq_factor")?;
+        let high_freq_factor = number("high_freq_factor")?;
+        let original_max_position_embeddings = config_json
+            .and_then(|config| config.get("original_max_position_embeddings"))
+            .or_else(|| object.get("original_max_position_embeddings"))
+            .and_then(|value| value.as_u64())
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value > 1)
+            .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                feature: "Llama3 RoPE requires original_max_position_embeddings greater than one"
+                    .into(),
+            })?;
+        if factor < 1.0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "Llama3 RoPE `factor` must be at least one".into(),
+            });
+        }
+        if low_freq_factor <= 0.0 || high_freq_factor <= low_freq_factor {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature:
+                    "Llama3 RoPE requires high_freq_factor greater than positive low_freq_factor"
+                        .into(),
+            });
+        }
+        if original_max_position_embeddings >= max_position_embeddings {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature:
+                    "Llama3 RoPE original context length must be below max_position_embeddings"
+                        .into(),
+            });
+        }
+        if head_dim % 2 != 0 {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "Llama3 RoPE requires an even head_dim".into(),
+            });
+        }
+
+        let old_context = original_max_position_embeddings as f64;
+        let low_freq_wavelength = old_context / low_freq_factor;
+        let high_freq_wavelength = old_context / high_freq_factor;
+        let factors = (0..head_dim / 2)
+            .map(|pair| {
+                let base_frequency =
+                    1.0 / (rope_theta as f64).powf(2.0 * pair as f64 / head_dim as f64);
+                let wavelength = std::f64::consts::TAU / base_frequency;
+                let divisor = if wavelength < high_freq_wavelength {
+                    1.0
+                } else if wavelength > low_freq_wavelength {
+                    factor
+                } else {
+                    let smooth = (old_context / wavelength - low_freq_factor)
+                        / (high_freq_factor - low_freq_factor);
+                    1.0 / ((1.0 - smooth) / factor + smooth)
+                };
+                divisor as f32
+            })
+            .collect();
+        return Ok(RopeScaling::Llama3(Llama3RopeScaling { factors }));
+    }
+
+    if architecture != Architecture::Phi || rope_type != "longrope" {
         return Err(ModelConfigError::UnsupportedConfig {
-            feature: format!("Phi RoPE scaling type `{rope_type}`"),
+            feature: format!("{architecture:?} RoPE scaling type `{rope_type}`"),
         });
     }
     if head_dim % 2 != 0 {
@@ -400,6 +468,34 @@ impl ModelConfig {
                 feature: "head_dim must be greater than zero".into(),
             });
         }
+        if let Some(value) = config_json
+            .and_then(|config| config.get("partial_rotary_factor"))
+            .or_else(|| {
+                config_json
+                    .and_then(|config| config.get("rope_scaling"))
+                    .and_then(|scaling| scaling.get("partial_rotary_factor"))
+            })
+        {
+            let factor = value
+                .as_f64()
+                .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                    feature: "partial_rotary_factor must be numeric".into(),
+                })?;
+            if !factor.is_finite() || factor != 1.0 {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "partial rotary embeddings".into(),
+                });
+            }
+        }
+        if config_json
+            .and_then(|config| config.get("rope_interleaved"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: "interleaved rotary embeddings".into(),
+            });
+        }
 
         let sliding_window = config_json
             .and_then(|c| c.get("sliding_window"))
@@ -532,8 +628,13 @@ impl ModelConfig {
                 feature: "max_position_embeddings must be greater than zero".into(),
             });
         }
-        let rope_scaling =
-            parse_rope_scaling(architecture, config_json, head_dim, max_position_embeddings)?;
+        let rope_scaling = parse_rope_scaling(
+            architecture,
+            config_json,
+            head_dim,
+            max_position_embeddings,
+            rope_theta,
+        )?;
 
         let rms_norm_eps = config_json
             .and_then(|c| c.get("rms_norm_eps"))
@@ -1765,7 +1866,7 @@ mod tests {
                 assert_eq!(long_factors, &vec![2.0; 8]);
                 assert!((attention_factor - expected_attention_factor).abs() < 1e-6);
             }
-            RopeScaling::None => panic!("expected LongRoPE config"),
+            _ => panic!("expected LongRoPE config"),
         }
         let module = build_model_ir(&longrope, &metas).unwrap();
         assert!(module
@@ -1812,9 +1913,97 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                error.to_string().contains("RoPE scaling"),
+                error.to_string().contains("RoPE"),
                 "{model_type} silently accepted scaling: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn llama3_rope_scaling_lowers_piecewise_wavelength_factors() {
+        let metas = minimal_metas();
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "intermediate_size": 128,
+                "max_position_embeddings": 131072,
+                "rope_theta": 500000.0,
+                "rope_scaling": {
+                    "rope_type": "llama3",
+                    "factor": 8.0,
+                    "low_freq_factor": 1.0,
+                    "high_freq_factor": 4.0,
+                    "original_max_position_embeddings": 8192
+                }
+            })),
+        )
+        .unwrap();
+        let RopeScaling::Llama3(llama3) = &config.rope_scaling else {
+            panic!("expected Llama3 RoPE scaling");
+        };
+        assert_eq!(llama3.factors.len(), (config.head_dim / 2) as usize);
+        assert_eq!(llama3.factors[0], 1.0);
+        assert_eq!(*llama3.factors.last().unwrap(), 8.0);
+        assert!(
+            llama3
+                .factors
+                .iter()
+                .any(|factor| *factor > 1.0 && *factor < 8.0),
+            "expected a smoothly interpolated medium-frequency factor"
+        );
+
+        let module = build_model_ir(&config, &[]).unwrap();
+        assert!(module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::RotaryPositionEmbedding(rope) => Some(&rope.scaling),
+                _ => None,
+            })
+            .all(|scaling| matches!(scaling, RopeScaling::Llama3(_))));
+
+        let compact_config = serde_json::json!({
+            "rope_scaling": {
+                "rope_type": "llama3",
+                "factor": 4.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 2.0,
+                "original_max_position_embeddings": 16
+            }
+        });
+        let RopeScaling::Llama3(compact_scaling) =
+            parse_rope_scaling(Architecture::Llama, Some(&compact_config), 8, 64, 10.0).unwrap()
+        else {
+            panic!("expected compact Llama3 scaling");
+        };
+        let expected = [1.0, 1.742_182_1, 4.0, 4.0];
+        for (actual, expected) in compact_scaling.factors.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn unsupported_partial_or_interleaved_rope_fails_closed() {
+        let metas = minimal_metas();
+        for (field, value, expected) in [
+            (
+                "partial_rotary_factor",
+                serde_json::json!(0.5),
+                "partial rotary",
+            ),
+            ("rope_interleaved", serde_json::json!(true), "interleaved"),
+        ] {
+            let mut config = serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": 4,
+                "intermediate_size": 128
+            });
+            config[field] = value;
+            let error = ModelConfig::from_meta(&metas, Some(&config)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 

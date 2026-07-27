@@ -313,6 +313,8 @@ pub enum RopeScaling {
     /// Phi-3 LongRoPE. One factor per rotary pair is selected for the entire
     /// forward from the invocation's maximum sequence length.
     LongRope(LongRopeScaling),
+    /// Llama 3.1/3.3 piecewise wavelength scaling.
+    Llama3(Llama3RopeScaling),
 }
 
 /// Phi-3 LongRoPE parameters.
@@ -327,4 +329,12 @@ pub struct LongRopeScaling {
     pub long_factors: Vec<f32>,
     /// Multiplicative scale applied to both cosine and sine.
     pub attention_factor: f32,
+}
+
+/// Llama 3.1/3.3 piecewise RoPE parameters lowered to per-pair divisors.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct Llama3RopeScaling {
+    /// One inverse-frequency divisor per rotary pair.
+    pub factors: Vec<f32>,
 }

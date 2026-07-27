@@ -25,7 +25,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 
 | Family | Arch hint | Executable status |
 |---|---|---|
-| Llama 1 / 2 / 3 | `llama` | Core dense path implemented; non-null RoPE scaling (including Llama 3.1/3.3 variants) fails closed pending an explicit scaled-RoPE IR contract |
+| Llama 1 / 2 / 3 | `llama` | Core dense path plus Llama 3.1/3.3 piecewise-frequency RoPE scaling execute on the Rust CPU runtime and emitted CPU/CUDA kernels; other scaled-RoPE variants fail closed |
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
 | Qwen 2 / 2.5 | `qwen` | Dense path including Q/K/V projection biases implemented in IR, CPU execution, emitted CUDA, and binary packaging; checkpoint/silicon validation remains |
 | Phi 3 / 3.5 | `phi3` | Fused QKV and gate/up checkpoint layouts plus LongRoPE short/long per-pair schedules and attention scaling execute on the Rust CPU runtime and emitted CPU/CUDA kernels; real-checkpoint and silicon validation remains |
@@ -79,7 +79,7 @@ Each box is one or more IR ops; the algorithm library will pattern-match against
 
 ### 5. Validation
 
-Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, unsupported biases, non-null RoPE scaling, incompatible activations, invalid numeric configuration, and MoE expert tensors fail closed with the exact model type or tensor name. Qwen Q/K/V biases are explicit broadcast ops and their vector sizes are validated. Gemma 2 validates its non-standard projection dimensions, four norm operands, activation, and canonical layer policy. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
+Before writing the archive: every weight ref the IR mentions must exist in the checkpoint, every config field the IR depends on must be set, and features the current lowering would discard must be absent. Unknown explicit `model_type` values, missing operands, unsupported biases or RoPE scaling modes, partial/interleaved rotary layouts, incompatible activations, invalid numeric configuration, and MoE expert tensors fail closed with the exact model type or tensor name. Qwen Q/K/V biases are explicit broadcast ops and their vector sizes are validated. Llama 3.1/3.3 piecewise RoPE and Phi-3 LongRoPE are explicit IR scaling modes. Gemma 2 validates its non-standard projection dimensions, four norm operands, activation, and canonical layer policy. This prevents an apparently valid Llama-shaped binary from being produced for a different architecture.
 
 ## What the user sees
 

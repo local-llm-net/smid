@@ -5294,34 +5294,52 @@ fn rope_uses_long(scaling: &RopeScaling, sequence_length: u32) -> bool {
 }
 
 fn validate_rope_scaling(scaling: &RopeScaling, head_dim: usize) -> Result<()> {
-    if let RopeScaling::LongRope(longrope) = scaling {
-        anyhow::ensure!(
-            head_dim % 2 == 0,
-            "LongRoPE requires an even head dimension"
-        );
-        let expected = head_dim / 2;
-        anyhow::ensure!(
-            longrope.original_max_position_embeddings > 1,
-            "LongRoPE original context length must be greater than one"
-        );
-        anyhow::ensure!(
-            longrope.short_factors.len() == expected && longrope.long_factors.len() == expected,
-            "LongRoPE requires {expected} short and long factors, got {} and {}",
-            longrope.short_factors.len(),
-            longrope.long_factors.len()
-        );
-        anyhow::ensure!(
-            longrope
-                .short_factors
-                .iter()
-                .chain(&longrope.long_factors)
-                .all(|factor| factor.is_finite() && *factor > 0.0),
-            "LongRoPE factors must be finite and greater than zero"
-        );
-        anyhow::ensure!(
-            longrope.attention_factor.is_finite() && longrope.attention_factor > 0.0,
-            "LongRoPE attention factor must be finite and greater than zero"
-        );
+    match scaling {
+        RopeScaling::None => {}
+        RopeScaling::LongRope(longrope) => {
+            anyhow::ensure!(
+                head_dim % 2 == 0,
+                "LongRoPE requires an even head dimension"
+            );
+            let expected = head_dim / 2;
+            anyhow::ensure!(
+                longrope.original_max_position_embeddings > 1,
+                "LongRoPE original context length must be greater than one"
+            );
+            anyhow::ensure!(
+                longrope.short_factors.len() == expected && longrope.long_factors.len() == expected,
+                "LongRoPE requires {expected} short and long factors, got {} and {}",
+                longrope.short_factors.len(),
+                longrope.long_factors.len()
+            );
+            anyhow::ensure!(
+                longrope
+                    .short_factors
+                    .iter()
+                    .chain(&longrope.long_factors)
+                    .all(|factor| factor.is_finite() && *factor > 0.0),
+                "LongRoPE factors must be finite and greater than zero"
+            );
+            anyhow::ensure!(
+                longrope.attention_factor.is_finite() && longrope.attention_factor > 0.0,
+                "LongRoPE attention factor must be finite and greater than zero"
+            );
+        }
+        RopeScaling::Llama3(llama3) => {
+            anyhow::ensure!(
+                head_dim % 2 == 0 && llama3.factors.len() == head_dim / 2,
+                "Llama3 RoPE requires {} factors, got {}",
+                head_dim / 2,
+                llama3.factors.len()
+            );
+            anyhow::ensure!(
+                llama3
+                    .factors
+                    .iter()
+                    .all(|factor| factor.is_finite() && *factor > 0.0),
+                "Llama3 RoPE factors must be finite and greater than zero"
+            );
+        }
     }
     Ok(())
 }
@@ -5337,6 +5355,7 @@ fn rope_pair_parameters(scaling: &RopeScaling, pair: usize, use_long: bool) -> (
             },
             longrope.attention_factor,
         ),
+        RopeScaling::Llama3(llama3) => (llama3.factors[pair], 1.0),
     }
 }
 
@@ -6066,6 +6085,27 @@ mod tests {
 
         let explicit = run_rope_positions_cpu(&input, 4, &[3, 4], 10_000.0, &scaling).unwrap();
         assert_eq!(explicit, expected);
+    }
+
+    #[test]
+    fn llama3_rope_applies_static_piecewise_pair_factors() {
+        let scaling = RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
+            factors: vec![1.0, 4.0],
+        });
+        let input = [1.0, 2.0, 3.0, 4.0];
+        let output = run_rope_cpu(&input, 4, 2, 100.0, &scaling, false);
+        let (sin0, cos0) = 2.0f32.sin_cos();
+        let (sin1, cos1) = 0.05f32.sin_cos();
+        let expected = [
+            input[0] * cos0 - input[2] * sin0,
+            input[1] * cos1 - input[3] * sin1,
+            input[2] * cos0 + input[0] * sin0,
+            input[3] * cos1 + input[1] * sin1,
+        ];
+        for (actual, expected) in output.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert!(!rope_uses_long(&scaling, u32::MAX));
     }
 
     #[test]
