@@ -23,7 +23,7 @@ Smid produces inference binaries that are 3× the throughput of vendor stacks at
 - ⚠️ **Sensitivity-analysis framework** — `analyze()` returns an empty SensitivityMap. Gradient-based perturbation not implemented; blocked on runtime.
 - ✅ Per-tile error-budget format (rkyv archive).
 - ⚠️ Quality-fingerprint format scaffold only.
-- 🟡 **Phi 3 + Gemma 2 ingestion** — executable local/emitted-CUDA lowerings are implemented (Phi fused layouts and LongRoPE; Gemma 2 attention, scaling, softcaps, four norms, and GELU). Real checkpoint/silicon validation remains. DeepSeek MLA/MoE remains unsupported.
+- 🟡 **Qwen 3 dense + Phi 3 + Gemma 2 ingestion** — executable local/emitted-CUDA lowerings are implemented (Qwen 3 per-head Q/K RMSNorm; Phi fused layouts and LongRoPE; Gemma 2 attention, scaling, softcaps, four norms, and GELU). Real checkpoint/silicon validation remains. Qwen 3 sliding/MoE and DeepSeek MLA/MoE remain unsupported.
 
 ### Lane B
 

@@ -34,6 +34,7 @@ fn e2e_pipeline_smoke() {
         attention_score_softcap: 0.0,
         final_logit_softcap: 0.0,
         attention_bias: false,
+        attention_qk_norm: false,
         rope_theta: 10000.0,
         rope_scaling: RopeScaling::None,
         tie_word_embeddings: false,

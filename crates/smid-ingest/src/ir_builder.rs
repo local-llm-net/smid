@@ -19,7 +19,7 @@ pub enum Architecture {
     Llama,
     /// Dense Mistral-family (Mistral 7B).
     Mistral,
-    /// Qwen-family (Qwen 2, Qwen 2.5).
+    /// Dense Qwen-family (Qwen 2, Qwen 2.5, Qwen 3).
     Qwen,
     /// Phi-family (Phi 3).
     Phi,
@@ -63,6 +63,9 @@ pub struct ModelConfig {
     pub final_logit_softcap: f32,
     /// Whether Q/K/V linear projections include learned bias vectors.
     pub attention_bias: bool,
+    /// Whether Q and K projections are RMS-normalized independently per
+    /// attention head before RoPE (dense Qwen 3).
+    pub attention_qk_norm: bool,
     /// Qwen: RoPE theta base.
     pub rope_theta: f32,
     /// Optional checkpoint-defined RoPE frequency scaling.
@@ -341,12 +344,13 @@ impl ModelConfig {
     ) -> Result<Self, ModelConfigError> {
         // Resolve an explicitly declared family before inspecting tensors.
         // Unknown and MoE families must never silently become Llama-shaped IR.
-        let architecture = match config_json
+        let model_type = config_json
             .and_then(|config| config.get("model_type"))
-            .and_then(|value| value.as_str())
-        {
+            .and_then(|value| value.as_str());
+        let attention_qk_norm = model_type == Some("qwen3");
+        let architecture = match model_type {
             Some("mistral") => Architecture::Mistral,
-            Some("qwen2" | "qwen2_5") => Architecture::Qwen,
+            Some("qwen2" | "qwen2_5" | "qwen3") => Architecture::Qwen,
             Some("llama") => Architecture::Llama,
             Some("phi3") => Architecture::Phi,
             Some("gemma2") => Architecture::Gemma,
@@ -575,6 +579,46 @@ impl ModelConfig {
                     });
                 }
             }
+        } else if attention_qk_norm {
+            let use_sliding_window = config_json
+                .and_then(|config| config.get("use_sliding_window"))
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let has_unsupported_layer_policy = config_json
+                .and_then(|config| config.get("layer_types"))
+                .and_then(|value| value.as_array())
+                .is_some_and(|layers| {
+                    layers.len() != num_layers as usize
+                        || layers
+                            .iter()
+                            .any(|layer| layer.as_str() != Some("full_attention"))
+                });
+            if use_sliding_window || has_unsupported_layer_policy {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Qwen 3 sliding attention".into(),
+                });
+            }
+            if config_json
+                .and_then(|config| config.get("rope_parameters"))
+                .is_some_and(|value| !value.is_null())
+            {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Qwen 3 rope_parameters".into(),
+                });
+            }
+            let activation = config_json
+                .and_then(|config| {
+                    config
+                        .get("hidden_activation")
+                        .or_else(|| config.get("hidden_act"))
+                })
+                .and_then(|value| value.as_str())
+                .unwrap_or("silu");
+            if activation != "silu" {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: format!("Qwen 3 hidden activation `{activation}` (expected silu)"),
+                });
+            }
         } else if let Some(activation) = config_json
             .and_then(|config| {
                 config
@@ -600,12 +644,13 @@ impl ModelConfig {
                     .iter()
                     .any(|meta| meta.name.ends_with("self_attn.q_proj.bias"))
             });
-        if declared_attention_bias && architecture != Architecture::Qwen {
+        if declared_attention_bias && (architecture != Architecture::Qwen || attention_qk_norm) {
             return Err(ModelConfigError::UnsupportedConfig {
-                feature: "attention projection bias outside the verified Qwen lowering".into(),
+                feature: "attention projection bias outside the verified Qwen 2 lowering".into(),
             });
         }
-        let attention_bias = architecture == Architecture::Qwen && declared_attention_bias;
+        let attention_bias =
+            architecture == Architecture::Qwen && !attention_qk_norm && declared_attention_bias;
 
         let rope_theta = config_json
             .and_then(|c| c.get("rope_theta"))
@@ -673,6 +718,7 @@ impl ModelConfig {
             attention_score_softcap,
             final_logit_softcap,
             attention_bias,
+            attention_qk_norm,
             rope_theta,
             rope_scaling,
             tie_word_embeddings,
@@ -750,6 +796,12 @@ pub fn validate_model_weights(
                 format!("{prefix}.mlp.up_proj.weight"),
                 format!("{prefix}.mlp.down_proj.weight"),
             ]);
+            if config.attention_qk_norm {
+                required.extend([
+                    format!("{prefix}.self_attn.q_norm.weight"),
+                    format!("{prefix}.self_attn.k_norm.weight"),
+                ]);
+            }
             if config.attention_bias {
                 required.extend([
                     format!("{prefix}.self_attn.q_proj.bias"),
@@ -830,6 +882,25 @@ pub fn validate_model_weights(
                     return Err(ModelConfigError::TensorSize {
                         name,
                         expected,
+                        found,
+                    });
+                }
+            }
+        }
+    }
+    if config.attention_qk_norm {
+        for layer in 0..config.num_layers {
+            for suffix in ["q_norm.weight", "k_norm.weight"] {
+                let name = format!("model.layers.{layer}.self_attn.{suffix}");
+                let meta = metas
+                    .iter()
+                    .find(|meta| meta.name == name)
+                    .expect("required Qwen 3 norm existence checked above");
+                let found = meta.shape.iter().map(|&dim| dim as u64).product();
+                if found != config.head_dim as u64 {
+                    return Err(ModelConfigError::TensorSize {
+                        name,
+                        expected: config.head_dim as u64,
                         found,
                     });
                 }
@@ -1041,7 +1112,7 @@ fn build_transformer_block(
     );
 
     let k_dim = config.num_kv_heads * head_dim;
-    let (q_out, k_out, v_out) = if config.architecture == Architecture::Phi {
+    let (mut q_out, mut k_out, v_out) = if config.architecture == Architecture::Phi {
         let qkv_dim = q_dim + 2 * k_dim;
         let fused = make_tensor();
         make_node(
@@ -1114,6 +1185,27 @@ fn build_transformer_block(
             project("v", k_dim),
         )
     };
+
+    if config.attention_qk_norm {
+        let mut normalize = |input, name: &str| {
+            let normalized = make_tensor();
+            make_node(
+                Op::Norm(Norm {
+                    normalized_shape: vec![head_dim],
+                    has_gamma: true,
+                    has_beta: false,
+                    gamma_name: Some(format!("model.layers.{layer}.self_attn.{name}_norm.weight")),
+                    epsilon: config.rms_norm_eps,
+                    gamma_offset: 0.0,
+                }),
+                vec![input],
+                vec![normalized],
+            );
+            normalized
+        };
+        q_out = normalize(q_out, "q");
+        k_out = normalize(k_out, "k");
+    }
 
     // RoPE on Q
     let q_rope = make_tensor();
@@ -1489,6 +1581,7 @@ mod tests {
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
             attention_bias: false,
+            attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
@@ -1516,6 +1609,7 @@ mod tests {
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
             attention_bias: false,
+            attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
@@ -1662,6 +1756,185 @@ mod tests {
         );
     }
 
+    #[test]
+    fn qwen3_executes_per_head_qk_norm_before_rope() {
+        let mut metas = complete_llama_metas();
+        metas.extend([
+            mock_meta("model.layers.0.self_attn.q_norm.weight", vec![16]),
+            mock_meta("model.layers.0.self_attn.k_norm.weight", vec![16]),
+        ]);
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "qwen3",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 16,
+                "intermediate_size": 128,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1_000_000,
+                "max_position_embeddings": 40_960,
+                "attention_bias": false,
+                "use_sliding_window": false,
+                "layer_types": ["full_attention"],
+                "tie_word_embeddings": false
+            })),
+        )
+        .unwrap();
+        assert_eq!(config.architecture, Architecture::Qwen);
+        assert!(config.attention_qk_norm);
+        assert!(!config.attention_bias);
+        validate_model_weights(&config, &metas).unwrap();
+
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        for projection in ["q", "k"] {
+            let projection_node = module
+                .nodes
+                .iter()
+                .find(|node| {
+                    matches!(
+                        &node.op,
+                        Op::MatMul(matmul)
+                            if matmul.weight_name.as_deref()
+                                == Some(
+                                    format!(
+                                        "model.layers.0.self_attn.{projection}_proj.weight"
+                                    )
+                                    .as_str()
+                                )
+                    )
+                })
+                .unwrap();
+            let norm_node = module
+                .nodes
+                .iter()
+                .find(|node| {
+                    matches!(
+                        &node.op,
+                        Op::Norm(norm)
+                            if norm.gamma_name.as_deref()
+                                == Some(
+                                    format!(
+                                        "model.layers.0.self_attn.{projection}_norm.weight"
+                                    )
+                                    .as_str()
+                                )
+                    )
+                })
+                .unwrap();
+            assert_eq!(norm_node.inputs, projection_node.outputs);
+            let norm = match &norm_node.op {
+                Op::Norm(norm) => norm,
+                _ => unreachable!(),
+            };
+            assert_eq!(norm.normalized_shape, vec![16]);
+            assert_eq!(norm.epsilon, 1e-6);
+            assert_eq!(norm.gamma_offset, 0.0);
+            let rope_node = module
+                .nodes
+                .iter()
+                .find(|node| {
+                    matches!(node.op, Op::RotaryPositionEmbedding(_))
+                        && node.inputs == norm_node.outputs
+                })
+                .expect("Q/K norm output must feed RoPE");
+            assert_eq!(rope_node.inputs, norm_node.outputs);
+        }
+    }
+
+    #[test]
+    fn qwen3_qk_norm_weights_are_required_and_shape_checked() {
+        let mut metas = complete_llama_metas();
+        metas.extend([
+            mock_meta("model.layers.0.self_attn.q_norm.weight", vec![16]),
+            mock_meta("model.layers.0.self_attn.k_norm.weight", vec![16]),
+        ]);
+        let config_json = serde_json::json!({
+            "model_type": "qwen3",
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "head_dim": 16,
+            "intermediate_size": 128,
+            "tie_word_embeddings": false
+        });
+        let config = ModelConfig::from_meta(&metas, Some(&config_json)).unwrap();
+
+        let missing = metas
+            .iter()
+            .filter(|meta| meta.name != "model.layers.0.self_attn.k_norm.weight")
+            .cloned()
+            .collect::<Vec<_>>();
+        let error = validate_model_weights(&config, &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("self_attn.k_norm.weight"));
+
+        let mut wrong_shape = metas;
+        wrong_shape
+            .iter_mut()
+            .find(|meta| meta.name == "model.layers.0.self_attn.q_norm.weight")
+            .unwrap()
+            .shape = vec![64];
+        let error = validate_model_weights(&config, &wrong_shape)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("q_norm.weight"));
+        assert!(error.contains("64 elements, expected 16"));
+    }
+
+    #[test]
+    fn qwen3_unsupported_variants_fail_closed() {
+        let metas = minimal_metas();
+        for (field, value, expected) in [
+            (
+                "use_sliding_window",
+                serde_json::json!(true),
+                "sliding attention",
+            ),
+            (
+                "layer_types",
+                serde_json::json!(["sliding_attention"]),
+                "sliding attention",
+            ),
+            (
+                "rope_parameters",
+                serde_json::json!({"rope_type": "default"}),
+                "rope_parameters",
+            ),
+            ("attention_bias", serde_json::json!(true), "projection bias"),
+            ("hidden_act", serde_json::json!("gelu"), "hidden activation"),
+        ] {
+            let mut config = serde_json::json!({
+                "model_type": "qwen3",
+                "num_attention_heads": 4,
+                "head_dim": 16,
+                "intermediate_size": 128,
+            });
+            config[field] = value;
+            let error = ModelConfig::from_meta(&metas, Some(&config))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "{field} returned unexpected error: {error}"
+            );
+        }
+
+        let error = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "qwen3_moe",
+                "num_attention_heads": 4,
+            })),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("qwen3_moe"));
+        assert!(error.contains("refusing to compile it as Llama"));
+    }
+
     /// `model_type` strings in config.json must route to the right
     /// `Architecture` enum variant. Smoke-tests every supported family so
     /// a future rename can't silently drop one.
@@ -1673,6 +1946,7 @@ mod tests {
             ("mistral", Architecture::Mistral),
             ("qwen2", Architecture::Qwen),
             ("qwen2_5", Architecture::Qwen),
+            ("qwen3", Architecture::Qwen),
             ("phi3", Architecture::Phi),
             ("gemma2", Architecture::Gemma),
             ("deepseek", Architecture::DeepSeek),
@@ -1688,6 +1962,11 @@ mod tests {
                 config.architecture, want,
                 "model_type={model_type} got {:?}",
                 config.architecture
+            );
+            assert_eq!(
+                config.attention_qk_norm,
+                model_type == "qwen3",
+                "model_type={model_type} Q/K norm policy"
             );
         }
     }
@@ -1764,6 +2043,7 @@ mod tests {
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
             attention_bias: false,
+            attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
@@ -2200,6 +2480,7 @@ mod tests {
                 attention_score_softcap: 0.0,
                 final_logit_softcap: 0.0,
                 attention_bias: false,
+                attention_qk_norm: false,
                 rope_theta: 10000.0,
                 rope_scaling: RopeScaling::None,
                 tie_word_embeddings: false,
@@ -2251,6 +2532,7 @@ mod tests {
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
             attention_bias: false,
+            attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
             tie_word_embeddings: true,
@@ -2326,6 +2608,7 @@ mod tests {
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
             attention_bias: false,
+            attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
@@ -2385,6 +2668,7 @@ mod tests {
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
             attention_bias: false,
+            attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
