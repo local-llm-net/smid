@@ -2316,14 +2316,14 @@ async fn upload_first_failure_artifacts<S: smid_storage::ObjectStore>(
     Ok((cu_key, ptx_key, compile_log_key))
 }
 
-async fn cmd_component_tests_fingerprint(upload_on_failure: bool, run_id: String) -> Result<()> {
+fn l2_module_cases() -> Vec<smid_component_tests::ModuleCase> {
     use smid_component_tests::ModuleCase;
 
     // Suite covers each op-kind the codegen emits a kernel for. The
     // L1 pass-rate we already have (MatMul) tells us the harness works;
     // this is where we discover bugs in the codegen paths that have
     // never been exercised on a real GPU before.
-    let cases = vec![
+    vec![
         // MatMul (already passing on GPU — sanity)
         ModuleCase::two_layer_matmul_f32(4, 0),
         ModuleCase::two_layer_matmul_f32(8, 1),
@@ -2343,9 +2343,16 @@ async fn cmd_component_tests_fingerprint(upload_on_failure: bool, run_id: String
         ModuleCase::gather_f32(8, 50),
         // RoPE (rotary position embedding)
         ModuleCase::rope_f32(16, 60),
+        // Gemma 3 global attention: asymmetric GQA Q/K branches each cross
+        // weighted per-head RMSNorm into factor-8 linear RoPE.
+        ModuleCase::gemma3_qk_norm_linear_rope_f32(4, 61),
         // MatMul → Silu epilogue fusion path
         ModuleCase::matmul_silu_f32(8, 70),
-    ];
+    ]
+}
+
+async fn cmd_component_tests_fingerprint(upload_on_failure: bool, run_id: String) -> Result<()> {
+    let cases = l2_module_cases();
     let total = cases.len();
     let report = smid_component_tests::run_self_consistency_suite(&run_id, cases)?;
     println!(
@@ -4294,8 +4301,8 @@ mod compile_weight_tests {
 mod onstart_tests {
     use super::{
         benchmark_acceptance_summary, campaign_execution_spec_hash, l1_kernel_cases,
-        orchestrate_onstart_script, preflight_campaign_artifacts, projected_job_cost,
-        runtime_env_with_git_sha, OnstartStorage,
+        l2_module_cases, orchestrate_onstart_script, preflight_campaign_artifacts,
+        projected_job_cost, runtime_env_with_git_sha, OnstartStorage,
     };
     use crate::vastai_provider::JobContext;
     use smid_orchestrate::TestLayer;
@@ -4370,6 +4377,41 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.name.starts_with("rope-linear-")));
+    }
+
+    #[test]
+    fn paid_l2_suite_contains_composed_gemma3_linear_rope_graph() {
+        let cases = l2_module_cases();
+        assert_eq!(cases.len(), 14);
+        let case = cases
+            .iter()
+            .find(|case| case.name.starts_with("gemma3-qk-norm-linear-rope-"))
+            .expect("Gemma 3 composed graph must remain in the paid L2 matrix");
+        assert_eq!(case.module.nodes.len(), 4);
+        assert_eq!(
+            case.module
+                .nodes
+                .iter()
+                .filter(|node| matches!(&node.op, smid_ir::ops::Op::Norm(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            case.module
+                .nodes
+                .iter()
+                .filter(|node| matches!(
+                    &node.op,
+                    smid_ir::ops::Op::RotaryPositionEmbedding(
+                        smid_ir::ops::RotaryPositionEmbedding {
+                            scaling: smid_ir::ops::RopeScaling::Linear(_),
+                            ..
+                        }
+                    )
+                ))
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]

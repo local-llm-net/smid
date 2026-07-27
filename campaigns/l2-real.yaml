@@ -1,10 +1,11 @@
 name: l2-real
 # Paid L2 run: smid binary on a CUDA-capable spot box, runs
 # `smid component-tests fingerprint --upload-on-failure`. The verifier
-# builds 3 two-layer MatMul modules of growing size (n=4, 8, 16),
-# captures per-node fingerprints under both the CPU reference engine
-# and the real (CUDA) engine, runs `first_divergence`. Catches
-# inter-op data flow issues that L1 (per-kernel) doesn't see.
+# builds a 14-case graph suite spanning MatMul, Softmax, weighted RMSNorm,
+# elementwise, Reduce, Gather, RoPE, a composed Gemma 3 Q/K Norm→linear-RoPE
+# graph, and a fused epilogue. It captures exact-FP16 per-node fingerprints
+# under both the CPU reference engine and the real CUDA engine, then runs
+# `first_divergence`. Catches inter-op data flow issues that L1 doesn't see.
 #
 # Image: nvidia/cuda:12.6.0-devel-ubuntu22.04 — includes nvcc which
 # the engine shells out to. SKU `any-cuda-spot` filters for hosts

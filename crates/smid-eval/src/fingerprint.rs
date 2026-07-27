@@ -8,7 +8,15 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use half::f16;
 use serde::{Deserialize, Serialize};
+
+/// Current on-disk format for per-node module fingerprints.
+///
+/// Version 2 hashes outputs after IEEE binary16 canonicalization. Version 1
+/// hashed raw binary32 bytes and is intentionally not comparable: mixing the
+/// two would report every non-exactly-representable output as a regression.
+pub const MODULE_FINGERPRINT_VERSION: u32 = 2;
 
 /// Embedded calibration set + expected outputs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -112,7 +120,11 @@ pub struct NodeFingerprint {
     pub node_id: u32,
     /// Op kind label.
     pub op_kind: String,
-    /// Hex blake3 of the output tensor's little-endian byte representation.
+    /// Hex blake3 of the output tensor after canonical IEEE binary16
+    /// conversion, serialized as little-endian `u16` words.
+    ///
+    /// L2 is an exact-FP16 boundary: differences invisible after FP16
+    /// rounding are accepted, while any FP16-visible change diverges.
     pub output_hash: String,
     /// Length of the output vector.
     pub output_len: usize,
@@ -123,9 +135,9 @@ pub struct NodeFingerprint {
 impl NodeFingerprint {
     /// Build a fingerprint from one captured output vector.
     pub fn from_output(node_id: u32, op_kind: impl Into<String>, output: &[f32]) -> Self {
-        let mut bytes = Vec::with_capacity(output.len() * 4);
+        let mut bytes = Vec::with_capacity(output.len() * 2);
         for v in output {
-            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&f16::from_f32(*v).to_bits().to_le_bytes());
         }
         let output_hash = blake3::hash(&bytes).to_hex().to_string();
         let head: Vec<f32> = output.iter().copied().take(8).collect();
@@ -142,6 +154,9 @@ impl NodeFingerprint {
 /// Full L2 fingerprint: one entry per node, in topological order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModuleFingerprint {
+    /// Fingerprint serialization and output-canonicalization format.
+    #[serde(default = "legacy_module_fingerprint_version")]
+    pub version: u32,
     /// Hex blake3 of the IR module bytes — guards against fingerprints
     /// captured against different module shapes being compared.
     pub module_hash: String,
@@ -153,6 +168,7 @@ impl ModuleFingerprint {
     /// Empty fingerprint for a given module-shape hash.
     pub fn new(module_hash: impl Into<String>) -> Self {
         Self {
+            version: MODULE_FINGERPRINT_VERSION,
             module_hash: module_hash.into(),
             nodes: Vec::new(),
         }
@@ -169,6 +185,14 @@ impl ModuleFingerprint {
         &'a self,
         other: &'a ModuleFingerprint,
     ) -> Option<NodeDivergence<'a>> {
+        if self.version != other.version {
+            return Some(NodeDivergence {
+                node_index: 0,
+                self_fp: self.nodes.first(),
+                other_fp: other.nodes.first(),
+                reason: DivergenceReason::FingerprintFormatMismatch,
+            });
+        }
         if self.module_hash != other.module_hash {
             return Some(NodeDivergence {
                 node_index: 0,
@@ -213,6 +237,8 @@ impl ModuleFingerprint {
 /// Why two fingerprints diverged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DivergenceReason {
+    /// Fingerprints use different output-canonicalization formats.
+    FingerprintFormatMismatch,
     /// `module_hash` differs — the two fingerprints describe different
     /// modules, not comparable.
     ModuleShapeMismatch,
@@ -220,6 +246,10 @@ pub enum DivergenceReason {
     NodeCountMismatch,
     /// Two fingerprints with matching module shape disagree on output.
     OutputHashMismatch,
+}
+
+const fn legacy_module_fingerprint_version() -> u32 {
+    1
 }
 
 /// The first node at which two fingerprints diverge.
@@ -309,6 +339,16 @@ mod tests {
     }
 
     #[test]
+    fn node_fingerprint_accepts_sub_fp16_noise_but_rejects_fp16_visible_change() {
+        let baseline = NodeFingerprint::from_output(0, "RoPE", &[1.0]);
+        let sub_fp16 = NodeFingerprint::from_output(0, "RoPE", &[1.0001]);
+        let visible = NodeFingerprint::from_output(0, "RoPE", &[1.001]);
+
+        assert_eq!(baseline.output_hash, sub_fp16.output_hash);
+        assert_ne!(baseline.output_hash, visible.output_hash);
+    }
+
+    #[test]
     fn module_fingerprint_first_divergence_finds_index() {
         let mut self_ = ModuleFingerprint::new("M");
         self_.push(NodeFingerprint::from_output(0, "MatMul", &[1.0]));
@@ -330,6 +370,28 @@ mod tests {
         let b = ModuleFingerprint::new("B");
         let d = a.first_divergence(&b).unwrap();
         assert_eq!(d.reason, DivergenceReason::ModuleShapeMismatch);
+    }
+
+    #[test]
+    fn module_fingerprint_format_mismatch_fails_closed() {
+        let a = ModuleFingerprint::new("M");
+        let mut b = a.clone();
+        b.version = 1;
+        let d = a.first_divergence(&b).unwrap();
+        assert_eq!(d.reason, DivergenceReason::FingerprintFormatMismatch);
+    }
+
+    #[test]
+    fn legacy_module_fingerprint_json_deserializes_as_version_one() {
+        let json = br#"{"module_hash":"M","nodes":[]}"#;
+        let fp = ModuleFingerprint::from_json(json).unwrap();
+        assert_eq!(fp.version, 1);
+        assert_eq!(
+            fp.first_divergence(&ModuleFingerprint::new("M"))
+                .unwrap()
+                .reason,
+            DivergenceReason::FingerprintFormatMismatch
+        );
     }
 
     #[test]

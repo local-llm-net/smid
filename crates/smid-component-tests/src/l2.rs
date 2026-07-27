@@ -283,6 +283,76 @@ impl ModuleCase {
         }
     }
 
+    /// Gemma 3 global-attention Q/K preparation:
+    /// `(Q, K) → per-head RMSNorm(gamma) → factor-8 linear RoPE`.
+    ///
+    /// This four-node graph exercises device-resident weighted Norm→RoPE
+    /// composition for asymmetric GQA heads, rather than validating either
+    /// kernel in isolation. Shapes mirror Gemma 3's two-Q-head/one-KV-head
+    /// relationship at a compact head dimension.
+    pub fn gemma3_qk_norm_linear_rope_f32(seq_len: usize, seed: u64) -> Self {
+        let num_q_heads = 2u32;
+        let num_kv_heads = 1u32;
+        let head_dim = 8u32;
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let q: Vec<f32> = (0..seq_len * (num_q_heads * head_dim) as usize)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect();
+        let k: Vec<f32> = (0..seq_len * (num_kv_heads * head_dim) as usize)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect();
+        let q_gamma: Vec<f32> = (0..head_dim).map(|_| 0.75 + rng.f32() * 0.5).collect();
+        let k_gamma: Vec<f32> = (0..head_dim).map(|_| 0.75 + rng.f32() * 0.5).collect();
+        let norm = |id, input, output, gamma_name: &str| Node {
+            id: NodeId(id),
+            op: Op::Norm(Norm {
+                normalized_shape: vec![head_dim],
+                has_gamma: true,
+                has_beta: false,
+                gamma_name: Some(gamma_name.into()),
+                epsilon: 1e-6,
+                gamma_offset: 0.0,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let rope = |id, input, output, num_heads| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads,
+                head_dim,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 131_072,
+                scaling: smid_ir::ops::RopeScaling::Linear(smid_ir::ops::LinearRopeScaling {
+                    factor: 8.0,
+                }),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(4), TensorId(5)],
+            nodes: vec![
+                norm(0, 0, 2, "q_norm.weight"),
+                norm(1, 1, 3, "k_norm.weight"),
+                rope(2, 2, 4, num_q_heads),
+                rope(3, 3, 5, num_kv_heads),
+            ],
+        };
+        let weights = HashMap::from([
+            ("q_norm.weight".to_owned(), q_gamma),
+            ("k_norm.weight".to_owned(), k_gamma),
+        ]);
+        let inputs = HashMap::from([(TensorId(0), q), (TensorId(1), k)]);
+        Self {
+            name: format!("gemma3-qk-norm-linear-rope-f32-seq{seq_len}-seed{seed}"),
+            module,
+            weights,
+            inputs,
+        }
+    }
+
     /// Deterministic MatMul → Silu epilogue case: tests the
     /// `(MatMul, Elementwise) => true` fusion rule. Two nodes; fusion
     /// emits ONE `smid_fused_<first>` kernel — so the engine's
@@ -661,5 +731,32 @@ mod tests {
             d.node_index, 1,
             "divergence must land on the perturbed node"
         );
+    }
+
+    #[test]
+    fn gemma3_qk_norm_linear_rope_is_a_four_node_exact_fp16_graph() {
+        let case = ModuleCase::gemma3_qk_norm_linear_rope_f32(4, 61);
+        case.module.validate_ssa().unwrap();
+        assert_eq!(case.module.nodes.len(), 4);
+        assert_eq!(case.weights["q_norm.weight"].len(), 8);
+        assert_eq!(case.weights["k_norm.weight"].len(), 8);
+        assert!(case.module.nodes[..2]
+            .iter()
+            .all(|node| matches!(&node.op, Op::Norm(_))));
+        assert!(case.module.nodes[2..].iter().all(|node| matches!(
+            &node.op,
+            Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                rope_theta: 1_000_000.0,
+                scaling: smid_ir::ops::RopeScaling::Linear(smid_ir::ops::LinearRopeScaling {
+                    factor: 8.0
+                }),
+                ..
+            })
+        )));
+
+        let report = run_self_consistency_suite("gemma3-local-l2", vec![case]).unwrap();
+        assert_eq!(report.total, 1);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 0);
     }
 }

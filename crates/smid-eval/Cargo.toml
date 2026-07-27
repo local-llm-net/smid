@@ -17,6 +17,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
+half = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
