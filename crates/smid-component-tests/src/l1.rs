@@ -1168,6 +1168,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
 
     // The scoped flags above select the matching CPU simulation locally and
     // the matching bf16/WMMA device path in strict CUDA runs.
+    let mut batched_metadata_allocations = None;
     let smid_out = match case.op_kind.as_str() {
         "MatMulBf16W" | "MatMulBf16AB" => engine.run_module(&inputs)?,
         // Attention builds a KV cache over `num_kv_steps` steps. The
@@ -1224,6 +1225,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     &mut caches,
                 )?;
             }
+            batched_metadata_allocations = caches
+                .first()
+                .and_then(|cache| cache.device.as_ref())
+                .map(|cache| cache.batched_metadata_allocations);
             last
         }
         // RoPE reads the absolute token position; thread it via the
@@ -1251,15 +1256,26 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         );
     }
     if strict && case.op_kind == "BatchedAttention" {
+        let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(
-            engine.batched_kvwrite_launch_count() > 0,
-            "L1 strict mode: {} never launched the packed batched K/V writer",
-            case.name
+            engine.batched_kvwrite_launch_count() == expected_launches,
+            "L1 strict mode: {} launched the packed batched K/V writer {} times, expected {}",
+            case.name,
+            engine.batched_kvwrite_launch_count(),
+            expected_launches
         );
         anyhow::ensure!(
-            engine.batched_attention_launch_count() > 0,
-            "L1 strict mode: {} never launched batched attention",
-            case.name
+            engine.batched_attention_launch_count() == expected_launches,
+            "L1 strict mode: {} launched batched attention {} times, expected {}",
+            case.name,
+            engine.batched_attention_launch_count(),
+            expected_launches
+        );
+        anyhow::ensure!(
+            batched_metadata_allocations == Some(1),
+            "L1 strict mode: {} allocated packed metadata {:?} times, expected one reusable buffer",
+            case.name,
+            batched_metadata_allocations
         );
     }
 

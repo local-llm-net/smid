@@ -233,6 +233,36 @@ fn push_batched_attention_meta(
     metadata.extend_from_slice(&[k_ptr, v_ptr, u64::from(seq_len), u64::from(past_len)]);
 }
 
+fn upload_batched_attention_meta(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    cache: &mut DeviceKvCache,
+    node_id: NodeId,
+    metadata: Vec<u64>,
+) -> Result<std::sync::Arc<cudarc::driver::CudaSlice<u64>>> {
+    let needs_allocation = cache
+        .batched_metadata
+        .get(&node_id.0)
+        .map_or(true, |buffer| buffer.len() != metadata.len());
+    if needs_allocation {
+        let buffer = std::sync::Arc::new(dev.htod_copy(metadata)?);
+        cache.batched_metadata.insert(node_id.0, buffer.clone());
+        cache.batched_metadata_allocations = cache
+            .batched_metadata_allocations
+            .checked_add(1)
+            .context("batched metadata allocation counter overflow")?;
+        return Ok(buffer);
+    }
+
+    let buffer = cache
+        .batched_metadata
+        .get_mut(&node_id.0)
+        .expect("batched metadata slot exists");
+    let device_slice = std::sync::Arc::get_mut(buffer)
+        .context("batched attention metadata buffer is still borrowed")?;
+    dev.htod_copy_into(metadata, device_slice)?;
+    Ok(buffer.clone())
+}
+
 /// Read the `SMID_DEVICE_ACTIVATIONS` flag (`=1` to enable). Mirrors the
 /// `SMID_BF16_MATMUL` idiom: read fresh per invocation, default off, so the
 /// validated CPU baseline is the default and the device path only runs on a
@@ -3306,6 +3336,7 @@ impl Engine {
                                         caches[i].device = Some(DeviceKvCache {
                                             layers: std::collections::HashMap::new(),
                                             capacity_rows: cap,
+                                            ..DeviceKvCache::default()
                                         });
                                     }
                                     let dk = caches[i].device.as_mut().expect("init");
@@ -3355,9 +3386,19 @@ impl Engine {
                                     );
                                 }
 
-                                // One allocation/upload replaces four tiny
-                                // per-layer transfers and four kernel args.
-                                let metadata_dev = dev.htod_copy(metadata)?;
+                                // Reuse one buffer per Attention node across
+                                // decode steps. The first request cache owns
+                                // the scratch because its mutable lifetime
+                                // already matches this batch execution.
+                                let metadata_dev = upload_batched_attention_meta(
+                                    dev,
+                                    caches[0]
+                                        .device
+                                        .as_mut()
+                                        .expect("batched device cache initialized"),
+                                    node.id,
+                                    metadata,
+                                )?;
 
                                 // Append every request's K and V row in one
                                 // launch. The kernel dereferences request-local
@@ -3389,7 +3430,7 @@ impl Engine {
                                         (
                                             k_dev.as_ref(),
                                             v_dev.as_ref(),
-                                            &metadata_dev,
+                                            metadata_dev.as_ref(),
                                             kv_row_elems,
                                             num_requests,
                                         ),
@@ -3426,7 +3467,12 @@ impl Engine {
                                 unsafe {
                                     batched_func.clone().launch(
                                         attn_cfg,
-                                        (q_dev.as_ref(), &metadata_dev, &mut out_dev, num_requests),
+                                        (
+                                            q_dev.as_ref(),
+                                            metadata_dev.as_ref(),
+                                            &mut out_dev,
+                                            num_requests,
+                                        ),
                                     )?;
                                 }
                                 self.batched_attention_launches
@@ -3464,6 +3510,7 @@ impl Engine {
                                     cache.device = Some(DeviceKvCache {
                                         layers: std::collections::HashMap::new(),
                                         capacity_rows: cap,
+                                        ..DeviceKvCache::default()
                                     });
                                 }
                                 let dk = cache.device.as_mut().expect("init");
@@ -4110,6 +4157,12 @@ pub struct DeviceKvCache {
     pub layers: std::collections::HashMap<u32, DeviceLayerCache>,
     /// Max rows per layer (one capacity for all layers).
     pub capacity_rows: u32,
+    /// Reusable packed metadata buffer per Attention node. The first request
+    /// in a batch owns these buffers on behalf of the whole batch.
+    pub batched_metadata:
+        std::collections::HashMap<u32, std::sync::Arc<cudarc::driver::CudaSlice<u64>>>,
+    /// Number of physical packed-metadata allocations made by this cache.
+    pub batched_metadata_allocations: u64,
 }
 
 /// One layer's device K/V buffers. `step_count` tracks how many rows are live;
