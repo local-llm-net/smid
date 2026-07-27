@@ -102,11 +102,12 @@ bucket:          smid-test
 # continues to incur volume storage charges between runs.
 # volume_id: "12345"
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-# Both content-addressed artifacts were rebuilt from git b63be5d with IR
-# schema v7 immediately before this approved campaign. Keep them paired.
-smid_binary_key: "artifacts/smid-binary/6e/6e215e1139380f65d2985352dacd4fc19b89b9c4a9505aed625a83dab329dd9e"
-smid_git_sha:    "b63be5d"
-smid_model_key:  "artifacts/model-weights/a0/a0526090f4123f3e9c4bd5c6c5ad149db9c7a6cef9b5f89c8bec0057c740d24e"
+# Content-addressed schema-v9 pair. The model was compiled at 121e458; the
+# c68043b release adds only the benchmark-side residency contract after that
+# runtime/codegen checkpoint, so the packed model remains exactly compatible.
+smid_binary_key: "artifacts/smid-binary/51/5169db76fa2d64bf0bb46d65ed250809b3abd36379df4fa7dd3052edcefae7d0"
+smid_git_sha:    "c68043b"
+smid_model_key:  "artifacts/model-weights/e9/e9d7d30457a77ae32f42eced58a55f6a5134ba33141a63c618d879c69b00a5a4"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
 # traffic and device residency avoids host round-trips. The activation-WMMA
 # and fused-epilogue opt-ins remain deliberately absent: the paid H100 trace
@@ -114,5 +115,6 @@ smid_model_key:  "artifacts/model-weights/a0/a0526090f4123f3e9c4bd5c6c5ad149db9c
 # runtime supports BF16 fused MatMul+SiLU and MatMul+Bias, plus pattern-specific
 # `SMID_REQUIRE_FUSED_MATMUL_{ELEMENTWISE,BIAS}=1` benchmark guards, but those
 # flags stay off here until the refreshed binary/model pair passes strict L1
-# CUDA validation.
-runtime_env: ["SMID_REQUIRE_CUDA=1", "SMID_REQUIRE_MODEL_ASSETS=1", "SMID_BF16_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1", "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"]
+# CUDA validation. The host-weight ceiling permits Qwen's required 2.18 GB F32
+# embedding plus norms/biases, while rejecting retained projection matrices.
+runtime_env: ["SMID_REQUIRE_CUDA=1", "SMID_REQUIRE_MODEL_ASSETS=1", "SMID_BF16_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1", "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456", "SMID_MAX_HOST_WEIGHT_BYTES=2250000000"]
