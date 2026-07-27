@@ -448,6 +448,23 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
             "reuses": stats.reuses,
         })
     });
+    let fusion_plan = state.engine.as_deref().map(|engine| {
+        let stats = engine.fusion_plan_stats();
+        json!({
+            "multi_node_groups": stats.multi_node_groups,
+            "matmul_elementwise_groups": stats.matmul_elementwise_groups,
+            "matmul_bias_groups": stats.matmul_bias_groups,
+        })
+    });
+    let cuda_launches = state.engine.as_deref().map(|engine| {
+        json!({
+            "tensorcore": engine.tensorcore_launch_count(),
+            "fused": engine.fused_launch_count(),
+            "fused_matmul_bias": engine.fused_bias_launch_count(),
+            "batched_kvwrite": engine.batched_kvwrite_launch_count(),
+            "batched_attention": engine.batched_attention_launch_count(),
+        })
+    });
     let mut payload = json!({
         "status": "ok",
         "model": state.model_id,
@@ -455,6 +472,8 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
         "execution_target": execution_target,
         "cuda_arch": state.engine.as_deref().and_then(Engine::cuda_arch),
         "device_output_pool": device_output_pool,
+        "fusion_plan": fusion_plan,
+        "cuda_launches": cuda_launches,
         "kernel_count": state.engine.as_deref().map(Engine::num_kernels).unwrap_or(0),
         "tokenizer_ready": state.tokenizer.is_some(),
         "chat_template_ready": state.chat_format.has_template(),
@@ -1066,6 +1085,8 @@ mod tests {
         assert_eq!(health["execution_target"], "stub");
         assert_eq!(health["cuda_arch"], serde_json::Value::Null);
         assert_eq!(health["device_output_pool"], serde_json::Value::Null);
+        assert_eq!(health["fusion_plan"], serde_json::Value::Null);
+        assert_eq!(health["cuda_launches"], serde_json::Value::Null);
         assert_eq!(health["tokenizer_ready"], false);
         assert_eq!(health["chat_template_ready"], false);
         assert_eq!(health["scheduler"]["queued_requests"], 2);
