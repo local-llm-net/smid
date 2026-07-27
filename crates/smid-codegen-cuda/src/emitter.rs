@@ -482,7 +482,7 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{Node, NodeId},
-        ops::{DType, MatMul, Op},
+        ops::{Attention, DType, MatMul, Op, RotaryPositionEmbedding},
         IrModule, TensorId,
     };
 
@@ -925,6 +925,50 @@ mod tests {
             "emit_and_compile_with_target must emit the batched K/V helper"
         );
         assert!(cu.contains("smid_kernel_0"));
+    }
+
+    #[test]
+    fn emit_and_compile_with_target_emits_batch_helper_symbols() {
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2)],
+            outputs: vec![TensorId(4)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                        num_heads: 4,
+                        head_dim: 32,
+                        rope_theta: 10_000.0,
+                        max_position_embeddings: 2048,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(3)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Attention(Attention {
+                        num_heads: 4,
+                        num_kv_heads: 2,
+                        head_dim: 32,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 32.0f32.sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(3), TensorId(1), TensorId(2)],
+                    outputs: vec![TensorId(4)],
+                },
+            ],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = emit_and_compile_with_target(&module, tmp.path(), "sm_80").unwrap();
+        let cu = std::fs::read_to_string(&paths[0]).unwrap();
+        if let Ok(path) = std::env::var("SMID_TEST_CU_OUT") {
+            std::fs::write(path, &cu).unwrap();
+        }
+        assert!(cu.contains("smid_rope_positions_0"));
+        assert!(cu.contains("smid_batched_attn_1"));
+        assert!(cu.contains("smid_batched_kvwrite"));
     }
 
     /// `emit_artifacts` must echo the constant-folded weights when a

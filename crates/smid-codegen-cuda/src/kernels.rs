@@ -694,6 +694,11 @@ __global__ void smid_batched_kvwrite(const float* k_in, const float* v_in,
 /// ```
 pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     const BC: u32 = 16;
+    let softcap = if a.score_softcap > 0.0 {
+        format!("s = {0:e}f * tanhf(s / {0:e}f);", a.score_softcap)
+    } else {
+        String::new()
+    };
     format!(
         "__global__ void {name}(const float* Q, const uint64_t* meta,
                   float* out, uint32_t num_requests) {{
@@ -722,7 +727,6 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
 
     const float score_scale = {score_scale:e}f;
-    const float score_softcap = {score_softcap:e}f;
 
     __shared__ float q_tile[{head_dim}];
     __shared__ float k_tile[{Bc} * {head_dim}];
@@ -760,7 +764,7 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
                 s += q_tile[d] * k_tile[t * head_dim + d];
             }}
             s *= score_scale;
-            if (score_softcap > 0.0f) s = score_softcap * tanhf(s / score_softcap);
+            {softcap}
             s_score[t] = s;
         }}
         __syncthreads();
@@ -790,7 +794,7 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         num_kv_heads = a.num_kv_heads,
         window_size = a.window_size,
         score_scale = a.score_scale,
-        score_softcap = a.score_softcap,
+        softcap = softcap,
         Bc = BC,
     )
 }
@@ -998,6 +1002,11 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     /// own one K col). Holds for every real Llama-family head dim
     /// (64, 80, 96, 128, 256).
     const BC: u32 = 16;
+    let softcap = if a.score_softcap > 0.0 {
+        format!("s = {0:e}f * tanhf(s / {0:e}f);", a.score_softcap)
+    } else {
+        String::new()
+    };
 
     format!(
         "__global__ void {name}(const float* Q, const float* K_cache, const float* V_cache,
@@ -1025,7 +1034,6 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
 
     const float score_scale = {score_scale:e}f;
-    const float score_softcap = {score_softcap:e}f;
 
     // Q tile in shared memory (this block owns one Q row, one Q head).
     // K/V tiles loaded once per K-tile from global memory.
@@ -1068,7 +1076,7 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
                 s += q_tile[d] * k_tile[t * head_dim + d];
             }}
             s *= score_scale;
-            if (score_softcap > 0.0f) s = score_softcap * tanhf(s / score_softcap);
+            {softcap}
             s_score[t] = s;
         }}
         __syncthreads();
@@ -1101,7 +1109,7 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
         num_kv_heads = a.num_kv_heads,
         window_size = a.window_size,
         score_scale = a.score_scale,
-        score_softcap = a.score_softcap,
+        softcap = softcap,
         Bc = BC,
     )
 }
