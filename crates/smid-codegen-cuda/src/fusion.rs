@@ -3,6 +3,7 @@
 //! Phase 1 fusion rules:
 //! - Elementwise → elementwise: always fuse.
 //! - MatMul → elementwise: fuse elementwise into matmul epilogue.
+//! - MatMul → BiasAdd: fuse learned linear bias into the sole output store.
 //! - MatMul → MatMul: fuse when they share inputs (QKV projections).
 //!
 //! Out of Phase 1 scope: Norm→MatMul (needs row-wise reduction),
@@ -187,9 +188,13 @@ fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
     // activations, workstream B, are the prerequisite). With the flag
     // off the per-node matmul + per-node elementwise kernels still run
     // (both symbols are emitted), so the validated baseline is unchanged.
+    // (MatMul → BiasAdd): Qwen-family Q/K/V projections. Bias is indexed by
+    // output column and can be applied at the matmul's sole global store.
     matches!(
         (producer, consumer),
-        (Op::Elementwise(_), Op::Elementwise(_)) | (Op::MatMul(_), Op::Elementwise(_))
+        (Op::Elementwise(_), Op::Elementwise(_))
+            | (Op::MatMul(_), Op::Elementwise(_))
+            | (Op::MatMul(_), Op::BiasAdd(_))
     )
 }
 
@@ -272,7 +277,7 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
-        ops::{DType, Elementwise, ElementwiseExpr, MatMul, Op},
+        ops::{BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op},
     };
 
     fn matmul_node(id: u32, input: u32, output: u32) -> Node {
@@ -315,6 +320,18 @@ mod tests {
         }
     }
 
+    fn bias_node(id: u32, input: u32, output: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(BiasAdd {
+                dim: 64,
+                bias_name: "q_proj.bias".into(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
     #[test]
     fn elementwise_chain_fuses() {
         let module = IrModule {
@@ -340,6 +357,21 @@ mod tests {
         let groups = fuse_module(&module);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].nodes.len(), 2);
+        assert!(groups[0].has_matmul);
+    }
+
+    #[test]
+    fn matmul_bias_fuses() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![matmul_node(0, 0, 1), bias_node(1, 1, 2)],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1)]);
+        assert_eq!(groups[0].inputs, vec![TensorId(0)]);
+        assert_eq!(groups[0].outputs, vec![TensorId(2)]);
         assert!(groups[0].has_matmul);
     }
 

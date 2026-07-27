@@ -495,7 +495,8 @@ mod tests {
     use smid_ir::{
         ir::{Node, NodeId},
         ops::{
-            Attention, DType, Elementwise, ElementwiseExpr, MatMul, Op, RotaryPositionEmbedding,
+            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op,
+            RotaryPositionEmbedding,
         },
         IrModule, TensorId,
     };
@@ -944,8 +945,15 @@ mod tests {
     #[test]
     fn emit_and_compile_with_target_emits_batch_helper_symbols() {
         let module = IrModule {
-            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(5)],
-            outputs: vec![TensorId(4), TensorId(7)],
+            inputs: vec![
+                TensorId(0),
+                TensorId(1),
+                TensorId(2),
+                TensorId(5),
+                TensorId(8),
+                TensorId(11),
+            ],
+            outputs: vec![TensorId(4), TensorId(7), TensorId(10), TensorId(13)],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -995,6 +1003,54 @@ mod tests {
                     inputs: vec![TensorId(6)],
                     outputs: vec![TensorId(7)],
                 },
+                Node {
+                    id: NodeId(4),
+                    op: Op::MatMul(MatMul {
+                        m: 16,
+                        n: 16,
+                        k: 16,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("model.layers.0.self_attn.q_proj.weight".into()),
+                    }),
+                    inputs: vec![TensorId(8)],
+                    outputs: vec![TensorId(9)],
+                },
+                Node {
+                    id: NodeId(5),
+                    op: Op::BiasAdd(BiasAdd {
+                        dim: 16,
+                        bias_name: "model.layers.0.self_attn.q_proj.bias".into(),
+                    }),
+                    inputs: vec![TensorId(9)],
+                    outputs: vec![TensorId(10)],
+                },
+                Node {
+                    id: NodeId(6),
+                    op: Op::MatMul(MatMul {
+                        m: 16,
+                        n: 16,
+                        k: 16,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("model.layers.1.self_attn.q_proj.weight".into()),
+                    }),
+                    inputs: vec![TensorId(11)],
+                    outputs: vec![TensorId(12)],
+                },
+                Node {
+                    id: NodeId(7),
+                    op: Op::BiasAdd(BiasAdd {
+                        dim: 16,
+                        bias_name: "model.layers.1.self_attn.q_proj.bias".into(),
+                    }),
+                    inputs: vec![TensorId(12)],
+                    outputs: vec![TensorId(13)],
+                },
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -1010,8 +1066,12 @@ mod tests {
         assert!(cu.contains("smid_batched_prefill_kvwrite"));
         assert!(cu.contains("smid_kernel_2_tc"));
         assert!(cu.contains("smid_fused_2"));
+        assert!(cu.contains("smid_fused_4"));
+        assert!(cu.contains("smid_fused_6"));
         assert!(cu.contains("store_matrix_sync(c_tile, acc, 16, mem_row_major)"));
         assert!(cu.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
+        assert!(cu.contains("output_tile[idx] + bias_5[output_col]"));
+        assert!(cu.contains("float reg_13 = reg_12 + bias_7[col]"));
     }
 
     /// `emit_artifacts` must echo the constant-folded weights when a

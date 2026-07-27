@@ -1,8 +1,9 @@
 //! Fused CUDA kernel emission for megakernel groups.
 //!
-//! Phase 1 supports three fusion patterns:
+//! Phase 1 supports four fusion patterns:
 //! - Elementwise chains (1D thread topology).
 //! - MatMul → Elementwise (2D thread topology, unary epilogue).
+//! - MatMul → BiasAdd (2D thread topology, learned-bias epilogue).
 //! - Multiple MatMul with shared input (QKV, 2D thread topology).
 
 use std::collections::HashMap;
@@ -21,6 +22,9 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
     // projection is tile-aligned, preserve the production WMMA path with the
     // unary epilogue applied directly to accumulator fragments.
     if weights.is_empty() {
+        if let Some(kernel) = emit_bf16_matmul_bias(group, nodes) {
+            return kernel;
+        }
         if let Some(kernel) = emit_bf16_matmul_epilogue(group, nodes) {
             return kernel;
         }
@@ -70,18 +74,19 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
         })
         .collect();
     let matmul_count = matmul_nodes.len();
-    let has_elementwise = group.nodes.iter().any(|&nid| {
+    let has_pointwise_epilogue = group.nodes.iter().any(|&nid| {
         nodes
             .iter()
-            .any(|n| n.id == nid && matches!(n.op, Op::Elementwise(_)))
+            .any(|n| n.id == nid && matches!(n.op, Op::Elementwise(_) | Op::BiasAdd(_)))
     });
-    let wrap_whole_body = matmul_count == 0 || (matmul_count == 1 && has_elementwise);
+    let wrap_whole_body = matmul_count == 0 || (matmul_count == 1 && has_pointwise_epilogue);
 
     // Build argument lists and variable maps.
     let mut args: Vec<String> = Vec::new();
     let mut input_map: HashMap<TensorId, String> = HashMap::new();
     let mut output_map: HashMap<TensorId, String> = HashMap::new();
     let mut weight_ptrs: HashMap<NodeId, String> = HashMap::new();
+    let mut bias_ptrs: HashMap<NodeId, String> = HashMap::new();
 
     for (i, inp) in group.inputs.iter().enumerate() {
         let name = format!("input_{}", i);
@@ -97,12 +102,18 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 
     for &node_id in &group.nodes {
         if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-            if let Op::MatMul(m) = &node.op {
-                if m.b_is_weight && !weights.contains_key(&node_id.0) {
+            match &node.op {
+                Op::MatMul(m) if m.b_is_weight && !weights.contains_key(&node_id.0) => {
                     let name = format!("weight_{}", node_id.0);
                     args.push(format!("const float* {}", name));
                     weight_ptrs.insert(node_id, name);
                 }
+                Op::BiasAdd(_) => {
+                    let name = format!("bias_{}", node_id.0);
+                    args.push(format!("const float* {}", name));
+                    bias_ptrs.insert(node_id, name);
+                }
+                _ => {}
             }
         }
     }
@@ -162,6 +173,7 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
             &output_map,
             &intermediate_vars,
             &weight_ptrs,
+            &bias_ptrs,
             &n_names,
             !wrap_whole_body,
             index_expr,
@@ -180,6 +192,99 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 
     out.push_str("}\n");
     out
+}
+
+/// Specialized `(f32 activation × bf16 weight) -> learned bias` fusion.
+///
+/// The WMMA accumulator layout is opaque, so the aligned path stages the tile
+/// in shared memory and adds the column bias during the already-masked logical
+/// store. That keeps one output allocation and one global write while avoiding
+/// a standalone BiasAdd launch.
+fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    if group.nodes.len() != 2 || group.inputs.len() != 1 || group.outputs.len() != 1 {
+        return None;
+    }
+    let head = nodes.iter().find(|node| node.id == group.nodes[0])?;
+    let tail = nodes.iter().find(|node| node.id == group.nodes[1])?;
+    let matmul = match (&head.op, &tail.op) {
+        (Op::MatMul(matmul), Op::BiasAdd(bias))
+            if matmul.b_is_weight
+                && matmul.a_dtype == DType::F32
+                && matmul.b_dtype == DType::Bf16
+                && matmul.c_dtype == DType::F32
+                && bias.dim == matmul.n =>
+        {
+            matmul
+        }
+        _ => return None,
+    };
+    let kernel_name = format!("smid_fused_{}", head.id.0);
+    let weight_name = format!("weight_{}", head.id.0);
+    let bias_name = format!("bias_{}", tail.id.0);
+
+    if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
+        return Some(format!(
+            "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
+    using namespace nvcuda::wmma;
+    int tile_m = blockIdx.y;
+    int tile_n = blockIdx.x;
+    if (tile_m * 16 >= (int)m || tile_n * 16 >= (int)n) return;
+
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
+    fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.0f);
+    __shared__ __nv_bfloat16 a_tile[16 * 16];
+    int lane = threadIdx.x;
+
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
+        for (int i = 0; i < 8; ++i) {{
+            int idx = lane * 8 + i;
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            int a_col = (int)tile_k + col;
+            float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
+                ? input_0[a_row * (int)k + a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(value);
+        }}
+        __syncwarp();
+        load_matrix_sync(a_frag, a_tile, 16);
+        load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
+        mma_sync(acc, a_frag, b_frag, acc);
+    }}
+    __shared__ float output_tile[16 * 16];
+    store_matrix_sync(output_tile, acc, 16, mem_row_major);
+    __syncwarp();
+    for (int i = 0; i < 8; ++i) {{
+        int idx = lane * 8 + i;
+        int row = idx >> 4;
+        int col = idx & 15;
+        int output_row = tile_m * 16 + row;
+        int output_col = tile_n * 16 + col;
+        if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
+            output_0[output_row * (int)n + output_col] =
+                output_tile[idx] + {bias_name}[output_col];
+        }}
+    }}
+}}\n"
+        ));
+    }
+
+    Some(format!(
+        "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < m && col < n) {{
+        float acc = 0.0f;
+        for (uint32_t kk = 0; kk < k; ++kk) {{
+            acc = fmaf(input_0[row * k + kk], __bfloat162float({weight_name}[col * k + kk]), acc);
+        }}
+        output_0[row * n + col] = acc + {bias_name}[col];
+    }}
+}}\n"
+    ))
 }
 
 /// Specialized `(f32 activation × bf16 weight) -> unary elementwise` fusion.
@@ -304,6 +409,7 @@ fn emit_fused_op_inline(
     output_map: &HashMap<TensorId, String>,
     intermediates: &HashMap<TensorId, String>,
     weight_ptrs: &HashMap<NodeId, String>,
+    bias_ptrs: &HashMap<NodeId, String>,
     n_names: &HashMap<NodeId, String>,
     self_bounds: bool,
     index_expr: &str,
@@ -363,6 +469,27 @@ fn emit_fused_op_inline(
                 &n_name,
                 self_bounds,
             )
+        }
+        Op::BiasAdd(bias) => {
+            let input = if intermediates.contains_key(&node.inputs[0]) {
+                intermediates[&node.inputs[0]].clone()
+            } else {
+                format!("{}[{}]", input_bases[0], index_expr)
+            };
+            let bias_ptr = bias_ptrs
+                .get(&node.id)
+                .expect("BiasAdd in a fused group has a pointer argument");
+            let bias_index = if index_expr.contains("col") {
+                "col".to_string()
+            } else {
+                format!("i % {}u", bias.dim)
+            };
+            let reg = format!("reg_{}", node.outputs[0].0);
+            let mut body = format!("    float {reg} = {input} + {bias_ptr}[{bias_index}];\n");
+            if let Some(output) = output_map.get(&node.outputs[0]) {
+                body.push_str(&format!("    {output}[{index_expr}] = {reg};\n"));
+            }
+            body
         }
         _ => format!("    // Unsupported fused op: {:?}\n", node.op),
     }
@@ -628,7 +755,7 @@ mod tests {
     use crate::fusion::fuse_module;
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
-        ops::{DType, Elementwise, ElementwiseExpr, MatMul, Op},
+        ops::{BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op},
     };
 
     fn matmul_node(id: u32, input: u32, output: u32) -> Node {
@@ -672,6 +799,18 @@ mod tests {
                 c_dtype: DType::F32,
                 b_is_weight: true,
                 weight_name: Some("W".into()),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
+    fn bias_node(id: u32, input: u32, output: u32, dim: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(BiasAdd {
+                dim,
+                bias_name: "B".into(),
             }),
             inputs: vec![TensorId(input)],
             outputs: vec![TensorId(output)],
@@ -764,6 +903,38 @@ mod tests {
         assert!(kernel.contains("output_0[output_row * (int)n + output_col] = output_tile[idx]"));
         assert!(!kernel.contains("store_matrix_sync(output_0"));
         assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
+    }
+
+    #[test]
+    fn emit_aligned_bf16_matmul_bias_uses_masked_wmma_store() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![bf16_matmul_node(0, 0, 1, 320, 320), bias_node(1, 1, 2, 320)],
+        };
+        let groups = fuse_module(&module);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains("const __nv_bfloat16* weight_0"));
+        assert!(kernel.contains("const float* bias_1"));
+        assert!(kernel.contains("mma_sync(acc"));
+        assert!(kernel.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
+        assert!(kernel.contains("output_tile[idx] + bias_1[output_col]"));
+        assert!(!kernel.contains("output_0 + tile_m"));
+    }
+
+    #[test]
+    fn emit_f32_matmul_bias_adds_column_bias_in_epilogue() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![matmul_node(0, 0, 1), bias_node(1, 1, 2, 64)],
+        };
+        let groups = fuse_module(&module);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains("const float* weight_0"));
+        assert!(kernel.contains("const float* bias_1"));
+        assert!(kernel.contains("float reg_2 = reg_1 + bias_1[col]"));
+        assert!(kernel.contains("output_0[row * n + col] = reg_2"));
     }
 
     #[test]

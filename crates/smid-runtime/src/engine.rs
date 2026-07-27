@@ -1252,15 +1252,12 @@ impl Engine {
         kernel_names.push("smid_batched_prefill_kvwrite");
 
         // Task #63 — engine-side `smid_fused_<id>` resolver. The
-        // codegen's group-based emitter emits `smid_fused_<head>` (and
-        // NOT the per-node `smid_kernel_<id>`) for every multi-node
-        // fusion group; listing those fused names here is what makes
-        // them resolvable later via `dev.get_func`. Today only
-        // `(Elementwise, Elementwise)` groups form (matmul-containing
-        // fusion is held — see fusion::can_fuse_edge), and the engine
-        // still dispatches per-node on the CPU path; the GPU launch of
-        // fused kernels is gated on device-resident activations
-        // (workstream B).
+        // codegen's group-based emitter emits `smid_fused_<head>` in
+        // addition to every per-node `smid_kernel_<id>` for each multi-node
+        // group. Listing those fused names here makes MatMul+activation and
+        // MatMul+bias epilogues resolvable while retaining exact per-node
+        // fallback. GPU fused launch remains gated on device-resident
+        // activations (workstream B).
         let fusion_index = build_fusion_index(module);
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
@@ -1590,11 +1587,11 @@ impl Engine {
     /// `smid_kernel_<id>` symbols are emitted for every folded node (see
     /// `emit_group_node_kernels`).
     ///
-    /// Currently handles exactly the 2-node
-    /// `(MatMul(b_is_weight) -> unary Elementwise)` group — the
-    /// re-enabled `(MatMul, Elementwise)` fusion rule and the SmolLM2 MLP
-    /// gate/up projection → SiLU/GELU epilogue. The fused kernel keeps the
-    /// matmul output in registers for the epilogue (no HBM round-trip).
+    /// Handles 2-node `(MatMul(b_is_weight) -> unary Elementwise)` and
+    /// `(MatMul(b_is_weight) -> BiasAdd)` groups. The former covers MLP
+    /// activation epilogues; the latter covers learned Q/K/V projection
+    /// biases in Qwen-family models. The fused kernel avoids materialising the
+    /// matmul intermediate and performs one global output store.
     /// Bf16 projections preserve the WMMA path for aligned N/K and apply the
     /// epilogue directly to accumulator fragments before the sole store.
     /// QKV (multi-matmul), binary-elementwise, and groups whose
@@ -1608,7 +1605,7 @@ impl Engine {
         dev_act: bool,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::{ElementwiseExpr, Op};
-        // Only the 2-node (MatMul -> unary Elementwise) shape.
+        // Only the 2-node MatMul -> pointwise-epilogue shapes.
         if group.nodes.len() != 2 {
             return Ok(None);
         }
@@ -1627,13 +1624,23 @@ impl Engine {
             .iter()
             .find(|n| n.id == group.nodes[1])
             .unwrap();
-        let (mm, _ew) = match (&head_node.op, &epi_node.op) {
-            (Op::MatMul(m), Op::Elementwise(e)) => (m, e),
+        let mm = match &head_node.op {
+            Op::MatMul(mm) => mm,
+            _ => return Ok(None),
+        };
+        let (elementwise, bias) = match &epi_node.op {
+            Op::Elementwise(elementwise) => (Some(elementwise), None),
+            Op::BiasAdd(bias) if bias.dim == mm.n => (None, Some(bias)),
             _ => return Ok(None),
         };
         // Binary epilogue needs a second input we don't thread through the
         // fused kernel here; the matmul must be a weighted projection.
-        if matches!(_ew.expr, ElementwiseExpr::Add | ElementwiseExpr::Mul) {
+        if elementwise.is_some_and(|elementwise| {
+            matches!(
+                elementwise.expr,
+                ElementwiseExpr::Add | ElementwiseExpr::Mul
+            )
+        }) {
             return Ok(None);
         }
         if !mm.b_is_weight {
@@ -1644,6 +1651,14 @@ impl Engine {
         if w_f32.is_none() && w_bf16.is_none() {
             return Ok(None);
         }
+        let bias_dev = if bias.is_some() {
+            match self.device_bias.get(&epi_node.id) {
+                Some(bias) => Some(bias),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
         // The fused kernel keeps the matmul output in registers, so it can
         // only satisfy groups whose sole external output is the epilogue's.
         // A residual tap on the matmul output (group.outputs has the
@@ -1703,7 +1718,7 @@ impl Engine {
                 n,
                 k,
                 if w_bf16.is_some() { "bf16" } else { "f32" },
-                _ew.expr
+                &epi_node.op
             );
         } else {
             tracing::trace!(
@@ -1715,7 +1730,8 @@ impl Engine {
             );
         }
         // smid_fused_<head>(const float* input_0, float* output_0,
-        //                   const {float|bf16}* weight_0, uint32_t m,
+        //                   const {float|bf16}* weight_0,
+        //                   [const float* bias_1,] uint32_t m,
         //                   uint32_t k, uint32_t n) — arg order matches
         // `emit_fused_kernel` (inputs, outputs, weight_ptrs, m, k, n).
         if let Some(weight) = w_bf16 {
@@ -1739,10 +1755,25 @@ impl Engine {
                 }
             };
             unsafe {
-                func.clone().launch(
-                    cfg,
-                    (a_ref, &mut out_dev, weight, m as u32, k as u32, n as u32),
-                )?;
+                if let Some(bias) = bias_dev {
+                    func.clone().launch(
+                        cfg,
+                        (
+                            a_ref,
+                            &mut out_dev,
+                            weight,
+                            bias,
+                            m as u32,
+                            k as u32,
+                            n as u32,
+                        ),
+                    )?;
+                } else {
+                    func.clone().launch(
+                        cfg,
+                        (a_ref, &mut out_dev, weight, m as u32, k as u32, n as u32),
+                    )?;
+                }
             }
         } else {
             let weight = w_f32.expect("checked one fused weight exists");
@@ -1758,10 +1789,25 @@ impl Engine {
                 shared_mem_bytes: 0,
             };
             unsafe {
-                func.launch(
-                    cfg,
-                    (a_ref, &mut out_dev, weight, m as u32, k as u32, n as u32),
-                )?;
+                if let Some(bias) = bias_dev {
+                    func.launch(
+                        cfg,
+                        (
+                            a_ref,
+                            &mut out_dev,
+                            weight,
+                            bias,
+                            m as u32,
+                            k as u32,
+                            n as u32,
+                        ),
+                    )?;
+                } else {
+                    func.launch(
+                        cfg,
+                        (a_ref, &mut out_dev, weight, m as u32, k as u32, n as u32),
+                    )?;
+                }
             }
         }
         if bf16_aligned {
@@ -6276,6 +6322,47 @@ mod tests {
         assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(2)), Some(&NodeId(0)));
+    }
+
+    #[test]
+    fn build_fusion_index_groups_weighted_matmul_bias() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 16,
+                        k: 16,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("q_proj.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::BiasAdd(smid_ir::ops::BiasAdd {
+                        dim: 16,
+                        bias_name: "q_proj.bias".into(),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+            ],
+        };
+        let index = build_fusion_index(&module);
+        assert!(index.multi_node_heads.contains(&NodeId(0)));
+        assert_eq!(index.node_to_head[&NodeId(1)], NodeId(0));
+        assert_eq!(
+            index.groups[index.head_to_group[&NodeId(0)]].outputs,
+            vec![TensorId(2)]
+        );
     }
 
     /// Unrelated elementwise nodes (disjoint inputs, no
