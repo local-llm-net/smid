@@ -2110,6 +2110,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         KernelCase::rms_norm(4, 8, true, 10),
         // RoPE — sinf/cosf rotation on the device path.
         KernelCase::rope(2, 8, 3, 10000.0, 11),
+        // Continuous batching with unrelated request ages. Keeps the model
+        // body batched while applying each row's exact absolute position.
+        KernelCase::rope_batched_irregular(2, 8, &[3, 11, 7], 10000.0, 24),
         // Elementwise — SiLU (sigmoid/expf) and GELU (tanhf) variants.
         KernelCase::elementwise_silu(32, 12),
         KernelCase::elementwise_gelu(32, 13),
@@ -4114,7 +4117,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 20);
+        assert_eq!(cases.len(), 21);
         assert_eq!(
             cases
                 .iter()
@@ -4142,6 +4145,7 @@ mod onstart_tests {
             .iter()
             .any(|case| case.op_kind == "FusedMatmulSiluBf16AB"));
         assert!(cases.iter().any(|case| case.op_kind == "BatchedAttention"));
+        assert!(cases.iter().any(|case| case.op_kind == "BatchedRoPE"));
     }
 
     #[tokio::test]

@@ -598,6 +598,12 @@ fn arithmetic_position_spec(positions: &[u32]) -> Option<(u32, u32)> {
         .then_some((base, stride))
 }
 
+#[derive(Clone, Copy)]
+enum RowPositionSpec<'a> {
+    Arithmetic { base: u32, stride: u32 },
+    Explicit(&'a [u32]),
+}
+
 impl Engine {
     /// Build an Engine from a parsed `.smid` binary archive.
     ///
@@ -1752,6 +1758,82 @@ impl Engine {
         self.finish_dev_matmul(dev, out_dev, dev_act)
     }
 
+    /// Device RoPE for independently aged decode requests.
+    ///
+    /// Reuses the ordinary arithmetic-position kernel on one row at a time.
+    /// This costs one small RoPE launch per request but keeps Gather, every
+    /// projection, attention, and reduction batched instead of replaying the
+    /// entire model per request.
+    fn exec_rope_positions_dev(
+        &self,
+        node_id: NodeId,
+        a: &Activation,
+        positions: &[u32],
+        row_size: usize,
+        dev_act: bool,
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!(
+                "exec_rope_positions_dev: no CUDA device for node {:?}",
+                node_id
+            );
+        };
+        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
+            anyhow::bail!(
+                "exec_rope_positions_dev: no CUDA kernel for node {:?}",
+                node_id
+            );
+        };
+        let expected_elements = positions
+            .len()
+            .checked_mul(row_size)
+            .context("irregular-position RoPE size overflow")?;
+        anyhow::ensure!(
+            row_size > 0 && a.len() == expected_elements,
+            "exec_rope_positions_dev: {} elements do not match {} positions × row size {}",
+            a.len(),
+            positions.len(),
+            row_size
+        );
+        let input = a.device_arc(dev)?;
+        // SAFETY: every row launch writes its disjoint output slice.
+        let mut output = unsafe { alloc_kernel_output(dev, a.len())? };
+        let block = 256u32;
+        let grid_x = u32::try_from(row_size)
+            .context("RoPE row exceeds CUDA u32 indexing")?
+            .div_ceil(block);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_x, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        for (row, &position) in positions.iter().enumerate() {
+            let start = row * row_size;
+            let end = start + row_size;
+            let input_row = input
+                .try_slice(start..end)
+                .context("slice irregular-position RoPE input row")?;
+            let mut output_row = output
+                .try_slice_mut(start..end)
+                .context("slice irregular-position RoPE output row")?;
+            unsafe {
+                func.clone().launch(
+                    cfg,
+                    (
+                        &input_row,
+                        &mut output_row,
+                        position,
+                        0u32,
+                        row_size as u32,
+                        row_size as u32,
+                    ),
+                )?;
+            }
+        }
+        self.finish_dev_matmul(dev, output, dev_act)
+    }
+
     /// Device flash-attention with the device KV cache. Appends the
     /// current step's RoPE'd K/V into the geometrically grown per-layer cache
     /// via the fixed-name `smid_kvwrite` helper, then launches
@@ -2396,7 +2478,57 @@ impl Engine {
         inputs: &HashMap<TensorId, Vec<f32>>,
         position: u32,
     ) -> Result<Vec<f32>> {
-        self.run_module_inner(inputs, &self.weights, position, 0, None, |_, _, _| {})
+        self.run_module_inner(
+            inputs,
+            &self.weights,
+            RowPositionSpec::Arithmetic {
+                base: position,
+                stride: 0,
+            },
+            None,
+            |_, _, _| {},
+        )
+    }
+
+    /// Run one row-packed module pass at explicit per-row positions.
+    ///
+    /// This is the continuous-batching position path: request rows may have
+    /// unrelated ages, so RoPE uses `positions[row]` rather than deriving all
+    /// rows from one base/stride pair.
+    pub fn run_module_at_positions(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        positions: &[u32],
+    ) -> Result<Vec<f32>> {
+        anyhow::ensure!(
+            !positions.is_empty(),
+            "run_module_at_positions: positions must not be empty"
+        );
+        let input_tensor = self
+            .module
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+        let batch_input = inputs.get(&input_tensor).ok_or_else(|| {
+            anyhow::anyhow!(
+                "run_module_at_positions: missing first module input {:?}",
+                input_tensor
+            )
+        })?;
+        anyhow::ensure!(
+            batch_input.len() == positions.len(),
+            "run_module_at_positions: first input has {} rows for {} positions",
+            batch_input.len(),
+            positions.len()
+        );
+        self.run_module_inner(
+            inputs,
+            &self.weights,
+            RowPositionSpec::Explicit(positions),
+            None,
+            |_, _, _| {},
+        )
     }
 
     /// Run one forward pass with a per-request KV cache.
@@ -2416,8 +2548,10 @@ impl Engine {
         self.run_module_inner(
             inputs,
             &self.weights,
-            position,
-            0,
+            RowPositionSpec::Arithmetic {
+                base: position,
+                stride: 0,
+            },
             Some(KvBatchRef::Single(cache)),
             |_, _, _| {},
         )
@@ -2462,8 +2596,10 @@ impl Engine {
         self.run_module_inner(
             inputs,
             &self.weights,
-            position,
-            0,
+            RowPositionSpec::Arithmetic {
+                base: position,
+                stride: 0,
+            },
             Some(KvBatchRef::Batch(caches)),
             |_, _, _| {},
         )
@@ -2535,31 +2671,19 @@ impl Engine {
         let mut inputs = HashMap::new();
         inputs.insert(input_tensor, token_floats);
 
-        // RoPE can keep this as one kernel only when row positions form an
-        // exact arithmetic sequence: `base + row * stride`. Same-age decode
-        // requests use stride 0; prefill-shaped rows use stride 1. Irregular
-        // request ages fall back to exact per-request execution rather than
-        // rotating at the historical (incorrect) average position.
-        let Some((base_position, position_stride)) = arithmetic_position_spec(positions) else {
-            let mut next_tokens = Vec::with_capacity(token_ids.len());
-            for index in 0..token_ids.len() {
-                let mut one_input = HashMap::new();
-                one_input.insert(input_tensor, vec![token_ids[index] as f32]);
-                let output = self.run_module_with_kv_cache(
-                    &one_input,
-                    positions[index],
-                    &mut caches[index],
-                )?;
-                next_tokens.push(output.first().copied().unwrap_or(0.0) as u32);
-            }
-            return Ok(next_tokens);
-        };
+        // Arithmetic positions use one RoPE launch per node. Independently
+        // aged requests carry their exact row positions and use small
+        // per-row RoPE launches while keeping the expensive model body and
+        // request-local attention batched.
+        let position_spec = arithmetic_position_spec(positions)
+            .map_or(RowPositionSpec::Explicit(positions), |(base, stride)| {
+                RowPositionSpec::Arithmetic { base, stride }
+            });
         let batch_cache = KvBatchRef::Batch(caches);
         let outputs = self.run_module_inner(
             &inputs,
             &self.weights,
-            base_position,
-            position_stride,
+            position_spec,
             Some(batch_cache),
             |_, _, _| {},
         )?;
@@ -2647,8 +2771,10 @@ impl Engine {
         self.run_module_inner(
             &inputs,
             &self.weights,
-            base_position,
-            1,
+            RowPositionSpec::Arithmetic {
+                base: base_position,
+                stride: 1,
+            },
             Some(KvBatchRef::Single(cache)),
             |nid, _label, out| {
                 if Some(nid) == lm_head_id {
@@ -2727,8 +2853,10 @@ impl Engine {
         self.run_module_inner(
             inputs,
             &self.weights,
-            position,
-            0,
+            RowPositionSpec::Arithmetic {
+                base: position,
+                stride: 0,
+            },
             Some(KvBatchRef::Single(cache)),
             |nid, _label, out| {
                 if Some(nid) == lm_head_id {
@@ -2755,7 +2883,13 @@ impl Engine {
     where
         F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
     {
-        self.run_module_inner(inputs, weights, 0, 0, None, observer)
+        self.run_module_inner(
+            inputs,
+            weights,
+            RowPositionSpec::Arithmetic { base: 0, stride: 0 },
+            None,
+            observer,
+        )
     }
 
     /// Clone of the CUDA device handle (if any). Lets observer / capture
@@ -2775,14 +2909,17 @@ impl Engine {
         &self,
         inputs: &HashMap<TensorId, Vec<f32>>,
         weights: &HashMap<String, Vec<f32>>,
-        position: u32,
-        position_stride: u32,
+        position_spec: RowPositionSpec<'_>,
         mut kv_batch: Option<KvBatchRef>,
         mut observer: F,
     ) -> Result<Vec<f32>>
     where
         F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
     {
+        let (position, position_stride, row_positions) = match position_spec {
+            RowPositionSpec::Arithmetic { base, stride } => (base, stride, None),
+            RowPositionSpec::Explicit(positions) => (0, 0, Some(positions)),
+        };
         // Workstream B: every intermediate is an `Activation` (host or
         // device). With `SMID_DEVICE_ACTIVATIONS` off, every activation
         // is `Host` and `host_view` is a free borrow — the dispatch is
@@ -3217,7 +3354,28 @@ impl Engine {
                         );
                     }
                     let rope_rows = in0.len() / row_size;
-                    if dev_act && has_cuda_kernel(node.id) {
+                    if let Some(positions) = row_positions {
+                        anyhow::ensure!(
+                            positions.len() == rope_rows,
+                            "RoPE node {:?}: {} row positions for {} rows",
+                            node.id,
+                            positions.len(),
+                            rope_rows
+                        );
+                        if dev_act && has_cuda_kernel(node.id) {
+                            self.exec_rope_positions_dev(
+                                node.id, in0, positions, row_size, dev_act,
+                            )?
+                        } else {
+                            let h = in0.host_view(dev)?;
+                            Activation::Host(run_rope_positions_cpu(
+                                &h,
+                                rope.head_dim as usize,
+                                positions,
+                                rope.rope_theta,
+                            )?)
+                        }
+                    } else if dev_act && has_cuda_kernel(node.id) {
                         self.exec_rope_dev(
                             node.id,
                             in0,
@@ -4110,6 +4268,33 @@ fn run_rope_seq_cpu(
     out
 }
 
+fn run_rope_positions_cpu(
+    x: &[f32],
+    head_dim: usize,
+    positions: &[u32],
+    rope_theta: f32,
+) -> Result<Vec<f32>> {
+    anyhow::ensure!(!positions.is_empty(), "RoPE positions must not be empty");
+    anyhow::ensure!(
+        x.len() % positions.len() == 0,
+        "RoPE input length {} is not divisible by {} positions",
+        x.len(),
+        positions.len()
+    );
+    let row_size = x.len() / positions.len();
+    let mut out = Vec::with_capacity(x.len());
+    for (row, &position) in positions.iter().enumerate() {
+        let start = row * row_size;
+        out.extend(run_rope_cpu(
+            &x[start..start + row_size],
+            head_dim,
+            position,
+            rope_theta,
+        ));
+    }
+    Ok(out)
+}
+
 /// Per-request KV cache. One `LayerCache` per `Op::Attention.cache_id`
 /// (which is the layer index by convention). Each `LayerCache` stores
 /// the K and V tensors produced at every past step, concatenated by
@@ -4637,6 +4822,47 @@ mod tests {
         let mut same_expected = run_rope_cpu(&input[..4], 4, 3, 10_000.0);
         same_expected.extend(run_rope_cpu(&input[4..], 4, 3, 10_000.0));
         assert_eq!(same_position, same_expected);
+    }
+
+    #[test]
+    fn rope_irregular_positions_match_independent_rows() {
+        use smid_ir::{
+            ir::{Node, NodeId},
+            ops::RotaryPositionEmbedding,
+        };
+
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                    num_heads: 1,
+                    head_dim: 4,
+                    max_position_embeddings: 64,
+                    rope_theta: 10_000.0,
+                }),
+                inputs: vec![TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        let engine = Engine::compile_cpu_fallback(&module).unwrap();
+        let values = vec![
+            1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0, 0.5, 1.5, -0.5, -1.5,
+        ];
+        let inputs = HashMap::from([(TensorId(0), vec![0.0; 3]), (TensorId(1), values.clone())]);
+        let positions = [7, 9, 10];
+        let output = engine
+            .run_module_inner(
+                &inputs,
+                &HashMap::new(),
+                RowPositionSpec::Explicit(&positions),
+                None,
+                |_, _, _| {},
+            )
+            .unwrap();
+        let expected = run_rope_positions_cpu(&values, 4, &positions, 10_000.0).unwrap();
+        assert_eq!(output, expected);
     }
 
     #[test]

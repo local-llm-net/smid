@@ -404,6 +404,61 @@ impl KernelCase {
         }
     }
 
+    /// Row-packed RoPE for independently aged continuous-batch requests.
+    pub fn rope_batched_irregular(
+        num_heads: usize,
+        head_dim: usize,
+        positions: &[u32],
+        rope_theta: f32,
+        seed: u64,
+    ) -> Self {
+        assert!(positions.len() > 1, "batched RoPE needs multiple rows");
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let row_size = num_heads * head_dim;
+        let x = (0..positions.len() * row_size)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                    num_heads: num_heads as u32,
+                    head_dim: head_dim as u32,
+                    rope_theta,
+                    max_position_embeddings: 2048,
+                }),
+                inputs: vec![TensorId(1)],
+                outputs: vec![TensorId(2)],
+            }],
+        };
+        let mut shape = vec![positions.len() as u32, num_heads as u32, head_dim as u32];
+        shape.extend_from_slice(positions);
+        Self {
+            name: format!(
+                "rope-batched-irregular-{}x{}h{}d-seed{seed}",
+                positions.len(),
+                num_heads,
+                head_dim
+            ),
+            op_kind: "BatchedRoPE".into(),
+            tag: smid_orchestrate::tag::KERNEL_ROPE.into(),
+            shape,
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&vec![0.0; positions.len()]),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-5,
+            rtol: 1e-5,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![f32_slice_to_bytes(&x)],
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
     // -------------------------------------------------------------------
     // Elementwise. Unary (SiLU, GELU, ReLU) uses a single-input
     // `Op::Elementwise` node; binary (Add, Mul) carries a second input
@@ -1234,6 +1289,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         // RoPE reads the absolute token position; thread it via the
         // position-aware entry point. All other ops ignore position.
         "RoPE" => engine.run_module_at_position(&inputs, case.position)?,
+        "BatchedRoPE" => engine.run_module_at_positions(&inputs, &case.shape[3..])?,
         _ => engine.run_module(&inputs)?,
     };
     if strict && is_bf16_tensorcore {
@@ -1354,6 +1410,32 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 })
                 .unwrap_or(10000.0);
             reference::rope_f32(&x, head_dim, case.position, theta)
+        }
+        "BatchedRoPE" => {
+            let batch_size = case.shape[0] as usize;
+            let head_dim = case.shape[2] as usize;
+            let positions = &case.shape[3..];
+            let x = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let row_size = x.len() / batch_size;
+            let theta = case
+                .module
+                .nodes
+                .iter()
+                .find_map(|n| match &n.op {
+                    Op::RotaryPositionEmbedding(r) => Some(r.rope_theta),
+                    _ => None,
+                })
+                .unwrap_or(10000.0);
+            let mut output = Vec::with_capacity(x.len());
+            for (row, &position) in positions.iter().enumerate() {
+                output.extend(reference::rope_f32(
+                    &x[row * row_size..(row + 1) * row_size],
+                    head_dim,
+                    position,
+                    theta,
+                ));
+            }
+            output
         }
         "Elementwise" => {
             let expr = case
@@ -1554,10 +1636,11 @@ mod tests {
             KernelCase::rope(8, 128, 5, 10000.0, 32),
             // SmolLM2 uses rope_theta = 1000000.0.
             KernelCase::rope(4, 64, 7, 1_000_000.0, 33),
+            KernelCase::rope_batched_irregular(4, 64, &[3, 11, 7], 1_000_000.0, 34),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 3);
-        assert_eq!(report.passed, 3);
+        assert_eq!(report.total, 4);
+        assert_eq!(report.passed, 4);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -1679,6 +1762,7 @@ mod tests {
             KernelCase::matmul_bf16ab_tensorcore(2, 400, 320, 72),
             KernelCase::rms_norm(2, 16, true, 21),
             KernelCase::rope(4, 64, 3, 10000.0, 31),
+            KernelCase::rope_batched_irregular(4, 64, &[3, 11, 7], 1_000_000.0, 34),
             KernelCase::elementwise_silu(32, 41),
             KernelCase::elementwise_gelu(32, 42),
             KernelCase::elementwise_relu(32, 43),
@@ -1694,8 +1778,8 @@ mod tests {
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 18);
-        assert_eq!(report.passed, 18);
+        assert_eq!(report.total, 19);
+        assert_eq!(report.passed, 19);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
