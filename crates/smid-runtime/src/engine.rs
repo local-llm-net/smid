@@ -263,6 +263,35 @@ fn upload_batched_attention_meta(
     Ok(buffer.clone())
 }
 
+fn upload_batched_positions(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    cache: &mut DeviceKvCache,
+    positions: &[u32],
+) -> Result<std::sync::Arc<cudarc::driver::CudaSlice<u32>>> {
+    let needs_allocation = cache
+        .batched_positions
+        .as_ref()
+        .map_or(true, |buffer| buffer.len() != positions.len());
+    if needs_allocation {
+        let buffer = std::sync::Arc::new(dev.htod_copy(positions.to_vec())?);
+        cache.batched_positions = Some(buffer.clone());
+        cache.batched_position_allocations = cache
+            .batched_position_allocations
+            .checked_add(1)
+            .context("batched position allocation counter overflow")?;
+        return Ok(buffer);
+    }
+
+    let buffer = cache
+        .batched_positions
+        .as_mut()
+        .expect("batched position buffer exists");
+    let device_slice =
+        std::sync::Arc::get_mut(buffer).context("batched position buffer is still borrowed")?;
+    dev.htod_copy_into(positions.to_vec(), device_slice)?;
+    Ok(buffer.clone())
+}
+
 /// Read the `SMID_DEVICE_ACTIVATIONS` flag (`=1` to enable). Mirrors the
 /// `SMID_BF16_MATMUL` idiom: read fresh per invocation, default off, so the
 /// validated CPU baseline is the default and the device path only runs on a
@@ -874,6 +903,10 @@ impl Engine {
         for node in &module.nodes {
             if let smid_ir::ops::Op::Attention(_) = &node.op {
                 let s = format!("smid_batched_attn_{}", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            }
+            if let smid_ir::ops::Op::RotaryPositionEmbedding(_) = &node.op {
+                let s = format!("smid_rope_positions_{}", node.id.0);
                 kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
             }
         }
@@ -1760,15 +1793,13 @@ impl Engine {
 
     /// Device RoPE for independently aged decode requests.
     ///
-    /// Reuses the ordinary arithmetic-position kernel on one row at a time.
-    /// This costs one small RoPE launch per request but keeps Gather, every
-    /// projection, attention, and reduction batched instead of replaying the
-    /// entire model per request.
+    /// Uses one device position per row and one launch for the whole batch,
+    /// preserving exact request ages without replaying the model per request.
     fn exec_rope_positions_dev(
         &self,
         node_id: NodeId,
         a: &Activation,
-        positions: &[u32],
+        positions: &cudarc::driver::CudaSlice<u32>,
         row_size: usize,
         dev_act: bool,
     ) -> Result<Activation> {
@@ -1779,12 +1810,10 @@ impl Engine {
                 node_id
             );
         };
-        let Some(KernelEntry::Cuda { func, .. }) = self.kernels.get(&node_id) else {
-            anyhow::bail!(
-                "exec_rope_positions_dev: no CUDA kernel for node {:?}",
-                node_id
-            );
-        };
+        let name = format!("smid_rope_positions_{}", node_id.0);
+        let func = dev
+            .get_func("smid_module", &name)
+            .ok_or_else(|| anyhow::anyhow!("exec_rope_positions_dev: {name} not found"))?;
         let expected_elements = positions
             .len()
             .checked_mul(row_size)
@@ -1797,39 +1826,22 @@ impl Engine {
             row_size
         );
         let input = a.device_arc(dev)?;
-        // SAFETY: every row launch writes its disjoint output slice.
+        // SAFETY: the explicit-position RoPE grid writes every output index.
         let mut output = unsafe { alloc_kernel_output(dev, a.len())? };
         let block = 256u32;
-        let grid_x = u32::try_from(row_size)
-            .context("RoPE row exceeds CUDA u32 indexing")?
-            .div_ceil(block);
+        let nelem = u32::try_from(a.len()).context("RoPE input exceeds CUDA u32 indexing")?;
+        let row_size = u32::try_from(row_size).context("RoPE row exceeds CUDA u32 indexing")?;
+        let grid_x = nelem.div_ceil(block);
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (grid_x, 1, 1),
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
-        for (row, &position) in positions.iter().enumerate() {
-            let start = row * row_size;
-            let end = start + row_size;
-            let input_row = input
-                .try_slice(start..end)
-                .context("slice irregular-position RoPE input row")?;
-            let mut output_row = output
-                .try_slice_mut(start..end)
-                .context("slice irregular-position RoPE output row")?;
-            unsafe {
-                func.clone().launch(
-                    cfg,
-                    (
-                        &input_row,
-                        &mut output_row,
-                        position,
-                        0u32,
-                        row_size as u32,
-                        row_size as u32,
-                    ),
-                )?;
-            }
+        unsafe {
+            func.launch(
+                cfg,
+                (input.as_ref(), &mut output, positions, nelem, row_size),
+            )?;
         }
         self.finish_dev_matmul(dev, output, dev_act)
     }
@@ -2188,6 +2200,16 @@ impl Engine {
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+        }
+        for node in &module.nodes {
+            if let smid_ir::ops::Op::Attention(_) = &node.op {
+                let s = format!("smid_batched_attn_{}", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            }
+            if let smid_ir::ops::Op::RotaryPositionEmbedding(_) = &node.op {
+                let s = format!("smid_rope_positions_{}", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            }
         }
         dev.load_ptx(ptx, "smid_module", &kernel_names)?;
 
@@ -2672,9 +2694,8 @@ impl Engine {
         inputs.insert(input_tensor, token_floats);
 
         // Arithmetic positions use one RoPE launch per node. Independently
-        // aged requests carry their exact row positions and use small
-        // per-row RoPE launches while keeping the expensive model body and
-        // request-local attention batched.
+        // aged requests carry their exact row positions through one reusable
+        // device buffer and one explicit-position RoPE launch per node.
         let position_spec = arithmetic_position_spec(positions)
             .map_or(RowPositionSpec::Explicit(positions), |(base, stride)| {
                 RowPositionSpec::Arithmetic { base, stride }
@@ -2960,6 +2981,41 @@ impl Engine {
             .and_then(|tid| tensors.get(tid))
             .map(|v| v.len().max(1))
             .unwrap_or(1);
+
+        let row_positions_dev = if dev_act {
+            match (row_positions, dev) {
+                (Some(positions), Some(dev)) => {
+                    anyhow::ensure!(
+                        positions.len() == actual_m,
+                        "{} explicit positions for runtime batch size {}",
+                        positions.len(),
+                        actual_m
+                    );
+                    if let Some(KvBatchRef::Batch(caches)) = kv_batch.as_mut() {
+                        anyhow::ensure!(
+                            !caches.is_empty(),
+                            "explicit-position batch has no request caches"
+                        );
+                        if caches[0].device.is_none() {
+                            caches[0].device = Some(DeviceKvCache {
+                                capacity_rows: self.device_kv_capacity_rows.unwrap_or(0),
+                                ..DeviceKvCache::default()
+                            });
+                        }
+                        Some(upload_batched_positions(
+                            dev,
+                            caches[0].device.as_mut().expect("initialized"),
+                            positions,
+                        )?)
+                    } else {
+                        Some(std::sync::Arc::new(dev.htod_copy(positions.to_vec())?))
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         let mut final_out: Activation = Activation::Host(Vec::new());
 
@@ -3364,7 +3420,13 @@ impl Engine {
                         );
                         if dev_act && has_cuda_kernel(node.id) {
                             self.exec_rope_positions_dev(
-                                node.id, in0, positions, row_size, dev_act,
+                                node.id,
+                                in0,
+                                row_positions_dev
+                                    .as_deref()
+                                    .expect("explicit positions uploaded"),
+                                row_size,
+                                dev_act,
                             )?
                         } else {
                             let h = in0.host_view(dev)?;
@@ -4348,6 +4410,10 @@ pub struct DeviceKvCache {
         std::collections::HashMap<u32, std::sync::Arc<cudarc::driver::CudaSlice<u64>>>,
     /// Number of physical packed-metadata allocations made by this cache.
     pub batched_metadata_allocations: u64,
+    /// Reusable explicit row-position buffer for irregular continuous batches.
+    pub batched_positions: Option<std::sync::Arc<cudarc::driver::CudaSlice<u32>>>,
+    /// Number of physical row-position allocations made by this cache.
+    pub batched_position_allocations: u64,
 }
 
 /// One layer's device K/V buffers. `step_count` tracks how many rows are live;

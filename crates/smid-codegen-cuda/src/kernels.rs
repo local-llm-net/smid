@@ -881,6 +881,28 @@ __global__ void {name}(const {ta}* a, {tc}* c, uint32_t m) {{
 }
 
 fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
+    emit_rope_kernel_impl(
+        r,
+        name,
+        "uint32_t base_pos, uint32_t position_stride",
+        "base_pos + row * position_stride",
+    )
+}
+
+/// Emit RoPE for row-packed requests with unrelated absolute positions.
+///
+/// The caller uploads one `uint32_t` position per row and reuses that buffer
+/// for every RoPE node in the module.
+pub fn emit_rope_positions_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
+    emit_rope_kernel_impl(r, name, "const uint32_t* positions", "positions[row]")
+}
+
+fn emit_rope_kernel_impl(
+    r: &RotaryPositionEmbedding,
+    name: &str,
+    position_args: &str,
+    position_expr: &str,
+) -> String {
     // HuggingFace Llama uses the split-half RoPE convention: for each
     // head's `(head_dim,)` slice, rotate `(x[j], x[j + head_dim/2])`
     // for `j in 0..head_dim/2`. (SmolLM2's `rope_interleaved: false`
@@ -897,7 +919,7 @@ fn emit_rope_kernel(r: &RotaryPositionEmbedding, name: &str) -> String {
     format!(
         "#include <math.h>\n\
 \n\
-__global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t position_stride, uint32_t nelem, uint32_t row_size) {{\n\
+__global__ void {name}(const float* x, float* out, {position_args}, uint32_t nelem, uint32_t row_size) {{\n\
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n\
     if (i >= nelem) return;\n\
     uint32_t row = i / row_size;\n\
@@ -908,7 +930,7 @@ __global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t p
     float x0 = x[head_start + pair_idx];\n\
     float x1 = x[head_start + half + pair_idx];\n\
     float freq = powf({rope_theta:e}f, -2.0f * (float)pair_idx / (float){head_dim}u);\n\
-    float angle = (float)(base_pos + row * position_stride) * freq;\n\
+    float angle = (float)({position_expr}) * freq;\n\
     float cs = cosf(angle);\n\
     float sn = sinf(angle);\n\
     if (j < half) {{\n\
@@ -918,6 +940,8 @@ __global__ void {name}(const float* x, float* out, uint32_t base_pos, uint32_t p
     }}\n\
 }}\n",
         name = name,
+        position_args = position_args,
+        position_expr = position_expr,
         head_dim = r.head_dim,
         rope_theta = r.rope_theta,
     )
@@ -1306,6 +1330,19 @@ mod tests {
         assert!(kernel.contains("uint32_t row = i / row_size;"));
         assert!(kernel.contains("(float)(base_pos + row * position_stride) * freq"));
         assert!(!kernel.contains("(float)pos * freq"));
+
+        let explicit = emit_rope_positions_kernel(
+            &RotaryPositionEmbedding {
+                num_heads: 28,
+                head_dim: 128,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 32_768,
+            },
+            "test_rope_positions",
+        );
+        assert!(explicit.contains("const uint32_t* positions"));
+        assert!(explicit.contains("(float)(positions[row]) * freq"));
+        assert!(!explicit.contains("base_pos + row * position_stride"));
     }
 
     #[test]

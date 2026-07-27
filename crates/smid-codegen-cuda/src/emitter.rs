@@ -105,6 +105,10 @@ pub fn emit_and_compile_with_target(
             let name = format!("smid_batched_attn_{}", node.id.0);
             out.push_str(&kernels::emit_batched_attention_kernel(a, &name));
         }
+        if let smid_ir::ops::Op::RotaryPositionEmbedding(r) = &node.op {
+            let name = format!("smid_rope_positions_{}", node.id.0);
+            out.push_str(&kernels::emit_rope_positions_kernel(r, &name));
+        }
     }
     out.push_str("} // extern \"C\"\n");
 
@@ -310,6 +314,10 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
         if let smid_ir::ops::Op::Attention(a) = &node.op {
             let name = format!("smid_batched_attn_{}", node.id.0);
             out.push_str(&kernels::emit_batched_attention_kernel(a, &name));
+        }
+        if let smid_ir::ops::Op::RotaryPositionEmbedding(r) = &node.op {
+            let name = format!("smid_rope_positions_{}", node.id.0);
+            out.push_str(&kernels::emit_rope_positions_kernel(r, &name));
         }
     }
     out.push_str("} // extern \"C\"\n");
