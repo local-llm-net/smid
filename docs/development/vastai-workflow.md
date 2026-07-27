@@ -127,6 +127,15 @@ measured first, and a failed server, invalid metrics, or missed absolute floor
 aborts before baseline processes launch. Relative quality and performance bars
 still run after the primary baseline is measured.
 
+Model-specific optimization lanes can add
+`SMID_REQUIRE_FUSED_MATMUL_BIAS=1` to `runtime_env`. Before measurement, the
+benchmark then requires `/health` to report at least one compiled weighted
+MatMul+Bias fusion group. After measurement—and still before any baseline
+starts—it requires the corresponding successful-launch counter to have
+advanced. Missing, malformed, zero, or stalled telemetry fails the job closed.
+Keep this opt-in restricted to model families with learned projection biases;
+the runtime environment is part of the dedup identity.
+
 ## REST API surface (provider impl target)
 
 The vast.ai REST base is `https://console.vast.ai/api/v0/`. Auth via `Authorization: Bearer <API_KEY>` or `?api_key=`.

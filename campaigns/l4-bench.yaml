@@ -109,8 +109,9 @@ smid_git_sha:    "b63be5d"
 smid_model_key:  "artifacts/model-weights/a0/a0526090f4123f3e9c4bd5c6c5ad149db9c7a6cef9b5f89c8bec0057c740d24e"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
 # traffic and device residency avoids host round-trips. The activation-WMMA
-# opt-in is deliberately absent: the paid H100 trace produced repetitive
-# tokens and 0 MMLU under that lane. Matmul fusion is also absent because the
-# current fused epilogue accepts f32 weights only and cannot fire on this
-# bf16-weight configuration.
+# and fused-epilogue opt-ins remain deliberately absent: the paid H100 trace
+# produced repetitive tokens and 0 MMLU under the WMMA lane. The current
+# runtime supports BF16 fused MatMul+SiLU and MatMul+Bias, plus the
+# `SMID_REQUIRE_FUSED_MATMUL_BIAS=1` benchmark guard, but those flags stay off
+# here until the refreshed binary/model pair passes strict L1 CUDA validation.
 runtime_env: ["SMID_REQUIRE_CUDA=1", "SMID_REQUIRE_MODEL_ASSETS=1", "SMID_BF16_MATMUL=1", "SMID_DEVICE_ACTIVATIONS=1", "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"]

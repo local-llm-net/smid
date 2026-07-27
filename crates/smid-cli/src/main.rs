@@ -3485,6 +3485,7 @@ async fn cmd_bench(
     let protocol = benchmark_protocol_for_target(&target)?;
     let _ = parse_benchmark_baselines(&baselines, "__validation_only__")?;
     validate_mmlu_floor(min_smid_mmlu)?;
+    let require_fused_matmul_bias = parse_required_env_flag("SMID_REQUIRE_FUSED_MATMUL_BIAS")?;
 
     // Parse the .smid binary ONLY to extract the embedded model name (we
     // don't keep the 15+ GB of weights in memory — both this metadata probe
@@ -3531,16 +3532,42 @@ async fn cmd_bench(
     // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
     // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
     // baselines (now capped at 0.4 util) then fit alongside the resident engine.
-    if let Err(error) = wait_for_smid_health(port, std::time::Duration::from_secs(180), true).await
-    {
-        // Kill the child so its VRAM is released even if engine compilation
-        // stalled. Baselines must not run when Smid itself was not measured.
-        let _ = server_child.start_kill();
-        let _ = server_child.wait().await;
-        anyhow::bail!(
-            "Smid server health check failed ({error}); refusing baseline-only benchmark"
-        );
-    }
+    let initial_health =
+        match wait_for_smid_health(port, std::time::Duration::from_secs(180), true).await {
+            Ok(health) => health,
+            Err(error) => {
+                // Kill the child so its VRAM is released even if engine compilation
+                // stalled. Baselines must not run when Smid itself was not measured.
+                let _ = server_child.start_kill();
+                let _ = server_child.wait().await;
+                anyhow::bail!(
+                    "Smid server health check failed ({error}); refusing baseline-only benchmark"
+                );
+            }
+        };
+    let initial_fused_matmul_bias_launches = if require_fused_matmul_bias {
+        match validate_fused_matmul_bias_health(&initial_health) {
+            Ok(launches) => {
+                tracing::info!(
+                    groups = initial_health["fusion_plan"]["matmul_bias_groups"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    initial_launches = launches,
+                    "required fused MatMul+Bias benchmark contract is armed"
+                );
+                Some(launches)
+            }
+            Err(error) => {
+                let _ = server_child.start_kill();
+                let _ = server_child.wait().await;
+                anyhow::bail!(
+                    "Smid fusion health check failed before measurement ({error}); refusing baseline-only benchmark"
+                );
+            }
+        }
+    } else {
+        None
+    };
     tracing::info!("smid server healthy on :{port} (engine compiled, GPU-resident)");
 
     // Measure smid ALONE on the pristine GPU, then KILL THE CHILD PROCESS
@@ -3551,6 +3578,25 @@ async fn cmd_bench(
     // isolated: measure smid → kill child (frees VRAM) → measure baselines
     // on a smid-free card → assemble the report from smid's saved RunResult.
     let measured = smid_bench::run_smid_benchmark(port, &model_name, &workload, &protocol).await;
+    let fusion_health_result =
+        if let (Ok(_), Some(initial_launches)) = (&measured, initial_fused_matmul_bias_launches) {
+            match wait_for_smid_health(port, std::time::Duration::from_secs(5), true).await {
+            Ok(health) => {
+                validate_fused_matmul_bias_growth(initial_launches, &health).map(|final_launches| {
+                    tracing::info!(
+                        initial_launches,
+                        final_launches,
+                        "required fused MatMul+Bias launch counter advanced"
+                    );
+                })
+            }
+            Err(error) => Err(error.context(
+                "Smid fusion health became unavailable after an otherwise successful measurement",
+            )),
+        }
+        } else {
+            Ok(())
+        };
     // SIGKILL (not SIGTERM) the child: SIGTERM is ignored by a stalled
     // CUDA call (the same signal-ignored hang the L4 onstart hardened
     // against, commit 748dc63). `kill_on_drop=true` is the safety net
@@ -3565,6 +3611,7 @@ async fn cmd_bench(
     }
     let smid_pre_measured =
         measured.context("Smid measurement failed; refusing baseline-only benchmark")?;
+    fusion_health_result?;
     validate_smid_measurement(&smid_pre_measured, min_smid_mmlu)?;
     tracing::info!(
         "smid measured alone (throughput={:.2} tok/s, mmlu={:.2}); quality floor passed",
@@ -3648,11 +3695,47 @@ fn emit_benchmark_report(
     Ok(())
 }
 
+fn parse_required_env_flag(name: &str) -> Result<bool> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "0" => Ok(false),
+        Ok(value) if value == "1" => Ok(true),
+        Ok(value) => anyhow::bail!("{name} must be 0 or 1, got {value:?}"),
+        Err(error) => Err(error).with_context(|| format!("read {name}")),
+    }
+}
+
+fn validate_fused_matmul_bias_health(health: &serde_json::Value) -> Result<u64> {
+    let groups = health["fusion_plan"]["matmul_bias_groups"]
+        .as_u64()
+        .context("health.fusion_plan.matmul_bias_groups is missing or not an unsigned integer")?;
+    anyhow::ensure!(
+        groups > 0,
+        "compiled model has no weighted MatMul+Bias fusion groups"
+    );
+    health["cuda_launches"]["fused_matmul_bias"]
+        .as_u64()
+        .context("health.cuda_launches.fused_matmul_bias is missing or not an unsigned integer")
+}
+
+fn validate_fused_matmul_bias_growth(
+    initial_launches: u64,
+    health: &serde_json::Value,
+) -> Result<u64> {
+    let final_launches = validate_fused_matmul_bias_health(health)?;
+    anyhow::ensure!(
+        final_launches > initial_launches,
+        "fused MatMul+Bias launch counter did not advance during measurement \
+         (before={initial_launches}, after={final_launches})"
+    );
+    Ok(final_launches)
+}
+
 async fn wait_for_smid_health(
     port: u16,
     timeout: std::time::Duration,
     require_release_ready: bool,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/health");
     let start = std::time::Instant::now();
@@ -3679,7 +3762,7 @@ async fn wait_for_smid_health(
                                 && body["tokenizer_ready"] == true
                                 && body["chat_template_ready"] == true) =>
                     {
-                        return Ok(());
+                        return Ok(body);
                     }
                     Ok(body) => last_health = Some(body.to_string()),
                     Err(error) => last_health = Some(format!("invalid JSON: {error}")),
@@ -4634,8 +4717,57 @@ mod onstart_tests {
 mod bench_config_tests {
     use super::{
         benchmark_protocol_for_target, emit_benchmark_report, parse_benchmark_baselines,
-        parse_benchmark_workload, validate_mmlu_floor, validate_smid_measurement,
+        parse_benchmark_workload, validate_fused_matmul_bias_growth,
+        validate_fused_matmul_bias_health, validate_mmlu_floor, validate_smid_measurement,
     };
+
+    fn fusion_health(groups: u64, launches: u64) -> serde_json::Value {
+        serde_json::json!({
+            "fusion_plan": {
+                "matmul_bias_groups": groups,
+            },
+            "cuda_launches": {
+                "fused_matmul_bias": launches,
+            },
+        })
+    }
+
+    #[test]
+    fn fused_matmul_bias_acceptance_requires_static_topology_and_counter_growth() {
+        let before = fusion_health(84, 0);
+        assert_eq!(validate_fused_matmul_bias_health(&before).unwrap(), 0);
+
+        let after = fusion_health(84, 252);
+        assert_eq!(validate_fused_matmul_bias_growth(0, &after).unwrap(), 252);
+
+        let stalled = validate_fused_matmul_bias_growth(7, &fusion_health(84, 7))
+            .unwrap_err()
+            .to_string();
+        assert!(stalled.contains("did not advance"));
+        assert!(stalled.contains("before=7, after=7"));
+    }
+
+    #[test]
+    fn fused_matmul_bias_acceptance_fails_closed_on_missing_or_zero_telemetry() {
+        let zero_groups = validate_fused_matmul_bias_health(&fusion_health(0, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(zero_groups.contains("no weighted MatMul+Bias fusion groups"));
+
+        let missing_plan = validate_fused_matmul_bias_health(&serde_json::json!({
+            "cuda_launches": {"fused_matmul_bias": 1}
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(missing_plan.contains("matmul_bias_groups is missing"));
+
+        let missing_counter = validate_fused_matmul_bias_health(&serde_json::json!({
+            "fusion_plan": {"matmul_bias_groups": 1}
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(missing_counter.contains("fused_matmul_bias is missing"));
+    }
 
     #[test]
     fn benchmark_json_is_written_to_requested_path() {
