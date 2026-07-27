@@ -205,19 +205,89 @@ impl Activation {
     }
 }
 
-/// Allocate a device output without scheduling an eager zero-fill.
-///
-/// # Safety
-///
-/// Every element must be written by the following kernel or device copy before
-/// any host/device read. Capacity-style buffers such as the KV cache must stay
-/// zero-initialized instead.
-unsafe fn alloc_kernel_output(
-    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
-    len: usize,
-) -> Result<cudarc::driver::CudaSlice<f32>> {
-    // SAFETY: the caller owns the full-overwrite-before-read invariant.
-    Ok(unsafe { dev.alloc::<f32>(len)? })
+const DEFAULT_DEVICE_OUTPUT_POOL_BYTES: usize = 256 * 1024 * 1024;
+const DEVICE_OUTPUT_POOL_MAX_PER_SIZE: usize = 8;
+
+/// A bounded exact-size object cache. CUDA slices cannot safely masquerade as
+/// shorter logical tensors, so reuse is intentionally restricted to identical
+/// element counts. The byte ceiling bounds retained device memory; the
+/// per-size ceiling also bounds metadata for tiny tensors.
+#[derive(Debug)]
+struct ExactSizePool<T> {
+    bins: HashMap<usize, Vec<T>>,
+    cached_bytes: usize,
+    max_bytes: usize,
+    max_per_size: usize,
+}
+
+impl<T> ExactSizePool<T> {
+    fn new(max_bytes: usize, max_per_size: usize) -> Self {
+        Self {
+            bins: HashMap::new(),
+            cached_bytes: 0,
+            max_bytes,
+            max_per_size,
+        }
+    }
+
+    fn take(&mut self, key: usize, item_bytes: usize) -> Option<T> {
+        let bin = self.bins.get_mut(&key)?;
+        let item = bin.pop()?;
+        self.cached_bytes = self.cached_bytes.saturating_sub(item_bytes);
+        if bin.is_empty() {
+            self.bins.remove(&key);
+        }
+        Some(item)
+    }
+
+    fn put(&mut self, key: usize, item_bytes: usize, item: T) -> std::result::Result<(), T> {
+        let bin_len = self.bins.get(&key).map_or(0, Vec::len);
+        let fits = item_bytes <= self.max_bytes.saturating_sub(self.cached_bytes);
+        if !fits || bin_len >= self.max_per_size {
+            return Err(item);
+        }
+        self.bins.entry(key).or_default().push(item);
+        self.cached_bytes += item_bytes;
+        Ok(())
+    }
+}
+
+fn device_output_pool_limit_bytes() -> usize {
+    let Ok(value) = std::env::var("SMID_DEVICE_OUTPUT_POOL_BYTES") else {
+        return DEFAULT_DEVICE_OUTPUT_POOL_BYTES;
+    };
+    match value.parse::<usize>() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(
+                value,
+                %error,
+                default = DEFAULT_DEVICE_OUTPUT_POOL_BYTES,
+                "invalid SMID_DEVICE_OUTPUT_POOL_BYTES; using default"
+            );
+            DEFAULT_DEVICE_OUTPUT_POOL_BYTES
+        }
+    }
+}
+
+fn new_device_output_pool() -> std::sync::Mutex<ExactSizePool<cudarc::driver::CudaSlice<f32>>> {
+    std::sync::Mutex::new(ExactSizePool::new(
+        device_output_pool_limit_bytes(),
+        DEVICE_OUTPUT_POOL_MAX_PER_SIZE,
+    ))
+}
+
+/// Snapshot of the engine's transient device-output reuse cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceOutputPoolStats {
+    /// Maximum retained bytes. Zero disables caching without disabling CUDA.
+    pub limit_bytes: usize,
+    /// Bytes currently held in exact-size reuse bins.
+    pub cached_bytes: usize,
+    /// Driver allocations made after the cache missed.
+    pub allocations: u64,
+    /// Kernel outputs served from an existing exact-size slice.
+    pub reuses: u64,
 }
 
 const BATCHED_ATTN_META_WORDS: usize = 4;
@@ -514,7 +584,8 @@ fn release_consumed_tensors(
     liveness: &TensorLiveness,
     remaining_uses: &mut [usize],
     inputs: &[TensorId],
-) {
+) -> Vec<Activation> {
+    let mut released = Vec::new();
     for input in inputs {
         let slot = liveness
             .slot_by_tensor
@@ -527,9 +598,12 @@ fn release_consumed_tensors(
         assert!(*remaining > 0, "tensor consumer count underflow");
         *remaining -= 1;
         if *remaining == 0 {
-            tensors.remove(input);
+            if let Some(activation) = tensors.remove(input) {
+                released.push(activation);
+            }
         }
     }
+    released
 }
 
 /// Compiled model ready for execution.
@@ -575,9 +649,8 @@ pub struct Engine {
     /// matmuls whose IR n, k are both multiples of 16. Registered
     /// alongside the naive bf16-weight kernel; the dispatch in
     /// `exec_weighted_matmul_dev` picks this variant at launch time
-    /// when the runtime `m` is also a multiple of 16 and `>= 16`.
-    /// Falls through to the naive kernel for decode (m=1) and any
-    /// non-aligned batch size.
+    /// for every positive runtime `m`; the kernel zero-fills partial A
+    /// tiles and masks partial output-tile stores.
     tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
     /// Per-Norm-node device-resident gamma (RMSNorm scale), uploaded once at
     /// compile time so the device Norm kernel never re-copies it per step.
@@ -591,6 +664,13 @@ pub struct Engine {
     /// `None` when there's no RoPE op / no CUDA device — device attention
     /// then falls back to the host cache path.
     device_kv_capacity_rows: Option<u32>,
+    /// Exact-size transient output slices retained after graph liveness proves
+    /// that no activation still references them.
+    device_output_pool: std::sync::Mutex<ExactSizePool<cudarc::driver::CudaSlice<f32>>>,
+    /// Driver allocations made after a transient-output cache miss.
+    device_output_allocations: std::sync::atomic::AtomicU64,
+    /// Transient outputs served from the exact-size cache.
+    device_output_reuses: std::sync::atomic::AtomicU64,
     /// Successful WMMA launches by this engine instance.
     tensorcore_launches: std::sync::atomic::AtomicU64,
     /// Successful multi-node fused launches by this engine instance.
@@ -611,6 +691,88 @@ pub enum ExecutionTarget {
 }
 
 impl Engine {
+    /// Allocate a transient output without an eager zero-fill, first checking
+    /// the engine's exact-size reuse cache.
+    ///
+    /// # Safety
+    ///
+    /// Every element must be written by the following kernel or device copy
+    /// before any read. Capacity-style buffers such as KV caches must remain
+    /// zero-initialized and must not use this path.
+    unsafe fn alloc_kernel_output(
+        &self,
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+        len: usize,
+    ) -> Result<cudarc::driver::CudaSlice<f32>> {
+        let item_bytes = len.saturating_mul(std::mem::size_of::<f32>());
+        let cached = {
+            let mut pool = self
+                .device_output_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.take(len, item_bytes)
+        };
+        if let Some(slice) = cached {
+            self.device_output_reuses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(slice);
+        }
+
+        // SAFETY: the caller owns the full-overwrite-before-read invariant.
+        let slice = unsafe { dev.alloc::<f32>(len)? };
+        self.device_output_allocations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(slice)
+    }
+
+    fn cache_device_output(&self, slice: cudarc::driver::CudaSlice<f32>) {
+        let len = slice.len();
+        let item_bytes = len.saturating_mul(std::mem::size_of::<f32>());
+        let rejected = {
+            let mut pool = self
+                .device_output_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.put(len, item_bytes, slice).err()
+        };
+        // A rejected CudaSlice may enqueue a driver free. Drop it after
+        // releasing the cache mutex so unrelated inference threads can keep
+        // renting retained buffers.
+        drop(rejected);
+    }
+
+    fn recycle_device_activation(&self, activation: Activation) {
+        if let Activation::Device(slice) = activation {
+            if let Ok(slice) = std::sync::Arc::try_unwrap(slice) {
+                self.cache_device_output(slice);
+            }
+        }
+    }
+
+    fn recycle_device_activations(&self, activations: impl IntoIterator<Item = Activation>) {
+        for activation in activations {
+            self.recycle_device_activation(activation);
+        }
+    }
+
+    fn activation_into_host_and_recycle(
+        &self,
+        activation: Activation,
+        dev: Option<&std::sync::Arc<cudarc::driver::CudaDevice>>,
+    ) -> Result<Vec<f32>> {
+        match activation {
+            Activation::Host(values) => Ok(values),
+            Activation::Device(slice) => {
+                let dev = dev.context("device activation has no CUDA device")?;
+                let values = dev.dtoh_sync_copy(slice.as_ref())?;
+                if let Ok(slice) = std::sync::Arc::try_unwrap(slice) {
+                    self.cache_device_output(slice);
+                }
+                Ok(values)
+            }
+        }
+    }
+
     /// Compiled execution target (CUDA vs CPU).
     pub fn target(&self) -> ExecutionTarget {
         self.target
@@ -619,6 +781,24 @@ impl Engine {
     /// Native or explicitly overridden CUDA architecture used by the JIT.
     pub fn cuda_arch(&self) -> Option<&str> {
         self.cuda_arch.as_deref()
+    }
+
+    /// Current transient device-output cache utilization and lifetime counters.
+    pub fn device_output_pool_stats(&self) -> DeviceOutputPoolStats {
+        let pool = self
+            .device_output_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        DeviceOutputPoolStats {
+            limit_bytes: pool.max_bytes,
+            cached_bytes: pool.cached_bytes,
+            allocations: self
+                .device_output_allocations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reuses: self
+                .device_output_reuses
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     /// Maximum token position supported by the model's rotary
@@ -1234,6 +1414,9 @@ impl Engine {
             device_norm_gamma,
             device_bias,
             device_kv_capacity_rows,
+            device_output_pool: new_device_output_pool(),
+            device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+            device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -1281,7 +1464,7 @@ impl Engine {
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
         // SAFETY: every logical output is written by the MatMul launch below.
-        let mut c_dev = unsafe { alloc_kernel_output(dev, m * n)? };
+        let mut c_dev = unsafe { self.alloc_kernel_output(dev, m * n)? };
         // bf16 path takes precedence: if this node was promoted at
         // compile time, only `device_weights_bf16` has its W. The
         // emitted kernel expects a `__nv_bfloat16*` for the weight
@@ -1393,7 +1576,9 @@ impl Engine {
         if dev_act {
             Ok(Activation::Device(std::sync::Arc::new(c_dev)))
         } else {
-            Ok(Activation::Host(dev.dtoh_sync_copy(&c_dev)?))
+            let host = dev.dtoh_sync_copy(&c_dev)?;
+            self.cache_device_output(c_dev);
+            Ok(Activation::Host(host))
         }
     }
 
@@ -1503,7 +1688,7 @@ impl Engine {
         // The fused WMMA kernel masks its shared-memory tile store to logical
         // rows, so scalar and aligned paths both write exactly m*n elements.
         // SAFETY: the selected fused kernel fully writes this allocation.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, m * n)? };
+        let mut out_dev = unsafe { self.alloc_kernel_output(dev, m * n)? };
         use cudarc::driver::LaunchAsync;
         // First-fire marker: easier to grep in the onstart log (when it
         // uploads) than reverse-engineering kernel counts. info once per
@@ -1631,7 +1816,7 @@ impl Engine {
         let n = a.len();
         let rows = (n / norm_size.max(1)).max(1);
         // SAFETY: RMSNorm writes every element in every launched row.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, n)? };
+        let mut out_dev = unsafe { self.alloc_kernel_output(dev, n)? };
         let block_x = (norm_size as u32).clamp(1, 256);
         // The kernel uses `extern __shared__ float warp_sums[]` for
         // the cross-warp reduction. Size = num_warps * sizeof(float).
@@ -1682,7 +1867,7 @@ impl Engine {
         let a_ref = a_dev.as_ref();
         let rows = (nelem / dim.max(1)).max(1);
         // SAFETY: the row grid and per-row loops cover every element.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, nelem)? };
+        let mut out_dev = unsafe { self.alloc_kernel_output(dev, nelem)? };
         let block_x = (dim as u32).clamp(1, 256);
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
@@ -1727,7 +1912,7 @@ impl Engine {
 
         let input_dev = input.device_arc(dev)?;
         // SAFETY: thread zero in each row block writes its output index.
-        let mut output = unsafe { alloc_kernel_output(dev, rows)? };
+        let mut output = unsafe { self.alloc_kernel_output(dev, rows)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
@@ -1746,7 +1931,9 @@ impl Engine {
                 ),
             )?;
         }
-        Ok(Activation::Host(dev.dtoh_sync_copy(&output)?))
+        let host = dev.dtoh_sync_copy(&output)?;
+        self.cache_device_output(output);
+        Ok(Activation::Host(host))
     }
 
     /// Device Elementwise (unary or binary). Kernel signatures:
@@ -1777,7 +1964,7 @@ impl Engine {
         let a_ref = a_dev.as_ref();
         let n = a.len();
         // SAFETY: the elementwise grid writes every index below n.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, n)? };
+        let mut out_dev = unsafe { self.alloc_kernel_output(dev, n)? };
         let block = 256u32;
         let grid_x = (n as u32).div_ceil(block);
         let cfg = cudarc::driver::LaunchConfig {
@@ -1824,7 +2011,7 @@ impl Engine {
         let input_dev = input.device_arc(dev)?;
         let nelem = input.len();
         // SAFETY: the bias-add grid writes every index below nelem.
-        let mut output = unsafe { alloc_kernel_output(dev, nelem)? };
+        let mut output = unsafe { self.alloc_kernel_output(dev, nelem)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: ((nelem as u32).div_ceil(block), 1, 1),
@@ -1863,7 +2050,7 @@ impl Engine {
         let nelem = rows * output_dim;
         let input_dev = input.device_arc(dev)?;
         // SAFETY: the slice grid writes every output element.
-        let mut output = unsafe { alloc_kernel_output(dev, nelem)? };
+        let mut output = unsafe { self.alloc_kernel_output(dev, nelem)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: ((nelem as u32).div_ceil(block), 1, 1),
@@ -1909,7 +2096,7 @@ impl Engine {
             );
         }
         // SAFETY: RoPE writes every input/output index.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, n)? };
+        let mut out_dev = unsafe { self.alloc_kernel_output(dev, n)? };
         let block = 256u32;
         let grid_x = (n as u32).div_ceil(block);
         let cfg = cudarc::driver::LaunchConfig {
@@ -1969,7 +2156,7 @@ impl Engine {
         );
         let input = a.device_arc(dev)?;
         // SAFETY: the explicit-position RoPE grid writes every output index.
-        let mut output = unsafe { alloc_kernel_output(dev, a.len())? };
+        let mut output = unsafe { self.alloc_kernel_output(dev, a.len())? };
         let block = 256u32;
         let nelem = u32::try_from(a.len()).context("RoPE input exceeds CUDA u32 indexing")?;
         let row_size = u32::try_from(row_size).context("RoPE row exceeds CUDA u32 indexing")?;
@@ -2089,7 +2276,7 @@ impl Engine {
         // Attention: one block per (query row, Q head); block.x = head_dim.
         let out_elems = num_rows * (num_heads as usize) * (head_dim as usize);
         // SAFETY: one attention thread writes every output head dimension.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, out_elems)? };
+        let mut out_dev = unsafe { self.alloc_kernel_output(dev, out_elems)? };
         let attn_cfg = cudarc::driver::LaunchConfig {
             grid_dim: (num_heads, num_rows as u32, 1),
             block_dim: (head_dim, 1, 1),
@@ -2160,6 +2347,9 @@ impl Engine {
                 device_norm_gamma: HashMap::new(),
                 device_bias: HashMap::new(),
                 device_kv_capacity_rows: None,
+                device_output_pool: new_device_output_pool(),
+                device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+                device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                 tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2207,6 +2397,9 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    device_output_pool: new_device_output_pool(),
+                    device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+                    device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2232,6 +2425,9 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    device_output_pool: new_device_output_pool(),
+                    device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+                    device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2285,6 +2481,9 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    device_output_pool: new_device_output_pool(),
+                    device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+                    device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2320,6 +2519,9 @@ impl Engine {
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
+                    device_output_pool: new_device_output_pool(),
+                    device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+                    device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2394,6 +2596,9 @@ impl Engine {
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
+            device_output_pool: new_device_output_pool(),
+            device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+            device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2575,6 +2780,9 @@ impl Engine {
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
+            device_output_pool: new_device_output_pool(),
+            device_output_allocations: std::sync::atomic::AtomicU64::new(0),
+            device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2609,7 +2817,7 @@ impl Engine {
                     k,
                     device_activations(),
                 )?;
-                return out.into_host_vec(self._cuda_dev.as_ref());
+                return self.activation_into_host_and_recycle(out, self._cuda_dev.as_ref());
             }
         }
 
@@ -3472,15 +3680,18 @@ impl Engine {
                     // don't fire on the fused path.
                     observer(node.id, "MatMul", &last_out);
                     if stop_after.is_some_and(|target| group.nodes.contains(&target)) {
-                        return last_out.into_host_vec(dev);
+                        drop(outs);
+                        self.recycle_device_activations(tensors.into_values());
+                        return self.activation_into_host_and_recycle(last_out, dev);
                     }
                     for grouped_node in &nodes[idx..idx + group.nodes.len()] {
-                        release_consumed_tensors(
+                        let released = release_consumed_tensors(
                             &mut tensors,
                             &self.tensor_liveness,
                             &mut remaining_uses,
                             &grouped_node.inputs,
                         );
+                        self.recycle_device_activations(released);
                     }
                     if idx + group.nodes.len() == nodes.len() {
                         final_out = last_out;
@@ -4099,7 +4310,8 @@ impl Engine {
                                 let out_elems = n * rq;
                                 // SAFETY: the batched attention grid writes
                                 // every request/head/dimension output.
-                                let mut out_dev = unsafe { alloc_kernel_output(dev, out_elems)? };
+                                let mut out_dev =
+                                    unsafe { self.alloc_kernel_output(dev, out_elems)? };
 
                                 // Launch batched attention: grid (num_heads, N).
                                 let attn_cfg = cudarc::driver::LaunchConfig {
@@ -4121,12 +4333,7 @@ impl Engine {
                                 self.batched_attention_launches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                                if dev_act {
-                                    Activation::Device(std::sync::Arc::new(out_dev))
-                                } else {
-                                    let out = dev.dtoh_sync_copy(&out_dev)?;
-                                    Activation::Host(out)
-                                }
+                                self.finish_dev_matmul(dev, out_dev, dev_act)?
                             } else {
                                 // CPU fallback.
                                 let q_h = in0.host_view(dev)?;
@@ -4309,7 +4516,8 @@ impl Engine {
                                     .context("batched prefill attention output overflow")?;
                                 // SAFETY: every request row/head/dimension is
                                 // written by the ragged attention grid.
-                                let mut out_dev = unsafe { alloc_kernel_output(dev, out_elems)? };
+                                let mut out_dev =
+                                    unsafe { self.alloc_kernel_output(dev, out_elems)? };
                                 let max_rows = row_counts.iter().copied().max().unwrap_or(0);
                                 let attn_cfg = cudarc::driver::LaunchConfig {
                                     grid_dim: (
@@ -4334,11 +4542,7 @@ impl Engine {
                                 }
                                 self.batched_attention_launches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if dev_act {
-                                    Activation::Device(std::sync::Arc::new(out_dev))
-                                } else {
-                                    Activation::Host(dev.dtoh_sync_copy(&out_dev)?)
-                                }
+                                self.finish_dev_matmul(dev, out_dev, dev_act)?
                             } else {
                                 let q = in0.host_view(dev)?;
                                 let k = in1.host_view(dev)?;
@@ -4448,18 +4652,20 @@ impl Engine {
             }
             observer(node.id, label, &out);
             if stop_after == Some(node.id) {
-                return out.into_host_vec(dev);
+                self.recycle_device_activations(tensors.into_values());
+                return self.activation_into_host_and_recycle(out, dev);
             }
 
             for &tid in &node.outputs {
                 tensors.insert(tid, out.clone());
             }
-            release_consumed_tensors(
+            let released = release_consumed_tensors(
                 &mut tensors,
                 &self.tensor_liveness,
                 &mut remaining_uses,
                 &node.inputs,
             );
+            self.recycle_device_activations(released);
             if idx + 1 == nodes.len() {
                 final_out = out;
             }
@@ -4468,7 +4674,8 @@ impl Engine {
 
         // The public contract returns the final activation as a host
         // `Vec<f32>` — the flag-on exit dtoh point.
-        final_out.into_host_vec(dev)
+        self.recycle_device_activations(tensors.into_values());
+        self.activation_into_host_and_recycle(final_out, dev)
     }
 
     /// Execute a single MatMul node (GPU or CPU).
@@ -4499,7 +4706,7 @@ impl Engine {
             let a_ref = a_dev.as_ref();
             let b_ref = b_dev.as_ref();
             // SAFETY: the MatMul grid writes every output element.
-            let mut c_dev = unsafe { alloc_kernel_output(dev, m * n)? };
+            let mut c_dev = unsafe { self.alloc_kernel_output(dev, m * n)? };
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim: *grid,
                 block_dim: *block,
@@ -4542,7 +4749,7 @@ impl Engine {
             let a_dev = a.device_arc(dev)?;
             let a_ref = a_dev.as_ref();
             // SAFETY: the constant-folded MatMul grid writes every output.
-            let mut c_dev = unsafe { alloc_kernel_output(dev, m * n)? };
+            let mut c_dev = unsafe { self.alloc_kernel_output(dev, m * n)? };
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim: *grid,
                 block_dim: *block,
@@ -6157,16 +6364,21 @@ mod tests {
             (TensorId(1), Activation::Host(vec![1.0])),
             (TensorId(2), Activation::Host(vec![2.0])),
         ]);
-        release_consumed_tensors(&mut tensors, &liveness, &mut remaining, &[TensorId(0)]);
+        let released =
+            release_consumed_tensors(&mut tensors, &liveness, &mut remaining, &[TensorId(0)]);
+        assert_eq!(released.len(), 1);
         assert!(!tensors.contains_key(&TensorId(0)));
-        release_consumed_tensors(&mut tensors, &liveness, &mut remaining, &[TensorId(1)]);
+        let released =
+            release_consumed_tensors(&mut tensors, &liveness, &mut remaining, &[TensorId(1)]);
+        assert!(released.is_empty());
         assert!(tensors.contains_key(&TensorId(1)));
-        release_consumed_tensors(
+        let released = release_consumed_tensors(
             &mut tensors,
             &liveness,
             &mut remaining,
             &[TensorId(1), TensorId(2)],
         );
+        assert_eq!(released.len(), 2);
         assert!(!tensors.contains_key(&TensorId(1)));
         assert!(!tensors.contains_key(&TensorId(2)));
 
@@ -6179,6 +6391,42 @@ mod tests {
         let transformed = run_elementwise_unary_cpu(&residual, &ElementwiseExpr::Gelu);
         let expected = run_elementwise_cpu(&residual, &transformed, &ElementwiseExpr::Add);
         assert_eq!(output, expected);
+        let stats = engine.device_output_pool_stats();
+        assert_eq!(stats.limit_bytes, device_output_pool_limit_bytes());
+        assert_eq!(stats.cached_bytes, 0);
+        assert_eq!(stats.allocations, 0);
+        assert_eq!(stats.reuses, 0);
+    }
+
+    #[test]
+    fn exact_size_pool_reuses_only_matching_bounded_entries() {
+        let mut pool = ExactSizePool::new(32, 2);
+        assert_eq!(pool.put(4, 16, "first"), Ok(()));
+        assert_eq!(pool.put(4, 16, "second"), Ok(()));
+        assert_eq!(pool.cached_bytes, 32);
+
+        // Per-shape and total-byte ceilings both fail closed.
+        assert_eq!(pool.put(4, 16, "third"), Err("third"));
+        assert_eq!(pool.put(8, 32, "oversized-total"), Err("oversized-total"));
+        assert_eq!(pool.cached_bytes, 32);
+
+        // A different logical size cannot consume a cached slice.
+        assert_eq!(pool.take(8, 32), None);
+        assert_eq!(pool.cached_bytes, 32);
+        assert_eq!(pool.take(4, 16), Some("second"));
+        assert_eq!(pool.cached_bytes, 16);
+        assert_eq!(pool.take(4, 16), Some("first"));
+        assert_eq!(pool.cached_bytes, 0);
+        assert_eq!(pool.take(4, 16), None);
+        assert!(pool.bins.is_empty());
+    }
+
+    #[test]
+    fn zero_byte_pool_disables_retention() {
+        let mut pool = ExactSizePool::new(0, DEVICE_OUTPUT_POOL_MAX_PER_SIZE);
+        assert_eq!(pool.put(1, std::mem::size_of::<f32>(), 7), Err(7));
+        assert_eq!(pool.take(1, std::mem::size_of::<f32>()), None);
+        assert_eq!(pool.cached_bytes, 0);
     }
 
     #[test]

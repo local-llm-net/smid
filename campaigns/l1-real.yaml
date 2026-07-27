@@ -47,3 +47,4 @@ smid_binary_key: "artifacts/smid-binary/6d/6d03628ea94a16b54857f3a15a0a08b455126
 runtime_env:
   - "SMID_DEVICE_ACTIVATIONS=1"
   - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"

@@ -439,12 +439,22 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
         Some(crate::engine::ExecutionTarget::Cpu) => "cpu",
         None => "stub",
     };
+    let device_output_pool = state.engine.as_deref().map(|engine| {
+        let stats = engine.device_output_pool_stats();
+        json!({
+            "limit_bytes": stats.limit_bytes,
+            "cached_bytes": stats.cached_bytes,
+            "allocations": stats.allocations,
+            "reuses": stats.reuses,
+        })
+    });
     let mut payload = json!({
         "status": "ok",
         "model": state.model_id,
         "engine_ready": state.engine.is_some(),
         "execution_target": execution_target,
         "cuda_arch": state.engine.as_deref().and_then(Engine::cuda_arch),
+        "device_output_pool": device_output_pool,
         "kernel_count": state.engine.as_deref().map(Engine::num_kernels).unwrap_or(0),
         "tokenizer_ready": state.tokenizer.is_some(),
         "chat_template_ready": state.chat_format.has_template(),
@@ -1055,6 +1065,7 @@ mod tests {
         assert_eq!(health["engine_ready"], false);
         assert_eq!(health["execution_target"], "stub");
         assert_eq!(health["cuda_arch"], serde_json::Value::Null);
+        assert_eq!(health["device_output_pool"], serde_json::Value::Null);
         assert_eq!(health["tokenizer_ready"], false);
         assert_eq!(health["chat_template_ready"], false);
         assert_eq!(health["scheduler"]["queued_requests"], 2);
