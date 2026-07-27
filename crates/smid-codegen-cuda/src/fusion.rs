@@ -2,7 +2,7 @@
 //!
 //! Phase 1 fusion rules:
 //! - Elementwise → elementwise: always fuse.
-//! - MatMul → elementwise: fuse elementwise into matmul epilogue.
+//! - MatMul → unary elementwise: fuse elementwise into matmul epilogue.
 //! - MatMul → BiasAdd: fuse learned linear bias into the sole output store.
 //! - MatMul → MatMul: fuse when they share inputs (QKV projections).
 //!
@@ -193,9 +193,30 @@ fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
     matches!(
         (producer, consumer),
         (Op::Elementwise(_), Op::Elementwise(_))
-            | (Op::MatMul(_), Op::Elementwise(_))
-            | (Op::MatMul(_), Op::BiasAdd(_))
-    )
+    ) || is_executable_matmul_epilogue(producer, consumer)
+}
+
+/// Whether the runtime and specialized CUDA emitter can execute this weighted
+/// MatMul edge as one fused kernel.
+///
+/// Binary Add/Mul need a second epilogue operand that the runtime's typed
+/// MatMul launch ABI does not pass. Learned bias is executable only when its
+/// column dimension exactly matches the MatMul output width.
+pub fn is_executable_matmul_epilogue(producer: &Op, consumer: &Op) -> bool {
+    let Op::MatMul(matmul) = producer else {
+        return false;
+    };
+    if !matmul.b_is_weight {
+        return false;
+    }
+    match consumer {
+        Op::Elementwise(elementwise) => !matches!(
+            elementwise.expr,
+            smid_ir::ops::ElementwiseExpr::Add | smid_ir::ops::ElementwiseExpr::Mul
+        ),
+        Op::BiasAdd(bias) => bias.dim == matmul.n,
+        _ => false,
+    }
 }
 
 /// Finalize a fusion group: compute external inputs and outputs.
@@ -332,6 +353,17 @@ mod tests {
         }
     }
 
+    fn add_node(id: u32, lhs: u32, rhs: u32, output: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::Add,
+            }),
+            inputs: vec![TensorId(lhs), TensorId(rhs)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
     #[test]
     fn elementwise_chain_fuses() {
         let module = IrModule {
@@ -373,6 +405,35 @@ mod tests {
         assert_eq!(groups[0].inputs, vec![TensorId(0)]);
         assert_eq!(groups[0].outputs, vec![TensorId(2)]);
         assert!(groups[0].has_matmul);
+    }
+
+    #[test]
+    fn matmul_binary_elementwise_stays_separate() {
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(2)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![matmul_node(0, 0, 1), add_node(1, 1, 2, 3)],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].nodes, vec![NodeId(0)]);
+        assert_eq!(groups[1].nodes, vec![NodeId(1)]);
+    }
+
+    #[test]
+    fn matmul_mismatched_bias_stays_separate() {
+        let mut bias = bias_node(1, 1, 2);
+        let Op::BiasAdd(bias_add) = &mut bias.op else {
+            unreachable!()
+        };
+        bias_add.dim = 32;
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![matmul_node(0, 0, 1), bias],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 2);
     }
 
     #[test]

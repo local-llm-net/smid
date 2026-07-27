@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use cudarc::driver::DeviceSlice;
+use smid_codegen_cuda::fusion::is_executable_matmul_epilogue;
 use smid_ir::{ir::NodeId, ops::Op, IrModule, TensorId};
 
 /// A compiled kernel entry point.
@@ -543,10 +544,16 @@ fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanSt
         let head = module.nodes.iter().find(|node| node.id == group.nodes[0]);
         let tail = module.nodes.iter().find(|node| node.id == group.nodes[1]);
         match (head.map(|node| &node.op), tail.map(|node| &node.op)) {
-            (Some(Op::MatMul(matmul)), Some(Op::Elementwise(_))) if matmul.b_is_weight => {
+            (Some(head_op), Some(tail_op))
+                if is_executable_matmul_epilogue(head_op, tail_op)
+                    && matches!(tail_op, Op::Elementwise(_)) =>
+            {
                 stats.matmul_elementwise_groups += 1
             }
-            (Some(Op::MatMul(matmul)), Some(Op::BiasAdd(_))) if matmul.b_is_weight => {
+            (Some(head_op), Some(tail_op))
+                if is_executable_matmul_epilogue(head_op, tail_op)
+                    && matches!(tail_op, Op::BiasAdd(_)) =>
+            {
                 stats.matmul_bias_groups += 1
             }
             _ => {}
@@ -1646,7 +1653,7 @@ impl Engine {
         tensors: &HashMap<TensorId, Activation>,
         dev_act: bool,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
-        use smid_ir::ops::{ElementwiseExpr, Op};
+        use smid_ir::ops::Op;
         // Only the 2-node MatMul -> pointwise-epilogue shapes.
         if group.nodes.len() != 2 {
             return Ok(None);
@@ -1670,24 +1677,14 @@ impl Engine {
             Op::MatMul(mm) => mm,
             _ => return Ok(None),
         };
+        if !is_executable_matmul_epilogue(&head_node.op, &epi_node.op) {
+            return Ok(None);
+        }
         let (elementwise, bias) = match &epi_node.op {
             Op::Elementwise(elementwise) => (Some(elementwise), None),
-            Op::BiasAdd(bias) if bias.dim == mm.n => (None, Some(bias)),
+            Op::BiasAdd(bias) => (None, Some(bias)),
             _ => return Ok(None),
         };
-        // Binary epilogue needs a second input we don't thread through the
-        // fused kernel here; the matmul must be a weighted projection.
-        if elementwise.is_some_and(|elementwise| {
-            matches!(
-                elementwise.expr,
-                ElementwiseExpr::Add | ElementwiseExpr::Mul
-            )
-        }) {
-            return Ok(None);
-        }
-        if !mm.b_is_weight {
-            return Ok(None);
-        }
         let w_f32 = self.device_weights.get(&head_node.id);
         let w_bf16 = self.device_weights_bf16.get(&head_node.id);
         if w_f32.is_none() && w_bf16.is_none() {
@@ -6492,6 +6489,48 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 matmul_elementwise_groups: 1,
+                matmul_bias_groups: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn fusion_plan_excludes_binary_matmul_epilogue() {
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(2)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 16,
+                        k: 16,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("gate_proj.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Add,
+                    }),
+                    inputs: vec![TensorId(1), TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let index = build_fusion_index(&module);
+        assert_eq!(
+            summarize_fusion_plan(&module, &index),
+            FusionPlanStats {
+                multi_node_groups: 0,
+                matmul_elementwise_groups: 0,
                 matmul_bias_groups: 0,
             }
         );
