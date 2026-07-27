@@ -28,3 +28,7 @@ criterion = { workspace = true }
 
 [lib]
 name = "smid_bench"
+
+[[bench]]
+name = "scheduler_admission"
+harness = false
