@@ -318,6 +318,61 @@ pub fn build_fusion_index(module: &IrModule) -> FusionIndex {
     }
 }
 
+/// Compact graph-liveness metadata. Tensor IDs are not assumed dense: the
+/// immutable map resolves each ID to a compact slot, while each forward pass
+/// clones only the small count vector.
+#[derive(Debug)]
+struct TensorLiveness {
+    slot_by_tensor: HashMap<TensorId, usize>,
+    consumer_counts: Vec<usize>,
+}
+
+fn build_tensor_liveness(module: &IrModule) -> TensorLiveness {
+    let mut slot_by_tensor = HashMap::new();
+    let mut consumer_counts = Vec::new();
+    for node in &module.nodes {
+        for &input in &node.inputs {
+            let slot = match slot_by_tensor.get(&input).copied() {
+                Some(slot) => slot,
+                None => {
+                    let slot = consumer_counts.len();
+                    slot_by_tensor.insert(input, slot);
+                    consumer_counts.push(0);
+                    slot
+                }
+            };
+            consumer_counts[slot] += 1;
+        }
+    }
+    TensorLiveness {
+        slot_by_tensor,
+        consumer_counts,
+    }
+}
+
+fn release_consumed_tensors(
+    tensors: &mut HashMap<TensorId, Activation>,
+    liveness: &TensorLiveness,
+    remaining_uses: &mut [usize],
+    inputs: &[TensorId],
+) {
+    for input in inputs {
+        let slot = liveness
+            .slot_by_tensor
+            .get(input)
+            .copied()
+            .expect("every node input has a precomputed liveness slot");
+        let remaining = remaining_uses
+            .get_mut(slot)
+            .expect("every node input has a precomputed consumer count");
+        assert!(*remaining > 0, "tensor consumer count underflow");
+        *remaining -= 1;
+        if *remaining == 0 {
+            tensors.remove(input);
+        }
+    }
+}
+
 /// Compiled model ready for execution.
 pub struct Engine {
     /// Original IR module.
@@ -328,6 +383,9 @@ pub struct Engine {
     /// index in every decode step repeated graph walks and hash allocations
     /// even when fusion was disabled.
     fusion_index: FusionIndex,
+    /// Immutable graph input-edge counts used for per-pass activation
+    /// reclamation.
+    tensor_liveness: TensorLiveness,
     /// Compiled kernel per node.
     kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
     /// Whether this engine targets GPU (CUDA) or CPU.
@@ -885,6 +943,7 @@ impl Engine {
         Ok(Self {
             module: module.clone(),
             fusion_index,
+            tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
             _cpu_lib: None,
@@ -1802,6 +1861,7 @@ impl Engine {
             return Ok(Self {
                 module: module.clone(),
                 fusion_index: build_fusion_index(module),
+                tensor_liveness: build_tensor_liveness(module),
                 kernels: HashMap::new(),
                 target: ExecutionTarget::Cpu,
                 _cpu_lib: None,
@@ -1844,6 +1904,7 @@ impl Engine {
                 Ok(Self {
                     module: module.clone(),
                     fusion_index: build_fusion_index(module),
+                    tensor_liveness: build_tensor_liveness(module),
                     kernels,
                     target: ExecutionTarget::Cpu,
                     _cpu_lib: Some(lib),
@@ -1864,6 +1925,7 @@ impl Engine {
                 Ok(Self {
                     module: module.clone(),
                     fusion_index: build_fusion_index(module),
+                    tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cpu,
                     _cpu_lib: None,
@@ -1912,6 +1974,7 @@ impl Engine {
                 return Ok(Self {
                     module: module.clone(),
                     fusion_index: build_fusion_index(module),
+                    tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
                     _cpu_lib: None,
@@ -1942,6 +2005,7 @@ impl Engine {
                 return Ok(Self {
                     module: module.clone(),
                     fusion_index: build_fusion_index(module),
+                    tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
                     _cpu_lib: None,
@@ -1998,6 +2062,7 @@ impl Engine {
         Ok(Self {
             module: module.clone(),
             fusion_index,
+            tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
             _cpu_lib: None,
@@ -2174,6 +2239,7 @@ impl Engine {
         Ok(Self {
             module: module.clone(),
             fusion_index: build_fusion_index(module),
+            tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cpu,
             _cpu_lib: Some(lib),
@@ -2634,6 +2700,7 @@ impl Engine {
         for (&tid, data) in inputs {
             tensors.insert(tid, Activation::Host(data.clone()));
         }
+        let mut remaining_uses = self.tensor_liveness.consumer_counts.clone();
 
         // Prefill row count: the engine accepts a single token id per step
         // during decode (len=1) and N token ids during prefill (len=N). The
@@ -2684,7 +2751,17 @@ impl Engine {
                     // are never materialised, so their per-node observers
                     // don't fire on the fused path.
                     observer(node.id, "MatMul", &last_out);
-                    final_out = last_out;
+                    for grouped_node in &nodes[idx..idx + group.nodes.len()] {
+                        release_consumed_tensors(
+                            &mut tensors,
+                            &self.tensor_liveness,
+                            &mut remaining_uses,
+                            &grouped_node.inputs,
+                        );
+                    }
+                    if idx + group.nodes.len() == nodes.len() {
+                        final_out = last_out;
+                    }
                     idx += group.nodes.len();
                     continue;
                 }
@@ -3415,7 +3492,15 @@ impl Engine {
             for &tid in &node.outputs {
                 tensors.insert(tid, out.clone());
             }
-            final_out = out;
+            release_consumed_tensors(
+                &mut tensors,
+                &self.tensor_liveness,
+                &mut remaining_uses,
+                &node.inputs,
+            );
+            if idx + 1 == nodes.len() {
+                final_out = out;
+            }
             idx += 1;
         }
 
@@ -4741,6 +4826,73 @@ mod tests {
         assert!(idx.head_to_group.is_empty());
         assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(1)));
+    }
+
+    #[test]
+    fn tensor_liveness_preserves_fanout_until_last_consumer() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Gelu,
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Add,
+                    }),
+                    inputs: vec![TensorId(1), TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let liveness = build_tensor_liveness(&module);
+        let mut remaining = liveness.consumer_counts.clone();
+        assert_eq!(remaining[liveness.slot_by_tensor[&TensorId(0)]], 1);
+        assert_eq!(remaining[liveness.slot_by_tensor[&TensorId(1)]], 2);
+        assert_eq!(remaining[liveness.slot_by_tensor[&TensorId(2)]], 1);
+
+        let mut tensors = HashMap::from([
+            (TensorId(0), Activation::Host(vec![0.0])),
+            (TensorId(1), Activation::Host(vec![1.0])),
+            (TensorId(2), Activation::Host(vec![2.0])),
+        ]);
+        release_consumed_tensors(&mut tensors, &liveness, &mut remaining, &[TensorId(0)]);
+        assert!(!tensors.contains_key(&TensorId(0)));
+        release_consumed_tensors(&mut tensors, &liveness, &mut remaining, &[TensorId(1)]);
+        assert!(tensors.contains_key(&TensorId(1)));
+        release_consumed_tensors(
+            &mut tensors,
+            &liveness,
+            &mut remaining,
+            &[TensorId(1), TensorId(2)],
+        );
+        assert!(!tensors.contains_key(&TensorId(1)));
+        assert!(!tensors.contains_key(&TensorId(2)));
+
+        let input = vec![-1.0, 0.5, 2.0];
+        let engine = Engine::compile_cpu_fallback(&module).unwrap();
+        let output = engine
+            .run_module(&HashMap::from([(TensorId(0), input.clone())]))
+            .unwrap();
+        let residual = run_elementwise_unary_cpu(&input, &ElementwiseExpr::Silu);
+        let transformed = run_elementwise_unary_cpu(&residual, &ElementwiseExpr::Gelu);
+        let expected = run_elementwise_cpu(&residual, &transformed, &ElementwiseExpr::Add);
+        assert_eq!(output, expected);
     }
 
     #[test]
