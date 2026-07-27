@@ -5406,6 +5406,12 @@ fn validate_rope_scaling(scaling: &RopeScaling, head_dim: usize) -> Result<()> {
                 "Llama3 RoPE factors must be finite and greater than zero"
             );
         }
+        RopeScaling::Linear(linear) => {
+            anyhow::ensure!(
+                linear.factor.is_finite() && linear.factor >= 1.0,
+                "linear RoPE factor must be finite and at least one"
+            );
+        }
     }
     Ok(())
 }
@@ -5422,6 +5428,7 @@ fn rope_pair_parameters(scaling: &RopeScaling, pair: usize, use_long: bool) -> (
             longrope.attention_factor,
         ),
         RopeScaling::Llama3(llama3) => (llama3.factors[pair], 1.0),
+        RopeScaling::Linear(linear) => (linear.factor, 1.0),
     }
 }
 
@@ -6172,6 +6179,24 @@ mod tests {
             assert!((actual - expected).abs() < 1e-6);
         }
         assert!(!rope_uses_long(&scaling, u32::MAX));
+    }
+
+    #[test]
+    fn linear_rope_uniformly_divides_every_inverse_frequency() {
+        let scaling = RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor: 4.0 });
+        let input = [1.0, 2.0, 3.0, 4.0];
+        let output = run_rope_cpu(&input, 4, 2, 100.0, &scaling, false);
+        let (sin0, cos0) = 0.5f32.sin_cos();
+        let (sin1, cos1) = 0.05f32.sin_cos();
+        let expected = [
+            input[0] * cos0 - input[2] * sin0,
+            input[1] * cos1 - input[3] * sin1,
+            input[2] * cos0 + input[0] * sin0,
+            input[3] * cos1 + input[1] * sin1,
+        ];
+        for (actual, expected) in output.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
     }
 
     #[test]

@@ -4,8 +4,8 @@ use smid_ir::{
     ir::{IrModule, Node, NodeId},
     ops::{
         Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, LastDimSlice,
-        Llama3RopeScaling, LongRopeScaling, MatMul, Norm, Op, Reduce, ReduceOp, RopeScaling,
-        RotaryPositionEmbedding,
+        LinearRopeScaling, Llama3RopeScaling, LongRopeScaling, MatMul, Norm, Op, Reduce, ReduceOp,
+        RopeScaling, RotaryPositionEmbedding,
     },
     TensorId,
 };
@@ -23,7 +23,7 @@ pub enum Architecture {
     Qwen,
     /// Phi-family (Phi 3).
     Phi,
-    /// Gemma-family (Gemma 2).
+    /// Gemma-family (Gemma 2 and text-only Gemma 3).
     Gemma,
     /// DeepSeek dense path (MoE is out of scope).
     DeepSeek,
@@ -55,6 +55,8 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     /// Mistral: sliding window attention size (0 = full attention).
     pub sliding_window: u32,
+    /// Gemma: every Nth layer is full attention; zero disables the policy.
+    pub full_attention_interval: u32,
     /// Scale applied to Q·K attention scores before softmax.
     pub attention_score_scale: f32,
     /// Optional tanh cap applied to scaled attention logits (`0` = disabled).
@@ -64,12 +66,16 @@ pub struct ModelConfig {
     /// Whether Q/K/V linear projections include learned bias vectors.
     pub attention_bias: bool,
     /// Whether Q and K projections are RMS-normalized independently per
-    /// attention head before RoPE (dense Qwen 3).
+    /// attention head before RoPE (dense Qwen 3 and Gemma 3 text).
     pub attention_qk_norm: bool,
     /// Qwen: RoPE theta base.
     pub rope_theta: f32,
     /// Optional checkpoint-defined RoPE frequency scaling.
     pub rope_scaling: RopeScaling,
+    /// Optional RoPE theta used on full-attention layers.
+    pub full_attention_rope_theta: Option<f32>,
+    /// RoPE scaling used on full-attention layers.
+    pub full_attention_rope_scaling: RopeScaling,
     /// When true, the LM head shares weights with the token embedding
     /// table (Llama-3 doesn't, SmolLM2/Phi/Gemma do). At weight-load
     /// time the IR builder rewrites the LM-head MatMul to point at
@@ -167,6 +173,16 @@ fn parse_rope_scaling(
         return Err(ModelConfigError::UnsupportedConfig {
             feature: "Phi RoPE scaling has conflicting `rope_type` and `type` values".into(),
         });
+    }
+    if architecture == Architecture::Gemma && rope_type == "linear" {
+        let factor = object
+            .get("factor")
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                feature: "linear RoPE requires finite numeric `factor` of at least one".into(),
+            })? as f32;
+        return Ok(RopeScaling::Linear(LinearRopeScaling { factor }));
     }
     if architecture == Architecture::Llama && rope_type == "llama3" {
         let number = |name: &'static str| -> Result<f64, ModelConfigError> {
@@ -336,6 +352,50 @@ fn parse_rope_scaling(
     }))
 }
 
+fn parse_gemma3_rope_entry(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<(f32, RopeScaling), ModelConfigError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+            feature: format!("Gemma 3 `{label}` rope_parameters must be an object"),
+        })?;
+    let theta = object
+        .get("rope_theta")
+        .and_then(|value| value.as_f64())
+        .map(|value| value as f32)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+            feature: format!("Gemma 3 `{label}` RoPE requires positive finite `rope_theta`"),
+        })?;
+    let rope_type = object
+        .get("rope_type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("default");
+    let scaling = match rope_type {
+        "default" => RopeScaling::None,
+        "linear" if label == "full_attention" => {
+            let factor = object
+                .get("factor")
+                .and_then(|value| value.as_f64())
+                .map(|value| value as f32)
+                .filter(|value| value.is_finite() && *value >= 1.0)
+                .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                    feature: "Gemma 3 full-attention linear RoPE requires factor of at least one"
+                        .into(),
+                })?;
+            RopeScaling::Linear(LinearRopeScaling { factor })
+        }
+        other => {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: format!("Gemma 3 `{label}` RoPE type `{other}`"),
+            });
+        }
+    };
+    Ok((theta, scaling))
+}
+
 impl ModelConfig {
     /// Infer config from checkpoint metadata and optional config.json.
     pub fn from_meta(
@@ -347,13 +407,14 @@ impl ModelConfig {
         let model_type = config_json
             .and_then(|config| config.get("model_type"))
             .and_then(|value| value.as_str());
-        let attention_qk_norm = model_type == Some("qwen3");
+        let is_gemma3 = model_type == Some("gemma3_text");
+        let attention_qk_norm = model_type == Some("qwen3") || is_gemma3;
         let architecture = match model_type {
             Some("mistral") => Architecture::Mistral,
             Some("qwen2" | "qwen2_5" | "qwen3") => Architecture::Qwen,
             Some("llama") => Architecture::Llama,
             Some("phi3") => Architecture::Phi,
-            Some("gemma2") => Architecture::Gemma,
+            Some("gemma2" | "gemma3_text") => Architecture::Gemma,
             Some("deepseek") => Architecture::DeepSeek,
             Some(model_type) => {
                 return Err(ModelConfigError::UnsupportedModelType {
@@ -506,6 +567,22 @@ impl ModelConfig {
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
             .unwrap_or(0);
+        let full_attention_interval = if is_gemma3 {
+            config_json
+                .and_then(|config| {
+                    config
+                        .get("sliding_window_pattern")
+                        .or_else(|| config.get("_sliding_window_pattern"))
+                })
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value > 0)
+                .unwrap_or(6)
+        } else if architecture == Architecture::Gemma {
+            2
+        } else {
+            0
+        };
 
         let query_pre_attn_scalar = config_json
             .and_then(|c| c.get("query_pre_attn_scalar"))
@@ -547,7 +624,7 @@ impl ModelConfig {
             if activation != "gelu_pytorch_tanh" {
                 return Err(ModelConfigError::UnsupportedConfig {
                     feature: format!(
-                        "Gemma 2 hidden activation `{activation}` (expected gelu_pytorch_tanh)"
+                        "Gemma hidden activation `{activation}` (expected gelu_pytorch_tanh)"
                     ),
                 });
             }
@@ -557,7 +634,7 @@ impl ModelConfig {
                 .unwrap_or(false)
             {
                 return Err(ModelConfigError::UnsupportedConfig {
-                    feature: "Gemma 2 bidirectional attention".into(),
+                    feature: "Gemma bidirectional attention".into(),
                 });
             }
             if let Some(layer_types) = config_json
@@ -567,15 +644,15 @@ impl ModelConfig {
                 let canonical = layer_types.len() == num_layers as usize
                     && layer_types.iter().enumerate().all(|(index, value)| {
                         value.as_str()
-                            == Some(if index % 2 == 0 {
-                                "sliding_attention"
-                            } else {
+                            == Some(if (index + 1) % full_attention_interval as usize == 0 {
                                 "full_attention"
+                            } else {
+                                "sliding_attention"
                             })
                     });
                 if !canonical {
                     return Err(ModelConfigError::UnsupportedConfig {
-                        feature: "non-canonical Gemma 2 layer_types policy".into(),
+                        feature: "non-canonical Gemma layer_types policy".into(),
                     });
                 }
             }
@@ -652,12 +729,12 @@ impl ModelConfig {
         let attention_bias =
             architecture == Architecture::Qwen && !attention_qk_norm && declared_attention_bias;
 
-        let rope_theta = config_json
+        let declared_rope_theta = config_json
             .and_then(|c| c.get("rope_theta"))
             .and_then(|v| v.as_f64())
             .map(|v| v as f32)
-            .unwrap_or(10000.0);
-        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            .unwrap_or(if is_gemma3 { 1_000_000.0 } else { 10_000.0 });
+        if !declared_rope_theta.is_finite() || declared_rope_theta <= 0.0 {
             return Err(ModelConfigError::UnsupportedConfig {
                 feature: "rope_theta must be finite and greater than zero".into(),
             });
@@ -673,13 +750,76 @@ impl ModelConfig {
                 feature: "max_position_embeddings must be greater than zero".into(),
             });
         }
-        let rope_scaling = parse_rope_scaling(
+        let declared_rope_scaling = parse_rope_scaling(
             architecture,
             config_json,
             head_dim,
             max_position_embeddings,
-            rope_theta,
+            declared_rope_theta,
         )?;
+        let (rope_theta, rope_scaling, full_attention_rope_theta, full_attention_rope_scaling) =
+            if is_gemma3 {
+                let legacy_local_theta = config_json
+                    .and_then(|config| config.get("rope_local_base_freq"))
+                    .and_then(|value| value.as_f64())
+                    .map(|value| value as f32)
+                    .unwrap_or(10_000.0);
+                if !legacy_local_theta.is_finite() || legacy_local_theta <= 0.0 {
+                    return Err(ModelConfigError::UnsupportedConfig {
+                        feature: "Gemma 3 rope_local_base_freq must be positive and finite".into(),
+                    });
+                }
+                if let Some(parameters) = config_json
+                    .and_then(|config| config.get("rope_parameters"))
+                    .filter(|value| !value.is_null())
+                {
+                    if !matches!(declared_rope_scaling, RopeScaling::None) {
+                        return Err(ModelConfigError::UnsupportedConfig {
+                            feature:
+                                "Gemma 3 cannot combine rope_parameters with legacy rope_scaling"
+                                    .into(),
+                        });
+                    }
+                    let object = parameters.as_object().ok_or_else(|| {
+                        ModelConfigError::UnsupportedConfig {
+                            feature: "Gemma 3 rope_parameters must map layer types".into(),
+                        }
+                    })?;
+                    let (local_theta, local_scaling) = parse_gemma3_rope_entry(
+                        object.get("sliding_attention").ok_or_else(|| {
+                            ModelConfigError::UnsupportedConfig {
+                                feature: "Gemma 3 rope_parameters is missing `sliding_attention`"
+                                    .into(),
+                            }
+                        })?,
+                        "sliding_attention",
+                    )?;
+                    let (full_theta, full_scaling) = parse_gemma3_rope_entry(
+                        object.get("full_attention").ok_or_else(|| {
+                            ModelConfigError::UnsupportedConfig {
+                                feature: "Gemma 3 rope_parameters is missing `full_attention`"
+                                    .into(),
+                            }
+                        })?,
+                        "full_attention",
+                    )?;
+                    (local_theta, local_scaling, Some(full_theta), full_scaling)
+                } else {
+                    (
+                        legacy_local_theta,
+                        RopeScaling::None,
+                        Some(declared_rope_theta),
+                        declared_rope_scaling,
+                    )
+                }
+            } else {
+                (
+                    declared_rope_theta,
+                    declared_rope_scaling,
+                    None,
+                    RopeScaling::None,
+                )
+            };
 
         let rms_norm_eps = config_json
             .and_then(|c| c.get("rms_norm_eps"))
@@ -714,6 +854,7 @@ impl ModelConfig {
             max_position_embeddings,
             rms_norm_eps,
             sliding_window,
+            full_attention_interval,
             attention_score_scale,
             attention_score_softcap,
             final_logit_softcap,
@@ -721,6 +862,8 @@ impl ModelConfig {
             attention_qk_norm,
             rope_theta,
             rope_scaling,
+            full_attention_rope_theta,
+            full_attention_rope_scaling,
             tie_word_embeddings,
         })
     }
@@ -876,7 +1019,7 @@ pub fn validate_model_weights(
                 let meta = metas
                     .iter()
                     .find(|meta| meta.name == name)
-                    .expect("required Gemma 2 tensor existence checked above");
+                    .expect("required Gemma tensor existence checked above");
                 let found = meta.shape.iter().map(|&dim| dim as u64).product();
                 if found != expected {
                     return Err(ModelConfigError::TensorSize {
@@ -988,10 +1131,17 @@ pub fn build_model_ir(
 
     let mut current = embed_out;
     if config.architecture == Architecture::Gemma {
+        let embed_scale = if config.attention_qk_norm {
+            // Gemma 3 explicitly downcasts sqrt(hidden_size) to BF16 before
+            // multiplying embeddings (for example sqrt(3072) becomes 55.5).
+            half::bf16::from_f32((config.hidden_size as f32).sqrt()).to_f32()
+        } else {
+            (config.hidden_size as f32).sqrt()
+        };
         let scaled = make_tensor();
         make_node(
             Op::Elementwise(Elementwise {
-                expr: ElementwiseExpr::Scale((config.hidden_size as f32).sqrt()),
+                expr: ElementwiseExpr::Scale(embed_scale),
             }),
             vec![current],
             vec![scaled],
@@ -1091,6 +1241,19 @@ fn build_transformer_block(
 ) -> TensorId {
     let head_dim = config.head_dim;
     let q_dim = config.num_heads * head_dim;
+    let is_full_attention = config.architecture == Architecture::Gemma
+        && config.full_attention_interval > 0
+        && (layer + 1) % config.full_attention_interval == 0;
+    let (layer_rope_theta, layer_rope_scaling) = if is_full_attention {
+        (
+            config
+                .full_attention_rope_theta
+                .unwrap_or(config.rope_theta),
+            &config.full_attention_rope_scaling,
+        )
+    } else {
+        (config.rope_theta, &config.rope_scaling)
+    };
 
     // Pre-attention RMSNorm
     let norm1_out = make_tensor();
@@ -1213,9 +1376,9 @@ fn build_transformer_block(
         Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
             num_heads: config.num_heads,
             head_dim,
-            rope_theta: config.rope_theta,
+            rope_theta: layer_rope_theta,
             max_position_embeddings: config.max_position_embeddings,
-            scaling: config.rope_scaling.clone(),
+            scaling: layer_rope_scaling.clone(),
         }),
         vec![q_out],
         vec![q_rope],
@@ -1227,9 +1390,9 @@ fn build_transformer_block(
         Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
             num_heads: config.num_kv_heads,
             head_dim,
-            rope_theta: config.rope_theta,
+            rope_theta: layer_rope_theta,
             max_position_embeddings: config.max_position_embeddings,
-            scaling: config.rope_scaling.clone(),
+            scaling: layer_rope_scaling.clone(),
         }),
         vec![k_out],
         vec![k_rope],
@@ -1254,9 +1417,10 @@ fn build_transformer_block(
             cache_id: layer,
             // Mistral applies the configured local window uniformly. Other
             // families either use full attention or need a richer per-layer
-            // policy (for example Gemma 2 alternates local/global layers).
+            // policy (Gemma 2 alternates local/global; Gemma 3 uses a
+            // checkpoint-defined interval).
             window_size: if config.architecture == Architecture::Mistral
-                || (config.architecture == Architecture::Gemma && layer % 2 == 0)
+                || (config.architecture == Architecture::Gemma && !is_full_attention)
             {
                 config.sliding_window
             } else {
@@ -1286,7 +1450,7 @@ fn build_transformer_block(
         vec![o_out],
     );
 
-    // Gemma 2 post-normalizes the attention branch before the residual add.
+    // Gemma 2/3 post-normalize the attention branch before the residual add.
     let attention_branch = if config.architecture == Architecture::Gemma {
         let normalized = make_tensor();
         make_node(
@@ -1318,7 +1482,7 @@ fn build_transformer_block(
         vec![res1],
     );
 
-    // Pre-MLP RMSNorm. Gemma 2 uses a distinct pre-feedforward weight;
+    // Pre-MLP RMSNorm. Gemma 2/3 use a distinct pre-feedforward weight;
     // other supported families use post_attention_layernorm here.
     let norm2_out = make_tensor();
     make_node(
@@ -1577,6 +1741,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            full_attention_interval: 2,
             attention_score_scale: 8.0f32.sqrt().recip(),
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
@@ -1584,6 +1749,8 @@ mod tests {
             attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
+            full_attention_rope_theta: None,
+            full_attention_rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();
@@ -1605,6 +1772,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            full_attention_interval: 2,
             attention_score_scale: 8.0f32.sqrt().recip(),
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
@@ -1612,6 +1780,8 @@ mod tests {
             attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
+            full_attention_rope_theta: None,
+            full_attention_rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();
@@ -1949,6 +2119,7 @@ mod tests {
             ("qwen3", Architecture::Qwen),
             ("phi3", Architecture::Phi),
             ("gemma2", Architecture::Gemma),
+            ("gemma3_text", Architecture::Gemma),
             ("deepseek", Architecture::DeepSeek),
         ] {
             let cfg_json = serde_json::json!({
@@ -1965,7 +2136,7 @@ mod tests {
             );
             assert_eq!(
                 config.attention_qk_norm,
-                model_type == "qwen3",
+                model_type == "qwen3" || model_type == "gemma3_text",
                 "model_type={model_type} Q/K norm policy"
             );
         }
@@ -2039,6 +2210,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            full_attention_interval: 2,
             attention_score_scale: 8.0f32.sqrt().recip(),
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
@@ -2046,6 +2218,8 @@ mod tests {
             attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
+            full_attention_rope_theta: None,
+            full_attention_rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();
@@ -2454,6 +2628,225 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gemma3_text_executes_six_layer_policy_qk_norm_and_per_layer_rope() {
+        let mut metas = vec![
+            mock_meta("model.embed_tokens.weight", vec![20, 12]),
+            mock_meta("model.norm.weight", vec![12]),
+        ];
+        for layer in 0..6 {
+            let prefix = format!("model.layers.{layer}");
+            metas.extend([
+                mock_meta(&format!("{prefix}.input_layernorm.weight"), vec![12]),
+                mock_meta(&format!("{prefix}.self_attn.q_proj.weight"), vec![8, 12]),
+                mock_meta(&format!("{prefix}.self_attn.k_proj.weight"), vec![4, 12]),
+                mock_meta(&format!("{prefix}.self_attn.v_proj.weight"), vec![4, 12]),
+                mock_meta(&format!("{prefix}.self_attn.o_proj.weight"), vec![12, 8]),
+                mock_meta(&format!("{prefix}.self_attn.q_norm.weight"), vec![4]),
+                mock_meta(&format!("{prefix}.self_attn.k_norm.weight"), vec![4]),
+                mock_meta(
+                    &format!("{prefix}.post_attention_layernorm.weight"),
+                    vec![12],
+                ),
+                mock_meta(
+                    &format!("{prefix}.pre_feedforward_layernorm.weight"),
+                    vec![12],
+                ),
+                mock_meta(&format!("{prefix}.mlp.gate_proj.weight"), vec![16, 12]),
+                mock_meta(&format!("{prefix}.mlp.up_proj.weight"), vec![16, 12]),
+                mock_meta(&format!("{prefix}.mlp.down_proj.weight"), vec![12, 16]),
+                mock_meta(
+                    &format!("{prefix}.post_feedforward_layernorm.weight"),
+                    vec![12],
+                ),
+            ]);
+        }
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "gemma3_text",
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "intermediate_size": 16,
+                "hidden_activation": "gelu_pytorch_tanh",
+                "sliding_window": 512,
+                "sliding_window_pattern": 6,
+                "query_pre_attn_scalar": 16,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": true,
+                "layer_types": [
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention"
+                ],
+                "rope_parameters": {
+                    "sliding_attention": {
+                        "rope_type": "default",
+                        "rope_theta": 10_000.0
+                    },
+                    "full_attention": {
+                        "rope_type": "linear",
+                        "rope_theta": 1_000_000.0,
+                        "factor": 8.0
+                    }
+                }
+            })),
+        )
+        .unwrap();
+        assert!(config.attention_qk_norm);
+        assert_eq!(config.full_attention_interval, 6);
+        assert_eq!(config.rope_theta, 10_000.0);
+        assert_eq!(config.full_attention_rope_theta, Some(1_000_000.0));
+        assert!(matches!(
+            config.full_attention_rope_scaling,
+            RopeScaling::Linear(LinearRopeScaling { factor: 8.0 })
+        ));
+
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        let attention = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Attention(attention) => Some(attention),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attention.len(), 6);
+        assert!(attention[..5]
+            .iter()
+            .all(|attention| attention.window_size == 512));
+        assert_eq!(attention[5].window_size, 0);
+
+        let ropes = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::RotaryPositionEmbedding(rope) => Some(rope),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ropes.len(), 12);
+        assert!(ropes[..10]
+            .iter()
+            .all(|rope| rope.rope_theta == 10_000.0 && matches!(rope.scaling, RopeScaling::None)));
+        assert!(ropes[10..].iter().all(|rope| {
+            rope.rope_theta == 1_000_000.0
+                && matches!(
+                    rope.scaling,
+                    RopeScaling::Linear(LinearRopeScaling { factor: 8.0 })
+                )
+        }));
+
+        let qk_norms = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Norm(norm)
+                    if norm.gamma_name.as_deref().is_some_and(|name| {
+                        name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight")
+                    }) =>
+                {
+                    Some(norm)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(qk_norms.len(), 12);
+        assert!(qk_norms
+            .iter()
+            .all(|norm| norm.normalized_shape == vec![4] && norm.gamma_offset == 0.0));
+
+        let embed_scale = module
+            .nodes
+            .iter()
+            .find_map(|node| match node.op {
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Scale(scale),
+                }) => Some(scale),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(embed_scale, half::bf16::from_f32(12.0f32.sqrt()).to_f32());
+    }
+
+    #[test]
+    fn gemma3_multimodal_and_noncanonical_text_configs_fail_closed() {
+        let metas = minimal_metas();
+        let multimodal = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "gemma3",
+                "text_config": {"model_type": "gemma3_text"}
+            })),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(multimodal.contains("gemma3"));
+        assert!(multimodal.contains("refusing to compile it as Llama"));
+
+        for (field, value, expected) in [
+            (
+                "use_bidirectional_attention",
+                serde_json::json!(true),
+                "bidirectional attention",
+            ),
+            (
+                "layer_types",
+                serde_json::json!(["full_attention"]),
+                "layer_types policy",
+            ),
+        ] {
+            let mut config = serde_json::json!({
+                "model_type": "gemma3_text",
+                "num_attention_heads": 4,
+                "head_dim": 16,
+                "intermediate_size": 128,
+                "sliding_window_pattern": 6
+            });
+            config[field] = value;
+            let error = ModelConfig::from_meta(&metas, Some(&config))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "{field} returned unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemma3_legacy_rope_fields_map_to_local_and_global_schedules() {
+        let config = ModelConfig::from_meta(
+            &minimal_metas(),
+            Some(&serde_json::json!({
+                "model_type": "gemma3_text",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "intermediate_size": 128,
+                "rope_local_base_freq": 10_000,
+                "rope_theta": 1_000_000,
+                "rope_scaling": null,
+                "sliding_window": 512,
+                "sliding_window_pattern": 6
+            })),
+        )
+        .unwrap();
+        assert_eq!(config.rope_theta, 10_000.0);
+        assert!(matches!(config.rope_scaling, RopeScaling::None));
+        assert_eq!(config.full_attention_rope_theta, Some(1_000_000.0));
+        assert!(matches!(
+            config.full_attention_rope_scaling,
+            RopeScaling::None
+        ));
+        assert_eq!(config.full_attention_interval, 6);
+    }
+
     /// Llama / Mistral / Qwen / Gemma share the gated MLP path. Verify
     /// each emits gate_proj + up_proj + down_proj.
     #[test]
@@ -2476,6 +2869,7 @@ mod tests {
                 max_position_embeddings: 128,
                 rms_norm_eps: 1e-5,
                 sliding_window: 0,
+                full_attention_interval: 2,
                 attention_score_scale: 8.0f32.sqrt().recip(),
                 attention_score_softcap: 0.0,
                 final_logit_softcap: 0.0,
@@ -2483,6 +2877,8 @@ mod tests {
                 attention_qk_norm: false,
                 rope_theta: 10000.0,
                 rope_scaling: RopeScaling::None,
+                full_attention_rope_theta: None,
+                full_attention_rope_scaling: RopeScaling::None,
                 tie_word_embeddings: false,
             };
             let module = build_model_ir(&config, &[]).unwrap();
@@ -2528,6 +2924,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 0,
+            full_attention_interval: 2,
             attention_score_scale: 8.0f32.sqrt().recip(),
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
@@ -2535,6 +2932,8 @@ mod tests {
             attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
+            full_attention_rope_theta: None,
+            full_attention_rope_scaling: RopeScaling::None,
             tie_word_embeddings: true,
         };
         let module = build_model_ir(&cfg_tied, &[]).unwrap();
@@ -2604,6 +3003,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 4096,
+            full_attention_interval: 2,
             attention_score_scale: 8.0f32.sqrt().recip(),
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
@@ -2611,6 +3011,8 @@ mod tests {
             attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
+            full_attention_rope_theta: None,
+            full_attention_rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let head_dim = config.hidden_size / config.num_heads;
@@ -2664,6 +3066,7 @@ mod tests {
             max_position_embeddings: 128,
             rms_norm_eps: 1e-5,
             sliding_window: 4096,
+            full_attention_interval: 2,
             attention_score_scale: 8.0f32.sqrt().recip(),
             attention_score_softcap: 0.0,
             final_logit_softcap: 0.0,
@@ -2671,6 +3074,8 @@ mod tests {
             attention_qk_norm: false,
             rope_theta: 10000.0,
             rope_scaling: RopeScaling::None,
+            full_attention_rope_theta: None,
+            full_attention_rope_scaling: RopeScaling::None,
             tie_word_embeddings: false,
         };
         let module = build_model_ir(&config, &[]).unwrap();

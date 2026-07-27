@@ -1137,6 +1137,7 @@ __device__ const float {name}_long_factors[{count}] = {{{long}}};\n\n",
                 1.0,
             )
         }
+        RopeScaling::Linear(scaling) => (String::new(), format!("{:.9e}f", scaling.factor), 1.0),
     };
     format!(
         "#include <math.h>\n\
@@ -1622,6 +1623,23 @@ mod tests {
         assert!(!kernel.contains("_short_factors"));
         assert!(!kernel.contains("_long_factors"));
         assert!(kernel.contains("cosf(angle) * 1e0f"));
+    }
+
+    #[test]
+    fn linear_rope_kernel_embeds_uniform_factor() {
+        let kernel = emit_rope_kernel(
+            &RotaryPositionEmbedding {
+                num_heads: 1,
+                head_dim: 4,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 131_072,
+                scaling: RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor: 8.0 }),
+            },
+            "test_linear_rope",
+        );
+        assert!(kernel.contains("float factor = 8.000000000e0f"));
+        assert!(kernel.contains("/ factor"));
+        assert!(!kernel.contains("_factors["));
     }
 
     #[test]

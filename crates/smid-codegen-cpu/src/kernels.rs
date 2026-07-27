@@ -280,6 +280,7 @@ static const float {name}_long_factors[{count}] = {{{long}}};\n",
                 1.0,
             )
         }
+        RopeScaling::Linear(scaling) => (String::new(), format!("{:.9e}f", scaling.factor), 1.0),
     };
     format!(
         "#include <math.h>\n\
@@ -1102,6 +1103,21 @@ mod tests {
         assert!(kernel.contains("test_llama3_rope_llama3_factors[pair]"));
         assert!(!kernel.contains("_short_factors"));
         assert!(!kernel.contains("_long_factors"));
+    }
+
+    #[test]
+    fn cpu_linear_rope_embeds_uniform_factor() {
+        let op = Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+            num_heads: 1,
+            head_dim: 4,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: 131_072,
+            scaling: RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor: 8.0 }),
+        });
+        let kernel = emit_cpu_kernel(&op, "test_linear_rope", &CpuTarget::turin());
+        assert!(kernel.contains("float factor = 8.000000000e0f"));
+        assert!(kernel.contains("factor * powf"));
+        assert!(!kernel.contains("_factors["));
     }
 
     #[test]

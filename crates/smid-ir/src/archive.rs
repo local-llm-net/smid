@@ -29,10 +29,11 @@ pub const RKYV_MAJOR: u32 = 0;
 /// - v7: normalization offsets and attention/logit scaling metadata.
 /// - v8: `RotaryPositionEmbedding.scaling` for Phi-3 LongRoPE.
 /// - v9: Llama 3.1/3.3 piecewise wavelength scaling.
+/// - v10: uniform linear RoPE scaling for Gemma 3 and compatible families.
 ///
 /// Old `.smid` binaries below the current version won't parse;
 /// recompile from the checkpoint.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Size of the fixed header in bytes.
 /// Padded to 32 so the rkyv payload starts at a 32-byte aligned boundary.
@@ -346,6 +347,36 @@ mod tests {
             panic!("expected Llama3 RoPE scaling");
         };
         assert_eq!(llama3.factors, [1.0, 8.0]);
+    }
+
+    #[test]
+    fn linear_rope_schema_roundtrip_preserves_factor() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                    num_heads: 1,
+                    head_dim: 4,
+                    rope_theta: 1_000_000.0,
+                    max_position_embeddings: 131_072,
+                    scaling: RopeScaling::Linear(crate::ops::LinearRopeScaling { factor: 8.0 }),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let bytes = serialize(&module).unwrap();
+        let archive = IrArchive::parse(&bytes).unwrap();
+        let decoded = rkyv::deserialize::<IrModule, rkyv::rancor::Error>(archive.module()).unwrap();
+        let Op::RotaryPositionEmbedding(rope) = &decoded.nodes[0].op else {
+            panic!("expected RoPE node");
+        };
+        let RopeScaling::Linear(linear) = &rope.scaling else {
+            panic!("expected linear RoPE scaling");
+        };
+        assert_eq!(linear.factor, 8.0);
     }
 
     #[test]

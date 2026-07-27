@@ -315,6 +315,8 @@ pub enum RopeScaling {
     LongRope(LongRopeScaling),
     /// Llama 3.1/3.3 piecewise wavelength scaling.
     Llama3(Llama3RopeScaling),
+    /// Uniform position interpolation used by Hugging Face's `linear` policy.
+    Linear(LinearRopeScaling),
 }
 
 /// Phi-3 LongRoPE parameters.
@@ -337,4 +339,12 @@ pub struct LongRopeScaling {
 pub struct Llama3RopeScaling {
     /// One inverse-frequency divisor per rotary pair.
     pub factors: Vec<f32>,
+}
+
+/// Uniform linear RoPE interpolation.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct LinearRopeScaling {
+    /// Divisor applied to every inverse frequency.
+    pub factor: f32,
 }

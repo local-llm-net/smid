@@ -30,6 +30,7 @@ fn e2e_pipeline_smoke() {
         max_position_embeddings: 128,
         rms_norm_eps: 1e-5,
         sliding_window: 0,
+        full_attention_interval: 2,
         attention_score_scale: 8.0f32.sqrt().recip(),
         attention_score_softcap: 0.0,
         final_logit_softcap: 0.0,
@@ -37,6 +38,8 @@ fn e2e_pipeline_smoke() {
         attention_qk_norm: false,
         rope_theta: 10000.0,
         rope_scaling: RopeScaling::None,
+        full_attention_rope_theta: None,
+        full_attention_rope_scaling: RopeScaling::None,
         tie_word_embeddings: false,
     };
     let module = build_model_ir(&config, &[]).unwrap();
