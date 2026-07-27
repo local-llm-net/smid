@@ -262,7 +262,19 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
     for (int i = 0; i < acc.num_elements; ++i) {{
         acc.x[i] = {transformed};
     }}
-    store_matrix_sync(output_0 + tile_m * 16 * (int)n + tile_n * 16, acc, n, mem_row_major);
+    __shared__ float output_tile[16 * 16];
+    store_matrix_sync(output_tile, acc, 16, mem_row_major);
+    __syncwarp();
+    for (int i = 0; i < 8; ++i) {{
+        int idx = lane * 8 + i;
+        int row = idx >> 4;
+        int col = idx & 15;
+        int output_row = tile_m * 16 + row;
+        int output_col = tile_n * 16 + col;
+        if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
+            output_0[output_row * (int)n + output_col] = output_tile[idx];
+        }}
+    }}
 }}\n"
         ));
     }
@@ -746,7 +758,11 @@ mod tests {
         assert!(kernel.contains("fragment<matrix_a"));
         assert!(kernel.contains("mma_sync(acc"));
         assert!(kernel.contains("acc.x[i] = acc.x[i] / (1.0f + expf(-acc.x[i]))"));
-        assert!(kernel.contains("store_matrix_sync(output_0"));
+        assert!(kernel.contains("__shared__ float output_tile[16 * 16]"));
+        assert!(kernel.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
+        assert!(kernel.contains("(uint32_t)output_row < m"));
+        assert!(kernel.contains("output_0[output_row * (int)n + output_col] = output_tile[idx]"));
+        assert!(!kernel.contains("store_matrix_sync(output_0"));
         assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
     }
 

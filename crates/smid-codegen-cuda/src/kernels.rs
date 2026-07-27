@@ -258,9 +258,9 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
 /// mathematically identical to loading W^T as a row-major matrix —
 /// exactly the operand we need for `C = A @ W^T`.
 ///
-/// Constraints: m, n, k must all be multiples of 16 — the runtime
-/// dispatch is expected to check and fall back to the naive
-/// bf16-weight kernel otherwise.
+/// Constraints: n and k must be multiples of 16. M may be any
+/// positive value: the kernel zero-fills the final A tile and masks
+/// the final output-tile store to logical rows.
 pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) -> String {
     let _ = (m, n, k);
     format!(
@@ -301,7 +301,22 @@ pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) 
         mma_sync(acc, a_frag, b_frag, acc);
     }}
 
-    store_matrix_sync(c + tile_m * 16 * (int)N + tile_n * 16, acc, N, mem_row_major);
+    // WMMA stores a complete 16x16 tile. Stage it in shared memory, then
+    // commit only logical rows so a decode request with M=1 can allocate
+    // exactly N outputs instead of a padded 16*N buffer plus a D2D trim.
+    __shared__ float c_tile[16 * 16];
+    store_matrix_sync(c_tile, acc, 16, mem_row_major);
+    __syncwarp();
+    for (int i = 0; i < 8; ++i) {{
+        int idx = lane * 8 + i;
+        int row = idx >> 4;
+        int col = idx & 15;
+        int c_row = tile_m * 16 + row;
+        int c_col = tile_n * 16 + col;
+        if ((uint32_t)c_row < M && (uint32_t)c_col < N) {{
+            c[c_row * (int)N + c_col] = c_tile[idx];
+        }}
+    }}
 }}\n",
         name = name
     )
@@ -1827,7 +1842,13 @@ mod tests {
         assert!(kernel.contains("load_matrix_sync(a_frag"));
         assert!(kernel.contains("load_matrix_sync(b_frag"));
         assert!(kernel.contains("mma_sync(acc, a_frag, b_frag, acc)"));
-        assert!(kernel.contains("store_matrix_sync"));
+        // The accumulator is staged in a compact shared-memory tile so
+        // partial M tiles can write directly into an exact-size output.
+        assert!(kernel.contains("__shared__ float c_tile[16 * 16]"));
+        assert!(kernel.contains("store_matrix_sync(c_tile, acc, 16, mem_row_major)"));
+        assert!(kernel.contains("(uint32_t)c_row < M"));
+        assert!(kernel.contains("c[c_row * (int)N + c_col] = c_tile[idx]"));
+        assert!(!kernel.contains("store_matrix_sync(c +"));
         // Accumulator must be f32 — that's what makes bf16 inputs
         // numerically safe (the accumulate-and-truncate sequence).
         assert!(kernel.contains("fragment<accumulator, 16, 16, 16, float>"));

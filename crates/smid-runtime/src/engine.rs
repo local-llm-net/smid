@@ -1291,54 +1291,36 @@ impl Engine {
             // registered at compile time iff n, k were both
             // multiples of 16. The m dimension is dynamic: prefill
             // (m≥16, aligned) fires directly; decode (m=1) is
-            // padded to m_pad=16 so the 16×16 WMMA tile is fully
-            // occupied. The kernel zero-pads A rows beyond M
-            // (kernels.rs:262-264), so passing M=m with a
-            // padded-size c_dev is correct — the extra output rows
-            // are wasted compute but the tensor-core path is still
-            // faster than the naive GEMV for large n, k. The
-            // result is sliced to the first m rows after the launch.
+            // covered by one 16×16 WMMA tile. The kernel zero-pads A
+            // rows beyond M, stages the accumulator tile in shared
+            // memory, and stores only rows below M. The output allocation
+            // therefore stays exactly m*n even for decode—no padded buffer,
+            // second allocation, or D2D trim.
             //
             // Gate: `SMID_BF16_MATMUL_ACTIVATIONS=1` opts in. n, k
             // must be 16-aligned (compile-time check already
-            // registered the `_tc` symbol). m is padded up to the
-            // next multiple of 16 (min 16) so any decode/prefill
-            // shape qualifies.
+            // registered the `_tc` symbol). The launch grid covers
+            // ceil(m/16) tiles while the kernel masks the final tile,
+            // so any positive decode/prefill shape qualifies.
             let tc_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
                 .map(|v| v == "1")
                 .unwrap_or(false);
             if tc_enabled && n % 16 == 0 && k % 16 == 0 {
                 if let Some(KernelEntry::Cuda { func: tc_func, .. }) = self.tc_kernels.get(&node_id)
                 {
-                    // Pad m up to the next multiple of 16 (min 16).
-                    // The WMMA tile is 16×16; the kernel
-                    // zero-pads A rows ≥ M, so passing the real M
-                    // is safe. c_dev must be sized to m_pad * n
-                    // so the kernel's 16-row store doesn't
-                    // overflow.
-                    let m_pad = m.div_ceil(16) * 16;
-                    let m_pad = m_pad.max(16);
-                    if m_pad != m {
-                        // Re-allocate with padded size; the
-                        // extra rows will be discarded after.
-                        // SAFETY: each WMMA tile stores all 16x16 elements,
-                        // including padded rows.
-                        c_dev = unsafe { alloc_kernel_output(dev, m_pad * n)? };
-                    }
                     static WMMA_FIRED: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
                     if !WMMA_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         tracing::info!(
-                            "wmma fast-path fired: node={:?} m={} (padded to {}) n={} k={}",
+                            "wmma fast-path fired: node={:?} m={} n={} k={}",
                             node_id,
                             m,
-                            m_pad,
                             n,
                             k
                         );
                     }
                     let cfg = cudarc::driver::LaunchConfig {
-                        grid_dim: ((n / 16) as u32, (m_pad / 16) as u32, 1),
+                        grid_dim: ((n / 16) as u32, m.div_ceil(16) as u32, 1),
                         block_dim: (32, 1, 1),
                         shared_mem_bytes: 0,
                     };
@@ -1350,25 +1332,6 @@ impl Engine {
                     }
                     self.tensorcore_launches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // Slice the padded output back to m rows entirely on
-                    // device. The former implementation dtoh'd all m_pad*n
-                    // values, truncated a host Vec, then htod'd it again
-                    // whenever device activations were enabled. Decode has
-                    // m=1 and Qwen2.5-7B has 197 promoted projections, so
-                    // that was up to 394 PCIe transfers per generated token.
-                    // The useful rows are a contiguous prefix; copy that
-                    // prefix into a tight device allocation and preserve the
-                    // normal residency decision in `finish_dev_matmul`.
-                    if m_pad != m {
-                        let useful_len = m * n;
-                        let useful = c_dev
-                            .try_slice(..useful_len)
-                            .context("slice useful rows from padded WMMA output")?;
-                        // SAFETY: the device copy fills the complete prefix.
-                        let mut c_tight = unsafe { alloc_kernel_output(dev, useful_len)? };
-                        dev.dtod_copy(&useful, &mut c_tight)?;
-                        return self.finish_dev_matmul(dev, c_tight, dev_act);
-                    }
                     return self.finish_dev_matmul(dev, c_dev, dev_act);
                 }
             }
@@ -1537,14 +1500,10 @@ impl Engine {
         if bf16_aligned && !tensorcore_enabled {
             return Ok(None);
         }
-        let m_alloc = if bf16_aligned {
-            m.div_ceil(16).max(1) * 16
-        } else {
-            m
-        };
-        // SAFETY: scalar and WMMA fused kernels both write every allocated
-        // element, including padded WMMA rows.
-        let mut out_dev = unsafe { alloc_kernel_output(dev, m_alloc * n)? };
+        // The fused WMMA kernel masks its shared-memory tile store to logical
+        // rows, so scalar and aligned paths both write exactly m*n elements.
+        // SAFETY: the selected fused kernel fully writes this allocation.
+        let mut out_dev = unsafe { alloc_kernel_output(dev, m * n)? };
         use cudarc::driver::LaunchAsync;
         // First-fire marker: easier to grep in the onstart log (when it
         // uploads) than reverse-engineering kernel counts. info once per
@@ -1577,7 +1536,7 @@ impl Engine {
         if let Some(weight) = w_bf16 {
             let cfg = if bf16_aligned {
                 cudarc::driver::LaunchConfig {
-                    grid_dim: ((n / 16) as u32, (m_alloc / 16) as u32, 1),
+                    grid_dim: ((n / 16) as u32, m.div_ceil(16) as u32, 1),
                     block_dim: (32, 1, 1),
                     shared_mem_bytes: 0,
                 }
@@ -1626,16 +1585,6 @@ impl Engine {
         }
         self.fused_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if m_alloc != m {
-            let useful_len = m * n;
-            let useful = out_dev
-                .try_slice(..useful_len)
-                .context("slice useful rows from padded fused WMMA output")?;
-            // SAFETY: the device copy fills the complete prefix.
-            let mut tight = unsafe { alloc_kernel_output(dev, useful_len)? };
-            dev.dtod_copy(&useful, &mut tight)?;
-            out_dev = tight;
-        }
         let out = self.finish_dev_matmul(dev, out_dev, dev_act)?;
         let mut outs = HashMap::new();
         outs.insert(epi_out, out);

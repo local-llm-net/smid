@@ -494,7 +494,9 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{Node, NodeId},
-        ops::{Attention, DType, MatMul, Op, RotaryPositionEmbedding},
+        ops::{
+            Attention, DType, Elementwise, ElementwiseExpr, MatMul, Op, RotaryPositionEmbedding,
+        },
         IrModule, TensorId,
     };
 
@@ -943,7 +945,7 @@ mod tests {
     fn emit_and_compile_with_target_emits_batch_helper_symbols() {
         let module = IrModule {
             inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(5)],
-            outputs: vec![TensorId(4)],
+            outputs: vec![TensorId(4), TensorId(7)],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -985,6 +987,14 @@ mod tests {
                     inputs: vec![TensorId(5)],
                     outputs: vec![TensorId(6)],
                 },
+                Node {
+                    id: NodeId(3),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
+                    inputs: vec![TensorId(6)],
+                    outputs: vec![TensorId(7)],
+                },
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -999,6 +1009,9 @@ mod tests {
         assert!(cu.contains("smid_batched_prefill_attn_1"));
         assert!(cu.contains("smid_batched_prefill_kvwrite"));
         assert!(cu.contains("smid_kernel_2_tc"));
+        assert!(cu.contains("smid_fused_2"));
+        assert!(cu.contains("store_matrix_sync(c_tile, acc, 16, mem_row_major)"));
+        assert!(cu.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
     }
 
     /// `emit_artifacts` must echo the constant-folded weights when a
