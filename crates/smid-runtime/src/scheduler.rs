@@ -145,6 +145,8 @@ pub struct SchedulerStats {
     pub max_batch_size: usize,
     /// Completion limit applied when a request does not provide one.
     pub default_max_tokens: u32,
+    /// Aggregate prompt rows allowed in one prefill model pass.
+    pub max_prefill_tokens_per_pass: usize,
 }
 
 /// Configuration for the scheduler.
@@ -184,6 +186,9 @@ impl SchedulerConfig {
     }
 }
 
+/// Default aggregate prompt rows allowed in one prefill model pass.
+pub const DEFAULT_MAX_PREFILL_TOKENS_PER_PASS: usize = 2048;
+
 /// The continuous batching scheduler.
 ///
 /// Owns the request queue, KV cache, and batch composition logic.
@@ -192,6 +197,7 @@ impl SchedulerConfig {
 /// generation loop.
 pub struct Scheduler {
     config: SchedulerConfig,
+    max_prefill_tokens_per_pass: usize,
     queue: VecDeque<ScheduledRequest>,
     running: Vec<ScheduledRequest>,
     /// Per-request KV caches, parallel to `running`.
@@ -204,13 +210,26 @@ pub struct Scheduler {
 impl Scheduler {
     /// Create an empty scheduler with the supplied batching and cache limits.
     pub fn new(config: SchedulerConfig) -> Self {
+        Self::new_with_prefill_token_budget(config, DEFAULT_MAX_PREFILL_TOKENS_PER_PASS)
+    }
+
+    /// Create a scheduler with an explicit aggregate prefill-row budget.
+    pub fn new_with_prefill_token_budget(
+        config: SchedulerConfig,
+        max_prefill_tokens_per_pass: usize,
+    ) -> Self {
         assert!(
             config.page_size > 0,
             "scheduler cache page size must be greater than zero"
         );
+        assert!(
+            max_prefill_tokens_per_pass > 0,
+            "scheduler prefill token budget must be greater than zero"
+        );
         let cache = PagedKvCache::new(config.num_cache_pages, config.page_size);
         Self {
             config,
+            max_prefill_tokens_per_pass,
             queue: VecDeque::new(),
             running: Vec::new(),
             caches: Vec::new(),
@@ -480,10 +499,11 @@ impl Scheduler {
                         .map(|&idx| self.running[idx].prompt_tokens.as_slice())
                         .collect();
                     let base_positions = vec![0; prompts.len()];
-                    let batch_result = eng.run_batched_prefill_logits(
+                    let batch_result = eng.run_chunked_prefill_logits(
                         &prompts,
                         &base_positions,
                         &mut batch_caches,
+                        self.max_prefill_tokens_per_pass,
                     );
                     match batch_result {
                         Ok(logits_rows) => {
@@ -517,6 +537,7 @@ impl Scheduler {
                                     eng,
                                     &mut self.running[idx],
                                     &mut self.caches[idx],
+                                    self.max_prefill_tokens_per_pass,
                                 );
                                 match result {
                                     Ok(next) => {
@@ -531,8 +552,12 @@ impl Scheduler {
                         }
                     }
                 } else if let Some(&idx) = prefill_indices.first() {
-                    let result =
-                        run_prefill_request(eng, &mut self.running[idx], &mut self.caches[idx]);
+                    let result = run_prefill_request(
+                        eng,
+                        &mut self.running[idx],
+                        &mut self.caches[idx],
+                        self.max_prefill_tokens_per_pass,
+                    );
                     match result {
                         Ok(next) => {
                             self.running[idx].last_token_id = next;
@@ -784,6 +809,7 @@ impl Scheduler {
             cache_page_size: self.config.page_size,
             max_batch_size: self.config.max_batch_size,
             default_max_tokens: self.config.default_max_tokens,
+            max_prefill_tokens_per_pass: self.max_prefill_tokens_per_pass,
         }
     }
 
@@ -895,11 +921,18 @@ fn run_prefill_request(
     engine: &crate::engine::Engine,
     request: &mut ScheduledRequest,
     cache: &mut crate::engine::RequestKvCache,
+    max_prefill_tokens_per_pass: usize,
 ) -> Result<u32, String> {
     let prompt_tokens = request.prompt_tokens.clone();
     let pristine_cache = cache.clone();
-    match engine.run_module_prefill_with_kv_cache(&prompt_tokens, 0, cache) {
-        Ok(logits) if !logits.is_empty() => {
+    match engine.run_chunked_prefill_logits(
+        &[prompt_tokens.as_slice()],
+        &[0],
+        std::slice::from_mut(cache),
+        max_prefill_tokens_per_pass,
+    ) {
+        Ok(mut logits_rows) if logits_rows.first().is_some_and(|logits| !logits.is_empty()) => {
+            let logits = logits_rows.remove(0);
             if request.sampling.is_sampling() {
                 let sampling = request.sampling.clone();
                 Ok(crate::sampling::sample(
@@ -1119,6 +1152,7 @@ mod tests {
                 cache_page_size: 2,
                 max_batch_size: 2,
                 default_max_tokens: 10,
+                max_prefill_tokens_per_pass: DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
             }
         );
     }
@@ -1519,12 +1553,15 @@ mod tests {
         sampled.temperature = Some(sampling.temperature);
         sampled.seed = Some(seed);
         let greedy = dummy_request(false);
-        let mut sched = Scheduler::new(SchedulerConfig {
-            max_batch_size: 2,
-            default_max_tokens: 3,
-            num_cache_pages: 4,
-            page_size: 2,
-        });
+        let mut sched = Scheduler::new_with_prefill_token_budget(
+            SchedulerConfig {
+                max_batch_size: 2,
+                default_max_tokens: 3,
+                num_cache_pages: 4,
+                page_size: 2,
+            },
+            1,
+        );
         sched.enqueue_with_prompt(sampled, vec![0]);
         sched.enqueue_with_prompt(greedy, vec![2, 0]);
         let batch = sched.step();
@@ -1548,13 +1585,16 @@ mod tests {
 
         let mut request = dummy_request(false);
         request.max_tokens = Some(2);
-        let mut sched = Scheduler::new(SchedulerConfig {
-            max_batch_size: 1,
-            default_max_tokens: 2,
-            num_cache_pages: 4,
-            page_size: 2,
-        });
-        sched.enqueue_with_prompt(request, vec![0]);
+        let mut sched = Scheduler::new_with_prefill_token_budget(
+            SchedulerConfig {
+                max_batch_size: 1,
+                default_max_tokens: 2,
+                num_cache_pages: 4,
+                page_size: 2,
+            },
+            1,
+        );
+        sched.enqueue_with_prompt(request, vec![2, 0]);
         let batch = sched.step();
 
         sched.generate_tokens(&batch, &engine);

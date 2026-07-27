@@ -96,6 +96,9 @@ enum Commands {
         /// Completion limit used when a request omits max_tokens.
         #[arg(long)]
         default_max_tokens: Option<u32>,
+        /// Maximum aggregate prompt tokens processed in one prefill pass.
+        #[arg(long)]
+        max_prefill_tokens_per_pass: Option<usize>,
     },
     /// Run benchmarks against pinned baselines
     Bench {
@@ -458,6 +461,7 @@ async fn main() -> Result<()> {
             max_batch_size,
             kv_cache_tokens,
             default_max_tokens,
+            max_prefill_tokens_per_pass,
         } => {
             cmd_serve(
                 binary,
@@ -465,6 +469,7 @@ async fn main() -> Result<()> {
                 max_batch_size,
                 kv_cache_tokens,
                 default_max_tokens,
+                max_prefill_tokens_per_pass,
             )
             .await
         }
@@ -3304,6 +3309,7 @@ async fn cmd_serve(
     max_batch_size: Option<usize>,
     kv_cache_tokens: Option<usize>,
     default_max_tokens: Option<u32>,
+    max_prefill_tokens_per_pass: Option<usize>,
 ) -> Result<()> {
     tracing::info!("serving binary: {} on {}", binary.display(), addr);
     // mmap instead of std::fs::read so a 14 GB+ .smid doesn't have
@@ -3328,6 +3334,7 @@ async fn cmd_serve(
             max_batch_size,
             kv_cache_tokens,
             default_max_tokens,
+            max_prefill_tokens_per_pass,
         },
     )
     .await

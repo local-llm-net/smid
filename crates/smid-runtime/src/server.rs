@@ -67,6 +67,8 @@ pub struct ServeConfig {
     pub kv_cache_tokens: Option<usize>,
     /// Default completion limit when the request omits `max_tokens`.
     pub default_max_tokens: Option<u32>,
+    /// Maximum aggregate prompt rows in one prefill model pass.
+    pub max_prefill_tokens_per_pass: Option<usize>,
 }
 
 impl ServeConfig {
@@ -92,6 +94,12 @@ impl ServeConfig {
                 "KV cache token capacity must be greater than zero"
             );
             config.num_cache_pages = kv_cache_tokens.div_ceil(config.page_size);
+        }
+        if let Some(max_prefill_tokens_per_pass) = self.max_prefill_tokens_per_pass {
+            anyhow::ensure!(
+                max_prefill_tokens_per_pass > 0,
+                "max prefill tokens per pass must be greater than zero"
+            );
         }
         Ok(config)
     }
@@ -361,9 +369,13 @@ pub async fn serve_with_config(
 
     let model_context = engine.as_deref().and_then(Engine::max_context_tokens);
     let scheduler_config = serve_config.scheduler_config(model_context)?;
+    let max_prefill_tokens_per_pass = serve_config
+        .max_prefill_tokens_per_pass
+        .unwrap_or(crate::scheduler::DEFAULT_MAX_PREFILL_TOKENS_PER_PASS);
     info!(
-        "scheduler configured: max_batch_size={}, default_max_tokens={}, cache_pages={}x{} ({} tokens)",
+        "scheduler configured: max_batch_size={}, max_prefill_tokens_per_pass={}, default_max_tokens={}, cache_pages={}x{} ({} tokens)",
         scheduler_config.max_batch_size,
+        max_prefill_tokens_per_pass,
         scheduler_config.default_max_tokens,
         scheduler_config.num_cache_pages,
         scheduler_config.page_size,
@@ -372,7 +384,10 @@ pub async fn serve_with_config(
             .saturating_mul(scheduler_config.page_size),
     );
     let default_max_tokens = scheduler_config.default_max_tokens;
-    let scheduler = Arc::new(Mutex::new(Scheduler::new(scheduler_config)));
+    let scheduler = Arc::new(Mutex::new(Scheduler::new_with_prefill_token_budget(
+        scheduler_config,
+        max_prefill_tokens_per_pass,
+    )));
     let scheduler_wake = Arc::new(SchedulerWake::default());
     // Inference contains synchronous CPU work and synchronous CUDA launches.
     // Keep it off Tokio's async worker threads, and retain the guard for the
@@ -438,6 +453,7 @@ fn scheduler_health_payload(stats: SchedulerStats) -> serde_json::Value {
         "cache_page_size": stats.cache_page_size,
         "max_batch_size": stats.max_batch_size,
         "default_max_tokens": stats.default_max_tokens,
+        "max_prefill_tokens_per_pass": stats.max_prefill_tokens_per_pass,
         "cache_tokens_capacity": stats
             .cache_pages_total
             .saturating_mul(stats.cache_page_size),
@@ -989,6 +1005,7 @@ mod tests {
                 cache_page_size: 16,
                 max_batch_size: 16,
                 default_max_tokens: 256,
+                max_prefill_tokens_per_pass: crate::scheduler::DEFAULT_MAX_PREFILL_TOKENS_PER_PASS,
             }),
         );
         assert_eq!(health["status"], "ok");
@@ -1005,6 +1022,7 @@ mod tests {
         assert_eq!(health["scheduler"]["cache_tokens_capacity"], 4096);
         assert_eq!(health["scheduler"]["max_batch_size"], 16);
         assert_eq!(health["scheduler"]["default_max_tokens"], 256);
+        assert_eq!(health["scheduler"]["max_prefill_tokens_per_pass"], 2048);
     }
 
     #[tokio::test]
@@ -1061,6 +1079,7 @@ mod tests {
             max_batch_size: Some(4),
             kv_cache_tokens: Some(10_000),
             default_max_tokens: Some(512),
+            max_prefill_tokens_per_pass: Some(1024),
         }
         .scheduler_config(Some(32_768))
         .unwrap();
@@ -1080,6 +1099,10 @@ mod tests {
             },
             ServeConfig {
                 default_max_tokens: Some(0),
+                ..ServeConfig::default()
+            },
+            ServeConfig {
+                max_prefill_tokens_per_pass: Some(0),
                 ..ServeConfig::default()
             },
         ] {

@@ -679,6 +679,66 @@ fn logits_producer_node(module: &IrModule) -> Result<NodeId> {
         })
 }
 
+fn plan_prefill_round(
+    prompt_lengths: &[usize],
+    offsets: &[usize],
+    cursor: usize,
+    max_rows: usize,
+) -> (Vec<(usize, usize, usize)>, usize) {
+    debug_assert_eq!(prompt_lengths.len(), offsets.len());
+    debug_assert!(max_rows > 0);
+    let request_count = prompt_lengths.len();
+    let active_count = offsets
+        .iter()
+        .zip(prompt_lengths)
+        .filter(|(offset, length)| **offset < **length)
+        .count();
+    if active_count == 0 {
+        return (Vec::new(), cursor);
+    }
+    let mut selected = Vec::with_capacity(active_count.min(max_rows));
+    let mut scanned = 0usize;
+    while scanned < request_count && selected.len() < max_rows {
+        let slot = (cursor + scanned) % request_count;
+        scanned += 1;
+        let start = offsets[slot];
+        let remaining = prompt_lengths[slot] - start;
+        if remaining == 0 {
+            continue;
+        }
+        selected.push((slot, start, 1usize));
+    }
+    let mut unused = max_rows - selected.len();
+    while unused > 0 {
+        let expandable = selected
+            .iter()
+            .filter(|&&(slot, _, rows)| rows < prompt_lengths[slot] - offsets[slot])
+            .count();
+        if expandable == 0 {
+            break;
+        }
+        let share = (unused / expandable).max(1);
+        let mut added = 0usize;
+        for (slot, _, rows) in &mut selected {
+            let available = prompt_lengths[*slot] - offsets[*slot] - *rows;
+            let extra = available.min(share).min(unused - added);
+            *rows += extra;
+            added += extra;
+            if added == unused {
+                break;
+            }
+        }
+        if added == 0 {
+            break;
+        }
+        unused -= added;
+    }
+    let next_cursor = selected
+        .last()
+        .map_or(cursor, |&(slot, _, _)| (slot + 1) % request_count);
+    (selected, next_cursor)
+}
+
 #[derive(Clone, Copy)]
 enum RowPositionSpec<'a> {
     Arithmetic { base: u32, stride: u32 },
@@ -3002,6 +3062,109 @@ impl Engine {
             row_start += row_count;
         }
         Ok(last_logits)
+    }
+
+    /// Prefill prompts through one or more ragged passes capped at
+    /// `max_rows_per_pass`.
+    ///
+    /// This bounds peak activation memory for both aggregate batches and a
+    /// single oversized prompt. Successful chunks extend request-local caches;
+    /// only each request's final chunk contributes returned logits. Any failed
+    /// round restores the cache state from before the first round.
+    pub fn run_chunked_prefill_logits(
+        &self,
+        prompt_token_ids: &[&[u32]],
+        base_positions: &[u32],
+        caches: &mut [RequestKvCache],
+        max_rows_per_pass: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(
+            max_rows_per_pass > 0,
+            "chunked prefill row budget must be positive"
+        );
+        anyhow::ensure!(
+            !prompt_token_ids.is_empty()
+                && prompt_token_ids.len() == base_positions.len()
+                && prompt_token_ids.len() == caches.len(),
+            "chunked prefill requires equal non-empty prompt, position, and cache lists"
+        );
+        anyhow::ensure!(
+            prompt_token_ids.iter().all(|tokens| !tokens.is_empty()),
+            "chunked prefill prompts must not be empty"
+        );
+
+        let pristine_caches = caches.to_vec();
+        let request_count = prompt_token_ids.len();
+        let prompt_lengths: Vec<usize> =
+            prompt_token_ids.iter().map(|tokens| tokens.len()).collect();
+        let mut offsets = vec![0usize; request_count];
+        let mut final_logits: Vec<Option<Vec<f32>>> = vec![None; request_count];
+        let mut cursor = 0usize;
+
+        while offsets
+            .iter()
+            .zip(prompt_token_ids)
+            .any(|(&offset, tokens)| offset < tokens.len())
+        {
+            let (selected, next_cursor) =
+                plan_prefill_round(&prompt_lengths, &offsets, cursor, max_rows_per_pass);
+            anyhow::ensure!(
+                !selected.is_empty(),
+                "chunked prefill planner made no progress"
+            );
+            cursor = next_cursor;
+
+            let round_prompts: Vec<&[u32]> = selected
+                .iter()
+                .map(|&(slot, start, rows)| &prompt_token_ids[slot][start..start + rows])
+                .collect();
+            let round_positions: Vec<u32> = selected
+                .iter()
+                .map(|&(slot, start, _)| {
+                    let start = u32::try_from(start)
+                        .context("chunked prefill prompt offset exceeds u32")?;
+                    base_positions[slot]
+                        .checked_add(start)
+                        .context("chunked prefill position overflow")
+                })
+                .collect::<Result<_>>()?;
+            let mut round_caches: Vec<RequestKvCache> = selected
+                .iter()
+                .map(|&(slot, _, _)| std::mem::take(&mut caches[slot]))
+                .collect();
+            let round_result = self.run_batched_prefill_logits(
+                &round_prompts,
+                &round_positions,
+                &mut round_caches,
+            );
+            match round_result {
+                Ok(logits_rows) => {
+                    for ((&(slot, start, rows), cache), logits) in
+                        selected.iter().zip(round_caches).zip(logits_rows)
+                    {
+                        caches[slot] = cache;
+                        offsets[slot] = start + rows;
+                        if offsets[slot] == prompt_token_ids[slot].len() {
+                            final_logits[slot] = Some(logits);
+                        }
+                    }
+                }
+                Err(error) => {
+                    caches.clone_from_slice(&pristine_caches);
+                    return Err(error).context("chunked prefill round failed");
+                }
+            }
+        }
+
+        final_logits
+            .into_iter()
+            .enumerate()
+            .map(|(request, logits)| {
+                logits.with_context(|| {
+                    format!("chunked prefill produced no final logits for request {request}")
+                })
+            })
+            .collect()
     }
 
     /// Multi-token prefill: feed an N-length prompt through the
@@ -5404,6 +5567,43 @@ mod tests {
     }
 
     #[test]
+    fn prefill_round_planner_caps_rows_and_rotates_fairly() {
+        let lengths = [7, 2, 5, 9];
+        let mut offsets = vec![0; lengths.len()];
+        let mut cursor = 0;
+        let mut seen = vec![false; lengths.len()];
+        let mut rounds = 0;
+        while offsets
+            .iter()
+            .zip(lengths)
+            .any(|(&done, total)| done < total)
+        {
+            let remaining_rows: usize = offsets
+                .iter()
+                .zip(lengths)
+                .map(|(&done, total)| total - done)
+                .sum();
+            let (selected, next_cursor) = plan_prefill_round(&lengths, &offsets, cursor, 3);
+            assert!(!selected.is_empty());
+            assert_eq!(
+                selected.iter().map(|&(_, _, rows)| rows).sum::<usize>(),
+                remaining_rows.min(3)
+            );
+            for (slot, start, rows) in selected {
+                assert_eq!(start, offsets[slot]);
+                assert!(rows > 0);
+                offsets[slot] += rows;
+                seen[slot] = true;
+            }
+            cursor = next_cursor;
+            rounds += 1;
+            assert!(rounds < 20, "planner must make bounded progress");
+        }
+        assert_eq!(offsets, lengths);
+        assert!(seen.into_iter().all(|request_seen| request_seen));
+    }
+
+    #[test]
     fn batched_decode_returns_one_argmax_per_request() {
         use smid_ir::{
             ir::{Node, NodeId},
@@ -5599,6 +5799,16 @@ mod tests {
         assert_eq!(batched_caches[1].layers[&0].step_count, 3);
         assert_eq!(batched_caches[0].layers[&0].k, vec![1.0, 2.0]);
         assert_eq!(batched_caches[1].layers[&0].k, vec![3.0, 4.0, 5.0]);
+
+        let mut chunked_caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        let chunked = engine
+            .run_chunked_prefill_logits(&prompt_refs, &[0, 0], &mut chunked_caches, 2)
+            .unwrap();
+        assert_eq!(chunked, isolated);
+        assert_eq!(chunked_caches[0].layers[&0].step_count, 2);
+        assert_eq!(chunked_caches[1].layers[&0].step_count, 3);
+        assert_eq!(chunked_caches[0].layers[&0].k, vec![1.0, 2.0]);
+        assert_eq!(chunked_caches[1].layers[&0].k, vec![3.0, 4.0, 5.0]);
     }
 
     #[test]
