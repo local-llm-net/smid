@@ -221,6 +221,7 @@ unsafe fn alloc_kernel_output(
 }
 
 const BATCHED_ATTN_META_WORDS: usize = 4;
+const BATCHED_PREFILL_META_WORDS: usize = 6;
 
 /// Append the packed ABI consumed by `emit_batched_attention_kernel`.
 fn push_batched_attention_meta(
@@ -231,6 +232,25 @@ fn push_batched_attention_meta(
     past_len: u32,
 ) {
     metadata.extend_from_slice(&[k_ptr, v_ptr, u64::from(seq_len), u64::from(past_len)]);
+}
+
+fn push_batched_prefill_meta(
+    metadata: &mut Vec<u64>,
+    k_ptr: u64,
+    v_ptr: u64,
+    seq_len: u32,
+    past_len: u32,
+    row_start: u32,
+    row_count: u32,
+) {
+    metadata.extend_from_slice(&[
+        k_ptr,
+        v_ptr,
+        u64::from(seq_len),
+        u64::from(past_len),
+        u64::from(row_start),
+        u64::from(row_count),
+    ]);
 }
 
 fn upload_batched_attention_meta(
@@ -918,6 +938,7 @@ impl Engine {
         // appends RoPE'd K/V rows into the pre-allocated device cache.
         kernel_names.push("smid_kvwrite");
         kernel_names.push("smid_batched_kvwrite");
+        kernel_names.push("smid_batched_prefill_kvwrite");
 
         // Task #63 — engine-side `smid_fused_<id>` resolver. The
         // codegen's group-based emitter emits `smid_fused_<head>` (and
@@ -940,6 +961,8 @@ impl Engine {
         for node in &module.nodes {
             if let smid_ir::ops::Op::Attention(_) = &node.op {
                 let s = format!("smid_batched_attn_{}", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                let s = format!("smid_batched_prefill_attn_{}", node.id.0);
                 kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
             }
             if let smid_ir::ops::Op::RotaryPositionEmbedding(_) = &node.op {
@@ -2239,6 +2262,7 @@ impl Engine {
         // here is what makes `dev.get_func("smid_module", ..)` resolve.
         kernel_names.push("smid_kvwrite");
         kernel_names.push("smid_batched_kvwrite");
+        kernel_names.push("smid_batched_prefill_kvwrite");
         let fusion_index = build_fusion_index(module);
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
@@ -2247,6 +2271,8 @@ impl Engine {
         for node in &module.nodes {
             if let smid_ir::ops::Op::Attention(_) = &node.op {
                 let s = format!("smid_batched_attn_{}", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                let s = format!("smid_batched_prefill_attn_{}", node.id.0);
                 kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
             }
             if let smid_ir::ops::Op::RotaryPositionEmbedding(_) = &node.op {
@@ -2672,6 +2698,62 @@ impl Engine {
         )
     }
 
+    /// Run one row-packed pass for variably sized independent request spans.
+    ///
+    /// `row_counts[i]` consecutive rows belong to `caches[i]`; all row counts
+    /// must be positive and cover the first input exactly. This generic entry
+    /// point is used by strict component verification of the ragged CUDA
+    /// prefill helpers.
+    pub fn run_module_with_ragged_kv_caches(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        positions: &[u32],
+        row_counts: &[usize],
+        caches: &mut [RequestKvCache],
+    ) -> Result<Vec<f32>> {
+        anyhow::ensure!(
+            !caches.is_empty() && caches.len() == row_counts.len(),
+            "ragged KV execution requires one positive row span per cache"
+        );
+        anyhow::ensure!(
+            row_counts.iter().all(|&rows| rows > 0),
+            "ragged KV row spans must be positive"
+        );
+        let total_rows = row_counts.iter().try_fold(0usize, |total, &rows| {
+            total
+                .checked_add(rows)
+                .context("ragged KV row count overflow")
+        })?;
+        anyhow::ensure!(
+            positions.len() == total_rows,
+            "ragged KV execution has {} positions for {} rows",
+            positions.len(),
+            total_rows
+        );
+        let input_tensor = self
+            .module
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+        let batch_input = inputs
+            .get(&input_tensor)
+            .context("ragged KV execution is missing the first module input")?;
+        anyhow::ensure!(
+            batch_input.len() == total_rows,
+            "ragged KV first input has {} rows, expected {}",
+            batch_input.len(),
+            total_rows
+        );
+        self.run_module_inner(
+            inputs,
+            &self.weights,
+            RowPositionSpec::Explicit(positions),
+            Some(KvBatchRef::Prefill { caches, row_counts }),
+            |_, _, _| {},
+        )
+    }
+
     /// Run a batched decode step for N concurrent requests.
     ///
     /// Concatenates N requests' current token IDs into a single
@@ -2837,6 +2919,89 @@ impl Engine {
             .chunks_exact(vocab_size)
             .map(<[f32]>::to_vec)
             .collect())
+    }
+
+    /// Prefill N independent, variably sized prompts in one model pass.
+    ///
+    /// Token rows are packed request-major. Non-attention operators process
+    /// the combined `(sum(prompt_lengths), hidden)` activation, sharing model
+    /// weight reads across requests. Attention receives the same row spans and
+    /// preserves independent causal KV histories. Returns the final logits row
+    /// for each prompt in request order.
+    pub fn run_batched_prefill_logits(
+        &self,
+        prompt_token_ids: &[&[u32]],
+        base_positions: &[u32],
+        caches: &mut [RequestKvCache],
+    ) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(
+            !prompt_token_ids.is_empty(),
+            "run_batched_prefill_logits: prompts must not be empty"
+        );
+        anyhow::ensure!(
+            prompt_token_ids.len() == base_positions.len()
+                && prompt_token_ids.len() == caches.len(),
+            "run_batched_prefill_logits: prompts, base positions, and caches must have equal lengths"
+        );
+
+        let mut total_rows = 0usize;
+        let mut row_counts = Vec::with_capacity(prompt_token_ids.len());
+        let mut flat_tokens = Vec::new();
+        let mut positions = Vec::new();
+        for (request, (&tokens, &base)) in prompt_token_ids.iter().zip(base_positions).enumerate() {
+            anyhow::ensure!(
+                !tokens.is_empty(),
+                "run_batched_prefill_logits: prompt {request} is empty"
+            );
+            total_rows = total_rows
+                .checked_add(tokens.len())
+                .context("batched prefill row count overflow")?;
+            row_counts.push(tokens.len());
+            flat_tokens.extend(tokens.iter().map(|&token| token as f32));
+            for row in 0..tokens.len() {
+                let row = u32::try_from(row).context("batched prefill prompt exceeds u32 rows")?;
+                positions.push(
+                    base.checked_add(row)
+                        .context("batched prefill position overflow")?,
+                );
+            }
+        }
+
+        let input_tensor = self
+            .module
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+        let inputs = HashMap::from([(input_tensor, flat_tokens)]);
+        let logits_node_id = self.logits_node_id()?;
+        let full = self.run_module_inner_until(
+            &inputs,
+            &self.weights,
+            RowPositionSpec::Explicit(&positions),
+            Some(KvBatchRef::Prefill {
+                caches,
+                row_counts: &row_counts,
+            }),
+            Some(logits_node_id),
+            |_, _, _| {},
+        )?;
+        anyhow::ensure!(
+            !full.is_empty() && full.len() % total_rows == 0,
+            "batched prefill logits length {} is not divisible by total rows {}",
+            full.len(),
+            total_rows
+        );
+        let vocab_size = full.len() / total_rows;
+        let mut row_start = 0usize;
+        let mut last_logits = Vec::with_capacity(row_counts.len());
+        for row_count in row_counts {
+            let last_row = row_start + row_count - 1;
+            let start = last_row * vocab_size;
+            last_logits.push(full[start..start + vocab_size].to_vec());
+            row_start += row_count;
+        }
+        Ok(last_logits)
     }
 
     /// Multi-token prefill: feed an N-length prompt through the
@@ -3053,7 +3218,9 @@ impl Engine {
                         positions.len(),
                         actual_m
                     );
-                    if let Some(KvBatchRef::Batch(caches)) = kv_batch.as_mut() {
+                    if let Some(KvBatchRef::Batch(caches) | KvBatchRef::Prefill { caches, .. }) =
+                        kv_batch.as_mut()
+                    {
                         anyhow::ensure!(
                             !caches.is_empty(),
                             "explicit-position batch has no request caches"
@@ -3788,6 +3955,222 @@ impl Engine {
                                 Activation::Host(out)
                             }
                         }
+                        Some(KvBatchRef::Prefill { caches, row_counts }) => {
+                            anyhow::ensure!(
+                                !caches.is_empty() && caches.len() == row_counts.len(),
+                                "batched prefill attention requires one row span per cache"
+                            );
+                            anyhow::ensure!(
+                                row_counts.iter().all(|&rows| rows > 0)
+                                    && row_counts.iter().sum::<usize>() == actual_m,
+                                "batched prefill row spans do not cover {} activation rows",
+                                actual_m
+                            );
+                            let n = caches.len();
+
+                            if dev_attn_ready {
+                                use cudarc::driver::{DevicePtr, LaunchAsync};
+                                let Some(dev) = dev else {
+                                    unreachable!("dev_attn_ready requires a CUDA device")
+                                };
+                                let prefill_name =
+                                    format!("smid_batched_prefill_attn_{}", node.id.0);
+                                let prefill_func = dev
+                                    .get_func("smid_module", &prefill_name)
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "batched prefill attention: {prefill_name} not found"
+                                        )
+                                    })?;
+                                let q_dev = in0.device_arc(dev)?;
+                                let k_dev = in1.device_arc(dev)?;
+                                let v_dev = in2.device_arc(dev)?;
+                                let mut metadata =
+                                    Vec::with_capacity(n * BATCHED_PREFILL_META_WORDS);
+                                let mut row_start = 0usize;
+                                for (request, (&row_count, cache)) in
+                                    row_counts.iter().zip(caches.iter_mut()).enumerate()
+                                {
+                                    if cache.device.is_none() {
+                                        let capacity = self
+                                            .device_kv_capacity_rows
+                                            .expect("dev_attn_ready checked");
+                                        cache.device = Some(DeviceKvCache {
+                                            capacity_rows: capacity,
+                                            ..DeviceKvCache::default()
+                                        });
+                                    }
+                                    let device_cache = cache.device.as_mut().expect("initialized");
+                                    let request_capacity = device_cache.capacity_rows;
+                                    let past = device_cache
+                                        .layers
+                                        .get(&attn.cache_id)
+                                        .map(|layer| layer.step_count)
+                                        .unwrap_or(0);
+                                    let rows = u32::try_from(row_count)
+                                        .context("batched prefill row count exceeds u32")?;
+                                    let required = past
+                                        .checked_add(rows)
+                                        .context("batched prefill KV sequence length overflow")?;
+                                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                                        device_cache.layers.entry(attn.cache_id)
+                                    {
+                                        entry.insert(allocate_device_layer_cache(
+                                            dev,
+                                            required,
+                                            request_capacity,
+                                            kv_row,
+                                        )?);
+                                    }
+                                    let layer = device_cache
+                                        .layers
+                                        .get_mut(&attn.cache_id)
+                                        .expect("device KV layer initialized");
+                                    grow_device_layer_cache(
+                                        dev,
+                                        layer,
+                                        required,
+                                        request_capacity,
+                                        kv_row,
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "grow prefill KV cache for request {request} layer {}",
+                                            attn.cache_id
+                                        )
+                                    })?;
+                                    push_batched_prefill_meta(
+                                        &mut metadata,
+                                        *layer.k.device_ptr(),
+                                        *layer.v.device_ptr(),
+                                        required,
+                                        past,
+                                        u32::try_from(row_start)
+                                            .context("batched prefill row offset exceeds u32")?,
+                                        rows,
+                                    );
+                                    row_start += row_count;
+                                }
+
+                                let metadata_dev = upload_batched_attention_meta(
+                                    dev,
+                                    caches[0]
+                                        .device
+                                        .as_mut()
+                                        .expect("batched prefill device cache initialized"),
+                                    node.id,
+                                    metadata,
+                                )?;
+                                let kvwrite = dev
+                                    .get_func("smid_module", "smid_batched_prefill_kvwrite")
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("smid_batched_prefill_kvwrite not found")
+                                    })?;
+                                let append_elems = actual_m
+                                    .checked_mul(kv_row)
+                                    .context("batched prefill KV append size overflow")?;
+                                let append_elems = u32::try_from(append_elems)
+                                    .context("batched prefill append exceeds CUDA indexing")?;
+                                let kv_row_elems = u32::try_from(kv_row)
+                                    .context("batched prefill KV row exceeds CUDA indexing")?;
+                                let num_requests = u32::try_from(n)
+                                    .context("batched prefill request count exceeds u32")?;
+                                let total_rows = u32::try_from(actual_m)
+                                    .context("batched prefill total rows exceeds u32")?;
+                                let block = 256u32;
+                                let append_cfg = cudarc::driver::LaunchConfig {
+                                    grid_dim: (append_elems.div_ceil(block), 1, 1),
+                                    block_dim: (block, 1, 1),
+                                    shared_mem_bytes: 0,
+                                };
+                                unsafe {
+                                    kvwrite.launch(
+                                        append_cfg,
+                                        (
+                                            k_dev.as_ref(),
+                                            v_dev.as_ref(),
+                                            metadata_dev.as_ref(),
+                                            kv_row_elems,
+                                            num_requests,
+                                            total_rows,
+                                        ),
+                                    )?;
+                                }
+                                self.batched_kvwrite_launches
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                for (&row_count, cache) in row_counts.iter().zip(caches.iter_mut())
+                                {
+                                    let layer = cache
+                                        .device
+                                        .as_mut()
+                                        .expect("batched prefill cache initialized")
+                                        .layers
+                                        .get_mut(&attn.cache_id)
+                                        .expect("batched prefill layer initialized");
+                                    layer.step_count = layer
+                                        .step_count
+                                        .checked_add(u32::try_from(row_count)?)
+                                        .context("batched prefill KV step count overflow")?;
+                                }
+
+                                let out_elems = actual_m
+                                    .checked_mul(q_row)
+                                    .context("batched prefill attention output overflow")?;
+                                // SAFETY: every request row/head/dimension is
+                                // written by the ragged attention grid.
+                                let mut out_dev = unsafe { alloc_kernel_output(dev, out_elems)? };
+                                let max_rows = row_counts.iter().copied().max().unwrap_or(0);
+                                let attn_cfg = cudarc::driver::LaunchConfig {
+                                    grid_dim: (
+                                        attn.num_heads,
+                                        u32::try_from(max_rows)
+                                            .context("batched prefill max rows exceeds u32")?,
+                                        num_requests,
+                                    ),
+                                    block_dim: (attn.head_dim, 1, 1),
+                                    shared_mem_bytes: 0,
+                                };
+                                unsafe {
+                                    prefill_func.launch(
+                                        attn_cfg,
+                                        (
+                                            q_dev.as_ref(),
+                                            metadata_dev.as_ref(),
+                                            &mut out_dev,
+                                            num_requests,
+                                        ),
+                                    )?;
+                                }
+                                self.batched_attention_launches
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if dev_act {
+                                    Activation::Device(std::sync::Arc::new(out_dev))
+                                } else {
+                                    Activation::Host(dev.dtoh_sync_copy(&out_dev)?)
+                                }
+                            } else {
+                                let q = in0.host_view(dev)?;
+                                let k = in1.host_view(dev)?;
+                                let v = in2.host_view(dev)?;
+                                let mut out = Vec::with_capacity(actual_m * q_row);
+                                let mut row_start = 0usize;
+                                for (&row_count, cache) in row_counts.iter().zip(caches.iter_mut())
+                                {
+                                    let q_start = row_start * q_row;
+                                    let kv_start = row_start * kv_row;
+                                    out.extend(run_attention_multi_token_with_cache(
+                                        attn,
+                                        &q[q_start..q_start + row_count * q_row],
+                                        &k[kv_start..kv_start + row_count * kv_row],
+                                        &v[kv_start..kv_start + row_count * kv_row],
+                                        cache,
+                                        row_count,
+                                    ));
+                                    row_start += row_count;
+                                }
+                                Activation::Host(out)
+                            }
+                        }
                         Some(KvBatchRef::Single(cache)) => {
                             if dev_attn_ready {
                                 if cache.device.is_none() {
@@ -4442,7 +4825,7 @@ pub struct RequestKvCache {
 }
 
 /// Enum passed to `run_module_inner` to distinguish a single-request
-/// forward pass from a batched decode step. The attention op
+/// forward pass from batched decode and ragged prefill steps. The attention op
 /// dispatches differently:
 /// - `Single`: one cache, one row (m=1) or N rows for prefill.
 /// - `Batch`: N caches, one row per request (m=N). The attention
@@ -4451,11 +4834,21 @@ pub struct RequestKvCache {
 ///   The CPU fallback iterates per row. All non-attention ops run on
 ///   the full `(N, hidden)` batch transparently — the weight reads are
 ///   shared, which is the throughput win.
+/// - `Prefill`: N caches with request-major row spans. Each request may have a
+///   different prompt length; attention appends and attends only within that
+///   request's causal history.
 pub enum KvBatchRef<'a> {
     /// Single request (the existing path).
     Single(&'a mut RequestKvCache),
     /// N concurrent requests (batched decode).
     Batch(&'a mut [RequestKvCache]),
+    /// N concurrent prompts with one request-major row span per cache.
+    Prefill {
+        /// Independent request-local caches.
+        caches: &'a mut [RequestKvCache],
+        /// Number of consecutive rows belonging to each cache.
+        row_counts: &'a [usize],
+    },
 }
 
 /// Device-resident KV cache mirror. One `DeviceLayerCache` per layer,
@@ -5126,6 +5519,86 @@ mod tests {
                 .unwrap(),
             vec![vec![-capped, 0.0, capped], vec![capped, 0.0, -capped]]
         );
+    }
+
+    #[test]
+    fn ragged_batched_prefill_matches_isolated_request_caches() {
+        use smid_ir::{
+            ir::{Node, NodeId},
+            ops::{Attention, MatMul, Reduce, ReduceOp},
+        };
+
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::Attention(Attention {
+                        num_heads: 1,
+                        num_kv_heads: 1,
+                        head_dim: 1,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 1.0,
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(0), TensorId(0), TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 2,
+                        k: 1,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("lm_head.weight".into()),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Reduce(Reduce {
+                        dim: 1,
+                        op: ReduceOp::Argmax,
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let mut engine = Engine::compile_cpu_fallback(&module).unwrap();
+        engine
+            .weights
+            .insert("lm_head.weight".into(), vec![1.0, -1.0]);
+
+        let prompts = [vec![1, 2], vec![3, 4, 5]];
+        let mut isolated_caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        let isolated: Vec<Vec<f32>> = prompts
+            .iter()
+            .zip(&mut isolated_caches)
+            .map(|(prompt, cache)| {
+                engine
+                    .run_module_prefill_with_kv_cache(prompt, 0, cache)
+                    .unwrap()
+            })
+            .collect();
+
+        let prompt_refs: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
+        let mut batched_caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        let batched = engine
+            .run_batched_prefill_logits(&prompt_refs, &[0, 0], &mut batched_caches)
+            .unwrap();
+        assert_eq!(batched, isolated);
+        assert_eq!(batched_caches[0].layers[&0].step_count, 2);
+        assert_eq!(batched_caches[1].layers[&0].step_count, 3);
+        assert_eq!(batched_caches[0].layers[&0].k, vec![1.0, 2.0]);
+        assert_eq!(batched_caches[1].layers[&0].k, vec![3.0, 4.0, 5.0]);
     }
 
     #[test]

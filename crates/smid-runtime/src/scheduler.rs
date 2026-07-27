@@ -440,7 +440,8 @@ impl Scheduler {
     /// are shared across N rows (m=N instead of m=1). All-greedy batches
     /// transfer only argmax token IDs; mixed or sampled batches transfer
     /// logits once and apply each request's sampling policy and RNG to its
-    /// own row. Requests that still need prefill run individually.
+    /// own row. Newly admitted prompts are packed request-major into a ragged
+    /// prefill pass with isolated causal KV spans.
     pub fn generate_tokens(
         &mut self,
         _batch: &Batch,
@@ -455,74 +456,92 @@ impl Scheduler {
                     return;
                 }
 
-                // Phase 1: prefill (per-request).
-                // A successful prefill already computes the first completion
-                // token. Emit it in this scheduler tick and exclude that
-                // request from decode until the next tick. The old path set
-                // `last_token_id` and immediately decoded it below, silently
-                // dropping token 1 from every response.
+                // Phase 1: ragged cross-request prefill. Prompt rows are
+                // packed request-major into one model pass while Attention
+                // keeps one causal KV span per request. A successful prefill
+                // already computes the first completion token, so emit it in
+                // this tick and exclude the request from decode below.
                 let mut just_prefilled = vec![false; n_running];
-                for (idx, was_prefilled) in just_prefilled.iter_mut().enumerate() {
-                    if self.running[idx].finished {
-                        continue;
-                    }
-                    if !self.running[idx].prefill_done
-                        && !self.running[idx].prompt_tokens.is_empty()
-                    {
-                        let prompt_tokens = self.running[idx].prompt_tokens.clone();
-                        let is_sp = self.running[idx].sampling.is_sampling();
-                        let kv = &mut self.caches[idx];
-                        let first_completion: Result<u32, String> = match eng
-                            .run_module_prefill_with_kv_cache(&prompt_tokens, 0, kv)
-                        {
-                            Ok(logits) if !logits.is_empty() => {
-                                let next = if is_sp {
-                                    let s = self.running[idx].sampling.clone();
-                                    crate::sampling::sample(&logits, &s, &mut self.running[idx].rng)
+                let prefill_indices: Vec<usize> = (0..n_running)
+                    .filter(|&idx| {
+                        !self.running[idx].finished
+                            && !self.running[idx].prefill_done
+                            && !self.running[idx].prompt_tokens.is_empty()
+                    })
+                    .collect();
+                if prefill_indices.len() > 1 {
+                    let mut batch_caches: Vec<_> = prefill_indices
+                        .iter()
+                        .map(|&idx| std::mem::take(&mut self.caches[idx]))
+                        .collect();
+                    let pristine_caches = batch_caches.clone();
+                    let prompts: Vec<&[u32]> = prefill_indices
+                        .iter()
+                        .map(|&idx| self.running[idx].prompt_tokens.as_slice())
+                        .collect();
+                    let base_positions = vec![0; prompts.len()];
+                    let batch_result = eng.run_batched_prefill_logits(
+                        &prompts,
+                        &base_positions,
+                        &mut batch_caches,
+                    );
+                    match batch_result {
+                        Ok(logits_rows) => {
+                            for (&idx, cache) in prefill_indices.iter().zip(batch_caches) {
+                                self.caches[idx] = cache;
+                            }
+                            for (&idx, logits) in prefill_indices.iter().zip(logits_rows) {
+                                let next = if self.running[idx].sampling.is_sampling() {
+                                    let sampling = self.running[idx].sampling.clone();
+                                    crate::sampling::sample(
+                                        &logits,
+                                        &sampling,
+                                        &mut self.running[idx].rng,
+                                    )
                                 } else {
                                     crate::sampling::greedy_argmax(&logits)
                                 };
-                                Ok(next)
-                            }
-                            Ok(_) => Err("prefill returned empty logits".into()),
-                            Err(e) => {
-                                warn!("prefill failed for {:?}: {}", self.running[idx].id, e);
-                                let mut last = None;
-                                let mut fallback_error = None;
-                                for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                                    match run_one_step(eng, tok, pos as u32, &mut self.caches[idx])
-                                    {
-                                        Ok((next, _)) => last = Some(next),
-                                        Err(error) => {
-                                            fallback_error = Some(format!(
-                                                    "prefill failed ({e:#}); per-token fallback failed at position {pos}: {error:#}"
-                                                ));
-                                            break;
-                                        }
-                                    }
-                                }
-                                fallback_error.map_or_else(
-                                        || {
-                                            last.ok_or_else(|| {
-                                                format!(
-                                                    "prefill failed ({e:#}); per-token fallback produced no token"
-                                                )
-                                            })
-                                        },
-                                        Err,
-                                    )
-                            }
-                        };
-                        match first_completion {
-                            Ok(next) => {
                                 self.running[idx].last_token_id = next;
+                                self.running[idx].prefill_done = true;
+                                just_prefilled[idx] = true;
                                 generated.push((idx, Ok((next, next.to_string()))));
                             }
-                            Err(error) => generated.push((idx, Err(error))),
                         }
-                        *was_prefilled = true;
-                        self.running[idx].prefill_done = true;
+                        Err(error) => {
+                            warn!("batched prefill failed ({}): per-request fallback", error);
+                            for (&idx, cache) in prefill_indices.iter().zip(pristine_caches) {
+                                self.caches[idx] = cache;
+                            }
+                            for &idx in &prefill_indices {
+                                let result = run_prefill_request(
+                                    eng,
+                                    &mut self.running[idx],
+                                    &mut self.caches[idx],
+                                );
+                                match result {
+                                    Ok(next) => {
+                                        self.running[idx].last_token_id = next;
+                                        generated.push((idx, Ok((next, next.to_string()))));
+                                    }
+                                    Err(error) => generated.push((idx, Err(error))),
+                                }
+                                self.running[idx].prefill_done = true;
+                                just_prefilled[idx] = true;
+                            }
+                        }
                     }
+                } else if let Some(&idx) = prefill_indices.first() {
+                    let result =
+                        run_prefill_request(eng, &mut self.running[idx], &mut self.caches[idx]);
+                    match result {
+                        Ok(next) => {
+                            self.running[idx].last_token_id = next;
+                            generated.push((idx, Ok((next, next.to_string()))));
+                        }
+                        Err(error) => generated.push((idx, Err(error))),
+                    }
+                    self.running[idx].prefill_done = true;
+                    just_prefilled[idx] = true;
                 }
 
                 // Phase 2: decode. A mixed greedy/sampled batch requests
@@ -871,6 +890,61 @@ pub struct FinishedOutput {
 
 /// Shared scheduler handle used by the HTTP server.
 pub type SchedulerHandle = Arc<Mutex<Scheduler>>;
+
+fn run_prefill_request(
+    engine: &crate::engine::Engine,
+    request: &mut ScheduledRequest,
+    cache: &mut crate::engine::RequestKvCache,
+) -> Result<u32, String> {
+    let prompt_tokens = request.prompt_tokens.clone();
+    let pristine_cache = cache.clone();
+    match engine.run_module_prefill_with_kv_cache(&prompt_tokens, 0, cache) {
+        Ok(logits) if !logits.is_empty() => {
+            if request.sampling.is_sampling() {
+                let sampling = request.sampling.clone();
+                Ok(crate::sampling::sample(
+                    &logits,
+                    &sampling,
+                    &mut request.rng,
+                ))
+            } else {
+                Ok(crate::sampling::greedy_argmax(&logits))
+            }
+        }
+        Ok(_) => {
+            *cache = pristine_cache;
+            Err("prefill returned empty logits".into())
+        }
+        Err(prefill_error) => {
+            warn!("prefill failed for {:?}: {}", request.id, prefill_error);
+            *cache = pristine_cache;
+            let mut last = None;
+            for (pos, &token) in prompt_tokens.iter().enumerate() {
+                let position = u32::try_from(pos).map_err(|_| {
+                    format!("prefill failed ({prefill_error:#}); prompt position {pos} exceeds u32")
+                })?;
+                let is_last = pos + 1 == prompt_tokens.len();
+                let step = if is_last && request.sampling.is_sampling() {
+                    let sampling = request.sampling.clone();
+                    run_one_step_sample(engine, token, position, cache, &sampling, &mut request.rng)
+                } else {
+                    run_one_step(engine, token, position, cache)
+                };
+                match step {
+                    Ok((next, _)) => last = Some(next),
+                    Err(error) => {
+                        return Err(format!(
+                            "prefill failed ({prefill_error:#}); per-token fallback failed at position {pos}: {error:#}"
+                        ));
+                    }
+                }
+            }
+            last.ok_or_else(|| {
+                format!("prefill failed ({prefill_error:#}); per-token fallback produced no token")
+            })
+        }
+    }
+}
 
 /// Run one forward pass for a request at `position` with its own KV
 /// cache. Free function (not an `impl Scheduler` method) so the
@@ -1422,6 +1496,47 @@ mod tests {
         assert_eq!(sched.running[0].generated[0].0, expected);
         assert_ne!(sched.running[0].generated[0].0, 2);
         assert_eq!(sched.running[1].generated[0].0, 2);
+    }
+
+    #[test]
+    fn ragged_batched_prefill_preserves_request_local_sampling() {
+        let engine = Some(tiny_lm_engine());
+        let sampling = crate::sampling::SamplingConfig {
+            temperature: 10.0,
+            top_k: None,
+            top_p: None,
+            seed: None,
+        };
+        let (seed, expected) = (0u64..100)
+            .find_map(|seed| {
+                let mut rng = fastrand::Rng::with_seed(seed);
+                let token = crate::sampling::sample(&[-1.0, 0.0, 1.0], &sampling, &mut rng);
+                (token != 2).then_some((seed, token))
+            })
+            .expect("a deterministic seed should sample a non-argmax token");
+
+        let mut sampled = dummy_request(false);
+        sampled.temperature = Some(sampling.temperature);
+        sampled.seed = Some(seed);
+        let greedy = dummy_request(false);
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 4,
+            page_size: 2,
+        });
+        sched.enqueue_with_prompt(sampled, vec![0]);
+        sched.enqueue_with_prompt(greedy, vec![2, 0]);
+        let batch = sched.step();
+
+        sched.generate_tokens(&batch, &engine);
+
+        assert!(sched.running.iter().all(|request| request.prefill_done));
+        assert_eq!(sched.running[0].generated[0].0, expected);
+        assert_ne!(sched.running[0].generated[0].0, 2);
+        assert_eq!(sched.running[1].generated[0].0, 2);
+        assert_eq!(sched.running[0].tokens_generated, 1);
+        assert_eq!(sched.running[1].tokens_generated, 1);
     }
 
     #[test]

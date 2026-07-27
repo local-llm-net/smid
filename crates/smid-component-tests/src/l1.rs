@@ -939,6 +939,90 @@ impl KernelCase {
             num_kv_steps: num_steps,
         }
     }
+
+    /// Ragged multi-request GQA prefill in one model pass.
+    ///
+    /// Rows are request-major and `row_counts` deliberately differ so a
+    /// flattened shared-history implementation cannot pass the reference.
+    pub fn attention_ragged_prefill_gqa(
+        row_counts: &[usize],
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        seed: u64,
+    ) -> Self {
+        assert!(
+            row_counts.len() > 1,
+            "ragged prefill needs multiple requests"
+        );
+        assert!(row_counts.iter().all(|&rows| rows > 0));
+        assert_eq!(num_heads % num_kv_heads, 0, "GQA heads must divide evenly");
+        let total_rows: usize = row_counts.iter().sum();
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let q = (0..total_rows * num_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let k = (0..total_rows * num_kv_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let v = (0..total_rows * num_kv_heads * head_dim)
+            .map(|_| (rng.f32() - 0.5) * 2.0)
+            .collect::<Vec<_>>();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(3)],
+            outputs: vec![TensorId(4)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Attention(Attention {
+                    num_heads: num_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    cache_id: 0,
+                    window_size: 0,
+                    score_scale: (head_dim as f32).sqrt().recip(),
+                    score_softcap: 0.0,
+                }),
+                inputs: vec![TensorId(1), TensorId(2), TensorId(3)],
+                outputs: vec![TensorId(4)],
+            }],
+        };
+        let row_label = row_counts
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("-");
+        let mut shape = vec![
+            row_counts.len() as u32,
+            num_heads as u32,
+            num_kv_heads as u32,
+            head_dim as u32,
+        ];
+        shape.extend(row_counts.iter().map(|&rows| rows as u32));
+        Self {
+            name: format!(
+                "attention-ragged-prefill-{row_label}-{}h{}kvh{}d-seed{seed}",
+                num_heads, num_kv_heads, head_dim
+            ),
+            op_kind: "RaggedPrefillAttention".into(),
+            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            shape,
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&vec![0.0; total_rows]),
+            weight_bytes: Vec::new(),
+            reference_weight_bytes: None,
+            atol: 1e-3,
+            rtol: 1e-3,
+            weight_name: "W".into(),
+            extra_input_bytes: vec![
+                f32_slice_to_bytes(&q),
+                f32_slice_to_bytes(&k),
+                f32_slice_to_bytes(&v),
+            ],
+            position: 0,
+            num_kv_steps: row_counts.iter().copied().max().unwrap_or(1) as u32,
+        }
+    }
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -1286,6 +1370,33 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 .map(|cache| cache.batched_metadata_allocations);
             last
         }
+        "RaggedPrefillAttention" => {
+            let batch_size = case.shape[0] as usize;
+            let row_counts: Vec<usize> =
+                case.shape[4..].iter().map(|&rows| rows as usize).collect();
+            anyhow::ensure!(
+                row_counts.len() == batch_size,
+                "ragged prefill case has {} spans for batch {}",
+                row_counts.len(),
+                batch_size
+            );
+            let positions: Vec<u32> = row_counts
+                .iter()
+                .flat_map(|&rows| (0..rows).map(|row| row as u32))
+                .collect();
+            let mut caches = vec![RequestKvCache::new(); batch_size];
+            let output = engine.run_module_with_ragged_kv_caches(
+                &inputs,
+                &positions,
+                &row_counts,
+                &mut caches,
+            )?;
+            batched_metadata_allocations = caches
+                .first()
+                .and_then(|cache| cache.device.as_ref())
+                .map(|cache| cache.batched_metadata_allocations);
+            output
+        }
         // RoPE reads the absolute token position; thread it via the
         // position-aware entry point. All other ops ignore position.
         "RoPE" => engine.run_module_at_position(&inputs, case.position)?,
@@ -1330,6 +1441,26 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         anyhow::ensure!(
             batched_metadata_allocations == Some(1),
             "L1 strict mode: {} allocated packed metadata {:?} times, expected one reusable buffer",
+            case.name,
+            batched_metadata_allocations
+        );
+    }
+    if strict && case.op_kind == "RaggedPrefillAttention" {
+        anyhow::ensure!(
+            engine.batched_kvwrite_launch_count() == 1,
+            "L1 strict mode: {} launched ragged K/V append {} times, expected one",
+            case.name,
+            engine.batched_kvwrite_launch_count()
+        );
+        anyhow::ensure!(
+            engine.batched_attention_launch_count() == 1,
+            "L1 strict mode: {} launched ragged attention {} times, expected one",
+            case.name,
+            engine.batched_attention_launch_count()
+        );
+        anyhow::ensure!(
+            batched_metadata_allocations == Some(1),
+            "L1 strict mode: {} allocated ragged metadata {:?} times, expected one",
             case.name,
             batched_metadata_allocations
         );
@@ -1544,6 +1675,38 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             }
             last
         }
+        "RaggedPrefillAttention" => {
+            let batch_size = case.shape[0] as usize;
+            let num_heads = case.shape[1] as usize;
+            let num_kv_heads = case.shape[2] as usize;
+            let head_dim = case.shape[3] as usize;
+            let row_counts: Vec<usize> =
+                case.shape[4..].iter().map(|&rows| rows as usize).collect();
+            anyhow::ensure!(row_counts.len() == batch_size, "invalid ragged spans");
+            let q = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let k = bytes_to_f32_vec(&case.extra_input_bytes[1]);
+            let v = bytes_to_f32_vec(&case.extra_input_bytes[2]);
+            let q_row = num_heads * head_dim;
+            let kv_row = num_kv_heads * head_dim;
+            let mut output = Vec::with_capacity(row_counts.iter().sum::<usize>() * q_row);
+            let mut global_row = 0usize;
+            for row_count in row_counts {
+                let mut layer = reference::RefKvLayer::default();
+                for _ in 0..row_count {
+                    output.extend(reference::attention_step(
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        &q[global_row * q_row..(global_row + 1) * q_row],
+                        &k[global_row * kv_row..(global_row + 1) * kv_row],
+                        &v[global_row * kv_row..(global_row + 1) * kv_row],
+                        &mut layer,
+                    ));
+                    global_row += 1;
+                }
+            }
+            output
+        }
         other => anyhow::bail!("L1 verifier: unknown op kind {other}"),
     };
 
@@ -1699,10 +1862,11 @@ mod tests {
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
+            KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 4);
-        assert_eq!(report.passed, 4);
+        assert_eq!(report.total, 5);
+        assert_eq!(report.passed, 5);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -1775,11 +1939,12 @@ mod tests {
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
+            KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 19);
-        assert_eq!(report.passed, 19);
+        assert_eq!(report.total, 20);
+        assert_eq!(report.passed, 20);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

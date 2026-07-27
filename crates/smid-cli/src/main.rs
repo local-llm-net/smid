@@ -2136,6 +2136,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // exercise the packed metadata ABI, the one-launch batched K/V
         // append, and the batched GQA attention kernel.
         KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 23),
+        // Ragged multi-request prefill — unequal request spans share one
+        // model pass while retaining isolated causal KV histories.
+        KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 25),
         // Fused MatMul→SiLU — the re-enabled (MatMul, Elementwise) fusion.
         // Launches `smid_fused_<head>` under SMID_FUSED_MATMUL=1; per-node
         // matmul+silu otherwise. m=1 is the decode shape (the hardest case
@@ -4117,7 +4120,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 21);
+        assert_eq!(cases.len(), 22);
         assert_eq!(
             cases
                 .iter()
@@ -4145,6 +4148,9 @@ mod onstart_tests {
             .iter()
             .any(|case| case.op_kind == "FusedMatmulSiluBf16AB"));
         assert!(cases.iter().any(|case| case.op_kind == "BatchedAttention"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "RaggedPrefillAttention"));
         assert!(cases.iter().any(|case| case.op_kind == "BatchedRoPE"));
     }
 

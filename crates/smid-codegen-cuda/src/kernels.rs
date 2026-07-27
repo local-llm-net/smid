@@ -669,6 +669,49 @@ __global__ void smid_batched_kvwrite(const float* k_in, const float* v_in,
     .to_string()
 }
 
+/// Emit the ragged multi-request prefill K/V append helper.
+///
+/// Rows are packed request-major. Six metadata words per request carry
+/// `(K pointer, V pointer, final seq_len, past_len, input row start,
+/// input row count)`. One launch appends every prompt row to its isolated
+/// request cache.
+pub fn emit_batched_prefill_kvwrite_helper() -> String {
+    "__global__ void smid_batched_prefill_kvwrite(
+        const float* k_in, const float* v_in, const uint64_t* meta,
+        uint32_t row_size, uint32_t num_requests, uint32_t total_rows) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = total_rows * row_size;
+    if (i >= total) return;
+
+    uint32_t input_row = i / row_size;
+    uint32_t elem = i % row_size;
+    uint32_t lo = 0u;
+    uint32_t hi = num_requests;
+    while (lo < hi) {
+        uint32_t req = lo + (hi - lo) / 2u;
+        uint32_t meta_base = req * 6u;
+        uint32_t row_start = (uint32_t)meta[meta_base + 4u];
+        uint32_t row_count = (uint32_t)meta[meta_base + 5u];
+        if (input_row < row_start) {
+            hi = req;
+        } else if (input_row >= row_start + row_count) {
+            lo = req + 1u;
+        } else {
+            float* k_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base]);
+            float* v_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base + 1u]);
+            uint32_t past = (uint32_t)meta[meta_base + 3u];
+            uint32_t local_row = input_row - row_start;
+            uint32_t dst = (past + local_row) * row_size + elem;
+            k_cache[dst] = k_in[i];
+            v_cache[dst] = v_in[i];
+            return;
+        }
+    }
+}
+\n"
+    .to_string()
+}
+
 /// Emit a batched flash-attention kernel for N concurrent decode requests.
 ///
 /// One kernel launch handles all N requests' attention for one layer.
@@ -785,6 +828,121 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
 
     if (tid < head_dim) {{
         out[(req * num_heads + q_head) * head_dim + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+    }}
+}}
+",
+        name = name,
+        head_dim = a.head_dim,
+        num_heads = a.num_heads,
+        num_kv_heads = a.num_kv_heads,
+        window_size = a.window_size,
+        score_scale = a.score_scale,
+        softcap = softcap,
+        Bc = BC,
+    )
+}
+
+/// Emit ragged multi-request causal attention for prefill.
+///
+/// Grid: `(num_heads, max_rows_per_request, num_requests)`. Prompt rows are
+/// request-major in Q/out. Each block reads the request-local span and applies
+/// a causal bound of `past_len + local_row + 1`.
+pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> String {
+    const BC: u32 = 16;
+    let softcap = if a.score_softcap > 0.0 {
+        format!("s = {0:e}f * tanhf(s / {0:e}f);", a.score_softcap)
+    } else {
+        String::new()
+    };
+    format!(
+        "__global__ void {name}(const float* Q, const uint64_t* meta,
+                  float* out, uint32_t num_requests) {{
+    uint32_t req = blockIdx.z;
+    uint32_t local_row = blockIdx.y;
+    uint32_t q_head = blockIdx.x;
+    if (req >= num_requests) return;
+
+    uint32_t meta_base = req * 6u;
+    uint32_t row_start = (uint32_t)meta[meta_base + 4u];
+    uint32_t row_count = (uint32_t)meta[meta_base + 5u];
+    if (local_row >= row_count) return;
+
+    uint32_t tid = threadIdx.x;
+    const uint32_t head_dim = {head_dim}u;
+    const uint32_t num_heads = {num_heads}u;
+    const uint32_t num_kv_heads = {num_kv_heads}u;
+    const uint32_t Bc = {Bc}u;
+    const uint32_t kv_stride = num_kv_heads * head_dim;
+    const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
+    const uint32_t kv_h = q_head / group;
+
+    const float* K_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base]);
+    const float* V_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base + 1u]);
+    uint32_t slen = (uint32_t)meta[meta_base + 2u];
+    uint32_t past = (uint32_t)meta[meta_base + 3u];
+    uint32_t allowed = past + local_row + 1u;
+    if (allowed > slen) allowed = slen;
+    uint32_t first = 0u;
+    if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
+
+    const float score_scale = {score_scale:e}f;
+    __shared__ float q_tile[{head_dim}];
+    __shared__ float k_tile[{Bc} * {head_dim}];
+    __shared__ float v_tile[{Bc} * {head_dim}];
+    __shared__ float s_score[{Bc}];
+
+    uint32_t input_row = row_start + local_row;
+    const float* Q_row = Q + input_row * num_heads * head_dim;
+    if (tid < head_dim) {{
+        q_tile[tid] = Q_row[q_head * head_dim + tid];
+    }}
+    __syncthreads();
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint32_t t0 = first; t0 < allowed; t0 += Bc) {{
+        uint32_t tile_end = t0 + Bc;
+        if (tile_end > allowed) tile_end = allowed;
+        uint32_t tile_n = tile_end - t0;
+
+        for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
+            uint32_t t = i / head_dim;
+            uint32_t d = i % head_dim;
+            uint32_t base = (t0 + t) * kv_stride + kv_h * head_dim + d;
+            k_tile[i] = K_cache[base];
+            v_tile[i] = V_cache[base];
+        }}
+        __syncthreads();
+
+        for (uint32_t t = tid; t < tile_n; t += blockDim.x) {{
+            float s = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) {{
+                s += q_tile[d] * k_tile[t * head_dim + d];
+            }}
+            s *= score_scale;
+            {softcap}
+            s_score[t] = s;
+        }}
+        __syncthreads();
+
+        for (uint32_t t = 0; t < tile_n; ++t) {{
+            float s = s_score[t];
+            float m_new = fmaxf(m, s);
+            float alpha = expf(m - m_new);
+            float pt = expf(s - m_new);
+            l = l * alpha + pt;
+            if (tid < head_dim) {{
+                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+            }}
+            m = m_new;
+        }}
+        __syncthreads();
+    }}
+
+    if (tid < head_dim) {{
+        out[(input_row * num_heads + q_head) * head_dim + tid] =
+            (l > 0.0f) ? (acc / l) : 0.0f;
     }}
 }}
 ",
@@ -1589,6 +1747,37 @@ mod tests {
         assert!(kernel.contains("allowed > 4096u"));
         assert!(kernel.contains("first = allowed - 4096u"));
         assert!(kernel.contains("for (uint32_t t0 = first;"));
+    }
+
+    #[test]
+    fn ragged_prefill_helpers_use_request_row_spans_and_causal_bounds() {
+        use smid_ir::ops::Attention;
+        let attention = Attention {
+            num_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            cache_id: 0,
+            window_size: 4096,
+            score_scale: 128.0f32.sqrt().recip(),
+            score_softcap: 50.0,
+        };
+        let append = emit_batched_prefill_kvwrite_helper();
+        assert!(append.contains("smid_batched_prefill_kvwrite"));
+        assert!(append.contains("uint32_t meta_base = req * 6u"));
+        assert!(append.contains("while (lo < hi)"));
+        assert!(append.contains("hi = req"));
+        assert!(append.contains("lo = req + 1u"));
+        assert!(append.contains("(past + local_row) * row_size"));
+
+        let attention =
+            emit_batched_prefill_attention_kernel(&attention, "smid_batched_prefill_attn_7");
+        assert!(attention.contains("uint32_t req = blockIdx.z"));
+        assert!(attention.contains("uint32_t local_row = blockIdx.y"));
+        assert!(attention.contains("uint32_t meta_base = req * 6u"));
+        assert!(attention.contains("allowed = past + local_row + 1u"));
+        assert!(attention.contains("first = allowed - 4096u"));
+        assert!(attention.contains("tanhf"));
+        assert!(attention.contains("input_row * num_heads"));
     }
 
     #[test]
