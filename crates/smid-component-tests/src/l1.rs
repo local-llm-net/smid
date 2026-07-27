@@ -9,13 +9,13 @@
 //! verifier will always pass. The signal value of this verifier is GPU
 //! divergence detection.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use smid_ir::{
     ir::{Node, NodeId},
     ops::{
-        Attention, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, Reduce, ReduceOp,
-        RotaryPositionEmbedding, Softmax,
+        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, Reduce,
+        ReduceOp, RotaryPositionEmbedding, Softmax,
     },
     IrModule, TensorId,
 };
@@ -653,6 +653,66 @@ impl KernelCase {
         case
     }
 
+    /// Production BF16-WMMA MatMul→Bias epilogue used by Qwen Q/K/V
+    /// projections. `weight_bytes` packs W followed by B; the L1 runner splits
+    /// those deterministic resources into the module's `"W"` and `"B"`
+    /// checkpoint names before compilation.
+    pub fn fused_matmul_bias_bf16ab(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let a: Vec<f32> = (0..m * k).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let w: Vec<f32> = (0..n * k).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        let bias: Vec<f32> = (0..n).map(|_| (rng.f32() - 0.5) * 0.25).collect();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("W".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::BiasAdd(BiasAdd {
+                        dim: n as u32,
+                        bias_name: "B".into(),
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+            ],
+        };
+        let mut packed_weights = f32_slice_to_bytes(&w);
+        packed_weights.extend(f32_slice_to_bytes(&bias));
+        Self {
+            name: format!("fused-matmul-bias-bf16ab-{m}x{n}x{k}-seed{seed}"),
+            op_kind: "FusedMatmulBiasBf16AB".into(),
+            tag: smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into(),
+            shape: vec![m as u32, n as u32, k as u32],
+            dtypes: ["bf16".into(), "bf16".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&a),
+            weight_bytes: packed_weights,
+            reference_weight_bytes: None,
+            atol: 1e-3,
+            rtol: 1e-2,
+            weight_name: "W".into(),
+            extra_input_bytes: Vec::new(),
+            position: 0,
+            num_kv_steps: 0,
+        }
+    }
+
     // -------------------------------------------------------------------
     // Softmax. Standalone `Op::Softmax` module, row-wise over `dim`.
     // The engine's CPU path is `run_softmax_cpu`; the verifier
@@ -1179,11 +1239,11 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     let is_bf16_weight = case.op_kind == "MatMulBf16W";
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
-        "MatMulBf16AB" | "FusedMatmulSiluBf16AB"
+        "MatMulBf16AB" | "FusedMatmulSiluBf16AB" | "FusedMatmulBiasBf16AB"
     );
     let is_fused_case = matches!(
         case.op_kind.as_str(),
-        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB"
+        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB" | "FusedMatmulBiasBf16AB"
     );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
@@ -1201,8 +1261,30 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     } else {
         None
     };
-    let weights = bytes_to_f32_vec(&case.weight_bytes);
-    let case_weights = HashMap::from([(case.weight_name.clone(), weights.clone())]);
+    let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
+    let (weights, bias_weights) = if case.op_kind == "FusedMatmulBiasBf16AB" {
+        let weight_len = (case.shape[1] as usize)
+            .checked_mul(case.shape[2] as usize)
+            .context("fused MatMul+Bias L1 weight size overflow")?;
+        anyhow::ensure!(
+            packed_weights.len() == weight_len + case.shape[1] as usize,
+            "{} packed {} values, expected {} weight + {} bias values",
+            case.name,
+            packed_weights.len(),
+            weight_len,
+            case.shape[1]
+        );
+        (
+            packed_weights[..weight_len].to_vec(),
+            Some(packed_weights[weight_len..].to_vec()),
+        )
+    } else {
+        (packed_weights, None)
+    };
+    let mut case_weights = HashMap::from([(case.weight_name.clone(), weights.clone())]);
+    if let Some(bias) = &bias_weights {
+        case_weights.insert("B".into(), bias.clone());
+    }
     let dev_act = std::env::var("SMID_DEVICE_ACTIVATIONS")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -1242,9 +1324,9 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     // Insert under the case's weight name (MatMul ⇒ "W", RMSNorm ⇒
     // "gamma"). Cases with no weight ship an empty `weight_bytes` and
     // a placeholder name, so the insert is a harmless empty vec.
-    engine
-        .weights
-        .insert(case.weight_name.clone(), weights.clone());
+    for (name, values) in &case_weights {
+        engine.weights.insert(name.clone(), values.clone());
+    }
 
     // Workstream B follow-up: when device-resident activations are
     // requested and we actually have a CUDA device, upload the
@@ -1507,6 +1589,22 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 reference::matmul_xwt_f32(&a, &ref_w, m, n, k)
             };
             reference::elementwise_unary_f32(&mm, &ElementwiseExpr::Silu)
+        }
+        "FusedMatmulBiasBf16AB" => {
+            let m = case.shape[0] as usize;
+            let n = case.shape[1] as usize;
+            let k = case.shape[2] as usize;
+            let a = bytes_to_f32_vec(&case.input_bytes);
+            let mut output = reference::matmul_xwt_bf16ab_f32(&a, &weights, m, n, k);
+            let bias = bias_weights
+                .as_ref()
+                .expect("fused MatMul+Bias case split its bias resource");
+            for row in output.chunks_exact_mut(n) {
+                for (value, bias) in row.iter_mut().zip(bias) {
+                    *value += bias;
+                }
+            }
+            output
         }
         "RMSNorm" => {
             let rows = case.shape[0] as usize;
@@ -1941,10 +2039,11 @@ mod tests {
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
+            KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 74),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 20);
-        assert_eq!(report.passed, 20);
+        assert_eq!(report.total, 21);
+        assert_eq!(report.passed, 21);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

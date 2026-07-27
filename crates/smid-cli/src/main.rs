@@ -2159,6 +2159,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Production precision path: f32 activation tiles + bf16 weights,
         // WMMA accumulation, and SiLU applied inside the fused kernel.
         KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 22),
+        // Qwen-family attention projection: WMMA matmul plus learned column
+        // bias in the masked output store, with both named resources loaded.
+        KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 26),
     ]
 }
 
@@ -4134,7 +4137,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 22);
+        assert_eq!(cases.len(), 23);
         assert_eq!(
             cases
                 .iter()
@@ -4147,7 +4150,7 @@ mod onstart_tests {
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE)
                 .count(),
-            2
+            3
         );
         assert_eq!(
             cases
@@ -4161,6 +4164,9 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedMatmulSiluBf16AB"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedMatmulBiasBf16AB"));
         assert!(cases.iter().any(|case| case.op_kind == "BatchedAttention"));
         assert!(cases
             .iter()
