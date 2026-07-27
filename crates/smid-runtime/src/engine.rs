@@ -220,6 +220,19 @@ unsafe fn alloc_kernel_output(
     Ok(unsafe { dev.alloc::<f32>(len)? })
 }
 
+const BATCHED_ATTN_META_WORDS: usize = 4;
+
+/// Append the packed ABI consumed by `emit_batched_attention_kernel`.
+fn push_batched_attention_meta(
+    metadata: &mut Vec<u64>,
+    k_ptr: u64,
+    v_ptr: u64,
+    seq_len: u32,
+    past_len: u32,
+) {
+    metadata.extend_from_slice(&[k_ptr, v_ptr, u64::from(seq_len), u64::from(past_len)]);
+}
+
 /// Read the `SMID_DEVICE_ACTIVATIONS` flag (`=1` to enable). Mirrors the
 /// `SMID_BF16_MATMUL` idiom: read fresh per invocation, default off, so the
 /// validated CPU baseline is the default and the device path only runs on a
@@ -3191,13 +3204,12 @@ impl Engine {
                                 // True batched attention: one kernel launch
                                 // for all N requests. Each block
                                 // (request_idx, q_head) reads from that
-                                // request's KV cache via a pointer array.
+                                // request's KV cache via packed metadata.
                                 //
                                 // Step 1: per-request K/V append (N small
                                 // kvwrite launches — cheap, just copies).
-                                // Step 2: collect per-request cache
-                                // pointers + seq/past lens into device
-                                // arrays.
+                                // Step 2: collect per-request cache pointers
+                                // + seq/past lengths into one device array.
                                 // Step 3: one batched attention launch.
                                 let batched_name = format!("smid_batched_attn_{}", node.id.0);
                                 let batched_func = dev
@@ -3213,11 +3225,10 @@ impl Engine {
                                 let k_dev = in1.device_arc(dev)?;
                                 let v_dev = in2.device_arc(dev)?;
 
-                                // Per-request metadata for the batched kernel.
-                                let mut k_ptrs: Vec<u64> = Vec::with_capacity(n);
-                                let mut v_ptrs: Vec<u64> = Vec::with_capacity(n);
-                                let mut seq_lens: Vec<u32> = Vec::with_capacity(n);
-                                let mut past_lens: Vec<u32> = Vec::with_capacity(n);
+                                // One packed metadata upload for the batched
+                                // kernel: K ptr, V ptr, seq_len, past_len.
+                                let mut metadata: Vec<u64> =
+                                    Vec::with_capacity(n * BATCHED_ATTN_META_WORDS);
 
                                 let kv_row_elems = rk;
                                 let block = 256u32;
@@ -3336,21 +3347,18 @@ impl Engine {
                                     }
 
                                     layer.step_count = required;
-                                    seq_lens.push(required);
-                                    past_lens.push(past);
-
-                                    // Collect raw device pointers for the
-                                    // batched attention kernel. The CudaSlice
-                                    // device_ptr gives us the raw cuFloat* .
-                                    k_ptrs.push(*layer.k.device_ptr());
-                                    v_ptrs.push(*layer.v.device_ptr());
+                                    push_batched_attention_meta(
+                                        &mut metadata,
+                                        *layer.k.device_ptr(),
+                                        *layer.v.device_ptr(),
+                                        required,
+                                        past,
+                                    );
                                 }
 
-                                // htod the pointer + metadata arrays.
-                                let k_ptrs_dev = dev.htod_copy(k_ptrs)?;
-                                let v_ptrs_dev = dev.htod_copy(v_ptrs)?;
-                                let seq_lens_dev = dev.htod_copy(seq_lens)?;
-                                let past_lens_dev = dev.htod_copy(past_lens)?;
+                                // One allocation/upload replaces four tiny
+                                // per-layer transfers and four kernel args.
+                                let metadata_dev = dev.htod_copy(metadata)?;
 
                                 // Allocate output on device.
                                 let out_elems = n * rq;
@@ -3367,15 +3375,7 @@ impl Engine {
                                 unsafe {
                                     batched_func.clone().launch(
                                         attn_cfg,
-                                        (
-                                            q_dev.as_ref(),
-                                            &k_ptrs_dev,
-                                            &v_ptrs_dev,
-                                            &mut out_dev,
-                                            &seq_lens_dev,
-                                            &past_lens_dev,
-                                            n as u32,
-                                        ),
+                                        (q_dev.as_ref(), &metadata_dev, &mut out_dev, n as u32),
                                     )?;
                                 }
 
@@ -4826,6 +4826,15 @@ mod tests {
         assert!(idx.head_to_group.is_empty());
         assert_eq!(idx.node_to_head.get(&NodeId(0)), Some(&NodeId(0)));
         assert_eq!(idx.node_to_head.get(&NodeId(1)), Some(&NodeId(1)));
+    }
+
+    #[test]
+    fn batched_attention_metadata_is_one_interleaved_buffer() {
+        let mut metadata = Vec::new();
+        push_batched_attention_meta(&mut metadata, 0x1000, 0x2000, 17, 16);
+        push_batched_attention_meta(&mut metadata, 0x3000, 0x4000, 9, 8);
+        assert_eq!(BATCHED_ATTN_META_WORDS, 4);
+        assert_eq!(metadata, vec![0x1000, 0x2000, 17, 16, 0x3000, 0x4000, 9, 8]);
     }
 
     #[test]

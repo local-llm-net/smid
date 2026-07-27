@@ -670,32 +670,27 @@ __global__ void smid_strided_copy(float* dst, uint32_t dst_offset,
 ///
 /// Each block (request_idx, q_head) computes attention for that
 /// request's q_head against that request's KV cache history. The
-/// per-request KV cache pointers, seq_lens, and past_lens are passed
-/// as device-side arrays so the kernel can index them without N
-/// separate launches or dtoh+htod round-trips.
+/// per-request KV cache pointers and sequence lengths are passed in one
+/// device-side metadata array so the kernel can index them without N separate
+/// launches or dtoh+htod round-trips.
 ///
-/// The caller (engine) builds the pointer arrays on the host, htods
-/// them as small device buffers (N × sizeof(ptr) + N × sizeof(u32)
-/// × 2), and launches this kernel once per attention layer.
+/// The caller packs four `uint64_t` words per request on the host
+/// (`K pointer`, `V pointer`, `seq_len`, `past_len`), uploads that single
+/// buffer, and launches this kernel once per attention layer.
 ///
 /// Kernel signature:
 /// ```text
 /// __global__ void batched_attn(
-///     const float* Q,            // (num_requests, num_heads, head_dim)
-///     const float* const* K_ptrs, // [num_requests] device pointers
-///     const float* const* V_ptrs, // [num_requests] device pointers
-///     float* out,                // (num_requests, num_heads, head_dim)
-///     const uint32_t* seq_lens,  // [num_requests]
-///     const uint32_t* past_lens, // [num_requests]
+///     const float* Q,       // (num_requests, num_heads, head_dim)
+///     const uint64_t* meta, // 4 words/request: K ptr, V ptr, seq, past
+///     float* out,           // (num_requests, num_heads, head_dim)
 ///     uint32_t num_requests);
 /// ```
 pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     const BC: u32 = 16;
     format!(
-        "__global__ void {name}(const float* Q, const float* const* K_ptrs,
-                  const float* const* V_ptrs, float* out,
-                  const uint32_t* seq_lens, const uint32_t* past_lens,
-                  uint32_t num_requests) {{
+        "__global__ void {name}(const float* Q, const uint64_t* meta,
+                  float* out, uint32_t num_requests) {{
     // One block per (request, Q head).
     uint32_t req = blockIdx.y;
     uint32_t q_head = blockIdx.x;
@@ -710,8 +705,11 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
     const uint32_t kv_h = q_head / group;
 
-    uint32_t past = past_lens[req];
-    uint32_t slen = seq_lens[req];
+    uint32_t meta_base = req * 4u;
+    const float* K_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base]);
+    const float* V_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base + 1u]);
+    uint32_t slen = (uint32_t)meta[meta_base + 2u];
+    uint32_t past = (uint32_t)meta[meta_base + 3u];
     uint32_t allowed = past + 1u;  // decode: m=1, so past+1
     if (allowed > slen) allowed = slen;
     uint32_t first = 0u;
@@ -731,10 +729,6 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         q_tile[tid] = Q_req[q_head * head_dim + tid];
     }}
     __syncthreads();
-
-    // Get this request's K/V cache base pointers.
-    const float* K_cache = K_ptrs[req];
-    const float* V_cache = V_ptrs[req];
 
     float m = -INFINITY;
     float l = 0.0f;
@@ -1533,6 +1527,14 @@ mod tests {
             score_softcap: 0.0,
         };
         let kernel = emit_batched_attention_kernel(&attention, "smid_kernel_batched_attn");
+        assert!(kernel.contains("const uint64_t* meta"));
+        assert!(kernel.contains("uint32_t meta_base = req * 4u"));
+        assert!(kernel.contains("(uintptr_t)meta[meta_base]"));
+        assert!(kernel.contains("(uintptr_t)meta[meta_base + 1u]"));
+        assert!(kernel.contains("(uint32_t)meta[meta_base + 2u]"));
+        assert!(kernel.contains("(uint32_t)meta[meta_base + 3u]"));
+        assert!(!kernel.contains("K_ptrs"));
+        assert!(!kernel.contains("seq_lens"));
         assert!(kernel.contains("allowed > 4096u"));
         assert!(kernel.contains("first = allowed - 4096u"));
         assert!(kernel.contains("for (uint32_t t0 = first;"));
