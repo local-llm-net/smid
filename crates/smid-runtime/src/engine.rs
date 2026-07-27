@@ -627,6 +627,34 @@ fn arithmetic_position_spec(positions: &[u32]) -> Option<(u32, u32)> {
         .then_some((base, stride))
 }
 
+fn logits_producer_node(module: &IrModule) -> Result<NodeId> {
+    use smid_ir::ops::ReduceOp;
+
+    let (argmax_index, argmax) = module
+        .nodes
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, node)| matches!(&node.op, Op::Reduce(r) if r.op == ReduceOp::Argmax))
+        .context("logits path requires a trailing Argmax")?;
+    let logits_tensor = argmax
+        .inputs
+        .first()
+        .copied()
+        .context("trailing Argmax has no input tensor")?;
+    module.nodes[..argmax_index]
+        .iter()
+        .rev()
+        .find(|node| node.outputs.contains(&logits_tensor))
+        .map(|node| node.id)
+        .with_context(|| {
+            format!(
+                "no node produces Argmax input tensor {:?} before node {:?}",
+                logits_tensor, argmax.id
+            )
+        })
+}
+
 #[derive(Clone, Copy)]
 enum RowPositionSpec<'a> {
     Arithmetic { base: u32, stride: u32 },
@@ -2730,7 +2758,6 @@ impl Engine {
         positions: &[u32],
         caches: &mut [RequestKvCache],
     ) -> Result<Vec<Vec<f32>>> {
-        use smid_ir::ops::{Op, ReduceOp};
         anyhow::ensure!(
             !token_ids.is_empty(),
             "run_batched_decode_logits: token_ids must not be empty"
@@ -2754,26 +2781,7 @@ impl Engine {
             )?]);
         }
 
-        let argmax_id = self
-            .module
-            .nodes
-            .iter()
-            .rev()
-            .find(|node| matches!(&node.op, Op::Reduce(r) if r.op == ReduceOp::Argmax))
-            .map(|node| node.id)
-            .context("batched logits: module has no trailing Argmax")?;
-        let argmax_index = self
-            .module
-            .nodes
-            .iter()
-            .position(|node| node.id == argmax_id)
-            .context("batched logits: Argmax node is not in module order")?;
-        let lm_head_id = self.module.nodes[..argmax_index]
-            .iter()
-            .rev()
-            .find(|node| matches!(&node.op, Op::MatMul(_)))
-            .map(|node| node.id)
-            .context("batched logits: module has no LM-head MatMul before Argmax")?;
+        let logits_node_id = logits_producer_node(&self.module)?;
 
         let input_tensor = self
             .module
@@ -2789,24 +2797,14 @@ impl Engine {
             .map_or(RowPositionSpec::Explicit(positions), |(base, stride)| {
                 RowPositionSpec::Arithmetic { base, stride }
             });
-        let dev = self._cuda_dev.clone();
-        let captured: std::cell::RefCell<Option<Result<Vec<f32>, anyhow::Error>>> =
-            std::cell::RefCell::new(None);
-        self.run_module_inner(
+        let logits = self.run_module_inner_until(
             &inputs,
             &self.weights,
             position_spec,
             Some(KvBatchRef::Batch(caches)),
-            |node_id, _label, output| {
-                if node_id == lm_head_id {
-                    *captured.borrow_mut() = Some(output.host_vec(dev.as_ref()));
-                }
-            },
+            Some(logits_node_id),
+            |_, _, _| {},
         )?;
-        let logits = captured
-            .into_inner()
-            .context("batched logits observer never fired")?
-            .map_err(|error| anyhow::anyhow!("batched logits capture failed: {error:#}"))?;
         anyhow::ensure!(
             !logits.is_empty(),
             "batched logits capture returned no values"
@@ -2844,37 +2842,14 @@ impl Engine {
         base_position: u32,
         cache: &mut RequestKvCache,
     ) -> Result<Vec<f32>> {
-        use smid_ir::ops::{Op, ReduceOp};
         if prompt_token_ids.is_empty() {
             anyhow::bail!("run_module_prefill_with_kv_cache: empty prompt");
         }
 
-        // Locate the LM-head MatMul (the node whose output is the
-        // `(N, vocab)` logits — the one immediately before the
-        // trailing `Reduce::Argmax`). Used by the observer below to
-        // capture the multi-token logits, of which we keep only the
-        // last row.
-        let lm_head_id: Option<smid_ir::ir::NodeId> = {
-            let mut found = None;
-            let mut argmax_id = None;
-            for node in self.module.nodes.iter().rev() {
-                if matches!(&node.op, Op::Reduce(r) if matches!(r.op, ReduceOp::Argmax)) {
-                    argmax_id = Some(node.id);
-                    break;
-                }
-            }
-            if let Some(arg_id) = argmax_id {
-                for node in &self.module.nodes {
-                    if node.id == arg_id {
-                        break;
-                    }
-                    if matches!(&node.op, Op::MatMul(_)) {
-                        found = Some(node.id);
-                    }
-                }
-            }
-            found
-        };
+        // Capture the exact tensor consumed by the trailing Argmax. This
+        // includes any model-family-specific post-head transform (for
+        // example logit soft-capping), then stops before the reduction.
+        let logits_node_id = logits_producer_node(&self.module)?;
 
         // The input tensor takes the full prompt as f32 token ids.
         // `run_module_inner` propagates `actual_m = in0.len() / k`
@@ -2891,10 +2866,7 @@ impl Engine {
         let mut inputs = HashMap::<TensorId, Vec<f32>>::new();
         inputs.insert(input_tensor, token_floats);
 
-        let dev = self._cuda_dev.clone();
-        let captured: std::cell::RefCell<Option<Result<Vec<f32>, anyhow::Error>>> =
-            std::cell::RefCell::new(None);
-        self.run_module_inner(
+        let full = self.run_module_inner_until(
             &inputs,
             &self.weights,
             RowPositionSpec::Arithmetic {
@@ -2902,17 +2874,10 @@ impl Engine {
                 stride: 1,
             },
             Some(KvBatchRef::Single(cache)),
-            |nid, _label, out| {
-                if Some(nid) == lm_head_id {
-                    *captured.borrow_mut() = Some(out.host_vec(dev.as_ref()));
-                }
-            },
+            Some(logits_node_id),
+            |_, _, _| {},
         )?;
 
-        let full = captured
-            .into_inner()
-            .ok_or_else(|| anyhow::anyhow!("logits observer never fired during prefill"))?
-            .map_err(|e| anyhow::anyhow!("logits capture failed: {e:#}"))?;
         // `full` is `(N, vocab)` row-major; slice the last row.
         let n = prompt_token_ids.len();
         let vocab = full.len() / n.max(1);
@@ -2931,52 +2896,17 @@ impl Engine {
     /// the post-`Reduce::Argmax` token id. Lets the scheduler apply
     /// temperature / top-k / top-p sampling outside the engine.
     ///
-    /// Implementation: run the standard forward via an observer that
-    /// captures the output of the *penultimate* node — the LM-head
-    /// MatMul that produces `(1, vocab_size)` logits. The trailing
-    /// `Op::Reduce(Argmax)` still executes but its output is
-    /// discarded. Cheaper than a separate-engine refactor and zero
-    /// risk of divergence from the argmax path.
+    /// Executes through the direct producer of the trailing Argmax input.
+    /// This preserves post-head transforms such as logit soft-capping and
+    /// avoids launching an Argmax whose result would be discarded.
     pub fn run_module_with_kv_cache_logits(
         &self,
         inputs: &HashMap<TensorId, Vec<f32>>,
         position: u32,
         cache: &mut RequestKvCache,
     ) -> Result<Vec<f32>> {
-        use smid_ir::ops::{Op, ReduceOp};
-        // Locate the last LM-head-shaped MatMul (the one whose
-        // output is the vocab-size logits vector). Convention: it's
-        // the MatMul immediately before the trailing
-        // `Op::Reduce(Argmax)`. Cache the node id so the observer
-        // can grab its output without re-walking the module.
-        let mut argmax_node_id: Option<smid_ir::ir::NodeId> = None;
-        for node in self.module.nodes.iter().rev() {
-            if matches!(&node.op, Op::Reduce(r) if matches!(r.op, ReduceOp::Argmax)) {
-                argmax_node_id = Some(node.id);
-                break;
-            }
-        }
-        let lm_head_id = if let Some(arg_id) = argmax_node_id {
-            // Penultimate MatMul-shaped node = the one whose output
-            // is consumed by argmax.
-            let mut found: Option<smid_ir::ir::NodeId> = None;
-            for node in &self.module.nodes {
-                if node.id == arg_id {
-                    break;
-                }
-                if matches!(&node.op, Op::MatMul(_)) {
-                    found = Some(node.id);
-                }
-            }
-            found
-        } else {
-            None
-        };
-
-        let dev = self._cuda_dev.clone();
-        let captured: std::cell::RefCell<Option<Result<Vec<f32>, anyhow::Error>>> =
-            std::cell::RefCell::new(None);
-        self.run_module_inner(
+        let logits_node_id = logits_producer_node(&self.module)?;
+        self.run_module_inner_until(
             inputs,
             &self.weights,
             RowPositionSpec::Arithmetic {
@@ -2984,16 +2914,9 @@ impl Engine {
                 stride: 0,
             },
             Some(KvBatchRef::Single(cache)),
-            |nid, _label, out| {
-                if Some(nid) == lm_head_id {
-                    *captured.borrow_mut() = Some(out.host_vec(dev.as_ref()));
-                }
-            },
-        )?;
-        captured
-            .into_inner()
-            .ok_or_else(|| anyhow::anyhow!("logits observer never fired"))?
-            .map_err(|e| anyhow::anyhow!("logits capture failed: {e:#}"))
+            Some(logits_node_id),
+            |_, _, _| {},
+        )
     }
 
     /// Execute a multi-node module, calling `observer(node_id, op_label, &output)`
@@ -3036,7 +2959,24 @@ impl Engine {
         inputs: &HashMap<TensorId, Vec<f32>>,
         weights: &HashMap<String, Vec<f32>>,
         position_spec: RowPositionSpec<'_>,
+        kv_batch: Option<KvBatchRef>,
+        observer: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
+    {
+        self.run_module_inner_until(inputs, weights, position_spec, kv_batch, None, observer)
+    }
+
+    /// Execute through `stop_after`, returning that node's output instead of
+    /// the module's declared final output. `None` preserves full execution.
+    fn run_module_inner_until<F>(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        weights: &HashMap<String, Vec<f32>>,
+        position_spec: RowPositionSpec<'_>,
         mut kv_batch: Option<KvBatchRef>,
+        stop_after: Option<NodeId>,
         mut observer: F,
     ) -> Result<Vec<f32>>
     where
@@ -3156,6 +3096,9 @@ impl Engine {
                     // are never materialised, so their per-node observers
                     // don't fire on the fused path.
                     observer(node.id, "MatMul", &last_out);
+                    if stop_after.is_some_and(|target| group.nodes.contains(&target)) {
+                        return last_out.into_host_vec(dev);
+                    }
                     for grouped_node in &nodes[idx..idx + group.nodes.len()] {
                         release_consumed_tensors(
                             &mut tensors,
@@ -3913,6 +3856,9 @@ impl Engine {
                 );
             }
             observer(node.id, label, &out);
+            if stop_after == Some(node.id) {
+                return out.into_host_vec(dev);
+            }
 
             for &tid in &node.outputs {
                 tensors.insert(tid, out.clone());
@@ -5051,12 +4997,12 @@ mod tests {
     fn batched_decode_returns_one_argmax_per_request() {
         use smid_ir::{
             ir::{Node, NodeId},
-            ops::{Gather, MatMul, Reduce, ReduceOp},
+            ops::{Elementwise, ElementwiseExpr, Gather, MatMul, Reduce, ReduceOp},
         };
 
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(3)],
+            outputs: vec![TensorId(4)],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -5084,12 +5030,20 @@ mod tests {
                 },
                 Node {
                     id: NodeId(2),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::SoftCap(0.5),
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(3)],
+                },
+                Node {
+                    id: NodeId(3),
                     op: Op::Reduce(Reduce {
                         dim: 1,
                         op: ReduceOp::Argmax,
                     }),
-                    inputs: vec![TensorId(2)],
-                    outputs: vec![TensorId(3)],
+                    inputs: vec![TensorId(3)],
+                    outputs: vec![TensorId(4)],
                 },
             ],
         };
@@ -5100,6 +5054,38 @@ mod tests {
         engine
             .weights
             .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
+        assert_eq!(logits_producer_node(&module).unwrap(), NodeId(2));
+
+        let observed = std::cell::RefCell::new(Vec::new());
+        let capped = 0.5 * 2.0f32.tanh();
+        let stopped = engine
+            .run_module_inner_until(
+                &HashMap::from([(TensorId(0), vec![0.0, 2.0])]),
+                &engine.weights,
+                RowPositionSpec::Arithmetic { base: 0, stride: 0 },
+                None,
+                Some(NodeId(2)),
+                |node_id, _, _| observed.borrow_mut().push(node_id),
+            )
+            .unwrap();
+        assert_eq!(*observed.borrow(), vec![NodeId(0), NodeId(1), NodeId(2)]);
+        assert_eq!(stopped, vec![-capped, 0.0, capped, capped, 0.0, -capped]);
+
+        let inputs = HashMap::from([(TensorId(0), vec![0.0])]);
+        let mut single_cache = RequestKvCache::new();
+        assert_eq!(
+            engine
+                .run_module_with_kv_cache_logits(&inputs, 5, &mut single_cache)
+                .unwrap(),
+            vec![-capped, 0.0, capped]
+        );
+        let mut prefill_cache = RequestKvCache::new();
+        assert_eq!(
+            engine
+                .run_module_prefill_with_kv_cache(&[0, 2], 4, &mut prefill_cache)
+                .unwrap(),
+            vec![capped, 0.0, -capped]
+        );
 
         let mut caches = vec![RequestKvCache::new(), RequestKvCache::new()];
         assert_eq!(
@@ -5120,7 +5106,7 @@ mod tests {
             engine
                 .run_batched_decode_logits(&[0, 2], &[5, 4], &mut logits_caches)
                 .unwrap(),
-            vec![vec![-1.0, 0.0, 1.0], vec![1.0, 0.0, -1.0]]
+            vec![vec![-capped, 0.0, capped], vec![capped, 0.0, -capped]]
         );
     }
 
