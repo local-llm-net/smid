@@ -2353,6 +2353,67 @@ mod tests {
     }
 
     #[test]
+    fn phi4_canonical_dense_config_uses_verified_fused_lowering() {
+        let metas = [
+            ("model.embed_tokens.weight", vec![1000, 64]),
+            ("model.norm.weight", vec![64]),
+            ("lm_head.weight", vec![1000, 64]),
+            ("model.layers.0.input_layernorm.weight", vec![64]),
+            ("model.layers.0.self_attn.qkv_proj.weight", vec![96, 64]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![64, 64]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![64]),
+            ("model.layers.0.mlp.gate_up_proj.weight", vec![448, 64]),
+            ("model.layers.0.mlp.down_proj.weight", vec![64, 224]),
+        ]
+        .into_iter()
+        .map(|(name, shape)| mock_meta(name, shape))
+        .collect::<Vec<_>>();
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "_name_or_path": "microsoft/phi-4",
+                "architectures": ["Phi3ForCausalLM"],
+                "model_type": "phi3",
+                "hidden_size": 64,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "intermediate_size": 224,
+                "max_position_embeddings": 16_384,
+                "original_max_position_embeddings": 16_384,
+                "rope_scaling": null,
+                "rope_theta": 250_000,
+                "hidden_act": "silu",
+                "attention_bias": false,
+                "tie_word_embeddings": false
+            })),
+        )
+        .unwrap();
+        assert_eq!(config.architecture, Architecture::Phi);
+        assert_eq!(config.rope_theta, 250_000.0);
+        assert_eq!(config.max_position_embeddings, 16_384);
+        assert!(matches!(config.rope_scaling, RopeScaling::None));
+        assert!(!config.tie_word_embeddings);
+
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        let weighted = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::MatMul(matmul) => matmul.weight_name.as_deref(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(weighted
+            .iter()
+            .any(|name| name.ends_with("self_attn.qkv_proj.weight")));
+        assert!(weighted
+            .iter()
+            .any(|name| name.ends_with("mlp.gate_up_proj.weight")));
+        assert!(weighted.contains(&"lm_head.weight"));
+    }
+
+    #[test]
     fn unsupported_rope_scaling_fails_closed_for_every_family() {
         let metas = minimal_metas();
         for model_type in ["llama", "mistral", "qwen2", "gemma2", "deepseek"] {
