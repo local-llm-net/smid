@@ -430,15 +430,17 @@ impl Scheduler {
 
     /// Run one inference step on the current batch.
     ///
-    /// Phase 1: calls the engine's `run_module()` for each running request
-    /// to produce a real token. Falls back to placeholder tokens if no engine
-    /// is available.
+    /// Phase 1 prefills each newly admitted request and emits the first
+    /// completion token. If no engine is available, deterministic placeholder
+    /// tokens keep scheduler-only tests and integrations operational.
     ///
     /// **Batched decode** (iteration 3): when multiple requests are
     /// ready for decode (prefill done, not finished), their token IDs
-    /// are concatenated into a single `run_batched_decode` call so the
-    /// matmul weight reads are shared across N rows (m=N instead of
-    /// m=1). Requests that still need prefill run individually.
+    /// are concatenated into one model pass so the matmul weight reads
+    /// are shared across N rows (m=N instead of m=1). All-greedy batches
+    /// transfer only argmax token IDs; mixed or sampled batches transfer
+    /// logits once and apply each request's sampling policy and RNG to its
+    /// own row. Requests that still need prefill run individually.
     pub fn generate_tokens(
         &mut self,
         _batch: &Batch,
@@ -523,49 +525,35 @@ impl Scheduler {
                     }
                 }
 
-                // Phase 2: decode. Sampling requests need full logits plus
-                // their request-scoped RNG, while the batched engine entry
-                // returns greedy token IDs. Keep greedy requests together
-                // for the m=N throughput win and execute sampled requests
-                // individually so concurrency never changes API semantics.
-                let decode_indices: Vec<usize> = (0..n_running)
+                // Phase 2: decode. A mixed greedy/sampled batch requests
+                // logits once, then applies each request's own policy and RNG
+                // to its row. An all-greedy batch keeps the device Argmax
+                // boundary and transfers only one token per request.
+                let batch_indices: Vec<usize> = (0..n_running)
                     .filter(|&i| !self.running[i].finished && !just_prefilled[i])
                     .collect();
-                let (sample_indices, batch_indices): (Vec<_>, Vec<_>) = decode_indices
-                    .into_iter()
-                    .partition(|&i| self.running[i].sampling.is_sampling());
-
-                for idx in sample_indices {
-                    let input_token = self.running[idx].last_token_id;
-                    let position = self.running[idx].prompt_tokens.len() as u32
-                        + self.running[idx].tokens_generated;
-                    let sampling = self.running[idx].sampling.clone();
-                    let step_result = run_one_step_sample(
-                        eng,
-                        input_token,
-                        position,
-                        &mut self.caches[idx],
-                        &sampling,
-                        &mut self.running[idx].rng,
-                    );
-                    let result = step_result.map_err(|error| {
-                        format!(
-                            "sampled decode failed for {:?}: {error:#}",
-                            self.running[idx].id
-                        )
-                    });
-                    generated.push((idx, result));
-                }
 
                 if batch_indices.len() == 1 {
                     let idx = batch_indices[0];
                     let input_token = self.running[idx].last_token_id;
                     let position = self.running[idx].prompt_tokens.len() as u32
                         + self.running[idx].tokens_generated;
-                    let result = run_one_step(eng, input_token, position, &mut self.caches[idx])
-                        .map_err(|error| {
-                            format!("decode failed for {:?}: {error:#}", self.running[idx].id)
-                        });
+                    let result = if self.running[idx].sampling.is_sampling() {
+                        let sampling = self.running[idx].sampling.clone();
+                        run_one_step_sample(
+                            eng,
+                            input_token,
+                            position,
+                            &mut self.caches[idx],
+                            &sampling,
+                            &mut self.running[idx].rng,
+                        )
+                    } else {
+                        run_one_step(eng, input_token, position, &mut self.caches[idx])
+                    }
+                    .map_err(|error| {
+                        format!("decode failed for {:?}: {error:#}", self.running[idx].id)
+                    });
                     generated.push((idx, result));
                 } else if batch_indices.len() > 1 {
                     // True batched decode: m=N matmul, shared weight reads.
@@ -584,7 +572,34 @@ impl Scheduler {
                         .iter()
                         .map(|&i| std::mem::take(&mut self.caches[i]))
                         .collect();
-                    match eng.run_batched_decode(&token_ids, &positions, &mut batch_caches) {
+                    let has_sampling = batch_indices
+                        .iter()
+                        .any(|&idx| self.running[idx].sampling.is_sampling());
+                    let batch_result = if has_sampling {
+                        eng.run_batched_decode_logits(&token_ids, &positions, &mut batch_caches)
+                            .map(|logits| {
+                                logits
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(row, logits)| {
+                                        let idx = batch_indices[row];
+                                        if self.running[idx].sampling.is_sampling() {
+                                            let sampling = self.running[idx].sampling.clone();
+                                            crate::sampling::sample(
+                                                &logits,
+                                                &sampling,
+                                                &mut self.running[idx].rng,
+                                            )
+                                        } else {
+                                            crate::sampling::greedy_argmax(&logits)
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                    } else {
+                        eng.run_batched_decode(&token_ids, &positions, &mut batch_caches)
+                    };
+                    match batch_result {
                         Ok(next_tokens) => {
                             for (&idx, cache) in batch_indices.iter().zip(batch_caches) {
                                 self.caches[idx] = cache;
@@ -606,8 +621,19 @@ impl Scheduler {
                                 let input_token = self.running[idx].last_token_id;
                                 let position = self.running[idx].prompt_tokens.len() as u32
                                     + self.running[idx].tokens_generated;
-                                let step_result =
-                                    run_one_step(eng, input_token, position, &mut self.caches[idx]);
+                                let step_result = if self.running[idx].sampling.is_sampling() {
+                                    let sampling = self.running[idx].sampling.clone();
+                                    run_one_step_sample(
+                                        eng,
+                                        input_token,
+                                        position,
+                                        &mut self.caches[idx],
+                                        &sampling,
+                                        &mut self.running[idx].rng,
+                                    )
+                                } else {
+                                    run_one_step(eng, input_token, position, &mut self.caches[idx])
+                                };
                                 let result = step_result.map_err(|error| {
                                     format!(
                                         "batched decode fallback failed for {:?}: {error:#}",

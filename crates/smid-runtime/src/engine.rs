@@ -2719,6 +2719,111 @@ impl Engine {
         Ok(outputs.into_iter().map(|token| token as u32).collect())
     }
 
+    /// Run one decode step for N requests and return one logits row per request.
+    ///
+    /// This is the continuous-batching path for temperature/top-k/top-p
+    /// sampling. The model and request-local KV caches execute once as a
+    /// batch; callers apply each request's sampling policy and RNG to its row.
+    pub fn run_batched_decode_logits(
+        &self,
+        token_ids: &[u32],
+        positions: &[u32],
+        caches: &mut [RequestKvCache],
+    ) -> Result<Vec<Vec<f32>>> {
+        use smid_ir::ops::{Op, ReduceOp};
+        anyhow::ensure!(
+            !token_ids.is_empty(),
+            "run_batched_decode_logits: token_ids must not be empty"
+        );
+        anyhow::ensure!(
+            token_ids.len() == positions.len() && token_ids.len() == caches.len(),
+            "run_batched_decode_logits: token_ids, positions, and caches must have equal lengths"
+        );
+        if token_ids.len() == 1 {
+            let input_tensor = self
+                .module
+                .inputs
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+            let inputs = HashMap::from([(input_tensor, vec![token_ids[0] as f32])]);
+            return Ok(vec![self.run_module_with_kv_cache_logits(
+                &inputs,
+                positions[0],
+                &mut caches[0],
+            )?]);
+        }
+
+        let argmax_id = self
+            .module
+            .nodes
+            .iter()
+            .rev()
+            .find(|node| matches!(&node.op, Op::Reduce(r) if r.op == ReduceOp::Argmax))
+            .map(|node| node.id)
+            .context("batched logits: module has no trailing Argmax")?;
+        let argmax_index = self
+            .module
+            .nodes
+            .iter()
+            .position(|node| node.id == argmax_id)
+            .context("batched logits: Argmax node is not in module order")?;
+        let lm_head_id = self.module.nodes[..argmax_index]
+            .iter()
+            .rev()
+            .find(|node| matches!(&node.op, Op::MatMul(_)))
+            .map(|node| node.id)
+            .context("batched logits: module has no LM-head MatMul before Argmax")?;
+
+        let input_tensor = self
+            .module
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
+        let inputs = HashMap::from([(
+            input_tensor,
+            token_ids.iter().map(|&token| token as f32).collect(),
+        )]);
+        let position_spec = arithmetic_position_spec(positions)
+            .map_or(RowPositionSpec::Explicit(positions), |(base, stride)| {
+                RowPositionSpec::Arithmetic { base, stride }
+            });
+        let dev = self._cuda_dev.clone();
+        let captured: std::cell::RefCell<Option<Result<Vec<f32>, anyhow::Error>>> =
+            std::cell::RefCell::new(None);
+        self.run_module_inner(
+            &inputs,
+            &self.weights,
+            position_spec,
+            Some(KvBatchRef::Batch(caches)),
+            |node_id, _label, output| {
+                if node_id == lm_head_id {
+                    *captured.borrow_mut() = Some(output.host_vec(dev.as_ref()));
+                }
+            },
+        )?;
+        let logits = captured
+            .into_inner()
+            .context("batched logits observer never fired")?
+            .map_err(|error| anyhow::anyhow!("batched logits capture failed: {error:#}"))?;
+        anyhow::ensure!(
+            !logits.is_empty(),
+            "batched logits capture returned no values"
+        );
+        anyhow::ensure!(
+            logits.len() % token_ids.len() == 0,
+            "batched logits length {} is not divisible by batch size {}",
+            logits.len(),
+            token_ids.len()
+        );
+        let vocab_size = logits.len() / token_ids.len();
+        Ok(logits
+            .chunks_exact(vocab_size)
+            .map(<[f32]>::to_vec)
+            .collect())
+    }
+
     /// Multi-token prefill: feed an N-length prompt through the
     /// engine in a *single* forward pass, append every prompt
     /// position's K/V to the cache, and return the LM-head logits
@@ -5008,6 +5113,14 @@ mod tests {
                 .run_batched_decode(&[0, 2], &[5, 4], &mut caches)
                 .unwrap(),
             vec![2, 0]
+        );
+
+        let mut logits_caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        assert_eq!(
+            engine
+                .run_batched_decode_logits(&[0, 2], &[5, 4], &mut logits_caches)
+                .unwrap(),
+            vec![vec![-1.0, 0.0, 1.0], vec![1.0, 0.0, -1.0]]
         );
     }
 
