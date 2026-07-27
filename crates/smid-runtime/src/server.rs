@@ -472,6 +472,7 @@ fn scheduler_health_payload(stats: SchedulerStats) -> serde_json::Value {
         "rejected_requests_total": stats.rejected_requests_total,
         "resident_kv_tokens": stats.resident_kv_tokens,
         "device_kv_allocated_tokens": stats.device_kv_allocated_tokens,
+        "admission_bypasses_total": stats.admission_bypasses_total,
         "cache_tokens_capacity": stats
             .cache_pages_total
             .saturating_mul(stats.cache_page_size),
@@ -1045,6 +1046,7 @@ mod tests {
                 rejected_requests_total: 3,
                 resident_kv_tokens: 11,
                 device_kv_allocated_tokens: 16,
+                admission_bypasses_total: 5,
             }),
         );
         assert_eq!(health["status"], "ok");
@@ -1067,6 +1069,7 @@ mod tests {
         assert_eq!(health["scheduler"]["rejected_requests_total"], 3);
         assert_eq!(health["scheduler"]["resident_kv_tokens"], 11);
         assert_eq!(health["scheduler"]["device_kv_allocated_tokens"], 16);
+        assert_eq!(health["scheduler"]["admission_bypasses_total"], 5);
     }
 
     #[tokio::test]

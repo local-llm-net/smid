@@ -114,6 +114,9 @@ pub struct ScheduledRequest {
     /// a multi-token stop sequence. This prevents SSE from emitting text
     /// that would need to be retracted after a later token completes a stop.
     pub pending: Vec<(u32, String)>,
+    /// Number of later cache-fitting requests admitted while this request
+    /// waited at the queue head.
+    pub admission_bypasses: usize,
 }
 
 /// Batch of requests scheduled for a single forward pass.
@@ -157,6 +160,8 @@ pub struct SchedulerStats {
     pub resident_kv_tokens: usize,
     /// Sequence-row capacity currently allocated by device KV caches.
     pub device_kv_allocated_tokens: usize,
+    /// Cache-fitting requests admitted ahead of a blocked queue head.
+    pub admission_bypasses_total: u64,
 }
 
 /// Configuration for the scheduler.
@@ -202,6 +207,9 @@ pub const DEFAULT_MAX_PREFILL_TOKENS_PER_PASS: usize = 2048;
 /// Default number of requests allowed to wait behind the active batch.
 pub const DEFAULT_MAX_QUEUED_REQUESTS: usize = 256;
 
+/// Maximum cache-fit bypasses before the queue head receives a reservation.
+pub const MAX_ADMISSION_BYPASSES: usize = 8;
+
 /// A request could not enter the bounded scheduler admission queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerOverloaded {
@@ -241,6 +249,7 @@ pub struct Scheduler {
     cache: PagedKvCache,
     next_id: u64,
     rejected_requests_total: u64,
+    admission_bypasses_total: u64,
 }
 
 impl Scheduler {
@@ -295,6 +304,7 @@ impl Scheduler {
             cache,
             next_id: 0,
             rejected_requests_total: 0,
+            admission_bypasses_total: 0,
         }
     }
 
@@ -408,6 +418,7 @@ impl Scheduler {
             rng,
             stop_sequences,
             pending: Vec::new(),
+            admission_bypasses: 0,
         };
 
         self.queue.push_back(req);
@@ -474,16 +485,30 @@ impl Scheduler {
         self.running = kept;
         self.caches = kept_caches;
 
-        // 2. Admit new requests from the queue.
+        // 2. Admit new requests from the queue. A temporarily blocked large
+        //    prompt may be bypassed by a later request that fits the currently
+        //    free pages, but only a bounded number of times. Once the bypass
+        //    limit is reached, admission pauses until enough pages are free
+        //    for the head request, preventing a stream of small prompts from
+        //    starving it indefinitely.
         while self.running.len() < self.config.max_batch_size && !self.queue.is_empty() {
-            let mut req = self.queue.pop_front().unwrap();
-            let prompt_pages = req
-                .prompt_tokens
-                .len()
-                .max(1)
-                .div_ceil(self.config.page_size);
-
-            if prompt_pages > self.config.num_cache_pages {
+            if let Some(index) = self.queue.iter().position(|request| {
+                request
+                    .prompt_tokens
+                    .len()
+                    .max(1)
+                    .div_ceil(self.config.page_size)
+                    > self.config.num_cache_pages
+            }) {
+                let mut req = self
+                    .queue
+                    .remove(index)
+                    .expect("queue index came from iter");
+                let prompt_pages = req
+                    .prompt_tokens
+                    .len()
+                    .max(1)
+                    .div_ceil(self.config.page_size);
                 let message = format!(
                     "prompt requires {prompt_pages} KV cache pages, but scheduler capacity is {}",
                     self.config.num_cache_pages
@@ -499,18 +524,68 @@ impl Scheduler {
                 continue;
             }
 
-            if let Some(pages) = self.cache.alloc_many(prompt_pages) {
-                req.cache_pages.extend(pages);
-                info!(
-                    "admitted request {:?} with {} cache page(s)",
-                    req.id, prompt_pages
-                );
-                self.running.push(req);
-                self.caches.push(crate::engine::RequestKvCache::new());
+            let free_pages = self.cache.free_pages();
+            let front_pages = self.queue[0]
+                .prompt_tokens
+                .len()
+                .max(1)
+                .div_ceil(self.config.page_size);
+            let candidate_index = if front_pages <= free_pages {
+                0
             } else {
-                warn!("KV cache full; requeuing request {:?}", req.id);
-                self.queue.push_front(req);
-                break;
+                if self.queue[0].admission_bypasses >= MAX_ADMISSION_BYPASSES {
+                    debug!(
+                        "preserving admission priority for {:?} after {} cache-fit bypasses",
+                        self.queue[0].id, self.queue[0].admission_bypasses
+                    );
+                    break;
+                }
+                let Some(index) =
+                    self.queue
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find_map(|(index, request)| {
+                            let pages = request
+                                .prompt_tokens
+                                .len()
+                                .max(1)
+                                .div_ceil(self.config.page_size);
+                            (pages <= free_pages).then_some(index)
+                        })
+                else {
+                    break;
+                };
+                self.queue[0].admission_bypasses += 1;
+                self.admission_bypasses_total = self.admission_bypasses_total.saturating_add(1);
+                index
+            };
+
+            let mut req = self
+                .queue
+                .remove(candidate_index)
+                .expect("admission candidate came from queue");
+            let prompt_pages = req
+                .prompt_tokens
+                .len()
+                .max(1)
+                .div_ceil(self.config.page_size);
+            let pages = self
+                .cache
+                .alloc_many(prompt_pages)
+                .expect("candidate was selected against current free-page count");
+            req.cache_pages.extend(pages);
+            info!(
+                "admitted request {:?} with {} cache page(s)",
+                req.id, prompt_pages
+            );
+            self.running.push(req);
+            self.caches.push(crate::engine::RequestKvCache::new());
+            if candidate_index > 0 {
+                debug!(
+                    "admitted cache-fitting queue index {} ahead of blocked head",
+                    candidate_index
+                );
             }
         }
 
@@ -937,6 +1012,7 @@ impl Scheduler {
             rejected_requests_total: self.rejected_requests_total,
             resident_kv_tokens,
             device_kv_allocated_tokens,
+            admission_bypasses_total: self.admission_bypasses_total,
         }
     }
 
@@ -1285,6 +1361,7 @@ mod tests {
                 rejected_requests_total: 0,
                 resident_kv_tokens: 0,
                 device_kv_allocated_tokens: 0,
+                admission_bypasses_total: 0,
             }
         );
     }
@@ -1439,6 +1516,82 @@ mod tests {
         assert_eq!(batch.requests, vec![long_prompt]);
         assert_eq!(sched.running[0].cache_pages.len(), 2);
         assert_eq!(sched.queue_depth(), 1);
+    }
+
+    #[test]
+    fn cache_fit_admission_bypasses_a_blocked_large_prompt() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 3,
+            default_max_tokens: 3,
+            num_cache_pages: 2,
+            page_size: 2,
+        });
+
+        let (occupant, _) = sched.enqueue_with_prompt(dummy_request(false), vec![1]);
+        assert_eq!(sched.step().requests, vec![occupant]);
+        let (blocked, _) = sched.enqueue_with_prompt(dummy_request(false), vec![2, 3, 4]);
+        let (fitting, _) = sched.enqueue_with_prompt(dummy_request(false), vec![5]);
+
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![occupant, fitting]);
+        assert_eq!(sched.queue.front().map(|request| request.id), Some(blocked));
+        assert_eq!(sched.queue[0].admission_bypasses, 1);
+        assert_eq!(sched.stats().admission_bypasses_total, 1);
+    }
+
+    #[test]
+    fn cache_fit_bypasses_stop_before_starving_the_queue_head() {
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_batch_size: 2,
+            default_max_tokens: 3,
+            num_cache_pages: 2,
+            page_size: 2,
+        });
+
+        let (occupant, _) = sched.enqueue_with_prompt(dummy_request(false), vec![1]);
+        sched.step();
+        let (blocked, _) = sched.enqueue_with_prompt(dummy_request(false), vec![2, 3, 4]);
+
+        let mut last_fitting = None;
+        for token in 0..MAX_ADMISSION_BYPASSES {
+            let (fitting, _) =
+                sched.enqueue_with_prompt(dummy_request(false), vec![10 + token as u32]);
+            sched.step();
+            assert!(sched.running_requests().contains(&fitting));
+            if let Some(previous) = last_fitting {
+                assert!(!sched.running_requests().contains(&previous));
+            }
+            sched
+                .running
+                .iter_mut()
+                .find(|request| request.id == fitting)
+                .unwrap()
+                .finished = true;
+            last_fitting = Some(fitting);
+        }
+
+        let (held_back, _) = sched.enqueue_with_prompt(dummy_request(false), vec![99]);
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![occupant]);
+        assert_eq!(
+            sched
+                .queue
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>(),
+            vec![blocked, held_back]
+        );
+        assert_eq!(sched.queue[0].admission_bypasses, MAX_ADMISSION_BYPASSES);
+
+        sched
+            .running
+            .iter_mut()
+            .find(|request| request.id == occupant)
+            .unwrap()
+            .finished = true;
+        let batch = sched.step();
+        assert_eq!(batch.requests, vec![blocked]);
+        assert_eq!(sched.stats().admission_bypasses_total, 8);
     }
 
     #[test]

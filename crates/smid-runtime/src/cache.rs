@@ -11,6 +11,7 @@ pub struct CachePage {
 pub struct PagedKvCache {
     pages: Vec<Option<CachePage>>,
     page_size: usize,
+    used_pages: usize,
 }
 
 impl PagedKvCache {
@@ -19,6 +20,7 @@ impl PagedKvCache {
         Self {
             pages: vec![None; num_pages],
             page_size,
+            used_pages: 0,
         }
     }
 
@@ -28,6 +30,7 @@ impl PagedKvCache {
             self.pages[idx] = Some(CachePage {
                 tokens: Vec::with_capacity(self.page_size),
             });
+            self.used_pages += 1;
             Some(idx)
         } else {
             None
@@ -54,17 +57,25 @@ impl PagedKvCache {
                 tokens: Vec::with_capacity(self.page_size),
             });
         }
+        self.used_pages += count;
         Some(indices)
     }
 
     /// Free a page.
     pub fn free(&mut self, idx: usize) {
-        self.pages[idx] = None;
+        if self.pages[idx].take().is_some() {
+            self.used_pages -= 1;
+        }
     }
 
     /// Number of currently allocated pages.
     pub fn used_pages(&self) -> usize {
-        self.pages.iter().filter(|page| page.is_some()).count()
+        self.used_pages
+    }
+
+    /// Number of pages currently available for atomic allocation.
+    pub fn free_pages(&self) -> usize {
+        self.pages.len() - self.used_pages
     }
 
     /// Total number of pages managed by this allocator.
@@ -85,6 +96,15 @@ mod tests {
         assert_eq!(cache.alloc_many(2), Some(vec![0, 1]));
         assert!(cache.alloc().is_none());
         assert_eq!(cache.used_pages(), 2);
+        assert_eq!(cache.free_pages(), 0);
         assert_eq!(cache.total_pages(), 2);
+
+        cache.free(0);
+        assert_eq!(cache.used_pages(), 1);
+        assert_eq!(cache.free_pages(), 1);
+        cache.free(0);
+        assert_eq!(cache.used_pages(), 1);
+        assert_eq!(cache.alloc(), Some(0));
+        assert_eq!(cache.used_pages(), 2);
     }
 }
