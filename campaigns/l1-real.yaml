@@ -33,7 +33,7 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/c5/c5c616e510788b66616e7cae0c5c2da3a0b12cf8558e7ffc6764bf716264fcf1"
+smid_binary_key: "artifacts/smid-binary/b5/b5a37520357c40294dc05e16f5011f1eaa4ce0a0e7ad3779da3fe1302dd6e987"
 # Workstream B GPU validation: flip the engine onto its device-resident
 # activations path. The auto-detect `Engine::compile` path now uploads
 # device resources (weights / Norm gamma / KV-cache capacity) at L1
