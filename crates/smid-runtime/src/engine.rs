@@ -328,6 +328,73 @@ fn cuda_required() -> bool {
         .unwrap_or(false)
 }
 
+fn parse_cuda_arch(arch: &str) -> Result<i32> {
+    let digits = arch
+        .strip_prefix("sm_")
+        .with_context(|| format!("CUDA architecture '{arch}' must use the sm_<digits> form"))?;
+    anyhow::ensure!(
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "CUDA architecture '{arch}' must use the sm_<digits> form"
+    );
+    let code: i32 = digits
+        .parse()
+        .with_context(|| format!("CUDA architecture '{arch}' is out of range"))?;
+    anyhow::ensure!(
+        code >= 50,
+        "CUDA architecture '{arch}' is older than the minimum supported sm_50"
+    );
+    Ok(code)
+}
+
+fn select_cuda_arch(
+    compute_major: i32,
+    compute_minor: i32,
+    requested: Option<&str>,
+) -> Result<String> {
+    anyhow::ensure!(
+        compute_major >= 5 && (0..=9).contains(&compute_minor),
+        "unsupported CUDA compute capability {compute_major}.{compute_minor}"
+    );
+    let device_code = compute_major
+        .checked_mul(10)
+        .and_then(|major| major.checked_add(compute_minor))
+        .context("CUDA compute capability overflow")?;
+    if let Some(requested) = requested {
+        let requested_code = parse_cuda_arch(requested)?;
+        anyhow::ensure!(
+            requested_code <= device_code,
+            "SMID_ARCH={requested} targets newer hardware than the active sm_{device_code} device"
+        );
+        return Ok(format!("sm_{requested_code}"));
+    }
+    Ok(format!("sm_{device_code}"))
+}
+
+fn runtime_cuda_arch(dev: &std::sync::Arc<cudarc::driver::CudaDevice>) -> Result<String> {
+    use cudarc::driver::sys::CUdevice_attribute::{
+        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    };
+
+    let compute_major = dev
+        .attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .context("query CUDA compute capability major")?;
+    let compute_minor = dev
+        .attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+        .context("query CUDA compute capability minor")?;
+    let requested = std::env::var("SMID_ARCH").ok();
+    select_cuda_arch(compute_major, compute_minor, requested.as_deref())
+}
+
+fn validate_bf16_cuda_arch(enabled: bool, arch: &str) -> Result<()> {
+    if enabled {
+        anyhow::ensure!(
+            parse_cuda_arch(arch)? >= 80,
+            "SMID_BF16_MATMUL=1 requires Ampere or newer (sm_80+), selected {arch}"
+        );
+    }
+    Ok(())
+}
+
 /// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
 /// kernel. Off by default: the engine dispatches each folded node
 /// per-node (the validated path — per-node symbols are always emitted).
@@ -486,6 +553,9 @@ pub struct Engine {
     kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
     /// Whether this engine targets GPU (CUDA) or CPU.
     target: ExecutionTarget,
+    /// CUDA architecture used for PTX compilation, when a device-backed CUDA
+    /// engine was successfully built.
+    cuda_arch: Option<String>,
     /// CPU shared object handle (kept alive so function pointers remain valid).
     _cpu_lib: Option<libloading::Library>,
     /// CUDA device handle (kept alive so kernels remain valid).
@@ -544,6 +614,11 @@ impl Engine {
     /// Compiled execution target (CUDA vs CPU).
     pub fn target(&self) -> ExecutionTarget {
         self.target
+    }
+
+    /// Native or explicitly overridden CUDA architecture used by the JIT.
+    pub fn cuda_arch(&self) -> Option<&str> {
+        self.cuda_arch.as_deref()
     }
 
     /// Maximum token position supported by the model's rotary
@@ -877,10 +952,13 @@ impl Engine {
         if !nvcc_ok {
             anyhow::bail!("nvcc not found in PATH; skipping CUDA compile");
         }
-        match cudarc::driver::CudaDevice::new(0) {
-            Ok(_) => {}
-            Err(e) => anyhow::bail!("CUDA device unavailable: {}", e),
-        }
+        let dev = cudarc::driver::CudaDevice::new(0)
+            .map_err(|error| anyhow::anyhow!("CUDA device unavailable: {error}"))?;
+        let arch = runtime_cuda_arch(&dev)?;
+        tracing::info!(
+            "CUDA runtime JIT targeting {arch} (SMID_ARCH override: {})",
+            std::env::var("SMID_ARCH").as_deref().unwrap_or("none")
+        );
 
         // Decide which weighted MatMul nodes get promoted to the
         // bf16-weight kernel. Gated by `SMID_BF16_MATMUL=1` so the
@@ -893,6 +971,7 @@ impl Engine {
         let bf16_enabled = std::env::var("SMID_BF16_MATMUL")
             .map(|v| v == "1")
             .unwrap_or(false);
+        validate_bf16_cuda_arch(bf16_enabled, &arch)?;
         let mut bf16_node_ids: std::collections::HashSet<smid_ir::ir::NodeId> =
             std::collections::HashSet::new();
         if bf16_enabled {
@@ -933,12 +1012,6 @@ impl Engine {
         // CPU fallback (if it ever fires for a bf16 node) still
         // sees the original f32 dtype.
         let tmp = tempfile::tempdir()?;
-        // Bumped from sm_50 (Maxwell) so the WMMA bf16 tensor-core
-        // kernel compiles. WMMA bf16 needs sm_80 (Ampere). Every
-        // vast.ai box from the past 5 years (A100, H100, RTX 40)
-        // qualifies; the L3 campaign uses `any-cuda-spot` which
-        // selects from this pool.
-        let arch = "sm_80";
         let module_owned;
         let module_for_codegen: &IrModule = if bf16_node_ids.is_empty() {
             module
@@ -956,15 +1029,13 @@ impl Engine {
             &module_owned
         };
         let paths =
-            smid_codegen_cuda::emit_and_compile_with_target(module_for_codegen, tmp.path(), arch)?;
+            smid_codegen_cuda::emit_and_compile_with_target(module_for_codegen, tmp.path(), &arch)?;
         let cu_path = paths
             .first()
             .ok_or_else(|| anyhow::anyhow!("emit_and_compile produced no files"))?;
-        let ptx_path = smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), arch)?;
+        let ptx_path = smid_codegen_cuda::try_compile_ptx(cu_path, tmp.path(), &arch)?;
 
-        use cudarc::driver::CudaDevice;
         use cudarc::nvrtc::Ptx;
-        let dev = CudaDevice::new(0)?;
         let ptx = Ptx::from_file(&ptx_path);
         // Register one `smid_kernel_N` per node plus a
         // `smid_kernel_N_tc` companion for every bf16-promoted
@@ -1153,6 +1224,7 @@ impl Engine {
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
+            cuda_arch: Some(arch),
             _cpu_lib: None,
             _cuda_dev: Some(dev),
             weights: HashMap::new(),
@@ -2129,6 +2201,7 @@ impl Engine {
                 tensor_liveness: build_tensor_liveness(module),
                 kernels: HashMap::new(),
                 target: ExecutionTarget::Cpu,
+                cuda_arch: None,
                 _cpu_lib: None,
                 _cuda_dev: None,
                 weights: HashMap::new(),
@@ -2175,6 +2248,7 @@ impl Engine {
                     tensor_liveness: build_tensor_liveness(module),
                     kernels,
                     target: ExecutionTarget::Cpu,
+                    cuda_arch: None,
                     _cpu_lib: Some(lib),
                     _cuda_dev: None,
                     weights: HashMap::new(),
@@ -2199,6 +2273,7 @@ impl Engine {
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cpu,
+                    cuda_arch: None,
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
@@ -2251,6 +2326,7 @@ impl Engine {
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
+                    cuda_arch: None,
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
@@ -2285,6 +2361,7 @@ impl Engine {
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
+                    cuda_arch: None,
                     _cpu_lib: None,
                     _cuda_dev: None,
                     weights: HashMap::new(),
@@ -2358,6 +2435,7 @@ impl Engine {
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
+            cuda_arch: Some("sm_50".into()),
             _cpu_lib: None,
             _cuda_dev: Some(dev),
             weights: HashMap::new(),
@@ -2538,6 +2616,7 @@ impl Engine {
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cpu,
+            cuda_arch: None,
             _cpu_lib: Some(lib),
             _cuda_dev: None,
             weights: HashMap::new(),
@@ -5371,6 +5450,43 @@ mod tests {
         ops::{Attention, DType, Elementwise, ElementwiseExpr, MatMul, Op},
         IrModule, TensorId,
     };
+
+    #[test]
+    fn cuda_arch_defaults_to_the_active_device_capability() {
+        assert_eq!(select_cuda_arch(8, 0, None).unwrap(), "sm_80");
+        assert_eq!(select_cuda_arch(8, 9, None).unwrap(), "sm_89");
+        assert_eq!(select_cuda_arch(9, 0, None).unwrap(), "sm_90");
+        assert_eq!(select_cuda_arch(10, 0, None).unwrap(), "sm_100");
+    }
+
+    #[test]
+    fn cuda_arch_override_is_validated_against_the_device() {
+        assert_eq!(select_cuda_arch(9, 0, Some("sm_80")).unwrap(), "sm_80");
+        assert_eq!(select_cuda_arch(9, 0, Some("sm_90")).unwrap(), "sm_90");
+        assert!(select_cuda_arch(8, 0, Some("sm_90"))
+            .unwrap_err()
+            .to_string()
+            .contains("newer hardware"));
+        for invalid in ["compute_80", "sm_", "sm_90a", "sm_49"] {
+            assert!(
+                select_cuda_arch(9, 0, Some(invalid)).is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+        assert!(select_cuda_arch(4, 0, None).is_err());
+        assert!(select_cuda_arch(9, 10, None).is_err());
+    }
+
+    #[test]
+    fn bf16_cuda_arch_rejects_pre_ampere_targets() {
+        assert!(validate_bf16_cuda_arch(false, "sm_50").is_ok());
+        let error = validate_bf16_cuda_arch(true, "sm_75")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requires Ampere or newer"));
+        assert!(validate_bf16_cuda_arch(true, "sm_80").is_ok());
+        assert!(validate_bf16_cuda_arch(true, "sm_90").is_ok());
+    }
 
     #[test]
     fn device_kv_capacity_grows_geometrically_within_context_limit() {

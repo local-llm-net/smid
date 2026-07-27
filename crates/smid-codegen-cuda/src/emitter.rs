@@ -942,7 +942,7 @@ mod tests {
     #[test]
     fn emit_and_compile_with_target_emits_batch_helper_symbols() {
         let module = IrModule {
-            inputs: vec![TensorId(0), TensorId(1), TensorId(2)],
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(5)],
             outputs: vec![TensorId(4)],
             nodes: vec![
                 Node {
@@ -970,6 +970,21 @@ mod tests {
                     inputs: vec![TensorId(3), TensorId(1), TensorId(2)],
                     outputs: vec![TensorId(4)],
                 },
+                Node {
+                    id: NodeId(2),
+                    op: Op::MatMul(MatMul {
+                        m: 16,
+                        n: 16,
+                        k: 16,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("model.layers.0.mlp.down_proj.weight".into()),
+                    }),
+                    inputs: vec![TensorId(5)],
+                    outputs: vec![TensorId(6)],
+                },
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -983,6 +998,7 @@ mod tests {
         assert!(cu.contains("smid_batched_kvwrite"));
         assert!(cu.contains("smid_batched_prefill_attn_1"));
         assert!(cu.contains("smid_batched_prefill_kvwrite"));
+        assert!(cu.contains("smid_kernel_2_tc"));
     }
 
     /// `emit_artifacts` must echo the constant-folded weights when a

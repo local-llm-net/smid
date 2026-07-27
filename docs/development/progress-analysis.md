@@ -157,16 +157,20 @@ correctly, **verified against live code** (not just docs):
   (`smid_kernel_<id>_tc`), emitted by the **runtime JIT** when
   `SMID_BF16_MATMUL=1`. The AOT-compiled cubin embedded in the `.smid` is
   naive-f32 and **never loaded** — the runtime re-JITs bf16+WMMA from the IR.
-- The JIT arch is **hardcoded `sm_80`** (engine.rs:514) — so on an H100 (sm_90)
-  smid runs forward-compatible Ampere PTX, using no Hopper-specific features.
+- The weighted runtime JIT now queries the active CUDA device and compiles for
+  its native compute capability (`sm_80` on A100, `sm_89` on L40S, `sm_90` on
+  H100/H200). `SMID_ARCH` remains an explicit, fail-closed lower-architecture
+  override; it cannot target newer hardware than the active device. BF16
+  promotion rejects pre-Ampere targets before code generation.
 
-**Implication.** smid's Phase-1 throughput bet reduces to: *can a basic WMMA
-16×16×16 bf16 GEMM + megakernel fusion, JIT-compiled to sm_80 and run on an H100,
-beat vLLM/SGLang by 1.5–2× at exact quality?* That is a genuine open research
-question, answerable **only by running L4** — it cannot be improved offline by
-adding tile-DB entries or wiring cuBLASLt (the former is a no-op; the latter is
-an architectural engine-API change). Correctness risk is low (the same WMMA path
-passed L3 on SmolLM2), but the *performance* claim is entirely unmeasured.
+**Implication.** smid's Phase-1 throughput bet still reduces to whether its
+basic WMMA 16×16×16 bf16 GEMM plus fusion can beat vLLM/SGLang by 1.5–2× at
+exact quality, but H100/H200 now receive native Hopper-targeted PTX instead of
+forward-compatible Ampere PTX. That remains a genuine open research question,
+answerable **only by running L4** — it cannot be settled by adding tile-DB
+entries (still a no-op) or merely scaffolding cuBLASLt. Correctness risk is low
+(the WMMA path passed L3 on SmolLM2), but the *performance* claim is entirely
+unmeasured.
 
 ---
 
