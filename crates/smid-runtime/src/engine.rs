@@ -449,6 +449,10 @@ fn release_consumed_tensors(
 pub struct Engine {
     /// Original IR module.
     module: IrModule,
+    /// Direct producer of the trailing Argmax input, resolved once for
+    /// sampling and prefill paths. `None` retains precise validation errors
+    /// for non-generative or malformed graphs when logits are requested.
+    logits_node_id: Option<NodeId>,
     /// Immutable fusion topology, computed once with the compiled module.
     ///
     /// Generation executes the same graph once per token. Rebuilding this
@@ -662,6 +666,11 @@ enum RowPositionSpec<'a> {
 }
 
 impl Engine {
+    fn logits_node_id(&self) -> Result<NodeId> {
+        self.logits_node_id
+            .map_or_else(|| logits_producer_node(&self.module), Ok)
+    }
+
     /// Build an Engine from a parsed `.smid` binary archive.
     ///
     /// Extracts the IR module and weight tensors, then compiles for CPU fallback
@@ -1056,6 +1065,7 @@ impl Engine {
         let _ = Box::leak(Box::new(tmp));
         Ok(Self {
             module: module.clone(),
+            logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
@@ -2031,6 +2041,7 @@ impl Engine {
             // No compiler: use pure CPU fallback.
             return Ok(Self {
                 module: module.clone(),
+                logits_node_id: logits_producer_node(module).ok(),
                 fusion_index: build_fusion_index(module),
                 tensor_liveness: build_tensor_liveness(module),
                 kernels: HashMap::new(),
@@ -2076,6 +2087,7 @@ impl Engine {
                 let _ = Box::leak(Box::new(tmp));
                 Ok(Self {
                     module: module.clone(),
+                    logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels,
@@ -2099,6 +2111,7 @@ impl Engine {
                 // Fallback to pure CPU reference implementations.
                 Ok(Self {
                     module: module.clone(),
+                    logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
@@ -2150,6 +2163,7 @@ impl Engine {
                 );
                 return Ok(Self {
                     module: module.clone(),
+                    logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
@@ -2183,6 +2197,7 @@ impl Engine {
                 );
                 return Ok(Self {
                     module: module.clone(),
+                    logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
@@ -2252,6 +2267,7 @@ impl Engine {
 
         Ok(Self {
             module: module.clone(),
+            logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
@@ -2431,6 +2447,7 @@ impl Engine {
 
         Ok(Self {
             module: module.clone(),
+            logits_node_id: logits_producer_node(module).ok(),
             fusion_index: build_fusion_index(module),
             tensor_liveness: build_tensor_liveness(module),
             kernels,
@@ -2781,7 +2798,7 @@ impl Engine {
             )?]);
         }
 
-        let logits_node_id = logits_producer_node(&self.module)?;
+        let logits_node_id = self.logits_node_id()?;
 
         let input_tensor = self
             .module
@@ -2849,7 +2866,7 @@ impl Engine {
         // Capture the exact tensor consumed by the trailing Argmax. This
         // includes any model-family-specific post-head transform (for
         // example logit soft-capping), then stops before the reduction.
-        let logits_node_id = logits_producer_node(&self.module)?;
+        let logits_node_id = self.logits_node_id()?;
 
         // The input tensor takes the full prompt as f32 token ids.
         // `run_module_inner` propagates `actual_m = in0.len() / k`
@@ -2905,7 +2922,7 @@ impl Engine {
         position: u32,
         cache: &mut RequestKvCache,
     ) -> Result<Vec<f32>> {
-        let logits_node_id = logits_producer_node(&self.module)?;
+        let logits_node_id = self.logits_node_id()?;
         self.run_module_inner_until(
             inputs,
             &self.weights,
@@ -5054,7 +5071,8 @@ mod tests {
         engine
             .weights
             .insert("lm_head.weight".into(), vec![-1.0, 0.0, 1.0]);
-        assert_eq!(logits_producer_node(&module).unwrap(), NodeId(2));
+        assert_eq!(engine.logits_node_id, Some(NodeId(2)));
+        assert_eq!(engine.logits_node_id().unwrap(), NodeId(2));
 
         let observed = std::cell::RefCell::new(Vec::new());
         let capped = 0.5 * 2.0f32.tanh();
