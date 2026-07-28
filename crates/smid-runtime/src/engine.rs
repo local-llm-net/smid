@@ -492,10 +492,15 @@ fn bf16_gemv_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
 }
 
 fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
-    let tile = smid_codegen_cuda::kernels::BF16_GEMM_TILE;
+    let output_tile = smid_codegen_cuda::kernels::BF16_GEMM_OUTPUT_TILE;
+    let threads = smid_codegen_cuda::kernels::BF16_GEMM_THREADS_AXIS;
     (
-        ((n as u32).div_ceil(tile), (m as u32).div_ceil(tile), 1),
-        (tile, tile, 1),
+        (
+            (n as u32).div_ceil(output_tile),
+            (m as u32).div_ceil(output_tile),
+            1,
+        ),
+        (threads, threads, 1),
     )
 }
 
@@ -1714,8 +1719,9 @@ impl Engine {
             }
 
             // Exact-quality shared-memory fallback (non-aligned n/k, or when
-            // activation WMMA is off). A complete 16×16 block is required to
-            // fill both shared tiles; predication handles partial M/N edges.
+            // activation WMMA is off). A complete 16×16-thread block is
+            // required to fill the 32×16 operand tiles; predication handles
+            // partial M/N edges.
             let (grid_dim, block_dim) = bf16_gemm_launch_dims(m, n);
             let cfg = cudarc::driver::LaunchConfig {
                 grid_dim,
@@ -6091,10 +6097,11 @@ mod tests {
     fn bf16_gemm_launch_uses_full_tiles_for_partial_prefill_edges() {
         assert_eq!(
             bf16_gemm_launch_dims(512, 3_584),
-            ((224, 32, 1), (16, 16, 1))
+            ((112, 16, 1), (16, 16, 1))
         );
         assert_eq!(bf16_gemm_launch_dims(9, 10), ((1, 1, 1), (16, 16, 1)));
-        assert_eq!(bf16_gemm_launch_dims(17, 17), ((2, 2, 1), (16, 16, 1)));
+        assert_eq!(bf16_gemm_launch_dims(17, 17), ((1, 1, 1), (16, 16, 1)));
+        assert_eq!(bf16_gemm_launch_dims(33, 33), ((2, 2, 1), (16, 16, 1)));
     }
 
     #[test]

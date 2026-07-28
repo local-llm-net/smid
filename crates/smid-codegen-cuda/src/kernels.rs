@@ -96,8 +96,12 @@ pub const BF16_GEMV_WARPS_PER_BLOCK: u32 = 8;
 pub const BF16_GEMV_THREADS_PER_BLOCK: u32 = BF16_GEMV_WARPS_PER_BLOCK * 32;
 /// F32 activation values staged cooperatively per K iteration.
 pub const BF16_GEMV_K_TILE: u32 = BF16_GEMV_THREADS_PER_BLOCK;
-/// Output/K tile used by the exact-quality BF16-weight SIMT prefill kernel.
-pub const BF16_GEMM_TILE: u32 = 16;
+/// Output rows/columns computed by one exact-quality BF16 prefill block.
+pub const BF16_GEMM_OUTPUT_TILE: u32 = 32;
+/// Threads per axis in one exact-quality BF16 prefill block.
+pub const BF16_GEMM_THREADS_AXIS: u32 = 16;
+/// K values staged per exact-quality BF16 prefill iteration.
+pub const BF16_GEMM_K_TILE: u32 = BF16_GEMM_THREADS_AXIS;
 
 /// Check whether a matmul should use the WMMA tensor-core path.
 fn use_tensor_cores(m: u32, n: u32, k: u32, dtype: DType) -> bool {
@@ -211,16 +215,17 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
 /// separate dispatch and only pays off when the GEMM is *compute*
 /// bound, which it isn't for `m == 1`.
 ///
-/// For prefill/batches, a 16×16 block stages one F32 activation tile and one
-/// BF16 weight tile in shared memory. Each value is reused across 16 outputs
-/// instead of being reread independently by 256 scalar threads. Accumulation
-/// still visits K in increasing order with one FMA per element, preserving the
+/// For prefill/batches, a 16×16-thread block computes a 32×32 output tile.
+/// Every thread owns four outputs while cooperatively staging 32×16 F32
+/// activation and BF16 weight tiles. Each operand is reused across 32 outputs
+/// instead of being reread independently by scalar threads. Accumulation still
+/// visits K in increasing order with one FMA per element, preserving the
 /// exact-quality weight-only policy.
 pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
     let n = m.n;
     let k = m.k;
-    // The launch remains the standard 16×16 MatMul shape. Decode-sized M uses
-    // the separate warp-GEMV companion before this fallback is reached.
+    // Decode-sized M uses the separate warp-GEMV companion before this
+    // prefill/batched fallback is reached.
     let _ = (n, k);
     // `cuda_bf16.h` is included at the .cu file scope (see
     // `emitter.rs`) — must NOT be re-included inside the
@@ -229,44 +234,73 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
     // build fails.
     format!(
         "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
-    constexpr uint32_t TILE = {tile}u;
-    __shared__ float a_tile[TILE][TILE];
-    __shared__ __nv_bfloat16 w_tile[TILE][TILE];
+    constexpr uint32_t OUT_TILE = {out_tile}u;
+    constexpr uint32_t THREADS = {threads}u;
+    constexpr uint32_t K_TILE = {k_tile}u;
+    __shared__ float a_tile[OUT_TILE][K_TILE];
+    // Padding removes the 4-way bank conflict from column-wise BF16 reads.
+    __shared__ __nv_bfloat16 w_tile[OUT_TILE][K_TILE + 1];
 
     uint32_t tx = threadIdx.x;
     uint32_t ty = threadIdx.y;
-    uint32_t row = blockIdx.y * TILE + ty;
-    uint32_t col = blockIdx.x * TILE + tx;
-    float acc = 0.0f;
+    uint32_t row0 = blockIdx.y * OUT_TILE + ty;
+    uint32_t row1 = row0 + THREADS;
+    uint32_t col0 = blockIdx.x * OUT_TILE + tx;
+    uint32_t col1 = col0 + THREADS;
+    float acc00 = 0.0f;
+    float acc01 = 0.0f;
+    float acc10 = 0.0f;
+    float acc11 = 0.0f;
 
-    for (uint32_t tile_k = 0; tile_k < k; tile_k += TILE) {{
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
         uint32_t operand_k = tile_k + tx;
-        a_tile[ty][tx] = row < m && operand_k < k
-            ? a[row * k + operand_k]
+        a_tile[ty][tx] = row0 < m && operand_k < k
+            ? a[row0 * k + operand_k]
+            : 0.0f;
+        a_tile[ty + THREADS][tx] = row1 < m && operand_k < k
+            ? a[row1 * k + operand_k]
             : 0.0f;
 
-        uint32_t weight_col = blockIdx.x * TILE + ty;
-        w_tile[ty][tx] = weight_col < n && operand_k < k
-            ? w[weight_col * k + operand_k]
+        uint32_t weight_col0 = blockIdx.x * OUT_TILE + ty;
+        uint32_t weight_col1 = weight_col0 + THREADS;
+        w_tile[ty][tx] = weight_col0 < n && operand_k < k
+            ? w[weight_col0 * k + operand_k]
+            : __float2bfloat16(0.0f);
+        w_tile[ty + THREADS][tx] = weight_col1 < n && operand_k < k
+            ? w[weight_col1 * k + operand_k]
             : __float2bfloat16(0.0f);
         __syncthreads();
 
         #pragma unroll
-        for (uint32_t local_k = 0; local_k < TILE; ++local_k) {{
-            acc = fmaf(
-                a_tile[ty][local_k],
-                __bfloat162float(w_tile[tx][local_k]),
-                acc
-            );
+        for (uint32_t local_k = 0; local_k < K_TILE; ++local_k) {{
+            float a0 = a_tile[ty][local_k];
+            float a1 = a_tile[ty + THREADS][local_k];
+            float w0 = __bfloat162float(w_tile[tx][local_k]);
+            float w1 = __bfloat162float(w_tile[tx + THREADS][local_k]);
+            acc00 = fmaf(a0, w0, acc00);
+            acc01 = fmaf(a0, w1, acc01);
+            acc10 = fmaf(a1, w0, acc10);
+            acc11 = fmaf(a1, w1, acc11);
         }}
         __syncthreads();
     }}
-    if (row < m && col < n) {{
-        c[row * n + col] = acc;
+    if (row0 < m && col0 < n) {{
+        c[row0 * n + col0] = acc00;
+    }}
+    if (row0 < m && col1 < n) {{
+        c[row0 * n + col1] = acc01;
+    }}
+    if (row1 < m && col0 < n) {{
+        c[row1 * n + col0] = acc10;
+    }}
+    if (row1 < m && col1 < n) {{
+        c[row1 * n + col1] = acc11;
     }}
 }}\n",
         name = name,
-        tile = BF16_GEMM_TILE,
+        out_tile = BF16_GEMM_OUTPUT_TILE,
+        threads = BF16_GEMM_THREADS_AXIS,
+        k_tile = BF16_GEMM_K_TILE,
     )
 }
 
@@ -1858,17 +1892,23 @@ mod tests {
         // A and W are cooperatively tiled. The transposed shared-memory lookup
         // gives output column `tx` its HF weight row while global loads remain
         // contiguous across thread x.
-        assert!(kernel.contains("constexpr uint32_t TILE = 16u"));
-        assert!(kernel.contains("__shared__ float a_tile[TILE][TILE]"));
-        assert!(kernel.contains("__shared__ __nv_bfloat16 w_tile[TILE][TILE]"));
-        assert!(kernel.contains("a[row * k + operand_k]"));
-        assert!(kernel.contains("w[weight_col * k + operand_k]"));
+        assert!(kernel.contains("constexpr uint32_t OUT_TILE = 32u"));
+        assert!(kernel.contains("constexpr uint32_t THREADS = 16u"));
+        assert!(kernel.contains("constexpr uint32_t K_TILE = 16u"));
+        assert!(kernel.contains("__shared__ float a_tile[OUT_TILE][K_TILE]"));
+        assert!(kernel.contains("__shared__ __nv_bfloat16 w_tile[OUT_TILE][K_TILE + 1]"));
+        assert!(kernel.contains("a[row0 * k + operand_k]"));
+        assert!(kernel.contains("a[row1 * k + operand_k]"));
+        assert!(kernel.contains("w[weight_col0 * k + operand_k]"));
+        assert!(kernel.contains("w[weight_col1 * k + operand_k]"));
         assert!(kernel.contains("__bfloat162float(w_tile[tx][local_k])"));
+        assert!(kernel.contains("__bfloat162float(w_tile[tx + THREADS][local_k])"));
+        assert!(kernel.contains("acc11 = fmaf(a1, w1, acc11)"));
         assert_eq!(kernel.matches("__syncthreads()").count(), 2);
         // bf16 → f32 uses the dedicated intrinsic.
         assert!(kernel.contains("__bfloat162float"));
         assert!(kernel.contains("#pragma unroll"));
-        assert!(kernel.contains("if (row < m && col < n)"));
+        assert_eq!(kernel.matches(" < m && col").count(), 4);
     }
 
     #[test]
