@@ -13,7 +13,14 @@ use smid_ir::{
     ops::{DType, ElementwiseExpr, MatMul, Op},
 };
 
-use crate::{emitter::WeightMap, fusion::FusionGroup};
+use crate::{
+    emitter::WeightMap,
+    fusion::FusionGroup,
+    kernels::{
+        BF16_GEMM_K_TILE, BF16_GEMM_OUTPUT_TILE, BF16_GEMM_THREADS_AXIS, BF16_GEMV_K_TILE,
+        BF16_GEMV_WARPS_PER_BLOCK,
+    },
+};
 
 /// Emit a single fused CUDA kernel for a fusion group.
 pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMap) -> String {
@@ -194,6 +201,129 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
     out
 }
 
+/// Emit exact-quality BF16-weight companions for a fused pointwise epilogue.
+///
+/// The `_gemv` symbol serves decode-sized M with the same eight-warp,
+/// shared-activation dot product as the standalone MatMul. The `_exact` symbol
+/// serves prefill with the same four-output 32×32 SIMT tile. Both keep F32
+/// activations and increasing-K F32 accumulation; only the final register value
+/// is transformed before its sole global store.
+fn emit_exact_bf16_fused_companions(
+    kernel_name: &str,
+    weight_name: &str,
+    bias_name: Option<&str>,
+    transform: &dyn Fn(&str, &str) -> String,
+) -> String {
+    let bias_arg = bias_name
+        .map(|name| format!(", const float* {name}"))
+        .unwrap_or_default();
+    let gemv_store = transform("acc", "col");
+    let store00 = transform("acc00", "col0");
+    let store01 = transform("acc01", "col1");
+    let store10 = transform("acc10", "col0");
+    let store11 = transform("acc11", "col1");
+
+    format!(
+        "__global__ void {kernel_name}_gemv(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}{bias_arg}, uint32_t m, uint32_t k, uint32_t n) {{
+    constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
+    constexpr uint32_t K_TILE = {gemv_k_tile}u;
+    __shared__ float a_tile[K_TILE];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t col = blockIdx.x * WARPS_PER_BLOCK + warp;
+    uint32_t row = blockIdx.y;
+    if (row >= m) return;
+    bool active = col < n;
+
+    float acc = 0.0f;
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
+        uint32_t activation_k = tile_k + tid;
+        a_tile[tid] = activation_k < k
+            ? input_0[row * k + activation_k]
+            : 0.0f;
+        __syncthreads();
+        if (active) {{
+            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {{
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k < k) {{
+                    float wv = __bfloat162float({weight_name}[col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], wv, acc);
+                }}
+            }}
+        }}
+        __syncthreads();
+    }}
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }}
+    if (active && lane == 0) {{
+        output_0[row * n + col] = {gemv_store};
+    }}
+}}
+
+__global__ void {kernel_name}_exact(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}{bias_arg}, uint32_t m, uint32_t k, uint32_t n) {{
+    constexpr uint32_t OUT_TILE = {out_tile}u;
+    constexpr uint32_t THREADS = {threads}u;
+    constexpr uint32_t K_TILE = {gemm_k_tile}u;
+    __shared__ float a_tile[OUT_TILE][K_TILE];
+    __shared__ __nv_bfloat16 w_tile[OUT_TILE][K_TILE + 1];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t row0 = blockIdx.y * OUT_TILE + ty;
+    uint32_t row1 = row0 + THREADS;
+    uint32_t col0 = blockIdx.x * OUT_TILE + tx;
+    uint32_t col1 = col0 + THREADS;
+    float acc00 = 0.0f;
+    float acc01 = 0.0f;
+    float acc10 = 0.0f;
+    float acc11 = 0.0f;
+
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
+        uint32_t operand_k = tile_k + tx;
+        a_tile[ty][tx] = row0 < m && operand_k < k
+            ? input_0[row0 * k + operand_k]
+            : 0.0f;
+        a_tile[ty + THREADS][tx] = row1 < m && operand_k < k
+            ? input_0[row1 * k + operand_k]
+            : 0.0f;
+        uint32_t weight_col0 = blockIdx.x * OUT_TILE + ty;
+        uint32_t weight_col1 = weight_col0 + THREADS;
+        w_tile[ty][tx] = weight_col0 < n && operand_k < k
+            ? {weight_name}[weight_col0 * k + operand_k]
+            : __float2bfloat16(0.0f);
+        w_tile[ty + THREADS][tx] = weight_col1 < n && operand_k < k
+            ? {weight_name}[weight_col1 * k + operand_k]
+            : __float2bfloat16(0.0f);
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t local_k = 0; local_k < K_TILE; ++local_k) {{
+            float a0 = a_tile[ty][local_k];
+            float a1 = a_tile[ty + THREADS][local_k];
+            float w0 = __bfloat162float(w_tile[tx][local_k]);
+            float w1 = __bfloat162float(w_tile[tx + THREADS][local_k]);
+            acc00 = fmaf(a0, w0, acc00);
+            acc01 = fmaf(a0, w1, acc01);
+            acc10 = fmaf(a1, w0, acc10);
+            acc11 = fmaf(a1, w1, acc11);
+        }}
+        __syncthreads();
+    }}
+    if (row0 < m && col0 < n) output_0[row0 * n + col0] = {store00};
+    if (row0 < m && col1 < n) output_0[row0 * n + col1] = {store01};
+    if (row1 < m && col0 < n) output_0[row1 * n + col0] = {store10};
+    if (row1 < m && col1 < n) output_0[row1 * n + col1] = {store11};
+}}\n",
+        warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
+        gemv_k_tile = BF16_GEMV_K_TILE,
+        out_tile = BF16_GEMM_OUTPUT_TILE,
+        threads = BF16_GEMM_THREADS_AXIS,
+        gemm_k_tile = BF16_GEMM_K_TILE,
+    )
+}
+
 /// Specialized `(f32 activation × bf16 weight) -> learned bias` fusion.
 ///
 /// The WMMA accumulator layout is opaque, so the aligned path stages the tile
@@ -222,8 +352,14 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
     let weight_name = format!("weight_{}", head.id.0);
     let bias_name = format!("bias_{}", tail.id.0);
 
+    let exact = emit_exact_bf16_fused_companions(
+        &kernel_name,
+        &weight_name,
+        Some(&bias_name),
+        &|value, col| format!("{value} + {bias_name}[{col}]"),
+    );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
-        return Some(format!(
+        let wmma = format!(
             "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
     using namespace nvcuda::wmma;
     int tile_m = blockIdx.y;
@@ -269,10 +405,11 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
         }}
     }}
 }}\n"
-        ));
+        );
+        return Some(format!("{wmma}{exact}"));
     }
 
-    Some(format!(
+    let scalar = format!(
         "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
     uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
     uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -284,7 +421,8 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
         output_0[row * n + col] = acc + {bias_name}[col];
     }}
 }}\n"
-    ))
+    );
+    Some(format!("{scalar}{exact}"))
 }
 
 /// Specialized `(f32 activation × bf16 weight) -> unary elementwise` fusion.
@@ -331,9 +469,12 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
     }
     };
 
+    let exact = emit_exact_bf16_fused_companions(&kernel_name, &weight_name, None, &|value, _| {
+        epilogue(value)
+    });
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
         let transformed = epilogue("acc.x[i]");
-        return Some(format!(
+        let wmma = format!(
             "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, uint32_t m, uint32_t k, uint32_t n) {{
     using namespace nvcuda::wmma;
     int tile_m = blockIdx.y;
@@ -381,11 +522,12 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
         }}
     }}
 }}\n"
-        ));
+        );
+        return Some(format!("{wmma}{exact}"));
     }
 
     let transformed = epilogue("acc");
-    Some(format!(
+    let scalar = format!(
         "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, uint32_t m, uint32_t k, uint32_t n) {{
     uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
     uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -397,7 +539,8 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
         output_0[row * n + col] = {transformed};
     }}
 }}\n"
-    ))
+    );
+    Some(format!("{scalar}{exact}"))
 }
 
 // The arguments are separate typed views over one fusion group; keeping them
@@ -903,6 +1046,12 @@ mod tests {
         assert!(kernel.contains("output_0[output_row * (int)n + output_col] = output_tile[idx]"));
         assert!(!kernel.contains("store_matrix_sync(output_0"));
         assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
+        assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
+        assert!(kernel.contains("__global__ void smid_fused_0_exact"));
+        assert!(kernel.contains("constexpr uint32_t OUT_TILE = 32u"));
+        assert!(kernel.contains("output_0[row * n + col] = acc / (1.0f + expf(-acc))"));
+        assert!(kernel.contains("output_0[row1 * n + col1] = acc11 / (1.0f + expf(-acc11))"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
     }
 
     #[test]
@@ -920,6 +1069,11 @@ mod tests {
         assert!(kernel.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
         assert!(kernel.contains("output_tile[idx] + bias_1[output_col]"));
         assert!(!kernel.contains("output_0 + tile_m"));
+        assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
+        assert!(kernel.contains("__global__ void smid_fused_0_exact"));
+        assert!(kernel.contains("output_0[row * n + col] = acc + bias_1[col]"));
+        assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + bias_1[col1]"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
     }
 
     #[test]

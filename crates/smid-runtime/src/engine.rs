@@ -504,6 +504,27 @@ fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bf16FusedKernel {
+    Gemv,
+    TensorCore,
+    ExactTiled,
+}
+
+fn select_bf16_fused_kernel(
+    m: usize,
+    aligned: bool,
+    activation_wmma_enabled: bool,
+) -> Bf16FusedKernel {
+    if use_bf16_gemv(m, activation_wmma_enabled) {
+        Bf16FusedKernel::Gemv
+    } else if aligned && activation_wmma_enabled {
+        Bf16FusedKernel::TensorCore
+    } else {
+        Bf16FusedKernel::ExactTiled
+    }
+}
+
 /// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
 /// kernel. Off by default: the engine dispatches each folded node
 /// per-node (the validated path — per-node symbols are always emitted).
@@ -1414,6 +1435,18 @@ impl Engine {
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            let group = &fusion_index.groups[fusion_index.head_to_group[&head]];
+            let has_pointwise_tail = group.nodes.len() == 2
+                && module.nodes.iter().any(|node| {
+                    node.id == group.nodes[1]
+                        && matches!(&node.op, Op::Elementwise(_) | Op::BiasAdd(_))
+                });
+            if bf16_node_ids.contains(&head) && has_pointwise_tail {
+                for suffix in ["gemv", "exact"] {
+                    let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+            }
         }
         // Batched attention kernels (one per Attention node). Registered
         // so `dev.get_func("smid_module", "smid_batched_attn_<id>")`
@@ -1861,12 +1894,6 @@ impl Engine {
         if group.outputs.len() != 1 || group.outputs[0] != epi_out {
             return Ok(None);
         }
-        // Resolve the fused symbol (registered at compile time).
-        let sym = format!("smid_fused_{}", head_node.id.0);
-        let func = match dev.get_func("smid_module", &sym) {
-            Some(f) => f,
-            None => return Ok(None),
-        };
         // Input activation = the matmul's input (group.inputs[0]).
         let in_tid = match group.inputs.first().copied() {
             Some(t) => t,
@@ -1885,12 +1912,26 @@ impl Engine {
         let tensorcore_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
             .map(|value| value == "1")
             .unwrap_or(false);
-        // The aligned bf16 fused symbol is the WMMA implementation. Do not
-        // launch it in weight-only mode because converting A to bf16 would
-        // change that mode's promised precision semantics.
-        if bf16_aligned && !tensorcore_enabled {
-            return Ok(None);
-        }
+        let fused_variant = w_bf16
+            .is_some()
+            .then(|| select_bf16_fused_kernel(m, bf16_aligned, tensorcore_enabled));
+        // Aligned BF16 groups expose three symbols: the historical unsuffixed
+        // WMMA kernel, an exact-quality small-M warp-GEMV, and an exact-quality
+        // tiled prefill kernel. This keeps fusion available in weight-only
+        // production mode instead of silently falling back to two launches.
+        let sym = match fused_variant {
+            Some(Bf16FusedKernel::Gemv) => format!("smid_fused_{}_gemv", head_node.id.0),
+            Some(Bf16FusedKernel::ExactTiled) => {
+                format!("smid_fused_{}_exact", head_node.id.0)
+            }
+            Some(Bf16FusedKernel::TensorCore) | None => {
+                format!("smid_fused_{}", head_node.id.0)
+            }
+        };
+        let func = match dev.get_func("smid_module", &sym) {
+            Some(f) => f,
+            None => return Ok(None),
+        };
         // The fused WMMA kernel masks its shared-memory tile store to logical
         // rows, so scalar and aligned paths both write exactly m*n elements.
         // SAFETY: the selected fused kernel fully writes this allocation.
@@ -1926,22 +1967,24 @@ impl Engine {
         //                   uint32_t k, uint32_t n) — arg order matches
         // `emit_fused_kernel` (inputs, outputs, weight_ptrs, m, k, n).
         if let Some(weight) = w_bf16 {
-            let cfg = if bf16_aligned {
+            let cfg = if fused_variant == Some(Bf16FusedKernel::Gemv) {
+                let (grid_dim, block_dim) = bf16_gemv_launch_dims(m, n);
+                cudarc::driver::LaunchConfig {
+                    grid_dim,
+                    block_dim,
+                    shared_mem_bytes: 0,
+                }
+            } else if fused_variant == Some(Bf16FusedKernel::TensorCore) {
                 cudarc::driver::LaunchConfig {
                     grid_dim: ((n / 16) as u32, m.div_ceil(16) as u32, 1),
                     block_dim: (32, 1, 1),
                     shared_mem_bytes: 0,
                 }
             } else {
-                let block_x: u32 = 16.min(n as u32).max(1);
-                let block_y: u32 = 16.min(m as u32).max(1);
+                let (grid_dim, block_dim) = bf16_gemm_launch_dims(m, n);
                 cudarc::driver::LaunchConfig {
-                    grid_dim: (
-                        (n as u32).div_ceil(block_x),
-                        (m as u32).div_ceil(block_y),
-                        1,
-                    ),
-                    block_dim: (block_x, block_y, 1),
+                    grid_dim,
+                    block_dim,
                     shared_mem_bytes: 0,
                 }
             };
@@ -2001,7 +2044,7 @@ impl Engine {
                 }
             }
         }
-        if bf16_aligned {
+        if fused_variant == Some(Bf16FusedKernel::TensorCore) {
             self.tensorcore_launches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2825,6 +2868,25 @@ impl Engine {
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            let group = &fusion_index.groups[fusion_index.head_to_group[&head]];
+            let bf16_pointwise =
+                group.nodes.len() == 2 && module.nodes.iter().any(|node| {
+                    node.id == head
+                        && matches!(
+                            &node.op,
+                            Op::MatMul(matmul)
+                                if matmul.b_is_weight && matmul.b_dtype == smid_ir::ops::DType::Bf16
+                        )
+                }) && module.nodes.iter().any(|node| {
+                    node.id == group.nodes[1]
+                        && matches!(&node.op, Op::Elementwise(_) | Op::BiasAdd(_))
+                });
+            if bf16_pointwise {
+                for suffix in ["gemv", "exact"] {
+                    let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+            }
         }
         for node in &module.nodes {
             if let smid_ir::ops::Op::Attention(_) = &node.op {
@@ -6102,6 +6164,34 @@ mod tests {
         assert_eq!(bf16_gemm_launch_dims(9, 10), ((1, 1, 1), (16, 16, 1)));
         assert_eq!(bf16_gemm_launch_dims(17, 17), ((1, 1, 1), (16, 16, 1)));
         assert_eq!(bf16_gemm_launch_dims(33, 33), ((2, 2, 1), (16, 16, 1)));
+    }
+
+    #[test]
+    fn exact_fused_bf16_dispatch_keeps_decode_and_prefill_fused() {
+        assert_eq!(
+            select_bf16_fused_kernel(1, true, false),
+            Bf16FusedKernel::Gemv
+        );
+        assert_eq!(
+            select_bf16_fused_kernel(8, true, false),
+            Bf16FusedKernel::Gemv
+        );
+        assert_eq!(
+            select_bf16_fused_kernel(9, true, false),
+            Bf16FusedKernel::ExactTiled
+        );
+        assert_eq!(
+            select_bf16_fused_kernel(1, true, true),
+            Bf16FusedKernel::Gemv
+        );
+        assert_eq!(
+            select_bf16_fused_kernel(2, true, true),
+            Bf16FusedKernel::TensorCore
+        );
+        assert_eq!(
+            select_bf16_fused_kernel(16, false, true),
+            Bf16FusedKernel::ExactTiled
+        );
     }
 
     #[test]

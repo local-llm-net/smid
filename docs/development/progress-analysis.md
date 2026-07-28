@@ -159,8 +159,11 @@ correctly, **verified against live code** (not just docs):
   activation tile while reading their BF16 weight rows contiguously. The
   exact-quality M>8 fallback uses a 16×16-thread shared-memory SIMT GEMM that
   computes a 32×32 output tile with F32 activations and BF16 weights; the
-  opt-in activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA. The
-  AOT-compiled cubin embedded in the `.smid` is naive-f32 and **never loaded**.
+  same exact GEMV/tiled paths now have fused MatMul→SiLU and MatMul→Bias
+  companions, avoiding an intermediate global write and epilogue launch
+  without enabling activation rounding. The opt-in activation-BF16 lane
+  retains `smid_kernel_<id>_tc` WMMA. The AOT-compiled cubin embedded in the
+  `.smid` is naive-f32 and **never loaded**.
 - The weighted runtime JIT now queries the active CUDA device and compiles for
   its native compute capability (`sm_80` on A100, `sm_89` on L40S, `sm_90` on
   H100/H200). `SMID_ARCH` remains an explicit, fail-closed lower-architecture

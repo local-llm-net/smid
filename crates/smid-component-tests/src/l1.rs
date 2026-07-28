@@ -676,6 +676,17 @@ impl KernelCase {
         case
     }
 
+    /// Exact-quality weight-only BF16 MatMul→SiLU. F32 activations select the
+    /// fused warp-GEMV for decode and the fused tiled SIMT kernel for M>8.
+    pub fn fused_matmul_silu_bf16w(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut case = Self::fused_matmul_silu_bf16ab(m, n, k, seed);
+        case.name = format!("fused-matmul-silu-bf16w-{m}x{n}x{k}-seed{seed}");
+        case.op_kind = "FusedMatmulSiluBf16W".into();
+        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into();
+        case.dtypes = ["f32".into(), "bf16".into(), "f32".into()];
+        case
+    }
+
     /// Production BF16-WMMA MatMul→Bias epilogue used by Qwen Q/K/V
     /// projections. `weight_bytes` packs W followed by B; the L1 runner splits
     /// those deterministic resources into the module's `"W"` and `"B"`
@@ -734,6 +745,16 @@ impl KernelCase {
             position: 0,
             num_kv_steps: 0,
         }
+    }
+
+    /// Exact-quality weight-only BF16 MatMul→Bias companion.
+    pub fn fused_matmul_bias_bf16w(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut case = Self::fused_matmul_bias_bf16ab(m, n, k, seed);
+        case.name = format!("fused-matmul-bias-bf16w-{m}x{n}x{k}-seed{seed}");
+        case.op_kind = "FusedMatmulBiasBf16W".into();
+        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into();
+        case.dtypes = ["f32".into(), "bf16".into(), "f32".into()];
+        case
     }
 
     // -------------------------------------------------------------------
@@ -1259,14 +1280,21 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     let _env_lock = L1_ENV_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
-    let is_bf16_weight = case.op_kind == "MatMulBf16W";
+    let is_bf16_weight = matches!(
+        case.op_kind.as_str(),
+        "MatMulBf16W" | "FusedMatmulSiluBf16W" | "FusedMatmulBiasBf16W"
+    );
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
         "MatMulBf16AB" | "FusedMatmulSiluBf16AB" | "FusedMatmulBiasBf16AB"
     );
     let is_fused_case = matches!(
         case.op_kind.as_str(),
-        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB" | "FusedMatmulBiasBf16AB"
+        "FusedMatmulSilu"
+            | "FusedMatmulSiluBf16AB"
+            | "FusedMatmulBiasBf16AB"
+            | "FusedMatmulSiluBf16W"
+            | "FusedMatmulBiasBf16W"
     );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
@@ -1285,7 +1313,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         None
     };
     let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
-    let (weights, bias_weights) = if case.op_kind == "FusedMatmulBiasBf16AB" {
+    let (weights, bias_weights) = if matches!(
+        case.op_kind.as_str(),
+        "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W"
+    ) {
         let weight_len = (case.shape[1] as usize)
             .checked_mul(case.shape[2] as usize)
             .context("fused MatMul+Bias L1 weight size overflow")?;
@@ -1532,7 +1563,12 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.name
         );
     }
-    if strict && case.op_kind == "FusedMatmulBiasBf16AB" {
+    if strict
+        && matches!(
+            case.op_kind.as_str(),
+            "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W"
+        )
+    {
         anyhow::ensure!(
             engine.fused_bias_launch_count() > 0,
             "L1 strict mode: {} registered a fused MatMul+Bias kernel but never launched it",
@@ -1542,7 +1578,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict
         && matches!(
             case.op_kind.as_str(),
-            "FusedMatmulSilu" | "FusedMatmulSiluBf16AB"
+            "FusedMatmulSilu" | "FusedMatmulSiluBf16AB" | "FusedMatmulSiluBf16W"
         )
     {
         anyhow::ensure!(
@@ -1619,7 +1655,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 _ => reference::matmul_xwt_f32(&a, &ref_w, m, n, k),
             }
         }
-        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB" => {
+        "FusedMatmulSilu" | "FusedMatmulSiluBf16AB" | "FusedMatmulSiluBf16W" => {
             // silu(x @ W^T): the matmul reference then the unary SiLU
             // reference applied to its (m, n) output.
             let m = case.shape[0] as usize;
@@ -1630,19 +1666,23 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 Some(b) => bytes_to_f32_vec(b),
                 None => weights.clone(),
             };
-            let mm = if case.op_kind == "FusedMatmulSiluBf16AB" {
-                reference::matmul_xwt_bf16ab_f32(&a, &ref_w, m, n, k)
-            } else {
-                reference::matmul_xwt_f32(&a, &ref_w, m, n, k)
+            let mm = match case.op_kind.as_str() {
+                "FusedMatmulSiluBf16AB" => reference::matmul_xwt_bf16ab_f32(&a, &ref_w, m, n, k),
+                "FusedMatmulSiluBf16W" => reference::matmul_xwt_bf16w_f32(&a, &ref_w, m, n, k),
+                _ => reference::matmul_xwt_f32(&a, &ref_w, m, n, k),
             };
             reference::elementwise_unary_f32(&mm, &ElementwiseExpr::Silu)
         }
-        "FusedMatmulBiasBf16AB" => {
+        "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W" => {
             let m = case.shape[0] as usize;
             let n = case.shape[1] as usize;
             let k = case.shape[2] as usize;
             let a = bytes_to_f32_vec(&case.input_bytes);
-            let mut output = reference::matmul_xwt_bf16ab_f32(&a, &weights, m, n, k);
+            let mut output = if case.op_kind == "FusedMatmulBiasBf16AB" {
+                reference::matmul_xwt_bf16ab_f32(&a, &weights, m, n, k)
+            } else {
+                reference::matmul_xwt_bf16w_f32(&a, &weights, m, n, k)
+            };
             let bias = bias_weights
                 .as_ref()
                 .expect("fused MatMul+Bias case split its bias resource");
@@ -2092,10 +2132,14 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
             KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 74),
+            KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 75),
+            KernelCase::fused_matmul_silu_bf16w(16, 320, 320, 76),
+            KernelCase::fused_matmul_bias_bf16w(1, 320, 320, 77),
+            KernelCase::fused_matmul_bias_bf16w(16, 320, 320, 78),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 21);
-        assert_eq!(report.passed, 21);
+        assert_eq!(report.total, 25);
+        assert_eq!(report.passed, 25);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
