@@ -23,7 +23,7 @@ pub enum Architecture {
     Qwen,
     /// Phi-family (Phi 3).
     Phi,
-    /// Gemma-family (Gemma 2 and text-only Gemma 3).
+    /// Gemma-family (Gemma 1, Gemma 2, and text-only Gemma 3).
     Gemma,
     /// DeepSeek dense path (MoE is out of scope).
     DeepSeek,
@@ -352,14 +352,14 @@ fn parse_rope_scaling(
     }))
 }
 
-fn parse_gemma3_rope_entry(
+fn parse_gemma_rope_entry(
     value: &serde_json::Value,
     label: &str,
 ) -> Result<(f32, RopeScaling), ModelConfigError> {
     let object = value
         .as_object()
         .ok_or_else(|| ModelConfigError::UnsupportedConfig {
-            feature: format!("Gemma 3 `{label}` rope_parameters must be an object"),
+            feature: format!("Gemma `{label}` rope_parameters must be an object"),
         })?;
     let theta = object
         .get("rope_theta")
@@ -367,7 +367,7 @@ fn parse_gemma3_rope_entry(
         .map(|value| value as f32)
         .filter(|value| value.is_finite() && *value > 0.0)
         .ok_or_else(|| ModelConfigError::UnsupportedConfig {
-            feature: format!("Gemma 3 `{label}` RoPE requires positive finite `rope_theta`"),
+            feature: format!("Gemma `{label}` RoPE requires positive finite `rope_theta`"),
         })?;
     let rope_type = object
         .get("rope_type")
@@ -382,14 +382,14 @@ fn parse_gemma3_rope_entry(
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value >= 1.0)
                 .ok_or_else(|| ModelConfigError::UnsupportedConfig {
-                    feature: "Gemma 3 full-attention linear RoPE requires factor of at least one"
+                    feature: "Gemma full-attention linear RoPE requires factor of at least one"
                         .into(),
                 })?;
             RopeScaling::Linear(LinearRopeScaling { factor })
         }
         other => {
             return Err(ModelConfigError::UnsupportedConfig {
-                feature: format!("Gemma 3 `{label}` RoPE type `{other}`"),
+                feature: format!("Gemma `{label}` RoPE type `{other}`"),
             });
         }
     };
@@ -407,6 +407,8 @@ impl ModelConfig {
         let model_type = config_json
             .and_then(|config| config.get("model_type"))
             .and_then(|value| value.as_str());
+        let is_gemma1 = model_type == Some("gemma");
+        let is_gemma2 = model_type == Some("gemma2");
         let is_gemma3 = model_type == Some("gemma3_text");
         let attention_qk_norm = model_type == Some("qwen3") || is_gemma3;
         let architecture = match model_type {
@@ -414,7 +416,7 @@ impl ModelConfig {
             Some("qwen2" | "qwen2_5" | "qwen3") => Architecture::Qwen,
             Some("llama") => Architecture::Llama,
             Some("phi3") => Architecture::Phi,
-            Some("gemma2" | "gemma3_text") => Architecture::Gemma,
+            Some("gemma" | "gemma2" | "gemma3_text") => Architecture::Gemma,
             Some("deepseek") => Architecture::DeepSeek,
             Some(model_type) => {
                 return Err(ModelConfigError::UnsupportedModelType {
@@ -540,6 +542,11 @@ impl ModelConfig {
                     .and_then(|config| config.get("rope_scaling"))
                     .and_then(|scaling| scaling.get("partial_rotary_factor"))
             })
+            .or_else(|| {
+                config_json
+                    .and_then(|config| config.get("rope_parameters"))
+                    .and_then(|parameters| parameters.get("partial_rotary_factor"))
+            })
         {
             let factor = value
                 .as_f64()
@@ -578,7 +585,7 @@ impl ModelConfig {
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|&value| value > 0)
                 .unwrap_or(6)
-        } else if architecture == Architecture::Gemma {
+        } else if is_gemma2 {
             2
         } else {
             0
@@ -615,6 +622,23 @@ impl ModelConfig {
                 });
             }
         }
+        if is_gemma1 {
+            if sliding_window != 0 {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Gemma 1 sliding-window attention".into(),
+                });
+            }
+            if query_pre_attn_scalar != head_dim as f32 {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Gemma 1 custom query_pre_attn_scalar".into(),
+                });
+            }
+            if attention_score_softcap != 0.0 || final_logit_softcap != 0.0 {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Gemma 1 logit softcapping".into(),
+                });
+            }
+        }
 
         if architecture == Architecture::Gemma {
             let activation = config_json
@@ -643,12 +667,14 @@ impl ModelConfig {
             {
                 let canonical = layer_types.len() == num_layers as usize
                     && layer_types.iter().enumerate().all(|(index, value)| {
-                        value.as_str()
-                            == Some(if (index + 1) % full_attention_interval as usize == 0 {
-                                "full_attention"
-                            } else {
-                                "sliding_attention"
-                            })
+                        let expected = if full_attention_interval == 0
+                            || (index + 1) % full_attention_interval as usize == 0
+                        {
+                            "full_attention"
+                        } else {
+                            "sliding_attention"
+                        };
+                        value.as_str() == Some(expected)
                     });
                 if !canonical {
                     return Err(ModelConfigError::UnsupportedConfig {
@@ -757,6 +783,17 @@ impl ModelConfig {
             max_position_embeddings,
             declared_rope_theta,
         )?;
+        if architecture == Architecture::Gemma
+            && !is_gemma3
+            && !matches!(declared_rope_scaling, RopeScaling::None)
+        {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature: format!(
+                    "{} rope_scaling (only default RoPE is verified)",
+                    if is_gemma1 { "Gemma 1" } else { "Gemma 2" }
+                ),
+            });
+        }
         let (rope_theta, rope_scaling, full_attention_rope_theta, full_attention_rope_scaling) =
             if is_gemma3 {
                 let legacy_local_theta = config_json
@@ -785,7 +822,7 @@ impl ModelConfig {
                             feature: "Gemma 3 rope_parameters must map layer types".into(),
                         }
                     })?;
-                    let (local_theta, local_scaling) = parse_gemma3_rope_entry(
+                    let (local_theta, local_scaling) = parse_gemma_rope_entry(
                         object.get("sliding_attention").ok_or_else(|| {
                             ModelConfigError::UnsupportedConfig {
                                 feature: "Gemma 3 rope_parameters is missing `sliding_attention`"
@@ -794,7 +831,7 @@ impl ModelConfig {
                         })?,
                         "sliding_attention",
                     )?;
-                    let (full_theta, full_scaling) = parse_gemma3_rope_entry(
+                    let (full_theta, full_scaling) = parse_gemma_rope_entry(
                         object.get("full_attention").ok_or_else(|| {
                             ModelConfigError::UnsupportedConfig {
                                 feature: "Gemma 3 rope_parameters is missing `full_attention`"
@@ -810,6 +847,38 @@ impl ModelConfig {
                         RopeScaling::None,
                         Some(declared_rope_theta),
                         declared_rope_scaling,
+                    )
+                }
+            } else if architecture == Architecture::Gemma {
+                if let Some(parameters) = config_json
+                    .and_then(|config| config.get("rope_parameters"))
+                    .filter(|value| !value.is_null())
+                {
+                    let (theta, scaling) = parse_gemma_rope_entry(parameters, "default attention")?;
+                    if !matches!(scaling, RopeScaling::None) {
+                        return Err(ModelConfigError::UnsupportedConfig {
+                            feature: format!(
+                                "{} rope_parameters (only default RoPE is verified)",
+                                if is_gemma1 { "Gemma 1" } else { "Gemma 2" }
+                            ),
+                        });
+                    }
+                    if config_json
+                        .and_then(|config| config.get("rope_theta"))
+                        .is_some()
+                        && theta != declared_rope_theta
+                    {
+                        return Err(ModelConfigError::UnsupportedConfig {
+                            feature: "conflicting Gemma rope_theta and rope_parameters".into(),
+                        });
+                    }
+                    (theta, RopeScaling::None, None, RopeScaling::None)
+                } else {
+                    (
+                        declared_rope_theta,
+                        RopeScaling::None,
+                        None,
+                        RopeScaling::None,
                     )
                 }
             } else {
@@ -918,7 +987,7 @@ pub fn validate_model_weights(
             format!("{prefix}.self_attn.o_proj.weight"),
             format!("{prefix}.post_attention_layernorm.weight"),
         ]);
-        if config.architecture == Architecture::Gemma {
+        if gemma_uses_post_norms(config) {
             required.extend([
                 format!("{prefix}.pre_feedforward_layernorm.weight"),
                 format!("{prefix}.post_feedforward_layernorm.weight"),
@@ -1239,6 +1308,7 @@ fn build_transformer_block(
     make_node: &mut dyn FnMut(Op, Vec<TensorId>, Vec<TensorId>),
     input: TensorId,
 ) -> TensorId {
+    let gemma_post_norms = gemma_uses_post_norms(config);
     let head_dim = config.head_dim;
     let q_dim = config.num_heads * head_dim;
     let is_full_attention = config.architecture == Architecture::Gemma
@@ -1451,7 +1521,8 @@ fn build_transformer_block(
     );
 
     // Gemma 2/3 post-normalize the attention branch before the residual add.
-    let attention_branch = if config.architecture == Architecture::Gemma {
+    // Gemma 1 has the canonical two-norm pre-norm block and adds O directly.
+    let attention_branch = if gemma_post_norms {
         let normalized = make_tensor();
         make_node(
             Op::Norm(Norm {
@@ -1483,14 +1554,14 @@ fn build_transformer_block(
     );
 
     // Pre-MLP RMSNorm. Gemma 2/3 use a distinct pre-feedforward weight;
-    // other supported families use post_attention_layernorm here.
+    // Gemma 1 and other supported families use post_attention_layernorm.
     let norm2_out = make_tensor();
     make_node(
         Op::Norm(Norm {
             normalized_shape: vec![config.hidden_size],
             has_gamma: true,
             has_beta: false,
-            gamma_name: Some(if config.architecture == Architecture::Gemma {
+            gamma_name: Some(if gemma_post_norms {
                 format!("model.layers.{layer}.pre_feedforward_layernorm.weight")
             } else {
                 format!("model.layers.{layer}.post_attention_layernorm.weight")
@@ -1508,7 +1579,7 @@ fn build_transformer_block(
 
     // MLP block: architecture-specific.
     let down = build_mlp_block(config, layer, make_tensor, make_node, norm2_out);
-    let mlp_branch = if config.architecture == Architecture::Gemma {
+    let mlp_branch = if gemma_post_norms {
         let normalized = make_tensor();
         make_node(
             Op::Norm(Norm {
@@ -1540,6 +1611,10 @@ fn build_transformer_block(
     );
 
     res2
+}
+
+fn gemma_uses_post_norms(config: &ModelConfig) -> bool {
+    config.architecture == Architecture::Gemma && config.full_attention_interval > 0
 }
 
 fn build_mlp_block(
@@ -2118,6 +2193,7 @@ mod tests {
             ("qwen2_5", Architecture::Qwen),
             ("qwen3", Architecture::Qwen),
             ("phi3", Architecture::Phi),
+            ("gemma", Architecture::Gemma),
             ("gemma2", Architecture::Gemma),
             ("gemma3_text", Architecture::Gemma),
             ("deepseek", Architecture::DeepSeek),
@@ -2150,7 +2226,7 @@ mod tests {
         let config = ModelConfig::from_meta(&metas, None).unwrap();
         assert_eq!(config.architecture, Architecture::Llama);
 
-        for model_type in ["nonsense", "mixtral", "deepseek_v3", "phi", "gemma"] {
+        for model_type in ["nonsense", "mixtral", "deepseek_v3", "phi"] {
             let cfg_json = serde_json::json!({"model_type": model_type});
             let error = ModelConfig::from_meta(&metas, Some(&cfg_json)).unwrap_err();
             assert!(
@@ -2546,6 +2622,172 @@ mod tests {
                 error.to_string().contains(expected),
                 "{field} returned unexpected error: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn gemma1_executes_canonical_two_norm_block_and_default_rope() {
+        let metas = vec![
+            mock_meta("model.embed_tokens.weight", vec![20, 12]),
+            mock_meta("model.norm.weight", vec![12]),
+            mock_meta("model.layers.0.input_layernorm.weight", vec![12]),
+            mock_meta("model.layers.0.self_attn.q_proj.weight", vec![8, 12]),
+            mock_meta("model.layers.0.self_attn.k_proj.weight", vec![4, 12]),
+            mock_meta("model.layers.0.self_attn.v_proj.weight", vec![4, 12]),
+            mock_meta("model.layers.0.self_attn.o_proj.weight", vec![12, 8]),
+            mock_meta("model.layers.0.post_attention_layernorm.weight", vec![12]),
+            mock_meta("model.layers.0.mlp.gate_proj.weight", vec![16, 12]),
+            mock_meta("model.layers.0.mlp.up_proj.weight", vec![16, 12]),
+            mock_meta("model.layers.0.mlp.down_proj.weight", vec![12, 16]),
+        ];
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "gemma",
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "intermediate_size": 16,
+                "hidden_act": "gelu_pytorch_tanh",
+                "max_position_embeddings": 8192,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": true,
+                "attention_bias": false,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 10_000.0
+                }
+            })),
+        )
+        .unwrap();
+        assert_eq!(config.architecture, Architecture::Gemma);
+        assert_eq!(config.full_attention_interval, 0);
+        assert_eq!(config.rope_theta, 10_000.0);
+        assert!(matches!(config.rope_scaling, RopeScaling::None));
+        assert_eq!(config.attention_score_scale, 0.5);
+
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        let attention = module
+            .nodes
+            .iter()
+            .find_map(|node| match &node.op {
+                Op::Attention(attention) => Some(attention),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(attention.window_size, 0);
+        assert_eq!(attention.score_scale, 0.5);
+        assert_eq!(attention.score_softcap, 0.0);
+
+        let norms = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Norm(norm) => Some(norm),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(norms.len(), 3);
+        assert!(norms
+            .iter()
+            .all(|norm| norm.gamma_offset == 1.0 && norm.epsilon == 1e-6));
+        assert!(norms.iter().any(|norm| {
+            norm.gamma_name.as_deref() == Some("model.layers.0.post_attention_layernorm.weight")
+        }));
+        assert!(!norms.iter().any(|norm| {
+            norm.gamma_name.as_deref().is_some_and(|name| {
+                name.contains("pre_feedforward") || name.contains("post_feedforward")
+            })
+        }));
+
+        let embed_scale = module
+            .nodes
+            .iter()
+            .find_map(|node| match node.op {
+                Op::Elementwise(Elementwise {
+                    expr: ElementwiseExpr::Scale(scale),
+                }) => Some(scale),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(embed_scale, 12.0f32.sqrt());
+        assert_eq!(
+            module
+                .nodes
+                .iter()
+                .filter(|node| matches!(
+                    node.op,
+                    Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Gelu
+                    })
+                ))
+                .count(),
+            1
+        );
+        assert!(module.nodes.iter().any(|node| matches!(
+            &node.op,
+            Op::MatMul(MatMul {
+                weight_name: Some(name),
+                ..
+            }) if name == "model.embed_tokens.weight"
+        )));
+    }
+
+    #[test]
+    fn gemma1_rejects_noncanonical_attention_and_rope_policies() {
+        let metas = minimal_metas();
+        for (field, value, expected) in [
+            (
+                "layer_types",
+                serde_json::json!(["sliding_attention"]),
+                "layer_types",
+            ),
+            (
+                "use_bidirectional_attention",
+                serde_json::json!(true),
+                "bidirectional",
+            ),
+            ("sliding_window", serde_json::json!(4096), "sliding-window"),
+            (
+                "query_pre_attn_scalar",
+                serde_json::json!(8),
+                "query_pre_attn_scalar",
+            ),
+            (
+                "attn_logit_softcapping",
+                serde_json::json!(50),
+                "softcapping",
+            ),
+            (
+                "rope_parameters",
+                serde_json::json!({
+                    "rope_type": "linear",
+                    "rope_theta": 10_000.0,
+                    "factor": 2.0
+                }),
+                "RoPE type",
+            ),
+            (
+                "rope_parameters",
+                serde_json::json!({
+                    "rope_type": "default",
+                    "rope_theta": 10_000.0,
+                    "partial_rotary_factor": 0.5
+                }),
+                "partial rotary",
+            ),
+        ] {
+            let mut config = serde_json::json!({
+                "model_type": "gemma",
+                "num_attention_heads": 4,
+                "intermediate_size": 128,
+            });
+            config[field] = value;
+            let error = ModelConfig::from_meta(&metas, Some(&config))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{field}: {error}");
         }
     }
 
