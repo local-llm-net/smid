@@ -106,16 +106,16 @@ bucket:          smid-test
 # continues to incur volume storage charges between runs.
 # volume_id: "12345"
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-# Content-addressed portable binary built from pushed commit d1d4032; it
+# Content-addressed portable binary built from pushed commit 7b778f0; it
 # requires at most GLIBC 2.30 and includes the shared-activation, eight-warp
-# BF16 GEMV decode path plus the exact-quality tiled BF16 prefill fallback.
-# The compatible schema-v10 model was compiled at
+# BF16 GEMV decode path plus the exact-quality 32x32-output tiled BF16 prefill
+# fallback. The compatible schema-v10 model was compiled at
 # 0226c6b from the retained real Qwen2.5-7B-Instruct checkpoint with CUDA 12.6
 # for sm_90. The runtime JIT consumes its IR and emits the current GEMV kernel,
 # so duplicating the immutable 15.24 GB model object would add storage without
 # changing the executed code.
-smid_binary_key: "artifacts/smid-binary/fc/fc4f116e6cc0594db667040132d04b0fc865d61df77e0e056ef665bb1ceb6d30"
-smid_git_sha:    "d1d4032"
+smid_binary_key: "artifacts/smid-binary/96/96b2b12ae4a9bda57b5e040eb8557885adf0d12f098121a805cd1c6d69e201c9"
+smid_git_sha:    "7b778f0"
 smid_model_key:  "artifacts/model-weights/f3/f3d2ed757db5d68ceeea4c15f60abd1af9c77ba30f9316b6c89ba0081019b253"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
 # traffic and device residency avoids host round-trips. The activation-WMMA
