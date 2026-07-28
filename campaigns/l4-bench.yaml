@@ -106,12 +106,14 @@ bucket:          smid-test
 # continues to incur volume storage charges between runs.
 # volume_id: "12345"
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-# Content-addressed schema-v9 pair. The model was compiled at 121e458; the
-# c68043b release adds only the benchmark-side residency contract after that
-# runtime/codegen checkpoint, so the packed model remains exactly compatible.
-smid_binary_key: "artifacts/smid-binary/c4/c4b4646bda76c94cb942fcfa488bedf2abe08e7872f39518b634bf6e933e9212"
-smid_git_sha:    "c68043b"
-smid_model_key:  "artifacts/model-weights/e9/e9d7d30457a77ae32f42eced58a55f6a5134ba33141a63c618d879c69b00a5a4"
+# Content-addressed schema-v10 pair built from pushed commit 0226c6b. The
+# portable Bullseye binary requires at most GLIBC 2.30, and the model was
+# compiled from the retained real Qwen2.5-7B-Instruct checkpoint with CUDA
+# 12.6 for sm_90. This pair contains the current full-attention Qwen policy and
+# the unthrottled vLLM 0.25.1 benchmark harness.
+smid_binary_key: "artifacts/smid-binary/92/92e792513ea1765d235cde761b2b526b12b41617fc3fb08e3b0ac03964bc2e17"
+smid_git_sha:    "0226c6b"
+smid_model_key:  "artifacts/model-weights/f3/f3d2ed757db5d68ceeea4c15f60abd1af9c77ba30f9316b6c89ba0081019b253"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
 # traffic and device residency avoids host round-trips. The activation-WMMA
 # and fused-epilogue opt-ins remain deliberately absent: the paid H100 trace
