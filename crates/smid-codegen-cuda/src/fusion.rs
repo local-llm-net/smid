@@ -153,7 +153,11 @@ fn can_fuse_parallel(op: &Op, group: &[NodeId], module: &IrModule) -> bool {
     if !matches!(op, Op::MatMul(_)) {
         return false;
     }
-    group.iter().any(|&gid| {
+    // Parallel projection fusion is only valid while the existing group is
+    // entirely MatMul. Once a pointwise epilogue has joined a projection,
+    // appending another MatMul creates a mixed group that neither the
+    // specialized emitter nor runtime can execute as one launch.
+    group.iter().all(|&gid| {
         matches!(
             module.nodes.iter().find(|n| n.id == gid).unwrap().op,
             Op::MatMul(_)
@@ -390,6 +394,34 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].nodes.len(), 2);
         assert!(groups[0].has_matmul);
+    }
+
+    #[test]
+    fn scheduled_gated_mlp_fuses_gate_activation_before_independent_up_projection() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(4)],
+            nodes: vec![
+                matmul_node(0, 0, 1),
+                silu_node(1, 1, 2),
+                matmul_node(2, 0, 3),
+                Node {
+                    id: NodeId(3),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Mul,
+                    }),
+                    inputs: vec![TensorId(2), TensorId(3)],
+                    outputs: vec![TensorId(4)],
+                },
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1)]);
+        assert_eq!(groups[0].inputs, vec![TensorId(0)]);
+        assert_eq!(groups[0].outputs, vec![TensorId(2)]);
+        assert!(groups[0].has_matmul);
+        assert_eq!(groups[1].nodes, vec![NodeId(2)]);
+        assert_eq!(groups[2].nodes, vec![NodeId(3)]);
     }
 
     #[test]

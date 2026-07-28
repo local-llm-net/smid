@@ -1749,6 +1749,24 @@ fn build_mlp_block(
                 vec![gate_out],
             );
 
+            let silu_out = make_tensor();
+            make_node(
+                Op::Elementwise(Elementwise {
+                    expr: if config.architecture == Architecture::Gemma {
+                        ElementwiseExpr::Gelu
+                    } else {
+                        ElementwiseExpr::Silu
+                    },
+                }),
+                vec![gate_out],
+                vec![silu_out],
+            );
+
+            // `up_proj` is independent of the gate projection. Schedule it
+            // after the gate activation so the adjacent
+            // gate_proj→SiLU/GELU pair forms the executable fused epilogue
+            // used by the CUDA runtime. Arithmetic dependencies and tensor
+            // values are unchanged; only the topological order differs.
             let up_out = make_tensor();
             make_node(
                 Op::MatMul(MatMul {
@@ -1763,19 +1781,6 @@ fn build_mlp_block(
                 }),
                 vec![input],
                 vec![up_out],
-            );
-
-            let silu_out = make_tensor();
-            make_node(
-                Op::Elementwise(Elementwise {
-                    expr: if config.architecture == Architecture::Gemma {
-                        ElementwiseExpr::Gelu
-                    } else {
-                        ElementwiseExpr::Silu
-                    },
-                }),
-                vec![gate_out],
-                vec![silu_out],
             );
 
             let mul_out = make_tensor();
@@ -3310,6 +3315,24 @@ mod tests {
                     names
                 );
             }
+            let gate_activation_is_adjacent = module.nodes.windows(2).any(|pair| {
+                let (Op::MatMul(gate), Op::Elementwise(activation)) = (&pair[0].op, &pair[1].op)
+                else {
+                    return false;
+                };
+                gate.weight_name
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with("mlp.gate_proj.weight"))
+                    && matches!(
+                        activation.expr,
+                        ElementwiseExpr::Silu | ElementwiseExpr::Gelu
+                    )
+                    && pair[0].outputs.first() == pair[1].inputs.first()
+            });
+            assert!(
+                gate_activation_is_adjacent,
+                "{arch:?}: gate projection must be adjacent to its activation for executable fusion"
+            );
         }
     }
 
