@@ -569,11 +569,35 @@ impl ModelConfig {
             });
         }
 
-        let sliding_window = config_json
+        let declared_sliding_window = config_json
             .and_then(|c| c.get("sliding_window"))
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
             .unwrap_or(0);
+        let use_sliding_window = if architecture == Architecture::Qwen {
+            match config_json.and_then(|config| config.get("use_sliding_window")) {
+                Some(value) => {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| ModelConfigError::UnsupportedConfig {
+                            feature: "use_sliding_window must be boolean".into(),
+                        })?
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        // Qwen 2/2.5 checkpoints commonly retain a numeric
+        // `sliding_window` hint while explicitly disabling the feature.
+        // Hugging Face normalizes that combination to `None`; do the same
+        // before it can reach IR or telemetry.
+        let sliding_window =
+            if architecture == Architecture::Qwen && !attention_qk_norm && !use_sliding_window {
+                0
+            } else {
+                declared_sliding_window
+            };
         let full_attention_interval = if is_gemma3 {
             config_json
                 .and_then(|config| {
@@ -682,11 +706,22 @@ impl ModelConfig {
                     });
                 }
             }
+        } else if architecture == Architecture::Qwen && !attention_qk_norm {
+            let has_unsupported_layer_policy = config_json
+                .and_then(|config| config.get("layer_types"))
+                .and_then(|value| value.as_array())
+                .is_some_and(|layers| {
+                    layers.len() != num_layers as usize
+                        || layers
+                            .iter()
+                            .any(|layer| layer.as_str() != Some("full_attention"))
+                });
+            if use_sliding_window || has_unsupported_layer_policy {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: "Qwen 2 sliding attention".into(),
+                });
+            }
         } else if attention_qk_norm {
-            let use_sliding_window = config_json
-                .and_then(|config| config.get("use_sliding_window"))
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
             let has_unsupported_layer_policy = config_json
                 .and_then(|config| config.get("layer_types"))
                 .and_then(|value| value.as_array())
@@ -1998,6 +2033,74 @@ mod tests {
                 ("model.layers.0.self_attn.k_proj.bias", 64),
                 ("model.layers.0.self_attn.v_proj.bias", 64),
             ]
+        );
+    }
+
+    #[test]
+    fn qwen25_disabled_sliding_hint_lowers_full_attention() {
+        let metas = complete_llama_metas();
+        let config = ModelConfig::from_meta(
+            &metas,
+            Some(&serde_json::json!({
+                "model_type": "qwen2",
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "intermediate_size": 128,
+                "max_position_embeddings": 32_768,
+                "sliding_window": 131_072,
+                "max_window_layers": 28,
+                "use_sliding_window": false,
+                "tie_word_embeddings": false
+            })),
+        )
+        .unwrap();
+        assert_eq!(config.sliding_window, 0);
+
+        let module = build_model_ir(&config, &metas).unwrap();
+        module.validate_ssa().unwrap();
+        let windows = module
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Attention(attention) => Some(attention.window_size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(windows, vec![0]);
+    }
+
+    #[test]
+    fn qwen2_sliding_attention_fails_closed() {
+        let metas = minimal_metas();
+        for (field, value) in [
+            ("use_sliding_window", serde_json::json!(true)),
+            ("layer_types", serde_json::json!(["sliding_attention"])),
+        ] {
+            let mut config = serde_json::json!({
+                "model_type": "qwen2",
+                "num_attention_heads": 4,
+                "intermediate_size": 128,
+                "sliding_window": 4096
+            });
+            config[field] = value;
+            let error = ModelConfig::from_meta(&metas, Some(&config))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Qwen 2 sliding attention"), "{error}");
+        }
+
+        let malformed = serde_json::json!({
+            "model_type": "qwen2",
+            "num_attention_heads": 4,
+            "intermediate_size": 128,
+            "use_sliding_window": "false"
+        });
+        let error = ModelConfig::from_meta(&metas, Some(&malformed))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("use_sliding_window must be boolean"),
+            "{error}"
         );
     }
 
