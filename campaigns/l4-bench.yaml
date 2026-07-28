@@ -105,7 +105,7 @@ container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 # Content-addressed schema-v9 pair. The model was compiled at 121e458; the
 # c68043b release adds only the benchmark-side residency contract after that
 # runtime/codegen checkpoint, so the packed model remains exactly compatible.
-smid_binary_key: "artifacts/smid-binary/51/5169db76fa2d64bf0bb46d65ed250809b3abd36379df4fa7dd3052edcefae7d0"
+smid_binary_key: "artifacts/smid-binary/c4/c4b4646bda76c94cb942fcfa488bedf2abe08e7872f39518b634bf6e933e9212"
 smid_git_sha:    "c68043b"
 smid_model_key:  "artifacts/model-weights/e9/e9d7d30457a77ae32f42eced58a55f6a5134ba33141a63c618d879c69b00a5a4"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM

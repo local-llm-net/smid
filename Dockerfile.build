@@ -38,10 +38,17 @@ COPY . .
 # Release build of just the CLI; the workspace's other crates compile
 # as deps. `--locked` ensures Cargo.lock is honoured (no surprise
 # upgrades).
+# `target/` is intentionally shared across source revisions. Archive and
+# copied-tree mtimes can otherwise make Cargo accept a newer workspace rlib
+# while building an older commit (for example schema-v10 `smid-ir` with
+# schema-v9 `smid-runtime`). Refresh only workspace sources; registry
+# dependencies remain cached and release builds stay incremental.
 RUN --mount=type=cache,id=smid-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=smid-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=smid-release-target,target=/work/target,sharing=locked \
-    cargo build --release --locked -p smid-cli \
+    find crates -type f -exec touch {} + \
+    && touch Cargo.toml Cargo.lock \
+    && cargo build --release --locked -p smid-cli \
     && strip target/release/smid \
     && cp target/release/smid /tmp/smid
 
