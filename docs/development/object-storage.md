@@ -154,7 +154,7 @@ and [storage-type limitations](https://docs.vast.ai/guides/instances/storage/typ
 When a volume is attached, the onstart uses:
 
 - `/workspace/persistent/hf_cache` for Hugging Face downloads;
-- `/workspace/persistent/toolkit/vllm-0.6.6` for the pinned baseline venv;
+- `/workspace/persistent/toolkit/vllm-0.25.1` for the pinned baseline venv;
 - `/workspace/persistent/smid_cache/models/<key-hash>.smid` for immutable
   model binaries.
 

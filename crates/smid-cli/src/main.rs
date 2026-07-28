@@ -1229,7 +1229,7 @@ fn orchestrate_onstart_script(
         "/tmp/model.smid".into()
     };
     let vllm_venv = if persistent {
-        "/workspace/persistent/toolkit/vllm-0.6.6"
+        "/workspace/persistent/toolkit/vllm-0.25.1"
     } else {
         "/opt/vllm-venv"
     };
@@ -1321,13 +1321,9 @@ fn orchestrate_onstart_script(
             // on first launch (~15 GB, no token — Qwen is open). `$SMID_*`
             // are exported by the prelude below from the JobContext.
             //
-            // The `nvidia/cuda:12.6.0-devel-ubuntu22.04` image is
-            // Ubuntu-22.04-based and ships python3 but NOT the `python3-venv`
-            // (ensurepip) or `python3-pip` packages, so `python3 -m venv`
-            // would fail with "ensurepip not available". Install them first
-            // via apt (`--no-install-recommends` keeps the image lean); the
-            // devel image already has build-essential / the CUDA toolkit for
-            // the runtime JIT PTX path.
+            // The bounded common apt prelude installs `python3-venv` and
+            // `python3-pip`; the CUDA devel image already has the compiler
+            // toolkit needed by Smid's runtime JIT path.
             //
             // SGLang's `srt` extra pins `flashinfer==0.1.6`, which is NOT on
             // PyPI (flashinfer ships only its own wheel index). Pass
@@ -1416,13 +1412,24 @@ fn orchestrate_onstart_script(
             //     "torch==2.4.0" "torchvision==0.19.0" "flashinfer==0.1.6" \
             //     "transformers==4.48.3" "outlines==<fixed>" "xgrammar==0.1.6" && \
             // (then `--baselines vllm,sglang`).
-             "apt-get update && \
-              apt-get install -y --no-install-recommends python3-venv python3-pip && \
-              if [ ! -f __SMID_VLLM_VENV__/.smid-ready-vllm-0.6.6 ]; then \
+            //
+            // CURRENT BASELINE REFRESH (2026-07-28). The incident history
+            // above explains the retired 2024 pins. A performance release gate
+            // must compare against a contemporary engine, so the active lane is
+            // vLLM 0.25.1 with its native Transformers-v5 stack. uv 0.11.31 is
+            // pinned and selects the PyTorch/CUDA wheel compatible with the
+            // actual host driver (`--torch-backend=auto`), as recommended by
+            // current vLLM installation guidance. The versioned readiness
+            // marker prevents an older persistent venv from being reused.
+             "if [ ! -f __SMID_VLLM_VENV__/.smid-ready-vllm-0.25.1 ]; then \
                 rm -rf __SMID_VLLM_VENV__ && \
                 python3 -m venv __SMID_VLLM_VENV__ && \
-                __SMID_VLLM_VENV__/bin/pip install --progress-bar off --no-cache-dir vllm==0.6.6 \"transformers<5.0\" \"uvloop<0.20\" && \
-                touch __SMID_VLLM_VENV__/.smid-ready-vllm-0.6.6; \
+                __SMID_VLLM_VENV__/bin/pip install --progress-bar off --no-cache-dir uv==0.11.31 && \
+                timeout --signal=KILL 1500 __SMID_VLLM_VENV__/bin/uv pip install \
+                  --python __SMID_VLLM_VENV__/bin/python --no-cache \
+                  vllm==0.25.1 --torch-backend=auto && \
+                __SMID_VLLM_VENV__/bin/python -c 'import vllm; assert vllm.__version__ == \"0.25.1\"' && \
+                touch __SMID_VLLM_VENV__/.smid-ready-vllm-0.25.1; \
               fi && \
              /usr/local/bin/smid bench --binary __SMID_MODEL_PATH__ \
                --baselines vllm \
@@ -1549,7 +1556,7 @@ fi
 # `&&` chain breaks, the script exits nonzero, and the EXIT trap fires (and
 # now has a curl fallback for .FAIL even without awscli).
 timeout 600 apt-get update -qq && \
-  timeout 600 apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip >/dev/null
+timeout 600 apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip python3-venv >/dev/null
 timeout 600 pip install --quiet --no-cache-dir awscli
 
 # Post-install beacon (overwrites the pre-apt one): we're past apt+pip. If we
@@ -3542,7 +3549,7 @@ async fn cmd_bench(
     // letting smid's compile race into VRAM a baseline had already taken (L4 run
     // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
     // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
-    // baselines (now capped at 0.4 util) then fit alongside the resident engine.
+    // baselines do not start until after the measured child is killed below.
     let initial_health =
         match wait_for_smid_health(port, std::time::Duration::from_secs(180), true).await {
             Ok(health) => health,
@@ -4632,11 +4639,11 @@ mod onstart_tests {
     fn persistent_onstart_reuses_content_addressed_model_and_tool_caches() {
         let s = script_with_persistence(TestLayer::L4, "chat-mixed", "h100-sxm-80gb", true);
         assert!(s.contains("export HF_HOME=/workspace/persistent/hf_cache"));
-        assert!(s.contains("export SMID_VLLM_VENV=\"/workspace/persistent/toolkit/vllm-0.6.6\""));
+        assert!(s.contains("export SMID_VLLM_VENV=\"/workspace/persistent/toolkit/vllm-0.25.1\""));
         assert!(s.contains("/workspace/persistent/smid_cache/models/"));
         assert!(s.contains(".smid.partial"));
         assert!(s.contains("mv \"/workspace/persistent/smid_cache/models/"));
-        assert!(s.contains(".smid-ready-vllm-0.6.6"));
+        assert!(s.contains(".smid-ready-vllm-0.25.1"));
         assert!(!s.contains("--binary /tmp/model.smid"));
     }
 
@@ -4693,9 +4700,9 @@ mod onstart_tests {
             "benchmark JSON must upload before the success marker:\n{s}"
         );
         // The Ubuntu-22.04 cuda devel image ships python3 but not
-        // python3-venv/pip, so the onstart apt-installs them first.
+        // python3-venv/pip, so the bounded common prelude installs them.
         assert!(
-            s.contains("apt-get install -y --no-install-recommends python3-venv python3-pip"),
+            s.contains("timeout 600 apt-get install") && s.contains("python3-pip python3-venv"),
             "missing apt-get venv/pip install:\n{s}"
         );
         assert!(
@@ -4703,30 +4710,17 @@ mod onstart_tests {
             "missing vllm venv setup:\n{s}"
         );
         assert!(
-            s.contains("vllm==0.6.6"),
-            "missing vllm==0.6.6 install (0.6.3 crashes on Qwen2.5 rope_scaling):\n{s}"
+            s.contains("uv==0.11.31") && s.contains("vllm==0.25.1 --torch-backend=auto"),
+            "missing current pinned vllm install through uv auto CUDA selection:\n{s}"
         );
-        // transformers<5.0 cap: transformers v5 removed all_special_tokens_extended,
-        // which vLLM 0.6.6 references at engine init (crashed L4 run 27fd1cb5
-        // one step after the rope_scaling fix).
         assert!(
-            s.contains(r#"vllm==0.6.6 "transformers<5.0""#),
-            "missing transformers<5.0 cap on vllm venv:\n{s}"
+            s.contains("timeout --signal=KILL 1500")
+                && s.contains(r#"assert vllm.__version__ == "0.25.1""#),
+            "missing bounded install and import/version verification:\n{s}"
         );
-        // vLLM 0.6.6's MQEngineClient (zmq.asyncio + uvloop) crashes
-        // with `ZMQError: Operation not supported` on uvloop ≥ 0.20
-        // when the API server is launched via `uvloop.run(...)` (vllm
-        // 0.6.6 api_server.py:774). The crash surfaces as
-        // `Engine process failed to start` and the openai-compatible
-        // /health endpoint never responds — a fail-hard bench path
-        // sees the 600s health-timeout fire. Pinning uvloop<0.20
-        // (last pre-rewrite series) is the minimum-diff fix. Hit on
-        // A100-80GB on 2026-06-29 (run 5b9dbf31); H100 path was
-        // unaffected but the pin is benign there too (older uvloop
-        // works on H100).
         assert!(
-            s.contains(r#"vllm==0.6.6 "transformers<5.0" "uvloop<0.20""#),
-            "missing uvloop<0.20 cap on vllm venv (zqm + uvloop 0.22+ crash on A100):\n{s}"
+            !s.contains("transformers<5.0") && !s.contains("uvloop<0.20"),
+            "retired vllm 0.6.6 compatibility pins leaked into active install:\n{s}"
         );
         // SGLang venv should NOT be installed while it's dropped (saves ~6 GB +
         // ~8 min and avoids the outlines packaging trap).
@@ -4825,6 +4819,33 @@ mod onstart_tests {
         assert!(
             s.contains("/tmp/smid-bench-*.log") && s.contains("logs/baselines/"),
             "missing per-baseline log capture in fail_capture:\n{s}"
+        );
+    }
+
+    #[test]
+    fn l4_onstart_is_valid_bash_after_baseline_substitution() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let script = l4_script_with_mmlu_floor(50.0);
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash must be available for generated onstart validation");
+        child
+            .stdin
+            .take()
+            .expect("bash stdin")
+            .write_all(script.as_bytes())
+            .expect("write generated onstart to bash");
+        let output = child.wait_with_output().expect("wait for bash -n");
+        assert!(
+            output.status.success(),
+            "generated L4 onstart is not valid bash:\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 

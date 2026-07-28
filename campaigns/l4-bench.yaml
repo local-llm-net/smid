@@ -18,7 +18,11 @@ name: l4-bench
 # `chat-mixed` and >= 2x on `long-context-decode`, at exact quality
 # (MMLU drop < 0.1%). It does not establish SGLang or TensorRT-LLM ratios.
 #
-# Baseline set: { vLLM 0.6.6 } in `/opt/vllm-venv` on port 9801. SGLang 0.4.1
+# Baseline set: { vLLM 0.25.1 } in `/opt/vllm-venv` on port 9801. It is
+# installed with pinned uv 0.11.31 and driver-aware `--torch-backend=auto`.
+# Smid is measured and its process killed before vLLM starts, so the baseline
+# retains its production GPU-memory default rather than an artificial
+# co-residency cap. SGLang 0.4.1
 # is temporarily excluded after its historical dependency set failed in four
 # paid provisioning attempts; TensorRT-LLM is deferred because it needs an
 # NVIDIA build/container path unavailable inside Vast's unprivileged

@@ -61,7 +61,7 @@ impl Baseline {
     /// vLLM baseline, pip-installed into `SMID_VLLM_VENV` or
     /// `/opt/vllm-venv` when the variable is unset.
     ///
-    /// Reproducibility: `vllm==0.6.6` is an immutable PyPI pin. Served via the
+    /// Reproducibility: `vllm==0.25.1` is an immutable PyPI pin. Served via the
     /// OpenAI-compatible `vllm.entrypoints.openai.api_server` module on
     /// localhost:9801 (module form avoids `vllm serve` subcommand-version drift).
     /// The model id (e.g. "Qwen/Qwen2.5-7B-Instruct") is downloaded to the HF
@@ -83,18 +83,6 @@ impl Baseline {
                     "127.0.0.1".into(),
                     "--port".into(),
                     port.to_string(),
-                    // Cap baseline VRAM so smid's engine can co-reside on the
-                    // same H100. vLLM defaults to gpu_memory_utilization=0.9
-                    // (grabs ~72 GB of 80 for its KV cache), which left smid's
-                    // bf16 JIT engine no room → CUDA_ERROR_OUT_OF_MEMORY → smid
-                    // fell back to the CPU reference, making its measured row
-                    // meaningless (L4 run c6e937a9, 2026-06-26). 0.4 = ~32 GB
-                    // for vLLM (ample for a 7B + KV at the bench's short
-                    // workloads), leaving ~48 GB for smid's 15 GB model.smid +
-                    // JIT PTX. Baselines run one-at-a-time, so each gets 0.4
-                    // independently; only smid is resident across both.
-                    "--gpu-memory-utilization".into(),
-                    "0.4".into(),
                 ],
                 port,
             },
@@ -123,12 +111,6 @@ impl Baseline {
                     "127.0.0.1".into(),
                     "--port".into(),
                     port.to_string(),
-                    // Same VRAM-coresidency cap as vLLM (see Baseline::vllm).
-                    // SGLang's knob is --mem-fraction-static (fraction of GPU
-                    // memory reserved for the static KV-cache pool); default is
-                    // ~0.88. 0.4 leaves room for smid's resident bf16 engine.
-                    "--mem-fraction-static".into(),
-                    "0.4".into(),
                 ],
                 port,
             },
@@ -593,12 +575,9 @@ mod tests {
                 assert!(cmd.contains(&"--model".to_string()));
                 assert!(cmd.contains(&model_id.to_string()));
                 assert!(cmd.contains(&"--port".to_string()) && cmd.contains(&"9801".to_string()));
-                // VRAM coresidency cap so smid can share the H100 (run
-                // c6e937a9 OOM'd smid to CPU when vLLM took 0.9 by default).
                 assert!(
-                    cmd.contains(&"--gpu-memory-utilization".to_string())
-                        && cmd.contains(&"0.4".to_string()),
-                    "vllm must cap gpu-memory-utilization for smid coresidency: {cmd:?}"
+                    !cmd.contains(&"--gpu-memory-utilization".to_string()),
+                    "sequential vllm must retain its production memory default: {cmd:?}"
                 );
             }
             other => panic!("vllm must be Process-launched, got {other:?}"),
@@ -612,9 +591,8 @@ mod tests {
                 assert!(cmd.contains(&"sglang.launch_server".to_string()));
                 assert!(cmd.contains(&model_id.to_string()));
                 assert!(
-                    cmd.contains(&"--mem-fraction-static".to_string())
-                        && cmd.contains(&"0.4".to_string()),
-                    "sglang must cap mem-fraction-static for smid coresidency: {cmd:?}"
+                    !cmd.contains(&"--mem-fraction-static".to_string()),
+                    "sequential sglang must retain its production memory default: {cmd:?}"
                 );
             }
             other => panic!("sglang must be Process-launched, got {other:?}"),

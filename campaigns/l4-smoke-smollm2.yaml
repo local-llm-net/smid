@@ -16,7 +16,7 @@ name: l4-smoke-smollm2
 #   A10, A100, L40, etc.) at $0.30/h bid ceiling. Much larger and
 #   more stable than h100-sxm-80gb or a100-sxm-80gb specifically.
 #   SmolLM2-135M doesn't need an H100 — any CUDA-capable GPU works.
-# - vLLM 0.6.6 baseline: same pip install as the Qwen campaign
+# - vLLM 0.25.1 baseline: same uv-managed install as the Qwen campaign
 #   (~10 min venv install), but the model download from HF is
 #   ~270 MB (vs 15 GB) so vLLM cold start after install is <30s.
 # - Total expected wall: ~12 min (10 min venv + 30s model fetch +
