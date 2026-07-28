@@ -106,13 +106,15 @@ bucket:          smid-test
 # continues to incur volume storage charges between runs.
 # volume_id: "12345"
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-# Content-addressed schema-v10 pair built from pushed commit 0226c6b. The
-# portable Bullseye binary requires at most GLIBC 2.30, and the model was
-# compiled from the retained real Qwen2.5-7B-Instruct checkpoint with CUDA
-# 12.6 for sm_90. This pair contains the current full-attention Qwen policy and
-# the unthrottled vLLM 0.25.1 benchmark harness.
-smid_binary_key: "artifacts/smid-binary/92/92e792513ea1765d235cde761b2b526b12b41617fc3fb08e3b0ac03964bc2e17"
-smid_git_sha:    "0226c6b"
+# Content-addressed portable binary built from pushed commit 3a41d3a; it
+# requires at most GLIBC 2.30 and includes the BF16-weight warp-GEMV decode
+# path. The compatible schema-v10 model was compiled at 0226c6b from the
+# retained real Qwen2.5-7B-Instruct checkpoint with CUDA 12.6 for sm_90. The
+# runtime JIT consumes its IR and emits the current GEMV kernel, so duplicating
+# the immutable 15.24 GB model object would add storage without changing the
+# executed code.
+smid_binary_key: "artifacts/smid-binary/dc/dcf190ea1bd197121f4628d7c4a4bd4efc1a6e7e379a038866912f7372e71361"
+smid_git_sha:    "3a41d3a"
 smid_model_key:  "artifacts/model-weights/f3/f3d2ed757db5d68ceeea4c15f60abd1af9c77ba30f9316b6c89ba0081019b253"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
 # traffic and device residency avoids host round-trips. The activation-WMMA
