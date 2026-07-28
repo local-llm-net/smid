@@ -719,6 +719,46 @@ mod tests {
         }
     }
 
+    /// Compile the exact dual-path BF16 source used by runtime decode. This
+    /// catches CUDA-language or symbol regressions in the warp-GEMV companion
+    /// even on build hosts that cannot execute a kernel.
+    #[test]
+    fn gpu_smoke_compile_bf16_gemv() {
+        if std::process::Command::new("nvcc")
+            .arg("--version")
+            .output()
+            .map_or(true, |output| !output.status.success())
+        {
+            eprintln!("nvcc not available; skipping BF16 GEMV smoke compile test");
+            return;
+        }
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: 576,
+                    k: 576,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("test.weight".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = emit_and_compile_with_target(&module, tmp.path(), "sm_80").unwrap();
+        assert_eq!(paths.len(), 2, "nvcc must produce a BF16 GEMV cubin");
+        let source = std::fs::read_to_string(&paths[0]).unwrap();
+        assert!(source.contains("smid_kernel_0_gemv"));
+        assert!(source.contains("smid_kernel_0_tc"));
+    }
+
     /// End-to-end integration test: IR → codegen → PTX → cudarc → execute.
     ///
     /// This test proves the full Phase 1 pipeline works end-to-end.

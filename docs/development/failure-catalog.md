@@ -264,8 +264,9 @@ path*. Every Cluster-3 root cause came from that one log.
   only feeds a `tracing::info!` line — the returned config is never passed to the
   emitter. The runtime `KernelEntry` enum has only `Cuda`/`Cpu`/`Stub` — **no
   `CublasLt` variant** — and `select_backend`/`MatmulBackend::CublasLt` have *zero*
-  runtime references. The whole path is telemetry-only; the real matmul throughput
-  path is the WMMA `_tc` companion kernel emitted by the runtime JIT.
+  runtime references. The whole path is telemetry-only; the runtime JIT emits
+  the live BF16-weight warp-GEMV decode kernel and the optional WMMA `_tc`
+  companion.
 - **Fix.** None needed — the lesson is *don't* "fix" it. Adding tile entries
   would flip a log line from "0/N matched" to "N/N matched" and change nothing
   that runs.

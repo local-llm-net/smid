@@ -114,19 +114,19 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
     // to short-circuit before the tensor-core check because that
     // path assumes `a` is the same dtype as `b`.
     //
-    // When n and k are both multiples of 16 we ALSO emit a second
-    // kernel `{name}_tc` using the WMMA tensor-core path. The
-    // runtime checks the actual prefill m at launch time and picks
-    // the tensor-core variant when `m >= 16 && m % 16 == 0`, falling
-    // back to the naive bf16-weight kernel otherwise (decode m=1,
-    // odd batch sizes, etc.). Two kernels in one .cu means one
-    // extra symbol per promoted node; the engine wiring registers
-    // both.
+    // Every promoted node also gets a `{name}_gemv` companion: one warp
+    // cooperatively computes each decode output, making the HF `(n, k)`
+    // weight-row reads contiguous instead of striding adjacent threads by
+    // `k`. The runtime selects it only for small runtime M; larger prefills
+    // retain the tiled fallback below. When n and k are both multiples of 16
+    // we additionally emit `{name}_tc` for the opt-in WMMA path.
     if matches!(m.a_dtype, DType::F32)
         && matches!(m.b_dtype, DType::Bf16)
         && matches!(m.c_dtype, DType::F32)
     {
         let mut out = emit_matmul_bf16weight_kernel(m, name);
+        let gemv_name = format!("{name}_gemv");
+        out.push_str(&emit_matmul_bf16weight_gemv_kernel(&gemv_name));
         if m.n % 16 == 0 && m.k % 16 == 0 {
             let tc_name = format!("{name}_tc");
             out.push_str(&emit_matmul_bf16ab_tensorcore_kernel(
@@ -229,6 +229,41 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
             float wv = __bfloat162float(w[col * k + i]);
             acc = fmaf(av, wv, acc);
         }}
+        c[row * n + col] = acc;
+    }}
+}}\n",
+        name = name
+    )
+}
+
+/// Emit the small-M BF16-weight GEMV companion used by decode.
+///
+/// One full warp owns one `(row, output-column)` dot product. At each K
+/// iteration, its 32 lanes read consecutive BF16 values from one HF weight
+/// row, so the transaction is coalesced. The previous scalar fallback assigned
+/// adjacent threads to different output columns; those threads read addresses
+/// `k * sizeof(bf16)` apart and forced a separate memory transaction per lane.
+///
+/// Signature matches the ordinary BF16-weight MatMul kernel. Runtime launch:
+/// `grid=(n,m,1)`, `block=(32,1,1)`.
+pub fn emit_matmul_bf16weight_gemv_kernel(name: &str) -> String {
+    format!(
+        "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
+    uint32_t col = blockIdx.x;
+    uint32_t row = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (row >= m || col >= n) return;
+
+    float acc = 0.0f;
+    for (uint32_t i = lane; i < k; i += 32u) {{
+        float av = a[row * k + i];
+        float wv = __bfloat162float(w[col * k + i]);
+        acc = fmaf(av, wv, acc);
+    }}
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }}
+    if (lane == 0) {{
         c[row * n + col] = acc;
     }}
 }}\n",
@@ -1773,10 +1808,22 @@ mod tests {
     }
 
     #[test]
+    fn bf16_weight_gemv_coalesces_each_weight_row_across_a_warp() {
+        let kernel = emit_matmul_bf16weight_gemv_kernel("smid_kernel_bf16_gemv");
+        assert!(kernel.contains("__global__ void smid_kernel_bf16_gemv"));
+        assert!(kernel.contains("uint32_t col = blockIdx.x"));
+        assert!(kernel.contains("uint32_t row = blockIdx.y"));
+        assert!(kernel.contains("uint32_t lane = threadIdx.x"));
+        assert!(kernel.contains("for (uint32_t i = lane; i < k; i += 32u)"));
+        assert!(kernel.contains("w[col * k + i]"));
+        assert!(kernel.contains("__shfl_down_sync(0xFFFFFFFFu, acc, offset)"));
+        assert!(kernel.contains("if (lane == 0)"));
+    }
+
+    #[test]
     fn bf16_matmul_emits_dual_kernel_when_tile_aligned() {
-        // 576 is multiple of 16 → both naive bf16-weight and
-        // tensor-core variants should be present in the emitted
-        // body so the engine has a fast path for prefill m>=16.
+        // Every promoted matmul carries the decode GEMV companion. Because
+        // 576 is also a multiple of 16, the WMMA companion is present too.
         let mm = MatMul {
             m: 1,
             n: 576,
@@ -1789,6 +1836,7 @@ mod tests {
         };
         let kernel = emit_matmul_kernel(&mm, "smid_kernel_7");
         assert!(kernel.contains("__global__ void smid_kernel_7("));
+        assert!(kernel.contains("__global__ void smid_kernel_7_gemv("));
         assert!(kernel.contains("__global__ void smid_kernel_7_tc("));
     }
 
@@ -1810,6 +1858,7 @@ mod tests {
         };
         let kernel = emit_matmul_kernel(&mm, "smid_kernel_42");
         assert!(kernel.contains("__global__ void smid_kernel_42("));
+        assert!(kernel.contains("__global__ void smid_kernel_42_gemv("));
         assert!(!kernel.contains("__global__ void smid_kernel_42_tc("));
     }
 

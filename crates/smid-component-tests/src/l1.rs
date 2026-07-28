@@ -1387,6 +1387,11 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 "L1 strict mode: {} has no bf16 device weight",
                 case.name
             );
+            anyhow::ensure!(
+                engine.has_gemv_kernel(node_id),
+                "L1 strict mode: {} has no BF16 warp-GEMV kernel",
+                case.name
+            );
             if is_bf16_tensorcore {
                 anyhow::ensure!(
                     engine.has_tensorcore_kernel(node_id),

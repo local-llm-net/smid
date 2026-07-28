@@ -153,24 +153,25 @@ correctly, **verified against live code** (not just docs):
 - The autotune **tile-shape DB** is consulted at compile time only to emit a
   `tracing::info!` line + a counter; the returned config is **never passed to the
   emitter**. A hit vs. miss changes a log line, nothing that runs.
-- The **real** matmul throughput path is the WMMA tensor-core companion kernel
-  (`smid_kernel_<id>_tc`), emitted by the **runtime JIT** when
-  `SMID_BF16_MATMUL=1`. The AOT-compiled cubin embedded in the `.smid` is
-  naive-f32 and **never loaded** — the runtime re-JITs bf16+WMMA from the IR.
+- The **real** matmul path is emitted by the runtime JIT when
+  `SMID_BF16_MATMUL=1`: single-row decode uses a warp-cooperative
+  `smid_kernel_<id>_gemv` whose lanes read each BF16 weight row contiguously,
+  while the opt-in activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA for
+  larger batches/prefill. The AOT-compiled cubin embedded in the `.smid` is
+  naive-f32 and **never loaded**.
 - The weighted runtime JIT now queries the active CUDA device and compiles for
   its native compute capability (`sm_80` on A100, `sm_89` on L40S, `sm_90` on
   H100/H200). `SMID_ARCH` remains an explicit, fail-closed lower-architecture
   override; it cannot target newer hardware than the active device. BF16
   promotion rejects pre-Ampere targets before code generation.
 
-**Implication.** smid's Phase-1 throughput bet still reduces to whether its
-basic WMMA 16×16×16 bf16 GEMM plus fusion can beat vLLM/SGLang by 1.5–2× at
-exact quality, but H100/H200 now receive native Hopper-targeted PTX instead of
-forward-compatible Ampere PTX. That remains a genuine open research question,
-answerable **only by running L4** — it cannot be settled by adding tile-DB
-entries (still a no-op) or merely scaffolding cuBLASLt. Correctness risk is low
-(the WMMA path passed L3 on SmolLM2), but the *performance* claim is entirely
-unmeasured.
+**Implication.** The conservative exact-quality L4 lane now bets on coalesced
+BF16-weight GEMV for decode plus the existing device-resident attention and
+elementwise kernels; activation-WMMA remains outside that lane after its first
+Qwen trace failed quality. H100/H200 receive native Hopper-targeted PTX instead
+of forward-compatible Ampere PTX. The 1.5–2× claim remains a genuine open
+measurement, answerable **only by running L4** — it cannot be settled by adding
+tile-DB entries (still a no-op) or merely scaffolding cuBLASLt.
 
 ---
 

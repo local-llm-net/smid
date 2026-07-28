@@ -470,6 +470,15 @@ fn validate_bf16_cuda_arch(enabled: bool, arch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Use the warp-cooperative weight-only kernel for decode-sized batches.
+///
+/// With activation WMMA disabled, M≤8 remains bandwidth-bound and benefits
+/// from coalesced BF16 weight reads. With WMMA enabled, retain its validated
+/// batched path for M>1, but never pad a single-row decode to 16 rows.
+fn use_bf16_gemv(m: usize, activation_wmma_enabled: bool) -> bool {
+    m > 0 && m <= 8 && (!activation_wmma_enabled || m == 1)
+}
+
 /// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
 /// kernel. Off by default: the engine dispatches each folded node
 /// per-node (the validated path — per-node symbols are always emitted).
@@ -699,6 +708,9 @@ pub struct Engine {
     /// for every positive runtime `m`; the kernel zero-fills partial A
     /// tiles and masks partial output-tile stores.
     tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
+    /// Warp-cooperative BF16-weight GEMV companion for latency-sensitive
+    /// single-row decode. Each warp reads one HF weight row contiguously.
+    gemv_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
     /// Per-Norm-node device-resident gamma (RMSNorm scale), uploaded once at
     /// compile time so the device Norm kernel never re-copies it per step.
     /// Empty unless a CUDA device is present. Tiny (hidden_dim floats).
@@ -1334,13 +1346,9 @@ impl Engine {
 
         use cudarc::nvrtc::Ptx;
         let ptx = Ptx::from_file(&ptx_path);
-        // Register one `smid_kernel_N` per node plus a
-        // `smid_kernel_N_tc` companion for every bf16-promoted
-        // matmul whose IR n, k are both multiples of 16 — the
-        // codegen emits both when the alignment is right and the
-        // engine picks at launch time. Failed `get_func` lookups
-        // for `_tc` are silently ignored below; non-promoted nodes
-        // simply don't have a `_tc` partner symbol.
+        // Register one `smid_kernel_N` per node, a `smid_kernel_N_gemv`
+        // decode companion for every BF16-promoted matmul, and an optional
+        // `smid_kernel_N_tc` companion when n/k are 16-aligned.
         let mut kernel_names: Vec<&str> = module
             .nodes
             .iter()
@@ -1352,6 +1360,8 @@ impl Engine {
         for nid in &bf16_node_ids {
             if let Some(node) = module.nodes.iter().find(|n| n.id == *nid) {
                 if let Op::MatMul(m) = &node.op {
+                    let s = format!("smid_kernel_{}_gemv", nid.0);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                     if m.n % 16 == 0 && m.k % 16 == 0 {
                         let s = format!("smid_kernel_{}_tc", nid.0);
                         kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -1403,6 +1413,7 @@ impl Engine {
         let mut device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>> =
             HashMap::new();
         let mut tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
+        let mut gemv_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
         // Workstream B — device-resident activations. Register every op
         // the engine can GPU-dispatch (not just weighted MatMul) and
         // upload the Norm gamma once, so the runtime
@@ -1439,6 +1450,17 @@ impl Engine {
                         let w_dev = dev.htod_copy(packed)?;
                         kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                         device_weights_bf16.insert(node.id, w_dev);
+                        let gemv_sym = format!("smid_kernel_{}_gemv", node.id.0);
+                        if let Some(gemv_func) = dev.get_func("smid_module", &gemv_sym) {
+                            gemv_kernels.insert(
+                                node.id,
+                                KernelEntry::Cuda {
+                                    func: gemv_func,
+                                    grid,
+                                    block,
+                                },
+                            );
+                        }
                         // Companion WMMA kernel for the tile-
                         // aligned bf16 matmul. Registered iff the
                         // codegen actually emitted a `_tc` symbol
@@ -1525,6 +1547,7 @@ impl Engine {
             device_weights,
             device_weights_bf16,
             tc_kernels,
+            gemv_kernels,
             device_norm_gamma,
             device_bias,
             device_kv_capacity_rows,
@@ -1586,6 +1609,43 @@ impl Engine {
         // emitted kernel expects a `__nv_bfloat16*` for the weight
         // arg; `&CudaSlice<u16>` passes the matching device pointer.
         if let Some(w_dev_bf16) = self.device_weights_bf16.get(&node_id) {
+            let tc_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            // Decode GEMV fast path. A warp cooperatively reduces one output
+            // dot product, so its BF16 weight loads are contiguous. Select
+            // this before activation WMMA for M=1; in weight-only mode it also
+            // covers decode batches up to eight rows.
+            if use_bf16_gemv(m, tc_enabled) {
+                if let Some(KernelEntry::Cuda {
+                    func: gemv_func, ..
+                }) = self.gemv_kernels.get(&node_id)
+                {
+                    static GEMV_FIRED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !GEMV_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            "bf16 warp-GEMV fast-path fired: node={:?} m={} n={} k={}",
+                            node_id,
+                            m,
+                            n,
+                            k
+                        );
+                    }
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (n as u32, 1, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        gemv_func.clone().launch(
+                            cfg,
+                            (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
+                        )?;
+                    }
+                    return self.finish_dev_matmul(dev, c_dev, dev_act);
+                }
+            }
             // WMMA tensor-core fast path. The `_tc` kernel was
             // registered at compile time iff n, k were both
             // multiples of 16. The m dimension is dynamic: prefill
@@ -1601,9 +1661,6 @@ impl Engine {
             // registered the `_tc` symbol). The launch grid covers
             // ceil(m/16) tiles while the kernel masks the final tile,
             // so any positive decode/prefill shape qualifies.
-            let tc_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
-                .map(|v| v == "1")
-                .unwrap_or(false);
             if tc_enabled && n % 16 == 0 && k % 16 == 0 {
                 if let Some(KernelEntry::Cuda { func: tc_func, .. }) = self.tc_kernels.get(&node_id)
                 {
@@ -2517,6 +2574,7 @@ impl Engine {
                 device_weights: HashMap::new(),
                 device_weights_bf16: HashMap::new(),
                 tc_kernels: HashMap::new(),
+                gemv_kernels: HashMap::new(),
                 device_norm_gamma: HashMap::new(),
                 device_bias: HashMap::new(),
                 device_kv_capacity_rows: None,
@@ -2569,6 +2627,7 @@ impl Engine {
                     device_weights: HashMap::new(),
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
+                    gemv_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -2599,6 +2658,7 @@ impl Engine {
                     device_weights: HashMap::new(),
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
+                    gemv_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -2657,6 +2717,7 @@ impl Engine {
                     device_weights: HashMap::new(),
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
+                    gemv_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -2697,6 +2758,7 @@ impl Engine {
                     device_weights: HashMap::new(),
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
+                    gemv_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -2776,6 +2838,7 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            gemv_kernels: HashMap::new(),
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
@@ -2962,6 +3025,7 @@ impl Engine {
             device_weights: HashMap::new(),
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
+            gemv_kernels: HashMap::new(),
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
@@ -5012,6 +5076,11 @@ impl Engine {
         self.tc_kernels.contains_key(&node_id)
     }
 
+    /// Whether a BF16-weight MatMul has its single-row warp-GEMV companion.
+    pub fn has_gemv_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
+        self.gemv_kernels.contains_key(&node_id)
+    }
+
     /// Number of successful WMMA launches made by this engine.
     pub fn tensorcore_launch_count(&self) -> u64 {
         self.tensorcore_launches
@@ -5976,6 +6045,17 @@ mod tests {
         assert!(error.contains("requires Ampere or newer"));
         assert!(validate_bf16_cuda_arch(true, "sm_80").is_ok());
         assert!(validate_bf16_cuda_arch(true, "sm_90").is_ok());
+    }
+
+    #[test]
+    fn bf16_gemv_policy_keeps_prefill_and_batched_wmma_distinct() {
+        assert!(!use_bf16_gemv(0, false));
+        assert!(use_bf16_gemv(1, false));
+        assert!(use_bf16_gemv(8, false));
+        assert!(!use_bf16_gemv(9, false));
+        assert!(use_bf16_gemv(1, true));
+        assert!(!use_bf16_gemv(2, true));
+        assert!(!use_bf16_gemv(8, true));
     }
 
     #[test]
