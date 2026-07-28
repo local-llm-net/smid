@@ -491,6 +491,14 @@ fn bf16_gemv_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
     )
 }
 
+fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let tile = smid_codegen_cuda::kernels::BF16_GEMM_TILE;
+    (
+        ((n as u32).div_ceil(tile), (m as u32).div_ceil(tile), 1),
+        (tile, tile, 1),
+    )
+}
+
 /// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
 /// kernel. Off by default: the engine dispatches each folded node
 /// per-node (the validated path — per-node symbols are always emitted).
@@ -715,7 +723,7 @@ pub struct Engine {
     device_weights_bf16: HashMap<smid_ir::ir::NodeId, cudarc::driver::CudaSlice<u16>>,
     /// Optional tensor-core (WMMA) kernel companion for bf16-promoted
     /// matmuls whose IR n, k are both multiples of 16. Registered
-    /// alongside the naive bf16-weight kernel; the dispatch in
+    /// alongside the shared-memory BF16-weight SIMT kernel; the dispatch in
     /// `exec_weighted_matmul_dev` picks this variant at launch time
     /// for every positive runtime `m`; the kernel zero-fills partial A
     /// tiles and masks partial output-tile stores.
@@ -1705,15 +1713,13 @@ impl Engine {
                 }
             }
 
-            // Naive bf16-weight fallback (non-aligned n/k, or
-            // when the activation flag is off).
-            let block_x: u32 = 16.min(n as u32).max(1);
-            let block_y: u32 = 16.min(m as u32).max(1);
-            let grid_x: u32 = (n as u32).div_ceil(block_x);
-            let grid_y: u32 = (m as u32).div_ceil(block_y);
+            // Exact-quality shared-memory fallback (non-aligned n/k, or when
+            // activation WMMA is off). A complete 16×16 block is required to
+            // fill both shared tiles; predication handles partial M/N edges.
+            let (grid_dim, block_dim) = bf16_gemm_launch_dims(m, n);
             let cfg = cudarc::driver::LaunchConfig {
-                grid_dim: (grid_x, grid_y, 1),
-                block_dim: (block_x, block_y, 1),
+                grid_dim,
+                block_dim,
                 shared_mem_bytes: 0,
             };
             unsafe {
@@ -5084,7 +5090,7 @@ impl Engine {
     /// Whether a weighted MatMul has its WMMA companion kernel registered.
     ///
     /// Strict tensor-core verification uses this to distinguish a real WMMA
-    /// launch from the correct-but-slower naive bf16 fallback.
+    /// launch from the exact-quality shared-memory BF16 fallback.
     pub fn has_tensorcore_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
         self.tc_kernels.contains_key(&node_id)
     }
@@ -6079,6 +6085,16 @@ mod tests {
             bf16_gemv_launch_dims(1, 151_936),
             ((18_992, 1, 1), (256, 1, 1))
         );
+    }
+
+    #[test]
+    fn bf16_gemm_launch_uses_full_tiles_for_partial_prefill_edges() {
+        assert_eq!(
+            bf16_gemm_launch_dims(512, 3_584),
+            ((224, 32, 1), (16, 16, 1))
+        );
+        assert_eq!(bf16_gemm_launch_dims(9, 10), ((1, 1, 1), (16, 16, 1)));
+        assert_eq!(bf16_gemm_launch_dims(17, 17), ((2, 2, 1), (16, 16, 1)));
     }
 
     #[test]

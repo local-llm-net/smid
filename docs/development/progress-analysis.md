@@ -157,9 +157,10 @@ correctly, **verified against live code** (not just docs):
   `SMID_BF16_MATMUL=1`: single-row decode uses a warp-cooperative
   `smid_kernel_<id>_gemv`; eight output warps share each 256-value F32
   activation tile while reading their BF16 weight rows contiguously. The
-  opt-in activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA for larger
-  batches/prefill. The AOT-compiled cubin embedded in the `.smid` is naive-f32
-  and **never loaded**.
+  exact-quality M>8 fallback uses a 16×16 shared-memory SIMT GEMM with F32
+  activations and BF16 weights; the opt-in activation-BF16 lane retains
+  `smid_kernel_<id>_tc` WMMA. The AOT-compiled cubin embedded in the `.smid`
+  is naive-f32 and **never loaded**.
 - The weighted runtime JIT now queries the active CUDA device and compiles for
   its native compute capability (`sm_80` on A100, `sm_89` on L40S, `sm_90` on
   H100/H200). `SMID_ARCH` remains an explicit, fail-closed lower-architecture
