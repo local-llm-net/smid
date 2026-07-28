@@ -155,10 +155,11 @@ correctly, **verified against live code** (not just docs):
   emitter**. A hit vs. miss changes a log line, nothing that runs.
 - The **real** matmul path is emitted by the runtime JIT when
   `SMID_BF16_MATMUL=1`: single-row decode uses a warp-cooperative
-  `smid_kernel_<id>_gemv` whose lanes read each BF16 weight row contiguously,
-  while the opt-in activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA for
-  larger batches/prefill. The AOT-compiled cubin embedded in the `.smid` is
-  naive-f32 and **never loaded**.
+  `smid_kernel_<id>_gemv`; eight output warps share each 256-value F32
+  activation tile while reading their BF16 weight rows contiguously. The
+  opt-in activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA for larger
+  batches/prefill. The AOT-compiled cubin embedded in the `.smid` is naive-f32
+  and **never loaded**.
 - The weighted runtime JIT now queries the active CUDA device and compiles for
   its native compute capability (`sm_80` on A100, `sm_89` on L40S, `sm_90` on
   H100/H200). `SMID_ARCH` remains an explicit, fail-closed lower-architecture

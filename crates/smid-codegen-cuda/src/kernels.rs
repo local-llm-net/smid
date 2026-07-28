@@ -90,6 +90,13 @@ fn emit_last_dim_slice_kernel(slice: &LastDimSlice, name: &str) -> String {
 /// Minimum dimension for WMMA tensor cores.
 const WMMA_TILE: u32 = 16;
 
+/// Output rows computed by one BF16 GEMV block (one warp per output).
+pub const BF16_GEMV_WARPS_PER_BLOCK: u32 = 8;
+/// Threads in one BF16 GEMV block.
+pub const BF16_GEMV_THREADS_PER_BLOCK: u32 = BF16_GEMV_WARPS_PER_BLOCK * 32;
+/// F32 activation values staged cooperatively per K iteration.
+pub const BF16_GEMV_K_TILE: u32 = BF16_GEMV_THREADS_PER_BLOCK;
+
 /// Check whether a matmul should use the WMMA tensor-core path.
 fn use_tensor_cores(m: u32, n: u32, k: u32, dtype: DType) -> bool {
     matches!(dtype, DType::F16 | DType::Bf16)
@@ -238,36 +245,57 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
 
 /// Emit the small-M BF16-weight GEMV companion used by decode.
 ///
-/// One full warp owns one `(row, output-column)` dot product. At each K
-/// iteration, its 32 lanes read consecutive BF16 values from one HF weight
-/// row, so the transaction is coalesced. The previous scalar fallback assigned
-/// adjacent threads to different output columns; those threads read addresses
-/// `k * sizeof(bf16)` apart and forced a separate memory transaction per lane.
+/// Eight warps share one block. Each warp owns one `(row, output-column)` dot
+/// product and reads consecutive BF16 values from its HF weight row. All warps
+/// reuse the same 256-value F32 activation tile from shared memory, reducing
+/// activation reads and scheduled blocks by 8× versus one block per output.
+/// The per-lane K sequence and shuffle reduction are unchanged, preserving the
+/// one-warp kernel's accumulation order.
 ///
 /// Signature matches the ordinary BF16-weight MatMul kernel. Runtime launch:
-/// `grid=(n,m,1)`, `block=(32,1,1)`.
+/// `grid=(ceil(n/8),m,1)`, `block=(256,1,1)`.
 pub fn emit_matmul_bf16weight_gemv_kernel(name: &str) -> String {
     format!(
         "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
-    uint32_t col = blockIdx.x;
+    constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
+    constexpr uint32_t K_TILE = {k_tile}u;
+    __shared__ float a_tile[K_TILE];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t col = blockIdx.x * WARPS_PER_BLOCK + warp;
     uint32_t row = blockIdx.y;
-    uint32_t lane = threadIdx.x;
-    if (row >= m || col >= n) return;
+    if (row >= m) return;
+    bool active = col < n;
 
     float acc = 0.0f;
-    for (uint32_t i = lane; i < k; i += 32u) {{
-        float av = a[row * k + i];
-        float wv = __bfloat162float(w[col * k + i]);
-        acc = fmaf(av, wv, acc);
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
+        uint32_t activation_k = tile_k + tid;
+        a_tile[tid] = activation_k < k ? a[row * k + activation_k] : 0.0f;
+        __syncthreads();
+
+        if (active) {{
+            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {{
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k < k) {{
+                    float wv = __bfloat162float(w[col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], wv, acc);
+                }}
+            }}
+        }}
+        __syncthreads();
     }}
     for (int offset = 16; offset > 0; offset >>= 1) {{
         acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
     }}
-    if (lane == 0) {{
+    if (active && lane == 0) {{
         c[row * n + col] = acc;
     }}
 }}\n",
-        name = name
+        name = name,
+        warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
+        k_tile = BF16_GEMV_K_TILE,
     )
 }
 
@@ -1808,16 +1836,22 @@ mod tests {
     }
 
     #[test]
-    fn bf16_weight_gemv_coalesces_each_weight_row_across_a_warp() {
+    fn bf16_weight_gemv_shares_activations_across_output_warps() {
         let kernel = emit_matmul_bf16weight_gemv_kernel("smid_kernel_bf16_gemv");
         assert!(kernel.contains("__global__ void smid_kernel_bf16_gemv"));
-        assert!(kernel.contains("uint32_t col = blockIdx.x"));
+        assert!(kernel.contains("constexpr uint32_t WARPS_PER_BLOCK = 8u"));
+        assert!(kernel.contains("constexpr uint32_t K_TILE = 256u"));
+        assert!(kernel.contains("__shared__ float a_tile[K_TILE]"));
+        assert!(kernel.contains("uint32_t warp = tid >> 5"));
+        assert!(kernel.contains("uint32_t lane = tid & 31u"));
+        assert!(kernel.contains("uint32_t col = blockIdx.x * WARPS_PER_BLOCK + warp"));
         assert!(kernel.contains("uint32_t row = blockIdx.y"));
-        assert!(kernel.contains("uint32_t lane = threadIdx.x"));
-        assert!(kernel.contains("for (uint32_t i = lane; i < k; i += 32u)"));
-        assert!(kernel.contains("w[col * k + i]"));
+        assert!(kernel.contains("a_tile[tid] = activation_k < k"));
+        assert!(kernel.contains("for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u)"));
+        assert!(kernel.contains("w[col * k + weight_k]"));
+        assert_eq!(kernel.matches("__syncthreads()").count(), 2);
         assert!(kernel.contains("__shfl_down_sync(0xFFFFFFFFu, acc, offset)"));
-        assert!(kernel.contains("if (lane == 0)"));
+        assert!(kernel.contains("if (active && lane == 0)"));
     }
 
     #[test]

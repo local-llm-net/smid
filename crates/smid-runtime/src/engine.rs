@@ -479,6 +479,18 @@ fn use_bf16_gemv(m: usize, activation_wmma_enabled: bool) -> bool {
     m > 0 && m <= 8 && (!activation_wmma_enabled || m == 1)
 }
 
+fn bf16_gemv_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let outputs_per_block = smid_codegen_cuda::kernels::BF16_GEMV_WARPS_PER_BLOCK;
+    (
+        ((n as u32).div_ceil(outputs_per_block), m as u32, 1),
+        (
+            smid_codegen_cuda::kernels::BF16_GEMV_THREADS_PER_BLOCK,
+            1,
+            1,
+        ),
+    )
+}
+
 /// Opt-in GPU launch of the fused `smid_fused_<head>` matmul+epilogue
 /// kernel. Off by default: the engine dispatches each folded node
 /// per-node (the validated path — per-node symbols are always emitted).
@@ -1632,9 +1644,10 @@ impl Engine {
                             k
                         );
                     }
+                    let (grid_dim, block_dim) = bf16_gemv_launch_dims(m, n);
                     let cfg = cudarc::driver::LaunchConfig {
-                        grid_dim: (n as u32, 1, 1),
-                        block_dim: (32, 1, 1),
+                        grid_dim,
+                        block_dim,
                         shared_mem_bytes: 0,
                     };
                     unsafe {
@@ -6056,6 +6069,16 @@ mod tests {
         assert!(use_bf16_gemv(1, true));
         assert!(!use_bf16_gemv(2, true));
         assert!(!use_bf16_gemv(8, true));
+    }
+
+    #[test]
+    fn bf16_gemv_launch_packs_eight_output_warps_per_block() {
+        assert_eq!(bf16_gemv_launch_dims(1, 3_584), ((448, 1, 1), (256, 1, 1)));
+        assert_eq!(bf16_gemv_launch_dims(8, 10), ((2, 8, 1), (256, 1, 1)));
+        assert_eq!(
+            bf16_gemv_launch_dims(1, 151_936),
+            ((18_992, 1, 1), (256, 1, 1))
+        );
     }
 
     #[test]

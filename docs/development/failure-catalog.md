@@ -265,8 +265,8 @@ path*. Every Cluster-3 root cause came from that one log.
   emitter. The runtime `KernelEntry` enum has only `Cuda`/`Cpu`/`Stub` — **no
   `CublasLt` variant** — and `select_backend`/`MatmulBackend::CublasLt` have *zero*
   runtime references. The whole path is telemetry-only; the runtime JIT emits
-  the live BF16-weight warp-GEMV decode kernel and the optional WMMA `_tc`
-  companion.
+  the live BF16-weight warp-GEMV decode kernel (eight output warps sharing one
+  activation tile) and the optional WMMA `_tc` companion.
 - **Fix.** None needed — the lesson is *don't* "fix" it. Adding tile entries
   would flip a log line from "0/N matched" to "N/N matched" and change nothing
   that runs.
