@@ -3333,6 +3333,24 @@ mod tests {
                 gate_activation_is_adjacent,
                 "{arch:?}: gate projection must be adjacent to its activation for executable fusion"
             );
+            let up_mul_is_adjacent = module.nodes.windows(2).any(|pair| {
+                let (Op::MatMul(up), Op::Elementwise(mul)) = (&pair[0].op, &pair[1].op) else {
+                    return false;
+                };
+                up.weight_name
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with("mlp.up_proj.weight"))
+                    && matches!(mul.expr, ElementwiseExpr::Mul)
+                    && pair[0]
+                        .outputs
+                        .first()
+                        .is_some_and(|output| pair[1].inputs.contains(output))
+                    && pair[1].inputs.len() == 2
+            });
+            assert!(
+                up_mul_is_adjacent,
+                "{arch:?}: up projection must be adjacent to gated multiplication for executable fusion"
+            );
         }
     }
 

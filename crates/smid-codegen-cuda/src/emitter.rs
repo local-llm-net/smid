@@ -734,7 +734,7 @@ mod tests {
         }
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(2)],
+            outputs: vec![TensorId(4)],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -746,7 +746,7 @@ mod tests {
                         b_dtype: DType::Bf16,
                         c_dtype: DType::F32,
                         b_is_weight: true,
-                        weight_name: Some("test.weight".into()),
+                        weight_name: Some("test.gate.weight".into()),
                     }),
                     inputs: vec![TensorId(0)],
                     outputs: vec![TensorId(1)],
@@ -759,6 +759,29 @@ mod tests {
                     inputs: vec![TensorId(1)],
                     outputs: vec![TensorId(2)],
                 },
+                Node {
+                    id: NodeId(2),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 576,
+                        k: 576,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("test.up.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(3)],
+                },
+                Node {
+                    id: NodeId(3),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Mul,
+                    }),
+                    inputs: vec![TensorId(2), TensorId(3)],
+                    outputs: vec![TensorId(4)],
+                },
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -769,6 +792,9 @@ mod tests {
         assert!(source.contains("smid_kernel_0_tc"));
         assert!(source.contains("smid_fused_0_gemv"));
         assert!(source.contains("smid_fused_0_exact"));
+        assert!(source.contains("smid_fused_2_gemv"));
+        assert!(source.contains("smid_fused_2_exact"));
+        assert!(source.contains("input_1[row * n + col]"));
     }
 
     /// End-to-end integration test: IR → codegen → PTX → cudarc → execute.

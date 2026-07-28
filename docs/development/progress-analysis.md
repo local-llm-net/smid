@@ -164,7 +164,13 @@ correctly, **verified against live code** (not just docs):
   without enabling activation rounding. Dense Llama/Mistral/Qwen/Gemma IR
   schedules each independent `up_proj` after the gate activation, so the
   gate MatMul→SiLU/GELU pair is adjacent and the fusion exists in real model
-  graphs rather than only synthetic two-node tests. The opt-in
+  graphs rather than only synthetic two-node tests. The following
+  `up_proj`→Mul boundary is also executable: the activated gate stays as a
+  second device input and is multiplied into the up projection at its sole
+  logical output store in the WMMA, exact decode-GEMV, and exact tiled-prefill
+  variants. Across 28 Qwen2.5-7B layers, the two MLP epilogues remove 56
+  launches and 8,486,912 bytes (8.09 MiB) of intermediate write/read traffic
+  per generated token when fusion is validated and enabled. The opt-in
   activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA. The AOT-compiled
   cubin embedded in the `.smid` is naive-f32 and **never loaded**.
 - The weighted runtime JIT now queries the active CUDA device and compiles for
