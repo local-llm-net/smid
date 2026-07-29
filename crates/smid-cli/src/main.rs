@@ -2182,6 +2182,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // the already-activated gate in its sole output store.
         KernelCase::fused_matmul_mul_bf16w(1, 320, 320, 32),
         KernelCase::fused_matmul_mul_bf16w(16, 320, 320, 33),
+        // Exact projection + residual boundaries at decode and prefill M.
+        KernelCase::fused_matmul_add_bf16w(1, 320, 320, 34),
+        KernelCase::fused_matmul_add_bf16w(16, 320, 320, 35),
     ]
 }
 
@@ -4356,13 +4359,13 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 30);
+        assert_eq!(cases.len(), 32);
         assert_eq!(
             cases
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_NAIVE)
                 .count(),
-            7
+            9
         );
         assert_eq!(
             cases
@@ -4404,6 +4407,13 @@ mod onstart_tests {
             cases
                 .iter()
                 .filter(|case| case.op_kind == "FusedMatmulMulBf16W")
+                .count(),
+            2
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.op_kind == "FusedMatmulAddBf16W")
                 .count(),
             2
         );

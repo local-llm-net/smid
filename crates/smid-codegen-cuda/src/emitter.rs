@@ -734,7 +734,7 @@ mod tests {
         }
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(4)],
+            outputs: vec![TensorId(6)],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -782,6 +782,29 @@ mod tests {
                     inputs: vec![TensorId(2), TensorId(3)],
                     outputs: vec![TensorId(4)],
                 },
+                Node {
+                    id: NodeId(4),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 576,
+                        k: 576,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("test.down.weight".into()),
+                    }),
+                    inputs: vec![TensorId(4)],
+                    outputs: vec![TensorId(5)],
+                },
+                Node {
+                    id: NodeId(5),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Add,
+                    }),
+                    inputs: vec![TensorId(0), TensorId(5)],
+                    outputs: vec![TensorId(6)],
+                },
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -794,6 +817,8 @@ mod tests {
         assert!(source.contains("smid_fused_0_exact"));
         assert!(source.contains("smid_fused_2_gemv"));
         assert!(source.contains("smid_fused_2_exact"));
+        assert!(source.contains("smid_fused_4_gemv"));
+        assert!(source.contains("smid_fused_4_exact"));
         assert!(source.contains("input_1[row * n + col]"));
     }
 

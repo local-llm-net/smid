@@ -2,7 +2,7 @@
 //!
 //! Phase 1 supports four fusion patterns:
 //! - Elementwise chains (1D thread topology).
-//! - MatMul → Elementwise (2D thread topology, unary or binary-Mul epilogue).
+//! - MatMul → Elementwise (2D thread topology, unary or binary epilogue).
 //! - MatMul → BiasAdd (2D thread topology, learned-bias epilogue).
 //! - Multiple MatMul with shared input (QKV, 2D thread topology).
 
@@ -434,9 +434,9 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
 
 /// Specialized `(f32 activation × bf16 weight) -> elementwise` fusion.
 ///
-/// Unary epilogues transform WMMA accumulator fragments directly. Binary Mul
-/// uses the logical masked store because WMMA accumulator lanes do not expose
-/// stable row/column coordinates. Non-aligned shapes use the same scalar
+/// Unary epilogues transform WMMA accumulator fragments directly. Binary
+/// Add/Mul use the logical masked store because WMMA accumulator lanes do not
+/// expose stable row/column coordinates. Non-aligned shapes use the same scalar
 /// bf16-weight math as the runtime's per-node fallback.
 fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
     if group.nodes.len() != 2 || group.outputs.len() != 1 {
@@ -449,20 +449,26 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
             if matmul.b_is_weight
                 && matmul.a_dtype == DType::F32
                 && matmul.b_dtype == DType::Bf16
-                && matmul.c_dtype == DType::F32
-                && !matches!(elementwise.expr, ElementwiseExpr::Add) =>
+                && matmul.c_dtype == DType::F32 =>
         {
             (matmul, elementwise)
         }
         _ => return None,
     };
-    let is_mul = matches!(elementwise.expr, ElementwiseExpr::Mul);
-    if group.inputs.len() != if is_mul { 2 } else { 1 } {
+    let is_binary = matches!(
+        elementwise.expr,
+        ElementwiseExpr::Add | ElementwiseExpr::Mul
+    );
+    if group.inputs.len() != if is_binary { 2 } else { 1 } {
         return None;
     }
     let kernel_name = format!("smid_fused_{}", head.id.0);
     let weight_name = format!("weight_{}", head.id.0);
-    let extra_input_arg = if is_mul { ", const float* input_1" } else { "" };
+    let extra_input_arg = if is_binary {
+        ", const float* input_1"
+    } else {
+        ""
+    };
     let epilogue = |value: &str, row: &str, col: &str| {
         match elementwise.expr {
         ElementwiseExpr::Silu => format!("{value} / (1.0f + expf(-{value}))"),
@@ -476,14 +482,14 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
             format!("({cap:e}f * tanhf({value} / {cap:e}f))")
         }
         ElementwiseExpr::Mul => format!("{value} * input_1[{row} * n + {col}]"),
-        ElementwiseExpr::Add => unreachable!("guarded above"),
+        ElementwiseExpr::Add => format!("{value} + input_1[{row} * n + {col}]"),
     }
     };
 
     let exact =
-        emit_exact_bf16_fused_companions(&kernel_name, &weight_name, None, is_mul, &epilogue);
+        emit_exact_bf16_fused_companions(&kernel_name, &weight_name, None, is_binary, &epilogue);
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
-        let accumulator_epilogue = if is_mul {
+        let accumulator_epilogue = if is_binary {
             String::new()
         } else {
             let transformed = epilogue("acc.x[i]", "0", "0");
@@ -491,7 +497,7 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
                 "    for (int i = 0; i < acc.num_elements; ++i) {{\n        acc.x[i] = {transformed};\n    }}\n"
             )
         };
-        let store_value = if is_mul {
+        let store_value = if is_binary {
             epilogue("output_tile[idx]", "output_row", "output_col")
         } else {
             "output_tile[idx]".to_string()
@@ -961,6 +967,17 @@ mod tests {
         }
     }
 
+    fn add_node(id: u32, lhs: u32, rhs: u32, output: u32) -> Node {
+        Node {
+            id: NodeId(id),
+            op: Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::Add,
+            }),
+            inputs: vec![TensorId(lhs), TensorId(rhs)],
+            outputs: vec![TensorId(output)],
+        }
+    }
+
     fn bf16_matmul_node(id: u32, input: u32, output: u32, n: u32, k: u32) -> Node {
         Node {
             id: NodeId(id),
@@ -1106,6 +1123,27 @@ mod tests {
         ));
         assert!(kernel.contains("output_0[row * n + col] = acc * input_1[row * n + col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 * input_1[row1 * n + col1]"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+    }
+
+    #[test]
+    fn emit_aligned_bf16_matmul_add_uses_second_input_at_logical_stores() {
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(2)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![bf16_matmul_node(0, 0, 1, 320, 320), add_node(1, 2, 1, 3)],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains(
+            "__global__ void smid_fused_0(const float* input_0, const float* input_1, float* output_0"
+        ));
+        assert!(kernel.contains("mma_sync(acc"));
+        assert!(!kernel.contains("acc.x[i] ="));
+        assert!(kernel.contains("output_tile[idx] + input_1[output_row * n + output_col]"));
+        assert!(kernel.contains("output_0[row * n + col] = acc + input_1[row * n + col]"));
+        assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + input_1[row1 * n + col1]"));
         assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
     }
 

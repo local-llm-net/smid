@@ -3351,6 +3351,29 @@ mod tests {
                 up_mul_is_adjacent,
                 "{arch:?}: up projection must be adjacent to gated multiplication for executable fusion"
             );
+            let projection_residuals = module
+                .nodes
+                .windows(2)
+                .filter(|pair| {
+                    let (Op::MatMul(projection), Op::Elementwise(add)) = (&pair[0].op, &pair[1].op)
+                    else {
+                        return false;
+                    };
+                    projection.weight_name.as_deref().is_some_and(|name| {
+                        name.ends_with("self_attn.o_proj.weight")
+                            || name.ends_with("mlp.down_proj.weight")
+                    }) && matches!(add.expr, ElementwiseExpr::Add)
+                        && pair[0]
+                            .outputs
+                            .first()
+                            .is_some_and(|output| pair[1].inputs.contains(output))
+                })
+                .count();
+            let expected_residual_fusions = if gemma_uses_post_norms(&config) { 0 } else { 2 };
+            assert_eq!(
+                projection_residuals, expected_residual_fusions,
+                "{arch:?}: projection/residual adjacency must follow the architecture's post-norm topology"
+            );
         }
     }
 

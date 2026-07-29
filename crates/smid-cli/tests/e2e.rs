@@ -90,6 +90,29 @@ fn e2e_pipeline_smoke() {
         fused_up_multiplications, config.num_layers as usize,
         "every real Llama layer must expose an executable up-projection Mul epilogue"
     );
+    let fused_projection_residuals = groups
+        .iter()
+        .filter(|group| {
+            if group.nodes.len() != 2 || group.inputs.len() != 2 {
+                return false;
+            }
+            let head = &module.nodes[group.nodes[0].0 as usize];
+            let tail = &module.nodes[group.nodes[1].0 as usize];
+            matches!(
+                (&head.op, &tail.op),
+                (Op::MatMul(matmul), Op::Elementwise(elementwise))
+                    if matmul.weight_name.as_deref().is_some_and(|name| {
+                        name.ends_with("self_attn.o_proj.weight")
+                            || name.ends_with("mlp.down_proj.weight")
+                    }) && matches!(elementwise.expr, ElementwiseExpr::Add)
+            )
+        })
+        .count();
+    assert_eq!(
+        fused_projection_residuals,
+        2 * config.num_layers as usize,
+        "every real Llama layer must expose attention and MLP projection/residual epilogues"
+    );
 
     // 2. Select exact-only algorithms.
     let catalog = default_catalog();

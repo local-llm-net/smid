@@ -710,6 +710,29 @@ impl KernelCase {
         case
     }
 
+    /// Exact-quality weight-only BF16 MatMul→Add used by attention and MLP
+    /// residual boundaries. The second module input is the residual stream
+    /// added at the projection's sole output store.
+    pub fn fused_matmul_add_bf16w(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut case = Self::fused_matmul_silu_bf16w(m, n, k, seed);
+        let mut rng = fastrand::Rng::with_seed(seed ^ 0xADD0_5151);
+        let residual: Vec<f32> = (0..m * n).map(|_| (rng.f32() - 0.5) * 2.0).collect();
+        case.module.inputs = vec![TensorId(0), TensorId(2)];
+        case.module.outputs = vec![TensorId(3)];
+        case.module.nodes[1] = Node {
+            id: NodeId(1),
+            op: Op::Elementwise(Elementwise {
+                expr: ElementwiseExpr::Add,
+            }),
+            inputs: vec![TensorId(2), TensorId(1)],
+            outputs: vec![TensorId(3)],
+        };
+        case.name = format!("fused-matmul-add-bf16w-{m}x{n}x{k}-seed{seed}");
+        case.op_kind = "FusedMatmulAddBf16W".into();
+        case.extra_input_bytes = vec![f32_slice_to_bytes(&residual)];
+        case
+    }
+
     /// Production BF16-WMMA MatMul→Bias epilogue used by Qwen Q/K/V
     /// projections. `weight_bytes` packs W followed by B; the L1 runner splits
     /// those deterministic resources into the module's `"W"` and `"B"`
@@ -1305,7 +1328,11 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
     let is_bf16_weight = matches!(
         case.op_kind.as_str(),
-        "MatMulBf16W" | "FusedMatmulSiluBf16W" | "FusedMatmulMulBf16W" | "FusedMatmulBiasBf16W"
+        "MatMulBf16W"
+            | "FusedMatmulSiluBf16W"
+            | "FusedMatmulMulBf16W"
+            | "FusedMatmulAddBf16W"
+            | "FusedMatmulBiasBf16W"
     );
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
@@ -1318,6 +1345,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulBiasBf16AB"
             | "FusedMatmulSiluBf16W"
             | "FusedMatmulMulBf16W"
+            | "FusedMatmulAddBf16W"
             | "FusedMatmulBiasBf16W"
     );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
@@ -1606,6 +1634,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 | "FusedMatmulSiluBf16AB"
                 | "FusedMatmulSiluBf16W"
                 | "FusedMatmulMulBf16W"
+                | "FusedMatmulAddBf16W"
         )
     {
         anyhow::ensure!(
@@ -1710,6 +1739,18 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             mm.iter()
                 .zip(gate)
                 .map(|(value, gate)| value * gate)
+                .collect()
+        }
+        "FusedMatmulAddBf16W" => {
+            let m = case.shape[0] as usize;
+            let n = case.shape[1] as usize;
+            let k = case.shape[2] as usize;
+            let a = bytes_to_f32_vec(&case.input_bytes);
+            let residual = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let mm = reference::matmul_xwt_bf16w_f32(&a, &weights, m, n, k);
+            mm.iter()
+                .zip(residual)
+                .map(|(value, residual)| value + residual)
                 .collect()
         }
         "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W" => {
@@ -2177,10 +2218,12 @@ mod tests {
             KernelCase::fused_matmul_bias_bf16w(16, 320, 320, 78),
             KernelCase::fused_matmul_mul_bf16w(1, 320, 320, 79),
             KernelCase::fused_matmul_mul_bf16w(16, 320, 320, 80),
+            KernelCase::fused_matmul_add_bf16w(1, 320, 320, 81),
+            KernelCase::fused_matmul_add_bf16w(16, 320, 320, 82),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 27);
-        assert_eq!(report.passed, 27);
+        assert_eq!(report.total, 29);
+        assert_eq!(report.passed, 29);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

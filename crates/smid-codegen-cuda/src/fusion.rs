@@ -203,11 +203,10 @@ fn can_fuse_edge(producer: &Op, consumer: &Op) -> bool {
 /// Whether the runtime and specialized CUDA emitter can execute this weighted
 /// MatMul edge as one fused kernel.
 ///
-/// Binary Mul is executable with the second external activation passed through
-/// the fused launch ABI. Binary Add remains separate: learned bias has its own
-/// typed resource path, while arbitrary residual Add has not yet been validated
-/// as a MatMul epilogue. Learned bias is executable only when its column
-/// dimension exactly matches the MatMul output width.
+/// Binary Add/Mul are executable with the second external activation passed
+/// through the fused launch ABI. Learned bias retains its typed resource path
+/// and is executable only when its column dimension exactly matches the MatMul
+/// output width.
 pub fn is_executable_matmul_epilogue(producer: &Op, consumer: &Op) -> bool {
     let Op::MatMul(matmul) = producer else {
         return false;
@@ -216,9 +215,7 @@ pub fn is_executable_matmul_epilogue(producer: &Op, consumer: &Op) -> bool {
         return false;
     }
     match consumer {
-        Op::Elementwise(elementwise) => {
-            !matches!(elementwise.expr, smid_ir::ops::ElementwiseExpr::Add)
-        }
+        Op::Elementwise(_) => true,
         Op::BiasAdd(bias) => bias.dim == matmul.n,
         _ => false,
     }
@@ -454,16 +451,18 @@ mod tests {
     }
 
     #[test]
-    fn matmul_binary_elementwise_stays_separate() {
+    fn matmul_binary_add_fuses_with_external_epilogue_operand() {
         let module = IrModule {
             inputs: vec![TensorId(0), TensorId(2)],
             outputs: vec![TensorId(3)],
             nodes: vec![matmul_node(0, 0, 1), add_node(1, 1, 2, 3)],
         };
         let groups = fuse_module(&module);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].nodes, vec![NodeId(0)]);
-        assert_eq!(groups[1].nodes, vec![NodeId(1)]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1)]);
+        assert_eq!(groups[0].inputs, vec![TensorId(0), TensorId(2)]);
+        assert_eq!(groups[0].outputs, vec![TensorId(3)]);
+        assert!(groups[0].has_matmul);
     }
 
     #[test]

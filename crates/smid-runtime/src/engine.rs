@@ -1870,10 +1870,13 @@ impl Engine {
             Op::BiasAdd(bias) => (None, Some(bias)),
             _ => return Ok(None),
         };
-        let is_mul = elementwise.is_some_and(|elementwise| {
-            matches!(elementwise.expr, smid_ir::ops::ElementwiseExpr::Mul)
+        let is_binary = elementwise.is_some_and(|elementwise| {
+            matches!(
+                elementwise.expr,
+                smid_ir::ops::ElementwiseExpr::Add | smid_ir::ops::ElementwiseExpr::Mul
+            )
         });
-        if group.inputs.len() != if is_mul { 2 } else { 1 } {
+        if group.inputs.len() != if is_binary { 2 } else { 1 } {
             return Ok(None);
         }
         let w_f32 = self.device_weights.get(&head_node.id);
@@ -1901,7 +1904,7 @@ impl Engine {
             return Ok(None);
         }
         // Resolve the MatMul activation by topology instead of depending on
-        // FusionGroup input ordering. Binary Mul additionally carries the
+        // FusionGroup input ordering. Binary Add/Mul additionally carry the
         // non-MatMul input as a second device-resident epilogue operand.
         let in_tid = match head_node.inputs.first().copied() {
             Some(t) => t,
@@ -1914,7 +1917,7 @@ impl Engine {
         let k = mm.k as usize;
         let n = mm.n as usize;
         let m = (a.len() / k.max(1)).max(1);
-        let mul_tid = if is_mul {
+        let binary_tid = if is_binary {
             let Some(matmul_out) = head_node.outputs.first().copied() else {
                 return Ok(None);
             };
@@ -1930,7 +1933,7 @@ impl Engine {
         } else {
             None
         };
-        let mul_activation = match mul_tid {
+        let binary_activation = match binary_tid {
             Some(input) => match tensors.get(&input) {
                 Some(activation) if activation.len() == m * n => Some(activation),
                 _ => return Ok(None),
@@ -1939,11 +1942,11 @@ impl Engine {
         };
         let a_dev = a.device_arc(dev)?;
         let a_ref = a_dev.as_ref();
-        let mul_dev = match mul_activation {
+        let binary_dev = match binary_activation {
             Some(activation) => Some(activation.device_arc(dev)?),
             None => None,
         };
-        let mul_ref = mul_dev.as_deref();
+        let binary_ref = binary_dev.as_deref();
         let bf16_aligned = w_bf16.is_some() && n % 16 == 0 && k % 16 == 0;
         let tensorcore_enabled = std::env::var("SMID_BF16_MATMUL_ACTIVATIONS")
             .map(|value| value == "1")
@@ -2039,12 +2042,12 @@ impl Engine {
                             n as u32,
                         ),
                     )?;
-                } else if let Some(mul) = mul_ref {
+                } else if let Some(binary) = binary_ref {
                     func.clone().launch(
                         cfg,
                         (
                             a_ref,
-                            mul,
+                            binary,
                             &mut out_dev,
                             weight,
                             m as u32,
@@ -2086,12 +2089,12 @@ impl Engine {
                             n as u32,
                         ),
                     )?;
-                } else if let Some(mul) = mul_ref {
+                } else if let Some(binary) = binary_ref {
                     func.launch(
                         cfg,
                         (
                             a_ref,
-                            mul,
+                            binary,
                             &mut out_dev,
                             weight,
                             m as u32,
@@ -7070,7 +7073,7 @@ mod tests {
     }
 
     #[test]
-    fn fusion_plan_excludes_binary_add_matmul_epilogue() {
+    fn fusion_plan_counts_binary_add_matmul_epilogue() {
         let module = IrModule {
             inputs: vec![TensorId(0), TensorId(2)],
             outputs: vec![TensorId(3)],
@@ -7104,10 +7107,14 @@ mod tests {
         assert_eq!(
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
-                multi_node_groups: 0,
-                matmul_elementwise_groups: 0,
+                multi_node_groups: 1,
+                matmul_elementwise_groups: 1,
                 matmul_bias_groups: 0,
             }
+        );
+        assert_eq!(
+            index.groups[index.head_to_group[&NodeId(0)]].inputs,
+            vec![TensorId(0), TensorId(2)]
         );
     }
 

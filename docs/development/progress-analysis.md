@@ -168,9 +168,13 @@ correctly, **verified against live code** (not just docs):
   `up_proj`→Mul boundary is also executable: the activated gate stays as a
   second device input and is multiplied into the up projection at its sole
   logical output store in the WMMA, exact decode-GEMV, and exact tiled-prefill
-  variants. Across 28 Qwen2.5-7B layers, the two MLP epilogues remove 56
-  launches and 8,486,912 bytes (8.09 MiB) of intermediate write/read traffic
-  per generated token when fusion is validated and enabled. The opt-in
+  variants. The same two-input ABI adds the residual stream in the sole output
+  store of attention `o_proj` and MLP `down_proj` for canonical pre-norm
+  blocks; Gemma 2/3 post-normalization remains separate because its Norm is a
+  real intervening dependency. Across 28 Qwen2.5-7B layers, these four
+  epilogues remove 112 launches and 10,092,544 bytes (9.63 MiB) of intermediate
+  write/read traffic per generated token when fusion is validated and enabled.
+  The opt-in
   activation-BF16 lane retains `smid_kernel_<id>_tc` WMMA. The AOT-compiled
   cubin embedded in the `.smid` is naive-f32 and **never loaded**.
 - The weighted runtime JIT now queries the active CUDA device and compiles for
