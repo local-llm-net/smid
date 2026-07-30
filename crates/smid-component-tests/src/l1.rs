@@ -1857,17 +1857,23 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict && case.op_kind == "BatchedAttention" {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(
-            engine.batched_kvwrite_launch_count() == expected_launches,
-            "L1 strict mode: {} launched the packed batched K/V writer {} times, expected {}",
+            engine.batched_kvwrite_launch_count() == 0,
+            "L1 strict mode: {} launched {} standalone batched K/V writers; attention must own the append",
             case.name,
-            engine.batched_kvwrite_launch_count(),
-            expected_launches
+            engine.batched_kvwrite_launch_count()
         );
         anyhow::ensure!(
             engine.batched_attention_launch_count() == expected_launches,
             "L1 strict mode: {} launched batched attention {} times, expected {}",
             case.name,
             engine.batched_attention_launch_count(),
+            expected_launches
+        );
+        anyhow::ensure!(
+            engine.attention_kv_append_launch_count() == expected_launches,
+            "L1 strict mode: {} fused K/V persistence into attention {} times, expected {}",
+            case.name,
+            engine.attention_kv_append_launch_count(),
             expected_launches
         );
         anyhow::ensure!(
@@ -1879,8 +1885,8 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     }
     if strict && case.op_kind == "RaggedPrefillAttention" {
         anyhow::ensure!(
-            engine.batched_kvwrite_launch_count() == 1,
-            "L1 strict mode: {} launched ragged K/V append {} times, expected one",
+            engine.batched_kvwrite_launch_count() == 0,
+            "L1 strict mode: {} launched {} standalone ragged K/V writers; attention must own the append",
             case.name,
             engine.batched_kvwrite_launch_count()
         );
@@ -1891,10 +1897,26 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             engine.batched_attention_launch_count()
         );
         anyhow::ensure!(
+            engine.attention_kv_append_launch_count() == 1,
+            "L1 strict mode: {} fused K/V persistence into ragged attention {} times, expected one",
+            case.name,
+            engine.attention_kv_append_launch_count()
+        );
+        anyhow::ensure!(
             batched_metadata_allocations == Some(1),
             "L1 strict mode: {} allocated ragged metadata {:?} times, expected one",
             case.name,
             batched_metadata_allocations
+        );
+    }
+    if strict && case.op_kind == "Attention" {
+        let expected_launches = u64::from(case.num_kv_steps.max(1));
+        anyhow::ensure!(
+            engine.attention_kv_append_launch_count() == expected_launches,
+            "L1 strict mode: {} fused K/V persistence into attention {} times, expected {}",
+            case.name,
+            engine.attention_kv_append_launch_count(),
+            expected_launches
         );
     }
 

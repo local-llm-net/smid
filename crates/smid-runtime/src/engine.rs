@@ -835,8 +835,11 @@ pub struct Engine {
     fused_bias_launches: std::sync::atomic::AtomicU64,
     /// Successful three-output shared-activation MatMul launches.
     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64,
-    /// Successful packed batched K/V append launches by this engine instance.
+    /// Legacy standalone batched K/V append launches. Remains zero when
+    /// attention-owned cache persistence is active.
     batched_kvwrite_launches: std::sync::atomic::AtomicU64,
+    /// Attention launches that also persisted current K/V rows.
+    attention_kv_append_launches: std::sync::atomic::AtomicU64,
     /// Successful batched attention launches by this engine instance.
     batched_attention_launches: std::sync::atomic::AtomicU64,
 }
@@ -1466,15 +1469,6 @@ impl Engine {
                 }
             }
         }
-        // Workstream B — fixed-name device K/V-cache append helper.
-        // Emitted once per module by `build_cu_source` (not tied to an
-        // IR node); listed here so `dev.get_func("smid_module",
-        // "smid_kvwrite")` resolves when the device-attention path
-        // appends RoPE'd K/V rows into the pre-allocated device cache.
-        kernel_names.push("smid_kvwrite");
-        kernel_names.push("smid_batched_kvwrite");
-        kernel_names.push("smid_batched_prefill_kvwrite");
-
         // Task #63 — engine-side `smid_fused_<id>` resolver. The
         // codegen's group-based emitter emits `smid_fused_<head>` in
         // addition to every per-node `smid_kernel_<id>` for each multi-node
@@ -1681,6 +1675,7 @@ impl Engine {
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
             fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+            attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -2807,11 +2802,11 @@ impl Engine {
         self.finish_dev_matmul(dev, output, dev_act)
     }
 
-    /// Device flash-attention with the device KV cache. Appends the
-    /// current step's RoPE'd K/V into the geometrically grown per-layer cache
-    /// via the fixed-name `smid_kvwrite` helper, then launches
-    /// `emit_attention_kernel` with `seq_len` = post-append cache
-    /// length and `past_len` = pre-append length. Mirrors
+    /// Device flash-attention with the device KV cache. The attention kernel
+    /// reads current RoPE'd K/V rows directly and appends them to the
+    /// geometrically grown per-layer cache in the same launch. `seq_len` is
+    /// the post-append cache length and `past_len` is the pre-append length.
+    /// This removes the former pair of K/V copy launches while mirroring
     /// `run_attention_multi_token_with_cache` / `run_attention_with_cache`.
     #[allow(clippy::too_many_arguments)]
     fn exec_attention_dev(
@@ -2857,8 +2852,6 @@ impl Engine {
             .get_mut(&attn.cache_id)
             .expect("device KV layer was initialized");
         grow_device_layer_cache(dev, layer, seq_len, capacity_rows, kv_row_elems)?;
-        let append_elems = (num_rows * kv_row_elems) as u32;
-        let offset = past_len * kv_row_elems as u32;
         let q_dev = q.device_arc(dev)?;
         let k_dev = k_in.device_arc(dev)?;
         let v_dev = v_in.device_arc(dev)?;
@@ -2866,46 +2859,10 @@ impl Engine {
         let k_ref = k_dev.as_ref();
         let v_ref = v_dev.as_ref();
 
-        // Append the new K/V rows into the cache at the live offset.
-        // `smid_kvwrite(float* cache, uint32_t offset, const float* in,
-        // uint32_t size)`. The cache Arc is unique here (not yet cloned
-        // for the attention read), so `Arc::get_mut` gives an exclusive
-        // device-slice borrow for the output pointer.
-        let kvwrite = dev
-            .get_func("smid_module", "smid_kvwrite")
-            .ok_or_else(|| anyhow::anyhow!("exec_attention_dev: smid_kvwrite not found"))?;
-        let block = 256u32;
-        let grid_x = append_elems.div_ceil(block);
-        {
-            let k_cache = std::sync::Arc::get_mut(&mut layer.k)
-                .expect("device K cache Arc must be unique during append");
-            let cfg = cudarc::driver::LaunchConfig {
-                grid_dim: (grid_x, 1, 1),
-                block_dim: (block, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe {
-                kvwrite
-                    .clone()
-                    .launch(cfg, (k_cache, offset, k_ref, append_elems))?;
-            }
-        }
-        {
-            let v_cache = std::sync::Arc::get_mut(&mut layer.v)
-                .expect("device V cache Arc must be unique during append");
-            let cfg = cudarc::driver::LaunchConfig {
-                grid_dim: (grid_x, 1, 1),
-                block_dim: (block, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe {
-                kvwrite
-                    .clone()
-                    .launch(cfg, (v_cache, offset, v_ref, append_elems))?;
-            }
-        }
-
-        // Attention: one block per (query row, Q head); block.x = head_dim.
+        // Attention plus K/V append: one block per (query row, Q head);
+        // block.x = head_dim. Exactly one Q-head block per KV head writes
+        // the cache. All blocks read current rows from k_ref/v_ref directly,
+        // so the launch does not need a grid-wide synchronization point.
         let out_elems = num_rows * (num_heads as usize) * (head_dim as usize);
         // SAFETY: one attention thread writes every output head dimension.
         let mut out_dev = unsafe { self.alloc_kernel_output(dev, out_elems)? };
@@ -2914,13 +2871,19 @@ impl Engine {
             block_dim: (head_dim, 1, 1),
             shared_mem_bytes: 0,
         };
+        let k_cache = std::sync::Arc::get_mut(&mut layer.k)
+            .expect("device K cache Arc must be unique during fused attention append");
+        let v_cache = std::sync::Arc::get_mut(&mut layer.v)
+            .expect("device V cache Arc must be unique during fused attention append");
         unsafe {
             func.clone().launch(
                 attn_cfg,
                 (
                     q_ref,
-                    layer.k.as_ref(),
-                    layer.v.as_ref(),
+                    k_ref,
+                    v_ref,
+                    k_cache,
+                    v_cache,
                     &mut out_dev,
                     num_rows as u32,
                     seq_len,
@@ -2928,6 +2891,8 @@ impl Engine {
                 ),
             )?;
         }
+        self.attention_kv_append_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         layer.step_count = seq_len;
         self.finish_dev_matmul(dev, out_dev, dev_act)
     }
@@ -2989,6 +2954,7 @@ impl Engine {
                 fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+                attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
             });
         };
@@ -3043,6 +3009,7 @@ impl Engine {
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+                    attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
@@ -3075,6 +3042,7 @@ impl Engine {
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+                    attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
@@ -3135,6 +3103,7 @@ impl Engine {
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+                    attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
@@ -3177,6 +3146,7 @@ impl Engine {
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+                    attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
@@ -3193,16 +3163,12 @@ impl Engine {
             })
             .collect();
         // Workstream B follow-up: the auto-detect path must also resolve
-        // the fixed-name `smid_kvwrite` helper (device K/V cache append)
-        // and any `smid_fused_<head>` symbols, so an engine built via
+        // any `smid_fused_<head>` symbols, so an engine built via
         // `Engine::compile` (not `compile_cuda_with_weights`) can run the
         // device-attention path — and later the fused-matmul path — once
         // `SMID_DEVICE_ACTIVATIONS=1` and device resources are uploaded.
         // The symbols are already in PTX for every module; listing them
         // here is what makes `dev.get_func("smid_module", ..)` resolve.
-        kernel_names.push("smid_kvwrite");
-        kernel_names.push("smid_batched_kvwrite");
-        kernel_names.push("smid_batched_prefill_kvwrite");
         let fusion_index = build_fusion_index(module);
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
@@ -3293,6 +3259,7 @@ impl Engine {
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
             fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+            attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -3481,6 +3448,7 @@ impl Engine {
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
             fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
+            attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -4870,16 +4838,15 @@ impl Engine {
                                 let Some(dev) = dev else {
                                     unreachable!("dev_attn_ready requires a CUDA device")
                                 };
-                                // True batched attention: one kernel launch
-                                // for all N requests. Each block
+                                // True batched attention plus K/V append: one
+                                // kernel launch for all N requests. Each block
                                 // (request_idx, q_head) reads from that
                                 // request's KV cache via packed metadata.
                                 //
                                 // Step 1: collect per-request cache pointers
                                 // + seq/past lengths into one device array.
-                                // Step 2: append all request K/V rows in one
-                                // packed-metadata launch.
-                                // Step 3: one batched attention launch.
+                                // Step 2: one batched attention launch reads
+                                // current K/V directly and persists them.
                                 let batched_name = format!("smid_batched_attn_{}", node.id.0);
                                 let batched_func = dev
                                     .get_func("smid_module", &batched_name)
@@ -4900,7 +4867,6 @@ impl Engine {
                                     Vec::with_capacity(n * BATCHED_ATTN_META_WORDS);
 
                                 let kv_row_elems = rk;
-                                let block = 256u32;
 
                                 for i in 0..n {
                                     // Initialize device KV cache if needed.
@@ -4975,57 +4941,8 @@ impl Engine {
                                     metadata,
                                 )?;
 
-                                // Append every request's K and V row in one
-                                // launch. The kernel dereferences request-local
-                                // cache pointers from the packed metadata.
-                                let batched_kvwrite = dev
-                                    .get_func("smid_module", "smid_batched_kvwrite")
-                                    .ok_or_else(|| {
-                                        anyhow::anyhow!(
-                                            "batched attn: smid_batched_kvwrite not found"
-                                        )
-                                    })?;
-                                let append_elems = n
-                                    .checked_mul(kv_row_elems)
-                                    .context("batched KV append size overflow")?;
-                                let append_elems = u32::try_from(append_elems)
-                                    .context("batched KV append exceeds CUDA u32 indexing")?;
-                                let kv_row_elems = u32::try_from(kv_row_elems)
-                                    .context("batched KV row exceeds CUDA u32 indexing")?;
                                 let num_requests = u32::try_from(n)
                                     .context("batched request count exceeds CUDA u32 indexing")?;
-                                let append_cfg = cudarc::driver::LaunchConfig {
-                                    grid_dim: (append_elems.div_ceil(block), 1, 1),
-                                    block_dim: (block, 1, 1),
-                                    shared_mem_bytes: 0,
-                                };
-                                unsafe {
-                                    batched_kvwrite.launch(
-                                        append_cfg,
-                                        (
-                                            k_dev.as_ref(),
-                                            v_dev.as_ref(),
-                                            metadata_dev.as_ref(),
-                                            kv_row_elems,
-                                            num_requests,
-                                        ),
-                                    )?;
-                                }
-                                self.batched_kvwrite_launches
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                for cache in caches.iter_mut() {
-                                    let layer = cache
-                                        .device
-                                        .as_mut()
-                                        .expect("batched device cache initialized")
-                                        .layers
-                                        .get_mut(&attn.cache_id)
-                                        .expect("batched device layer initialized");
-                                    layer.step_count = layer
-                                        .step_count
-                                        .checked_add(1)
-                                        .context("batched device KV step count overflow")?;
-                                }
 
                                 // Allocate output on device.
                                 let out_elems = n * rq;
@@ -5045,6 +4962,8 @@ impl Engine {
                                         attn_cfg,
                                         (
                                             q_dev.as_ref(),
+                                            k_dev.as_ref(),
+                                            v_dev.as_ref(),
                                             metadata_dev.as_ref(),
                                             &mut out_dev,
                                             num_requests,
@@ -5053,6 +4972,21 @@ impl Engine {
                                 }
                                 self.batched_attention_launches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                self.attention_kv_append_launches
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                for cache in caches.iter_mut() {
+                                    let layer = cache
+                                        .device
+                                        .as_mut()
+                                        .expect("batched device cache initialized")
+                                        .layers
+                                        .get_mut(&attn.cache_id)
+                                        .expect("batched device layer initialized");
+                                    layer.step_count = layer
+                                        .step_count
+                                        .checked_add(1)
+                                        .context("batched device KV step count overflow")?;
+                                }
 
                                 self.finish_dev_matmul(dev, out_dev, dev_act)?
                             } else {
@@ -5180,57 +5114,8 @@ impl Engine {
                                     node.id,
                                     metadata,
                                 )?;
-                                let kvwrite = dev
-                                    .get_func("smid_module", "smid_batched_prefill_kvwrite")
-                                    .ok_or_else(|| {
-                                        anyhow::anyhow!("smid_batched_prefill_kvwrite not found")
-                                    })?;
-                                let append_elems = actual_m
-                                    .checked_mul(kv_row)
-                                    .context("batched prefill KV append size overflow")?;
-                                let append_elems = u32::try_from(append_elems)
-                                    .context("batched prefill append exceeds CUDA indexing")?;
-                                let kv_row_elems = u32::try_from(kv_row)
-                                    .context("batched prefill KV row exceeds CUDA indexing")?;
                                 let num_requests = u32::try_from(n)
                                     .context("batched prefill request count exceeds u32")?;
-                                let total_rows = u32::try_from(actual_m)
-                                    .context("batched prefill total rows exceeds u32")?;
-                                let block = 256u32;
-                                let append_cfg = cudarc::driver::LaunchConfig {
-                                    grid_dim: (append_elems.div_ceil(block), 1, 1),
-                                    block_dim: (block, 1, 1),
-                                    shared_mem_bytes: 0,
-                                };
-                                unsafe {
-                                    kvwrite.launch(
-                                        append_cfg,
-                                        (
-                                            k_dev.as_ref(),
-                                            v_dev.as_ref(),
-                                            metadata_dev.as_ref(),
-                                            kv_row_elems,
-                                            num_requests,
-                                            total_rows,
-                                        ),
-                                    )?;
-                                }
-                                self.batched_kvwrite_launches
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                for (&row_count, cache) in row_counts.iter().zip(caches.iter_mut())
-                                {
-                                    let layer = cache
-                                        .device
-                                        .as_mut()
-                                        .expect("batched prefill cache initialized")
-                                        .layers
-                                        .get_mut(&attn.cache_id)
-                                        .expect("batched prefill layer initialized");
-                                    layer.step_count = layer
-                                        .step_count
-                                        .checked_add(u32::try_from(row_count)?)
-                                        .context("batched prefill KV step count overflow")?;
-                                }
 
                                 let out_elems = actual_m
                                     .checked_mul(q_row)
@@ -5255,6 +5140,8 @@ impl Engine {
                                         attn_cfg,
                                         (
                                             q_dev.as_ref(),
+                                            k_dev.as_ref(),
+                                            v_dev.as_ref(),
                                             metadata_dev.as_ref(),
                                             &mut out_dev,
                                             num_requests,
@@ -5263,6 +5150,22 @@ impl Engine {
                                 }
                                 self.batched_attention_launches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                self.attention_kv_append_launches
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                for (&row_count, cache) in row_counts.iter().zip(caches.iter_mut())
+                                {
+                                    let layer = cache
+                                        .device
+                                        .as_mut()
+                                        .expect("batched prefill cache initialized")
+                                        .layers
+                                        .get_mut(&attn.cache_id)
+                                        .expect("batched prefill layer initialized");
+                                    layer.step_count = layer
+                                        .step_count
+                                        .checked_add(u32::try_from(row_count)?)
+                                        .context("batched prefill KV step count overflow")?;
+                                }
                                 self.finish_dev_matmul(dev, out_dev, dev_act)?
                             } else {
                                 let q = in0.host_view(dev)?;
@@ -5560,9 +5463,15 @@ impl Engine {
         summarize_fusion_plan(&self.module, &self.fusion_index)
     }
 
-    /// Number of successful packed batched K/V append launches.
+    /// Number of legacy standalone packed K/V append launches.
     pub fn batched_kvwrite_launch_count(&self) -> u64 {
         self.batched_kvwrite_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of attention launches that also persisted current K/V rows.
+    pub fn attention_kv_append_launch_count(&self) -> u64 {
+        self.attention_kv_append_launches
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -6105,8 +6014,8 @@ pub enum KvBatchRef<'a> {
 /// Device-resident KV cache mirror. One `DeviceLayerCache` per layer,
 /// allocated lazily and grown geometrically up to `capacity_rows`. Existing
 /// rows are preserved with device-to-device copies when growth is required.
-/// Single-request appends use `smid_kvwrite`; multi-request decode uses
-/// `smid_batched_kvwrite` with packed request-local pointers. Layout matches
+/// Attention kernels append current rows while computing attention, using
+/// packed request-local pointers for multi-request execution. Layout matches
 /// `LayerCache`'s flat
 /// `(step_count, num_kv_heads, head_dim)` row-major buffer, so the
 /// flash-attention kernel reads it unchanged.

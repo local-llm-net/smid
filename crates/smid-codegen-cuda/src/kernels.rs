@@ -770,87 +770,6 @@ fn emit_kv_write_kernel(_k: &KvWrite, name: &str) -> String {
     )
 }
 
-/// Emit the fixed-name `smid_kvwrite` helper kernel — a device→device copy
-/// that writes `in[0..size)` into `cache[offset..offset+size)`. Used by the
-/// engine's device-resident K/V cache (workstream B) to append the RoPE'd
-/// K/V rows into the pre-allocated device cache each step. Emitted once per
-/// module (not per-node) so the engine can `get_func("smid_module",
-/// "smid_kvwrite")` by name without a backing IR node.
-pub fn emit_kvwrite_helper() -> String {
-    "__global__ void smid_kvwrite(float* cache, uint32_t offset, const float* in, uint32_t size) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < size) {
-        cache[offset + i] = in[i];
-    }
-}
-
-// Copy all batched decode K/V rows into their request-local caches in one
-// launch. `meta` uses the same four-word/request ABI as batched attention:
-// K pointer, V pointer, seq_len, past_len.
-__global__ void smid_batched_kvwrite(const float* k_in, const float* v_in,
-                                     const uint64_t* meta, uint32_t row_size,
-                                     uint32_t num_requests) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t total = num_requests * row_size;
-    if (i < total) {
-        uint32_t req = i / row_size;
-        uint32_t elem = i % row_size;
-        uint32_t meta_base = req * 4u;
-        float* k_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base]);
-        float* v_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base + 1u]);
-        uint32_t past = (uint32_t)meta[meta_base + 3u];
-        uint32_t dst = past * row_size + elem;
-        k_cache[dst] = k_in[i];
-        v_cache[dst] = v_in[i];
-    }
-}
-\n"
-    .to_string()
-}
-
-/// Emit the ragged multi-request prefill K/V append helper.
-///
-/// Rows are packed request-major. Six metadata words per request carry
-/// `(K pointer, V pointer, final seq_len, past_len, input row start,
-/// input row count)`. One launch appends every prompt row to its isolated
-/// request cache.
-pub fn emit_batched_prefill_kvwrite_helper() -> String {
-    "__global__ void smid_batched_prefill_kvwrite(
-        const float* k_in, const float* v_in, const uint64_t* meta,
-        uint32_t row_size, uint32_t num_requests, uint32_t total_rows) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t total = total_rows * row_size;
-    if (i >= total) return;
-
-    uint32_t input_row = i / row_size;
-    uint32_t elem = i % row_size;
-    uint32_t lo = 0u;
-    uint32_t hi = num_requests;
-    while (lo < hi) {
-        uint32_t req = lo + (hi - lo) / 2u;
-        uint32_t meta_base = req * 6u;
-        uint32_t row_start = (uint32_t)meta[meta_base + 4u];
-        uint32_t row_count = (uint32_t)meta[meta_base + 5u];
-        if (input_row < row_start) {
-            hi = req;
-        } else if (input_row >= row_start + row_count) {
-            lo = req + 1u;
-        } else {
-            float* k_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base]);
-            float* v_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base + 1u]);
-            uint32_t past = (uint32_t)meta[meta_base + 3u];
-            uint32_t local_row = input_row - row_start;
-            uint32_t dst = (past + local_row) * row_size + elem;
-            k_cache[dst] = k_in[i];
-            v_cache[dst] = v_in[i];
-            return;
-        }
-    }
-}
-\n"
-    .to_string()
-}
-
 /// Emit a batched flash-attention kernel for N concurrent decode requests.
 ///
 /// One kernel launch handles all N requests' attention for one layer.
@@ -870,6 +789,8 @@ pub fn emit_batched_prefill_kvwrite_helper() -> String {
 /// ```text
 /// __global__ void batched_attn(
 ///     const float* Q,       // (num_requests, num_heads, head_dim)
+///     const float* K_now,   // (num_requests, num_kv_heads, head_dim)
+///     const float* V_now,   // (num_requests, num_kv_heads, head_dim)
 ///     const uint64_t* meta, // 4 words/request: K ptr, V ptr, seq, past
 ///     float* out,           // (num_requests, num_heads, head_dim)
 ///     uint32_t num_requests);
@@ -882,7 +803,8 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         String::new()
     };
     format!(
-        "__global__ void {name}(const float* Q, const uint64_t* meta,
+        "__global__ void {name}(const float* Q, const float* K_now, const float* V_now,
+                  const uint64_t* meta,
                   float* out, uint32_t num_requests) {{
     // One block per (request, Q head).
     uint32_t req = blockIdx.y;
@@ -899,10 +821,16 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     const uint32_t kv_h = q_head / group;
 
     uint32_t meta_base = req * 4u;
-    const float* K_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base]);
-    const float* V_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base + 1u]);
+    float* K_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base]);
+    float* V_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base + 1u]);
     uint32_t slen = (uint32_t)meta[meta_base + 2u];
     uint32_t past = (uint32_t)meta[meta_base + 3u];
+    uint32_t now_base = (req * num_kv_heads + kv_h) * head_dim;
+    if ((q_head % group) == 0u && tid < head_dim) {{
+        uint32_t cache_idx = (past * num_kv_heads + kv_h) * head_dim + tid;
+        K_cache[cache_idx] = K_now[now_base + tid];
+        V_cache[cache_idx] = V_now[now_base + tid];
+    }}
     uint32_t allowed = past + 1u;  // decode: m=1, so past+1
     if (allowed > slen) allowed = slen;
     uint32_t first = 0u;
@@ -934,9 +862,15 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
             uint32_t t = i / head_dim;
             uint32_t d = i % head_dim;
-            uint32_t base = (t0 + t) * kv_stride + kv_h * head_dim + d;
-            k_tile[i] = K_cache[base];
-            v_tile[i] = V_cache[base];
+            uint32_t absolute_row = t0 + t;
+            if (absolute_row < past) {{
+                uint32_t base = absolute_row * kv_stride + kv_h * head_dim + d;
+                k_tile[i] = K_cache[base];
+                v_tile[i] = V_cache[base];
+            }} else {{
+                k_tile[i] = K_now[now_base + d];
+                v_tile[i] = V_now[now_base + d];
+            }}
         }}
         __syncthreads();
 
@@ -994,7 +928,8 @@ pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> Strin
         String::new()
     };
     format!(
-        "__global__ void {name}(const float* Q, const uint64_t* meta,
+        "__global__ void {name}(const float* Q, const float* K_now, const float* V_now,
+                  const uint64_t* meta,
                   float* out, uint32_t num_requests) {{
     uint32_t req = blockIdx.z;
     uint32_t local_row = blockIdx.y;
@@ -1015,10 +950,18 @@ pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> Strin
     const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
     const uint32_t kv_h = q_head / group;
 
-    const float* K_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base]);
-    const float* V_cache = reinterpret_cast<const float*>((uintptr_t)meta[meta_base + 1u]);
+    float* K_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base]);
+    float* V_cache = reinterpret_cast<float*>((uintptr_t)meta[meta_base + 1u]);
     uint32_t slen = (uint32_t)meta[meta_base + 2u];
     uint32_t past = (uint32_t)meta[meta_base + 3u];
+    uint32_t input_row = row_start + local_row;
+    uint32_t now_base = (input_row * num_kv_heads + kv_h) * head_dim;
+    if ((q_head % group) == 0u && tid < head_dim) {{
+        uint32_t cache_idx =
+            ((past + local_row) * num_kv_heads + kv_h) * head_dim + tid;
+        K_cache[cache_idx] = K_now[now_base + tid];
+        V_cache[cache_idx] = V_now[now_base + tid];
+    }}
     uint32_t allowed = past + local_row + 1u;
     if (allowed > slen) allowed = slen;
     uint32_t first = 0u;
@@ -1030,7 +973,6 @@ pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> Strin
     __shared__ float v_tile[{Bc} * {head_dim}];
     __shared__ float s_score[{Bc}];
 
-    uint32_t input_row = row_start + local_row;
     const float* Q_row = Q + input_row * num_heads * head_dim;
     if (tid < head_dim) {{
         q_tile[tid] = Q_row[q_head * head_dim + tid];
@@ -1048,9 +990,19 @@ pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> Strin
         for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
             uint32_t t = i / head_dim;
             uint32_t d = i % head_dim;
-            uint32_t base = (t0 + t) * kv_stride + kv_h * head_dim + d;
-            k_tile[i] = K_cache[base];
-            v_tile[i] = V_cache[base];
+            uint32_t absolute_row = t0 + t;
+            if (absolute_row < past) {{
+                uint32_t base = absolute_row * kv_stride + kv_h * head_dim + d;
+                k_tile[i] = K_cache[base];
+                v_tile[i] = V_cache[base];
+            }} else {{
+                uint32_t current_row = absolute_row - past;
+                uint32_t current_input_row = row_start + current_row;
+                uint32_t base =
+                    (current_input_row * num_kv_heads + kv_h) * head_dim + d;
+                k_tile[i] = K_now[base];
+                v_tile[i] = V_now[base];
+            }}
         }}
         __syncthreads();
 
@@ -1314,9 +1266,10 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t use
 /// `run_attention_with_cache` at `:1832`):
 ///   - RoPE is already applied to Q and K upstream — this kernel does
 ///     NOT re-apply RoPE.
-///   - K and V come from the KV cache (the runtime appends the current
-///     step's K/V before launching, so `seq_len` is the post-append
-///     cache length and `past_len` is the pre-append length).
+///   - Historical K and V come from the KV cache. Current rows are read
+///     directly from K_now/V_now and appended to the cache by the same
+///     launch, avoiding two cache-copy launches without requiring a
+///     cross-block barrier.
 ///   - Causal mask: query row `r` (absolute position `past_len + r`)
 ///     attends through itself, starting at zero for global attention or
 ///     at the configured sliding-window boundary.
@@ -1330,8 +1283,10 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t use
 /// ```text
 /// __global__ void <name>(
 ///     const float* Q,         // (num_rows, num_heads, head_dim)
-///     const float* K_cache,   // (seq_len, num_kv_heads, head_dim)
-///     const float* V_cache,   // (seq_len, num_kv_heads, head_dim)
+///     const float* K_now,     // (num_rows, num_kv_heads, head_dim)
+///     const float* V_now,     // (num_rows, num_kv_heads, head_dim)
+///     float* K_cache,         // (capacity, num_kv_heads, head_dim)
+///     float* V_cache,         // (capacity, num_kv_heads, head_dim)
 ///     float* out,             // (num_rows, num_heads, head_dim)
 ///     uint32_t num_rows,
 ///     uint32_t seq_len,       // post-append cache length
@@ -1357,8 +1312,9 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     };
 
     format!(
-        "__global__ void {name}(const float* Q, const float* K_cache, const float* V_cache,
-                  float* out, uint32_t num_rows, uint32_t seq_len, uint32_t past_len) {{
+        "__global__ void {name}(const float* Q, const float* K_now, const float* V_now,
+                  float* K_cache, float* V_cache, float* out,
+                  uint32_t num_rows, uint32_t seq_len, uint32_t past_len) {{
     // One block per (query row, Q head). Launch with blockDim.x = head_dim.
     uint32_t q_row = blockIdx.y;
     uint32_t q_head = blockIdx.x;
@@ -1373,6 +1329,18 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     // GQA repeat: each KV head is shared across `group` Q heads.
     const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
     const uint32_t kv_h = q_head / group;
+
+    // Exactly one Q-head block per KV head persists this row. Attention
+    // reads current rows from K_now/V_now below, so sibling blocks never
+    // need a grid-wide barrier before scoring. Kernel completion makes the
+    // append visible to the next layer invocation.
+    if ((q_head % group) == 0u && tid < head_dim) {{
+        uint32_t cache_idx =
+            ((past_len + q_row) * num_kv_heads + kv_h) * head_dim + tid;
+        uint32_t now_idx = (q_row * num_kv_heads + kv_h) * head_dim + tid;
+        K_cache[cache_idx] = K_now[now_idx];
+        V_cache[cache_idx] = V_now[now_idx];
+    }}
 
     // Causal mask: query at absolute position (past_len + q_row)
     // attends to keys [0, past_len + q_row] inclusive.
@@ -1406,14 +1374,23 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
         if (tile_end > allowed) tile_end = allowed;
         uint32_t tile_n = tile_end - t0;
 
-        // Cooperative load of K and V tiles for KV head kv_h.
-        // Cache layout: K_cache[t * kv_stride + kv_h * head_dim + d].
+        // Cooperative load of K and V tiles for KV head kv_h. Historical
+        // rows come from cache; rows in this invocation come directly from
+        // K_now/V_now, so no block waits on the cache append above.
         for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
             uint32_t t = i / head_dim;
             uint32_t d = i % head_dim;
-            uint32_t base = (t0 + t) * kv_stride + kv_h * head_dim + d;
-            k_tile[i] = K_cache[base];
-            v_tile[i] = V_cache[base];
+            uint32_t absolute_row = t0 + t;
+            if (absolute_row < past_len) {{
+                uint32_t base = absolute_row * kv_stride + kv_h * head_dim + d;
+                k_tile[i] = K_cache[base];
+                v_tile[i] = V_cache[base];
+            }} else {{
+                uint32_t current_row = absolute_row - past_len;
+                uint32_t base = current_row * kv_stride + kv_h * head_dim + d;
+                k_tile[i] = K_now[base];
+                v_tile[i] = V_now[base];
+            }}
         }}
         __syncthreads();
 
@@ -2007,6 +1984,14 @@ mod tests {
         // GQA repeat: Q head -> KV head mapping.
         assert!(kernel.contains("group = num_heads /"));
         assert!(kernel.contains("kv_h = q_head / group"));
+        // The attention launch owns K/V persistence. One Q-head block per
+        // KV head appends, while every block reads current rows directly.
+        assert!(kernel.contains("(q_head % group) == 0u"));
+        assert!(kernel.contains("K_cache[cache_idx] = K_now[now_idx]"));
+        assert!(kernel.contains("V_cache[cache_idx] = V_now[now_idx]"));
+        assert!(kernel.contains("if (absolute_row < past_len)"));
+        assert!(kernel.contains("k_tile[i] = K_now[base]"));
+        assert!(kernel.contains("v_tile[i] = V_now[base]"));
         // Attention scaling is checkpoint-defined and baked into the kernel.
         assert!(kernel.contains("const float score_scale"));
         // Output layout: (num_rows, num_heads, head_dim) flat.
@@ -2037,10 +2022,13 @@ mod tests {
         assert!(kernel.contains("allowed > 4096u"));
         assert!(kernel.contains("first = allowed - 4096u"));
         assert!(kernel.contains("for (uint32_t t0 = first;"));
+        assert!(kernel.contains("K_cache[cache_idx] = K_now[now_base + tid]"));
+        assert!(kernel.contains("V_cache[cache_idx] = V_now[now_base + tid]"));
+        assert!(kernel.contains("if (absolute_row < past)"));
     }
 
     #[test]
-    fn ragged_prefill_helpers_use_request_row_spans_and_causal_bounds() {
+    fn ragged_prefill_attention_fuses_append_and_uses_request_row_spans() {
         use smid_ir::ops::Attention;
         let attention = Attention {
             num_heads: 32,
@@ -2051,14 +2039,6 @@ mod tests {
             score_scale: 128.0f32.sqrt().recip(),
             score_softcap: 50.0,
         };
-        let append = emit_batched_prefill_kvwrite_helper();
-        assert!(append.contains("smid_batched_prefill_kvwrite"));
-        assert!(append.contains("uint32_t meta_base = req * 6u"));
-        assert!(append.contains("while (lo < hi)"));
-        assert!(append.contains("hi = req"));
-        assert!(append.contains("lo = req + 1u"));
-        assert!(append.contains("(past + local_row) * row_size"));
-
         let attention =
             emit_batched_prefill_attention_kernel(&attention, "smid_batched_prefill_attn_7");
         assert!(attention.contains("uint32_t req = blockIdx.z"));
@@ -2068,6 +2048,9 @@ mod tests {
         assert!(attention.contains("first = allowed - 4096u"));
         assert!(attention.contains("tanhf"));
         assert!(attention.contains("input_row * num_heads"));
+        assert!(attention.contains("K_cache[cache_idx] = K_now[now_base + tid]"));
+        assert!(attention.contains("V_cache[cache_idx] = V_now[now_base + tid]"));
+        assert!(attention.contains("current_input_row = row_start + current_row"));
     }
 
     #[test]
@@ -2205,20 +2188,5 @@ mod tests {
             kernel.contains("i += blockDim.x"),
             "norm kernel must use strided load across threads; got:\n{kernel}"
         );
-    }
-
-    #[test]
-    fn kvwrite_helper_emits_fixed_name_copy_at_offset() {
-        let kernel = emit_kvwrite_helper();
-        assert!(kernel.contains("__global__ void smid_kvwrite("));
-        assert!(kernel.contains("float* cache, uint32_t offset, const float* in, uint32_t size"));
-        assert!(kernel.contains("cache[offset + i] = in[i];"));
-        assert!(kernel.contains("__global__ void smid_batched_kvwrite("));
-        assert!(kernel.contains("uint32_t total = num_requests * row_size"));
-        assert!(kernel.contains("uint32_t req = i / row_size"));
-        assert!(kernel.contains("uint32_t dst = past * row_size + elem"));
-        assert!(kernel.contains("k_cache[dst] = k_in[i]"));
-        assert!(kernel.contains("v_cache[dst] = v_in[i]"));
-        assert!(!kernel.contains("smid_strided_copy"));
     }
 }

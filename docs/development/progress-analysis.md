@@ -180,6 +180,12 @@ correctly, **verified against live code** (not just docs):
   column-bias resources: the fusion planner coalesces Qwen's three adjacent
   MatMul→Bias groups into one six-node launch, preserving all bias values while
   removing two launches per layer relative to the already-fused bias baseline.
+  Device attention now owns K/V-cache persistence in the attention kernel
+  itself. Each Q-head block reads current K/V rows directly while exactly one
+  block per KV head writes those rows for future invocations, so no grid-wide
+  barrier is needed. This removes the two standalone K/V copies per layer for
+  single-request decode/prefill (56 launches across Qwen2.5-7B's 28 layers)
+  and the one packed append per layer for batched decode or ragged prefill.
   Across 28 Qwen2.5-7B layers, the four pointwise
   epilogues remove 112 launches and 10,092,544 bytes (9.63 MiB) of intermediate
   write/read traffic per generated token when fusion is validated and enabled.

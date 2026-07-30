@@ -90,16 +90,6 @@ pub fn emit_and_compile_with_target(
             out.push('\n');
         }
     }
-    // Fixed-name helper kernel (device K/V cache append, workstream B).
-    // Not tied to an IR node; the engine resolves it by name via
-    // `dev.get_func("smid_module", "smid_kvwrite")`. Must be emitted on
-    // EVERY codegen path that `Engine::compile`/`compile_cuda` lists
-    // `smid_kvwrite` in `kernel_names` — otherwise `load_ptx` fails with
-    // CUDA_ERROR_NOT_FOUND and every case errors. `build_cu_source`
-    // (the `emit_artifacts` / `emit_and_compile_with_weights` path) emits
-    // it too; this mirrors it for the auto-detect `Engine::compile` path.
-    out.push_str(&kernels::emit_kvwrite_helper());
-    out.push_str(&kernels::emit_batched_prefill_kvwrite_helper());
     // Batched attention kernels (one per Attention node).
     for node in &module.nodes {
         if let smid_ir::ops::Op::Attention(a) = &node.op {
@@ -309,10 +299,6 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
             out.push('\n');
         }
     }
-    // Fixed-name helper kernel (device K/V cache append, workstream B).
-    // Not tied to an IR node; the engine resolves it by name.
-    out.push_str(&kernels::emit_kvwrite_helper());
-    out.push_str(&kernels::emit_batched_prefill_kvwrite_helper());
     // Batched attention kernels (one per Attention node). The engine
     // resolves them as `smid_batched_attn_<id>` when dispatching the
     // KvBatchRef::Batch path — one launch for all N requests instead
@@ -1088,16 +1074,8 @@ mod tests {
         }
     }
 
-    /// The auto-detect `Engine::compile`/`compile_cuda` path uses
-    /// `emit_and_compile_with_target` (NOT `build_cu_source`) and lists
-    /// `smid_kvwrite` in the `kernel_names` handed to `dev.load_ptx`.
-    /// If this codegen path doesn't emit the `smid_kvwrite` helper,
-    /// `load_ptx` fails with `CUDA_ERROR_NOT_FOUND` and every L1 case
-    /// errors — the exact regression that made the first device-
-    /// activations GPU run report "4 of 4 cases failed" with
-    /// `named symbol not found`. Lock the helper into the emitted .cu.
     #[test]
-    fn emit_and_compile_with_target_emits_kvwrite_helper() {
+    fn emit_and_compile_with_target_omits_legacy_kvwrite_helpers() {
         let module = IrModule {
             inputs: vec![TensorId(0)],
             outputs: vec![TensorId(1)],
@@ -1120,16 +1098,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = emit_and_compile_with_target(&module, tmp.path(), "sm_80").unwrap();
         let cu = std::fs::read_to_string(&paths[0]).unwrap();
-        assert!(
-            cu.contains("smid_kvwrite"),
-            "emit_and_compile_with_target must emit the smid_kvwrite helper \
-             (Engine::compile lists it in kernel_names); got {} bytes",
-            cu.len()
-        );
-        assert!(
-            cu.contains("smid_batched_kvwrite"),
-            "emit_and_compile_with_target must emit the batched K/V helper"
-        );
+        assert!(!cu.contains("smid_kvwrite"));
+        assert!(!cu.contains("smid_batched_kvwrite"));
         assert!(cu.contains("smid_kernel_0"));
     }
 
@@ -1253,9 +1223,9 @@ mod tests {
         }
         assert!(cu.contains("smid_rope_positions_0"));
         assert!(cu.contains("smid_batched_attn_1"));
-        assert!(cu.contains("smid_batched_kvwrite"));
         assert!(cu.contains("smid_batched_prefill_attn_1"));
-        assert!(cu.contains("smid_batched_prefill_kvwrite"));
+        assert!(!cu.contains("smid_batched_kvwrite"));
+        assert!(!cu.contains("smid_batched_prefill_kvwrite"));
         assert!(cu.contains("smid_kernel_2_tc"));
         assert!(cu.contains("smid_fused_2"));
         assert!(cu.contains("smid_fused_4"));
