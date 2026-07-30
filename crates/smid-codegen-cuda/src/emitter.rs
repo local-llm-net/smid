@@ -732,9 +732,41 @@ mod tests {
             eprintln!("nvcc not available; skipping BF16 GEMV smoke compile test");
             return;
         }
+        let biased_projection = |id: u32, output: u32, n: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n,
+                k: 576,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(format!("test.{name}.weight")),
+            }),
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(output)],
+        };
+        let learned_bias = |id: u32, input: u32, output: u32, n: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(BiasAdd {
+                dim: n,
+                bias_name: format!("test.{name}.bias"),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(6), TensorId(7), TensorId(8), TensorId(9)],
+            outputs: vec![
+                TensorId(6),
+                TensorId(7),
+                TensorId(8),
+                TensorId(9),
+                TensorId(11),
+                TensorId(13),
+                TensorId(15),
+            ],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -850,6 +882,12 @@ mod tests {
                     inputs: vec![TensorId(0)],
                     outputs: vec![TensorId(9)],
                 },
+                biased_projection(9, 10, 576, "biased_q"),
+                learned_bias(10, 10, 11, 576, "biased_q"),
+                biased_projection(11, 12, 288, "biased_k"),
+                learned_bias(12, 12, 13, 288, "biased_k"),
+                biased_projection(13, 14, 288, "biased_v"),
+                learned_bias(14, 14, 15, 288, "biased_v"),
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -866,6 +904,9 @@ mod tests {
         assert!(source.contains("smid_fused_4_exact"));
         assert!(source.contains("smid_fused_6_gemv"));
         assert!(source.contains("smid_fused_6_exact"));
+        assert!(source.contains("smid_fused_9_gemv"));
+        assert!(source.contains("smid_fused_9_exact"));
+        assert!(source.contains("bias_ptr = bias_14"));
         assert!(source.contains("input_1[row * n + col]"));
     }
 

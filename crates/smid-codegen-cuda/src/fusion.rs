@@ -68,7 +68,69 @@ pub fn fuse_module(module: &IrModule) -> Vec<FusionGroup> {
         groups.push(finalize_group(&current, module, &consumers));
     }
 
-    groups
+    merge_parallel_bias_groups(groups, module)
+}
+
+/// Coalesce Q/K/V `MatMul -> BiasAdd` groups that share one activation.
+///
+/// The greedy pass deliberately keeps a projection epilogue executable, which
+/// means a following projection cannot join the now-mixed group. A short
+/// post-pass recognizes the canonical six-node learned-bias topology and
+/// exposes it to the specialized multi-output emitter/runtime as one group.
+fn merge_parallel_bias_groups(groups: Vec<FusionGroup>, module: &IrModule) -> Vec<FusionGroup> {
+    let mut merged = Vec::with_capacity(groups.len());
+    let mut index = 0;
+    while index < groups.len() {
+        let candidate = groups.get(index..index + 3);
+        let shared_input = candidate.and_then(|triple| {
+            let first = triple.first()?.inputs.as_slice();
+            (first.len() == 1 && triple.iter().all(|group| group.inputs == first))
+                .then_some(first[0])
+        });
+        let executable = candidate.is_some_and(|triple| {
+            triple.iter().all(|group| {
+                if group.nodes.len() != 2 || group.outputs.len() != 1 {
+                    return false;
+                }
+                let Some(matmul_node) = module.nodes.iter().find(|n| n.id == group.nodes[0]) else {
+                    return false;
+                };
+                let Some(bias_node) = module.nodes.iter().find(|n| n.id == group.nodes[1]) else {
+                    return false;
+                };
+                let (Op::MatMul(matmul), Op::BiasAdd(bias)) = (&matmul_node.op, &bias_node.op)
+                else {
+                    return false;
+                };
+                matmul.b_is_weight
+                    && bias.dim == matmul.n
+                    && matmul_node.inputs == group.inputs
+                    && matmul_node.outputs.as_slice() == bias_node.inputs.as_slice()
+                    && bias_node.outputs.as_slice() == group.outputs.as_slice()
+            })
+        });
+        if executable {
+            if let (Some(triple), Some(input)) = (candidate, shared_input) {
+                merged.push(FusionGroup {
+                    nodes: triple
+                        .iter()
+                        .flat_map(|group| group.nodes.iter().copied())
+                        .collect(),
+                    inputs: vec![input],
+                    outputs: triple
+                        .iter()
+                        .flat_map(|group| group.outputs.iter().copied())
+                        .collect(),
+                    has_matmul: true,
+                });
+                index += 3;
+                continue;
+            }
+        }
+        merged.push(groups[index].clone());
+        index += 1;
+    }
+    merged
 }
 
 /// Build tensor → producing node mapping.
@@ -547,6 +609,40 @@ mod tests {
         assert_eq!(
             groups[0].outputs,
             vec![TensorId(1), TensorId(2), TensorId(3)]
+        );
+    }
+
+    #[test]
+    fn learned_bias_qkv_groups_coalesce() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2), TensorId(4), TensorId(6)],
+            nodes: vec![
+                matmul_node(0, 0, 1),
+                bias_node(1, 1, 2),
+                matmul_node(2, 0, 3),
+                bias_node(3, 3, 4),
+                matmul_node(4, 0, 5),
+                bias_node(5, 5, 6),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].nodes,
+            vec![
+                NodeId(0),
+                NodeId(1),
+                NodeId(2),
+                NodeId(3),
+                NodeId(4),
+                NodeId(5)
+            ]
+        );
+        assert_eq!(groups[0].inputs, vec![TensorId(0)]);
+        assert_eq!(
+            groups[0].outputs,
+            vec![TensorId(2), TensorId(4), TensorId(6)]
         );
     }
 

@@ -2189,6 +2189,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // elementwise sum makes all three projection results observable.
         KernelCase::fused_qkv_bf16w(1, 320, 320, 36),
         KernelCase::fused_qkv_bf16w(16, 320, 320, 37),
+        // Qwen-family learned-bias Q/K/V in one exact multi-output launch.
+        KernelCase::fused_qkv_bias_bf16w(1, 320, 320, 38),
+        KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 39),
     ]
 }
 
@@ -4369,13 +4372,13 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 34);
+        assert_eq!(cases.len(), 36);
         assert_eq!(
             cases
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_NAIVE)
                 .count(),
-            11
+            13
         );
         assert_eq!(
             cases
@@ -4431,6 +4434,13 @@ mod onstart_tests {
             cases
                 .iter()
                 .filter(|case| case.op_kind == "FusedQkvBf16W")
+                .count(),
+            2
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.op_kind == "FusedQkvBiasBf16W")
                 .count(),
             2
         );

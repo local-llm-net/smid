@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use smid_ir::{
     ir::{Node, NodeId, TensorId},
-    ops::{DType, ElementwiseExpr, MatMul, Op},
+    ops::{BiasAdd, DType, ElementwiseExpr, MatMul, Op},
 };
 
 use crate::{
@@ -212,11 +212,16 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 /// warps. Prefill computes a 32×32 tile over that same concatenated axis, so a
 /// tile may cross a Q/K/V boundary without materialising a concatenated tensor.
 fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
-    if group.nodes.len() != 3 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+    let biased = group.nodes.len() == 6;
+    if (!biased && group.nodes.len() != 3) || group.inputs.len() != 1 || group.outputs.len() != 3 {
         return None;
     }
-    let projections = group
-        .nodes
+    let projection_ids = if biased {
+        group.nodes.iter().step_by(2).copied().collect::<Vec<_>>()
+    } else {
+        group.nodes.clone()
+    };
+    let projections = projection_ids
         .iter()
         .map(|node_id| {
             let node = nodes.iter().find(|node| node.id == *node_id)?;
@@ -226,16 +231,41 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
             Some((node, matmul))
         })
         .collect::<Option<Vec<_>>>()?;
+    let biases = if biased {
+        group
+            .nodes
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|node_id| {
+                let node = nodes.iter().find(|node| node.id == *node_id)?;
+                let Op::BiasAdd(bias) = &node.op else {
+                    return None;
+                };
+                Some((node, bias))
+            })
+            .collect::<Option<Vec<(&Node, &BiasAdd)>>>()?
+    } else {
+        Vec::new()
+    };
     let first_input = projections[0].0.inputs.first().copied()?;
     let k = projections[0].1.k;
     for (index, (node, matmul)) in projections.iter().enumerate() {
+        let output_matches = if biased {
+            let (bias_node, bias) = biases[index];
+            bias.dim == matmul.n
+                && node.outputs.as_slice() == bias_node.inputs.as_slice()
+                && bias_node.outputs.as_slice() == [group.outputs[index]]
+        } else {
+            node.outputs.as_slice() == [group.outputs[index]]
+        };
         if !matmul.b_is_weight
             || matmul.a_dtype != DType::F32
             || matmul.b_dtype != DType::Bf16
             || matmul.c_dtype != DType::F32
             || matmul.k != k
             || node.inputs.as_slice() != [first_input]
-            || node.outputs.as_slice() != [group.outputs[index]]
+            || !output_matches
         {
             return None;
         }
@@ -251,6 +281,10 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
         .iter()
         .map(|(node, _)| format!(", const __nv_bfloat16* weight_{}", node.id.0))
         .collect::<String>();
+    let bias_args = biases
+        .iter()
+        .map(|(node, _)| format!(", const float* bias_{}", node.id.0))
+        .collect::<String>();
     let n_args = projections
         .iter()
         .map(|(node, _)| format!(", uint32_t n_{}", node.id.0))
@@ -263,11 +297,16 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
 
     let select_projection = |suffix: &str, combined_col: &str| {
         let (first_node, _) = projections[0];
+        let first_bias = biases.first().map(|(node, _)| node.id.0);
+        let bias_init = first_bias
+            .map(|id| format!("    const float* bias_ptr{suffix} = bias_{id};\n"))
+            .unwrap_or_default();
         let mut source = format!(
             "    uint32_t local_col{suffix} = {combined_col};\n\
     uint32_t local_n{suffix} = {n0};\n\
     const __nv_bfloat16* weight_ptr{suffix} = weight_{first_id};\n\
-    float* output_ptr{suffix} = output_0;\n",
+    float* output_ptr{suffix} = output_0;\n\
+{bias_init}",
             n0 = n_names[0],
             first_id = first_node.id.0,
         );
@@ -278,18 +317,30 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
         local_col{suffix} = {combined_col} - ({prefix});\n\
         local_n{suffix} = {n_name};\n\
         weight_ptr{suffix} = weight_{node_id};\n\
-        output_ptr{suffix} = output_{index};\n\
-    }}\n",
+        output_ptr{suffix} = output_{index};\n",
                 n_name = n_names[index],
                 node_id = node.id.0,
             ));
+            if let Some((bias_node, _)) = biases.get(index) {
+                source.push_str(&format!(
+                    "        bias_ptr{suffix} = bias_{};\n",
+                    bias_node.id.0
+                ));
+            }
+            source.push_str("    }\n");
             prefix = format!("{prefix} + {}", n_names[index]);
         }
         source
     };
 
-    let signature =
-        format!("const float* input_0{output_args}{weight_args}, uint32_t m, uint32_t k{n_args}");
+    let signature = format!(
+        "const float* input_0{output_args}{weight_args}{bias_args}, uint32_t m, uint32_t k{n_args}"
+    );
+    let gemv_value = if biased {
+        "acc + bias_ptr[local_col]"
+    } else {
+        "acc"
+    };
     let gemv_select = select_projection("", "combined_col");
     let gemv = format!(
         "__global__ void {kernel_name}_gemv({signature}) {{
@@ -328,7 +379,7 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
         acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
     }}
     if (active && lane == 0) {{
-        output_ptr[row * local_n + local_col] = acc;
+        output_ptr[row * local_n + local_col] = {gemv_value};
     }}
 }}\n",
         warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
@@ -338,6 +389,26 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
     let emit_tiled = |name: &str| {
         let select0 = select_projection("0", "combined_col0");
         let select1 = select_projection("1", "combined_col1");
+        let value00 = if biased {
+            "acc00 + bias_ptr0[local_col0]"
+        } else {
+            "acc00"
+        };
+        let value01 = if biased {
+            "acc01 + bias_ptr1[local_col1]"
+        } else {
+            "acc01"
+        };
+        let value10 = if biased {
+            "acc10 + bias_ptr0[local_col0]"
+        } else {
+            "acc10"
+        };
+        let value11 = if biased {
+            "acc11 + bias_ptr1[local_col1]"
+        } else {
+            "acc11"
+        };
         format!(
             "__global__ void {name}({signature}) {{
     constexpr uint32_t OUT_TILE = {out_tile}u;
@@ -395,13 +466,13 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
         __syncthreads();
     }}
     if (row0 < m && combined_col0 < total_n)
-        output_ptr0[row0 * local_n0 + local_col0] = acc00;
+        output_ptr0[row0 * local_n0 + local_col0] = {value00};
     if (row0 < m && combined_col1 < total_n)
-        output_ptr1[row0 * local_n1 + local_col1] = acc01;
+        output_ptr1[row0 * local_n1 + local_col1] = {value01};
     if (row1 < m && combined_col0 < total_n)
-        output_ptr0[row1 * local_n0 + local_col0] = acc10;
+        output_ptr0[row1 * local_n0 + local_col0] = {value10};
     if (row1 < m && combined_col1 < total_n)
-        output_ptr1[row1 * local_n1 + local_col1] = acc11;
+        output_ptr1[row1 * local_n1 + local_col1] = {value11};
 }}\n",
             out_tile = BF16_GEMM_OUTPUT_TILE,
             threads = BF16_GEMM_THREADS_AXIS,
@@ -1483,6 +1554,39 @@ mod tests {
         assert!(kernel.contains("weight_ptr = weight_2"));
         assert!(kernel.contains("output_ptr = output_2"));
         assert!(kernel.contains("output_ptr0[row0 * local_n0 + local_col0] = acc00"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+    }
+
+    #[test]
+    fn emit_bf16_qkv_with_three_learned_biases() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2), TensorId(4), TensorId(6)],
+            nodes: vec![
+                bf16_matmul_node(0, 0, 1, 320, 320),
+                bias_node(1, 1, 2, 320),
+                bf16_matmul_node(2, 0, 3, 160, 320),
+                bias_node(3, 3, 4, 160),
+                bf16_matmul_node(4, 0, 5, 160, 320),
+                bias_node(5, 5, 6, 160),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes.len(), 6);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains("const __nv_bfloat16* weight_0"));
+        assert!(kernel.contains("const __nv_bfloat16* weight_2"));
+        assert!(kernel.contains("const __nv_bfloat16* weight_4"));
+        assert!(kernel.contains("const float* bias_1"));
+        assert!(kernel.contains("const float* bias_3"));
+        assert!(kernel.contains("const float* bias_5"));
+        assert!(kernel.contains("bias_ptr = bias_5"));
+        assert!(
+            kernel.contains("output_ptr[row * local_n + local_col] = acc + bias_ptr[local_col]")
+        );
+        assert!(kernel
+            .contains("output_ptr1[row1 * local_n1 + local_col1] = acc11 + bias_ptr1[local_col1]"));
         assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
     }
 

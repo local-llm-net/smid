@@ -176,9 +176,11 @@ correctly, **verified against live code** (not just docs):
   multi-output launch. The kernel treats the three widths as one logical
   output axis while retaining separate allocations, has decode-GEMV and
   tiled-prefill variants, and removes two launches per layer (64 per token for
-  a 32-layer model). Biased Qwen-family projections retain the separately
-  validated MatMul→Bias path rather than being misreported as shared-QKV
-  fusion. Across 28 Qwen2.5-7B layers, the four pointwise
+  a 32-layer model). The same exact multi-output ABI now carries three learned
+  column-bias resources: the fusion planner coalesces Qwen's three adjacent
+  MatMul→Bias groups into one six-node launch, preserving all bias values while
+  removing two launches per layer relative to the already-fused bias baseline.
+  Across 28 Qwen2.5-7B layers, the four pointwise
   epilogues remove 112 launches and 10,092,544 bytes (9.63 MiB) of intermediate
   write/read traffic per generated token when fusion is validated and enabled.
   The opt-in

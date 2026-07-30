@@ -592,6 +592,48 @@ pub struct FusionPlanStats {
     pub matmul_bias_groups: usize,
 }
 
+fn executable_parallel_projection_ids(
+    module: &IrModule,
+    group: &smid_codegen_cuda::fusion::FusionGroup,
+) -> Option<[NodeId; 3]> {
+    if group.inputs.len() != 1 || group.outputs.len() != 3 {
+        return None;
+    }
+    let biased = group.nodes.len() == 6;
+    let ids = match group.nodes.len() {
+        3 => [group.nodes[0], group.nodes[1], group.nodes[2]],
+        6 => [group.nodes[0], group.nodes[2], group.nodes[4]],
+        _ => return None,
+    };
+    for (index, node_id) in ids.iter().enumerate() {
+        let node = module.nodes.iter().find(|node| node.id == *node_id)?;
+        let Op::MatMul(matmul) = &node.op else {
+            return None;
+        };
+        if !matmul.b_is_weight || node.inputs != group.inputs {
+            return None;
+        }
+        if biased {
+            let bias_node = module
+                .nodes
+                .iter()
+                .find(|candidate| candidate.id == group.nodes[index * 2 + 1])?;
+            let Op::BiasAdd(bias) = &bias_node.op else {
+                return None;
+            };
+            if bias.dim != matmul.n
+                || node.outputs != bias_node.inputs
+                || bias_node.outputs.as_slice() != [group.outputs[index]]
+            {
+                return None;
+            }
+        } else if node.outputs.as_slice() != [group.outputs[index]] {
+            return None;
+        }
+    }
+    Some(ids)
+}
+
 fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanStats {
     let mut stats = FusionPlanStats {
         multi_node_groups: index.multi_node_heads.len(),
@@ -600,17 +642,7 @@ fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanSt
         matmul_bias_groups: 0,
     };
     for group in &index.groups {
-        if group.nodes.len() == 3
-            && group.inputs.len() == 1
-            && group.outputs.len() == 3
-            && group.nodes.iter().all(|node_id| {
-                module.nodes.iter().any(|node| {
-                    node.id == *node_id
-                        && matches!(&node.op, Op::MatMul(matmul) if matmul.b_is_weight)
-                        && node.inputs == group.inputs
-                })
-            })
-        {
+        if executable_parallel_projection_ids(module, group).is_some() {
             stats.parallel_matmul_groups += 1;
             continue;
         }
@@ -1460,13 +1492,15 @@ impl Engine {
                     node.id == group.nodes[1]
                         && matches!(&node.op, Op::Elementwise(_) | Op::BiasAdd(_))
                 });
-            let has_parallel_bf16_projections = group.nodes.len() == 3
-                && group.nodes.iter().all(|node_id| {
-                    bf16_node_ids.contains(node_id)
-                        && module
-                            .nodes
-                            .iter()
-                            .any(|node| node.id == *node_id && matches!(node.op, Op::MatMul(_)))
+            let has_parallel_bf16_projections = executable_parallel_projection_ids(module, group)
+                .is_some_and(|projection_ids| {
+                    projection_ids.iter().all(|node_id| {
+                        bf16_node_ids.contains(node_id)
+                            && module
+                                .nodes
+                                .iter()
+                                .any(|node| node.id == *node_id && matches!(node.op, Op::MatMul(_)))
+                    })
                 });
             if bf16_node_ids.contains(&head)
                 && (has_pointwise_tail || has_parallel_bf16_projections)
@@ -1868,7 +1902,7 @@ impl Engine {
         dev_act: bool,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
-        if group.nodes.len() == 3 {
+        if matches!(group.nodes.len(), 3 | 6) {
             return self.exec_parallel_bf16_matmuls_dev(group, tensors, dev_act);
         }
         // Otherwise only the 2-node MatMul -> pointwise-epilogue shapes.
@@ -2172,23 +2206,58 @@ impl Engine {
         dev_act: bool,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
-        if group.nodes.len() != 3 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+        let biased = group.nodes.len() == 6;
+        if (!biased && group.nodes.len() != 3)
+            || group.inputs.len() != 1
+            || group.outputs.len() != 3
+        {
             return Ok(None);
         }
         let Some(dev) = self._cuda_dev.as_ref() else {
             return Ok(None);
         };
+        let projection_ids = if biased {
+            group.nodes.iter().step_by(2).copied().collect::<Vec<_>>()
+        } else {
+            group.nodes.clone()
+        };
+        let bias_ids = if biased {
+            group
+                .nodes
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .copied()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut projections = Vec::with_capacity(3);
-        for (index, node_id) in group.nodes.iter().enumerate() {
+        for (index, node_id) in projection_ids.iter().enumerate() {
             let Some(node) = self.module.nodes.iter().find(|node| node.id == *node_id) else {
                 return Ok(None);
             };
             let Op::MatMul(matmul) = &node.op else {
                 return Ok(None);
             };
+            let output_matches = if biased {
+                let Some(bias_node) = self
+                    .module
+                    .nodes
+                    .iter()
+                    .find(|candidate| candidate.id == bias_ids[index])
+                else {
+                    return Ok(None);
+                };
+                matches!(&bias_node.op, Op::BiasAdd(bias) if bias.dim == matmul.n)
+                    && node.outputs.as_slice() == bias_node.inputs.as_slice()
+                    && bias_node.outputs.as_slice() == [group.outputs[index]]
+            } else {
+                node.outputs.as_slice() == [group.outputs[index]]
+            };
             if !matmul.b_is_weight
                 || node.inputs.as_slice() != group.inputs.as_slice()
-                || node.outputs.as_slice() != [group.outputs[index]]
+                || !output_matches
             {
                 return Ok(None);
             }
@@ -2223,6 +2292,20 @@ impl Engine {
         let Some(weight2) = self.device_weights_bf16.get(&projections[2].0.id) else {
             return Ok(None);
         };
+        let biases = if biased {
+            let Some(bias0) = self.device_bias.get(&bias_ids[0]) else {
+                return Ok(None);
+            };
+            let Some(bias1) = self.device_bias.get(&bias_ids[1]) else {
+                return Ok(None);
+            };
+            let Some(bias2) = self.device_bias.get(&bias_ids[2]) else {
+                return Ok(None);
+            };
+            Some((bias0, bias1, bias2))
+        } else {
+            None
+        };
         let gemv = use_bf16_gemv(m, false);
         let symbol = if gemv {
             format!("smid_fused_{}_gemv", projections[0].0.id.0)
@@ -2249,23 +2332,46 @@ impl Engine {
         };
         use cudarc::driver::LaunchAsync;
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    a_dev.as_ref(),
-                    &mut out0,
-                    &mut out1,
-                    &mut out2,
-                    weight0,
-                    weight1,
-                    weight2,
-                    m as u32,
-                    k as u32,
-                    n0 as u32,
-                    n1 as u32,
-                    n2 as u32,
-                ),
-            )?;
+            if let Some((bias0, bias1, bias2)) = biases {
+                func.launch(
+                    cfg,
+                    (
+                        a_dev.as_ref(),
+                        &mut out0,
+                        &mut out1,
+                        &mut out2,
+                        weight0,
+                        weight1,
+                        weight2,
+                        bias0,
+                        bias1,
+                        bias2,
+                        m as u32,
+                        k as u32,
+                        n0 as u32,
+                        n1 as u32,
+                        n2 as u32,
+                    ),
+                )?;
+            } else {
+                func.launch(
+                    cfg,
+                    (
+                        a_dev.as_ref(),
+                        &mut out0,
+                        &mut out1,
+                        &mut out2,
+                        weight0,
+                        weight1,
+                        weight2,
+                        m as u32,
+                        k as u32,
+                        n0 as u32,
+                        n1 as u32,
+                        n2 as u32,
+                    ),
+                )?;
+            }
         }
         tracing::trace!(
             "fused parallel BF16 projections: head={:?} m={} widths=[{},{},{}] k={}",
@@ -2280,6 +2386,10 @@ impl Engine {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.fused_parallel_matmul_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if biased {
+            self.fused_bias_launches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let outputs = [
             self.finish_dev_matmul(dev, out0, dev_act)?,
             self.finish_dev_matmul(dev, out1, dev_act)?,
@@ -3112,16 +3222,18 @@ impl Engine {
                     node.id == group.nodes[1]
                         && matches!(&node.op, Op::Elementwise(_) | Op::BiasAdd(_))
                 });
-            let bf16_parallel = group.nodes.len() == 3
-                && group.nodes.iter().all(|node_id| {
-                    module.nodes.iter().any(|node| {
-                        node.id == *node_id
-                            && matches!(
-                                &node.op,
-                                Op::MatMul(matmul)
-                                    if matmul.b_is_weight
-                                        && matmul.b_dtype == smid_ir::ops::DType::Bf16
-                            )
+            let bf16_parallel =
+                executable_parallel_projection_ids(module, group).is_some_and(|projection_ids| {
+                    projection_ids.iter().all(|node_id| {
+                        module.nodes.iter().any(|node| {
+                            node.id == *node_id
+                                && matches!(
+                                    &node.op,
+                                    Op::MatMul(matmul)
+                                        if matmul.b_is_weight
+                                            && matmul.b_dtype == smid_ir::ops::DType::Bf16
+                                )
+                        })
                     })
                 });
             if bf16_pointwise || bf16_parallel {
@@ -7286,6 +7398,58 @@ mod tests {
             ],
         };
         let index = build_fusion_index(&module);
+        assert_eq!(
+            summarize_fusion_plan(&module, &index),
+            FusionPlanStats {
+                multi_node_groups: 1,
+                parallel_matmul_groups: 1,
+                matmul_elementwise_groups: 0,
+                matmul_bias_groups: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn fusion_plan_counts_executable_parallel_qkv_with_bias() {
+        let projection = |id: u32, input: u32, output: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n: 32,
+                k: 32,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let bias = |id: u32, input: u32, output: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(smid_ir::ops::BiasAdd {
+                dim: 32,
+                bias_name: name.into(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2), TensorId(4), TensorId(6)],
+            nodes: vec![
+                projection(0, 0, 1, "q.weight"),
+                bias(1, 1, 2, "q.bias"),
+                projection(2, 0, 3, "k.weight"),
+                bias(3, 3, 4, "k.bias"),
+                projection(4, 0, 5, "v.weight"),
+                bias(5, 5, 6, "v.bias"),
+            ],
+        };
+        let index = build_fusion_index(&module);
+        assert_eq!(index.groups.len(), 1);
+        assert_eq!(index.groups[0].nodes.len(), 6);
         assert_eq!(
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {

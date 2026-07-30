@@ -69,6 +69,38 @@ fn e2e_pipeline_smoke() {
         fused_qkv_projections, config.num_layers as usize,
         "every unbiased real Llama layer must expose one shared Q/K/V projection group"
     );
+    let mut qwen_config = config.clone();
+    qwen_config.architecture = Architecture::Qwen;
+    qwen_config.attention_bias = true;
+    let qwen_module = build_model_ir(&qwen_config, &[]).unwrap();
+    let qwen_groups = fuse_module(&qwen_module);
+    let fused_biased_qkv = qwen_groups
+        .iter()
+        .filter(|group| {
+            if group.nodes.len() != 6 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+                return false;
+            }
+            let names = group
+                .nodes
+                .iter()
+                .filter_map(|node_id| match &qwen_module.nodes[node_id.0 as usize].op {
+                    Op::MatMul(matmul) => matmul.weight_name.as_deref(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            names.len() == 3
+                && names[0].ends_with("self_attn.q_proj.weight")
+                && names[1].ends_with("self_attn.k_proj.weight")
+                && names[2].ends_with("self_attn.v_proj.weight")
+                && group.nodes.iter().skip(1).step_by(2).all(|node_id| {
+                    matches!(qwen_module.nodes[node_id.0 as usize].op, Op::BiasAdd(_))
+                })
+        })
+        .count();
+    assert_eq!(
+        fused_biased_qkv, qwen_config.num_layers as usize,
+        "every biased real Qwen layer must expose one shared Q/K/V+Bias group"
+    );
     let fused_gate_activations = groups
         .iter()
         .filter(|group| {

@@ -801,6 +801,74 @@ impl KernelCase {
         }
     }
 
+    /// Learned-bias Q/K/V variant used by Qwen-family attention. Packed
+    /// resources are `[WQ, WK, WV, BQ, BK, BV]`; all three biased projections
+    /// feed the observable downstream sum.
+    pub fn fused_qkv_bias_bf16w(m: usize, n: usize, k: usize, seed: u64) -> Self {
+        let mut case = Self::fused_qkv_bf16w(m, n, k, seed);
+        let mut rng = fastrand::Rng::with_seed(seed ^ 0xB1A5_0A7A);
+        let biases: Vec<f32> = (0..3 * n).map(|_| (rng.f32() - 0.5) * 0.25).collect();
+        let weights = bytes_to_f32_vec(&case.weight_bytes);
+        let mut packed = weights;
+        packed.extend_from_slice(&biases);
+        let projection = |id: u32, input: u32, output: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let bias = |id: u32, input: u32, output: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(BiasAdd {
+                dim: n as u32,
+                bias_name: name.into(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        case.module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(9)],
+            nodes: vec![
+                projection(0, 0, 1, "WQ"),
+                bias(1, 1, 2, "BQ"),
+                projection(2, 0, 3, "WK"),
+                bias(3, 3, 4, "BK"),
+                projection(4, 0, 5, "WV"),
+                bias(5, 5, 6, "BV"),
+                Node {
+                    id: NodeId(6),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Add,
+                    }),
+                    inputs: vec![TensorId(2), TensorId(4)],
+                    outputs: vec![TensorId(7)],
+                },
+                Node {
+                    id: NodeId(7),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Add,
+                    }),
+                    inputs: vec![TensorId(7), TensorId(6)],
+                    outputs: vec![TensorId(9)],
+                },
+            ],
+        };
+        case.name = format!("fused-qkv-bias-bf16w-{m}x{n}x{k}-seed{seed}");
+        case.op_kind = "FusedQkvBiasBf16W".into();
+        case.weight_bytes = f32_slice_to_bytes(&packed);
+        case
+    }
+
     /// Production BF16-WMMA MatMul→Bias epilogue used by Qwen Q/K/V
     /// projections. `weight_bytes` packs W followed by B; the L1 runner splits
     /// those deterministic resources into the module's `"W"` and `"B"`
@@ -1402,6 +1470,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulAddBf16W"
             | "FusedMatmulBiasBf16W"
             | "FusedQkvBf16W"
+            | "FusedQkvBiasBf16W"
     );
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
@@ -1417,6 +1486,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulAddBf16W"
             | "FusedMatmulBiasBf16W"
             | "FusedQkvBf16W"
+            | "FusedQkvBiasBf16W"
     );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
@@ -1458,23 +1528,53 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         (packed_weights.clone(), None)
     };
     let mut case_weights = HashMap::from([(case.weight_name.clone(), weights.clone())]);
-    if case.op_kind == "FusedQkvBf16W" {
+    if matches!(case.op_kind.as_str(), "FusedQkvBf16W" | "FusedQkvBiasBf16W") {
         let weight_len = (case.shape[1] as usize)
             .checked_mul(case.shape[2] as usize)
             .context("fused Q/K/V L1 weight size overflow")?;
+        let projection_values = 3usize
+            .checked_mul(weight_len)
+            .context("fused Q/K/V packed projection size overflow")?;
+        let bias_values = if case.op_kind == "FusedQkvBiasBf16W" {
+            3usize
+                .checked_mul(case.shape[1] as usize)
+                .context("fused Q/K/V packed bias size overflow")?
+        } else {
+            0
+        };
         anyhow::ensure!(
-            packed_weights.len() == 3 * weight_len,
-            "{} packed {} values, expected three {}-value projections",
+            packed_weights.len() == projection_values + bias_values,
+            "{} packed {} values, expected {} projection + {} bias values",
             case.name,
             packed_weights.len(),
-            weight_len
+            projection_values,
+            bias_values
         );
         case_weights.insert("WQ".into(), packed_weights[..weight_len].to_vec());
         case_weights.insert(
             "WK".into(),
             packed_weights[weight_len..2 * weight_len].to_vec(),
         );
-        case_weights.insert("WV".into(), packed_weights[2 * weight_len..].to_vec());
+        case_weights.insert(
+            "WV".into(),
+            packed_weights[2 * weight_len..projection_values].to_vec(),
+        );
+        if bias_values != 0 {
+            let bias_len = case.shape[1] as usize;
+            case_weights.insert(
+                "BQ".into(),
+                packed_weights[projection_values..projection_values + bias_len].to_vec(),
+            );
+            case_weights.insert(
+                "BK".into(),
+                packed_weights[projection_values + bias_len..projection_values + 2 * bias_len]
+                    .to_vec(),
+            );
+            case_weights.insert(
+                "BV".into(),
+                packed_weights[projection_values + 2 * bias_len..].to_vec(),
+            );
+        }
     }
     if let Some(bias) = &bias_weights {
         case_weights.insert("B".into(), bias.clone());
@@ -1552,23 +1652,30 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             missing
         );
         if is_bf16_case {
-            let bf16_nodes = if case.op_kind == "FusedQkvBf16W" {
-                &case.module.nodes[..3]
-            } else {
-                &case.module.nodes[..1]
-            };
-            for node in bf16_nodes {
+            let bf16_node_ids =
+                if matches!(case.op_kind.as_str(), "FusedQkvBf16W" | "FusedQkvBiasBf16W") {
+                    case.module
+                        .nodes
+                        .iter()
+                        .filter(|node| matches!(node.op, Op::MatMul(_)))
+                        .take(3)
+                        .map(|node| node.id)
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![case.module.nodes[0].id]
+                };
+            for node_id in bf16_node_ids {
                 anyhow::ensure!(
-                    engine.has_bf16_device_weight(node.id),
+                    engine.has_bf16_device_weight(node_id),
                     "L1 strict mode: {} has no bf16 device weight for node {:?}",
                     case.name,
-                    node.id
+                    node_id
                 );
                 anyhow::ensure!(
-                    engine.has_gemv_kernel(node.id),
+                    engine.has_gemv_kernel(node_id),
                     "L1 strict mode: {} has no BF16 warp-GEMV kernel for node {:?}",
                     case.name,
-                    node.id
+                    node_id
                 );
             }
             if is_bf16_tensorcore {
@@ -1712,7 +1819,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.name
         );
     }
-    if strict && case.op_kind == "FusedQkvBf16W" {
+    if strict && matches!(case.op_kind.as_str(), "FusedQkvBf16W" | "FusedQkvBiasBf16W") {
         anyhow::ensure!(
             engine.fused_parallel_matmul_launch_count() > 0,
             "L1 strict mode: {} registered shared Q/K/V but never launched it",
@@ -1722,7 +1829,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict
         && matches!(
             case.op_kind.as_str(),
-            "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W"
+            "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W" | "FusedQkvBiasBf16W"
         )
     {
         anyhow::ensure!(
@@ -1857,15 +1964,28 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 .map(|(value, residual)| value + residual)
                 .collect()
         }
-        "FusedQkvBf16W" => {
+        "FusedQkvBf16W" | "FusedQkvBiasBf16W" => {
             let m = case.shape[0] as usize;
             let n = case.shape[1] as usize;
             let k = case.shape[2] as usize;
             let weight_len = n * k;
+            let projection_values = 3 * weight_len;
             let a = bytes_to_f32_vec(&case.input_bytes);
             let mut output = vec![0.0f32; m * n];
-            for projection in packed_weights.chunks_exact(weight_len) {
-                let projected = reference::matmul_xwt_bf16w_f32(&a, projection, m, n, k);
+            for (index, projection) in packed_weights[..projection_values]
+                .chunks_exact(weight_len)
+                .enumerate()
+            {
+                let mut projected = reference::matmul_xwt_bf16w_f32(&a, projection, m, n, k);
+                if case.op_kind == "FusedQkvBiasBf16W" {
+                    let bias_start = projection_values + index * n;
+                    let bias = &packed_weights[bias_start..bias_start + n];
+                    for row in projected.chunks_exact_mut(n) {
+                        for (value, bias) in row.iter_mut().zip(bias) {
+                            *value += bias;
+                        }
+                    }
+                }
                 for (sum, value) in output.iter_mut().zip(projected) {
                     *sum += value;
                 }
@@ -2341,10 +2461,12 @@ mod tests {
             KernelCase::fused_matmul_add_bf16w(16, 320, 320, 82),
             KernelCase::fused_qkv_bf16w(1, 320, 320, 83),
             KernelCase::fused_qkv_bf16w(16, 320, 320, 84),
+            KernelCase::fused_qkv_bias_bf16w(1, 320, 320, 85),
+            KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 31);
-        assert_eq!(report.passed, 31);
+        assert_eq!(report.total, 33);
+        assert_eq!(report.passed, 33);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
