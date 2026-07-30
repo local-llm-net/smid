@@ -2152,9 +2152,12 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Distinct per-step K/V rows make failure to preserve old rows
         // observable in the final reference comparison.
         KernelCase::attention_gqa(4, 2, 8, 20, 16),
+        // Standard split-half Q/K RoPE folded into attention and K-cache
+        // persistence. Four steps make incorrect cached rotation observable.
+        KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 40),
         // True multi-request decode — distinct rows and independent caches
-        // exercise the packed metadata ABI, the one-launch batched K/V
-        // append, and the batched GQA attention kernel.
+        // exercise the packed metadata ABI and the batched GQA kernel's
+        // attention-owned K/V persistence.
         KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 23),
         // Ragged multi-request prefill — unequal request spans share one
         // model pass while retaining isolated causal KV histories.
@@ -3770,7 +3773,7 @@ struct RequiredFusionHealth {
     launch_field: &'static str,
 }
 
-const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 3] = [
+const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 4] = [
     RequiredFusionHealth {
         env_name: "SMID_REQUIRE_FUSED_MATMUL_ELEMENTWISE",
         label: "MatMul+Elementwise",
@@ -3788,6 +3791,12 @@ const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 3] = [
         label: "shared Q/K/V MatMul",
         plan_field: "parallel_matmul_groups",
         launch_field: "fused_parallel_matmul",
+    },
+    RequiredFusionHealth {
+        env_name: "SMID_REQUIRE_FUSED_ROPE_ATTENTION",
+        label: "RoPE+Attention",
+        plan_field: "rope_attention_groups",
+        launch_field: "fused_rope_attention",
     },
 ];
 
@@ -4372,7 +4381,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 36);
+        assert_eq!(cases.len(), 37);
         assert_eq!(
             cases
                 .iter()
@@ -4445,6 +4454,9 @@ mod onstart_tests {
             2
         );
         assert!(cases.iter().any(|case| case.op_kind == "BatchedAttention"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedRopeAttention"));
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "RaggedPrefillAttention"));
@@ -4969,43 +4981,43 @@ mod bench_config_tests {
     };
 
     fn fusion_health(
-        elementwise_groups: u64,
-        elementwise_launches: u64,
-        bias_groups: u64,
-        bias_launches: u64,
-        parallel_groups: u64,
-        parallel_launches: u64,
+        [(elementwise_groups, elementwise_launches), (bias_groups, bias_launches), (parallel_groups, parallel_launches), (rope_attention_groups, rope_attention_launches)]: [(u64, u64); 4],
     ) -> serde_json::Value {
         serde_json::json!({
             "fusion_plan": {
                 "matmul_elementwise_groups": elementwise_groups,
                 "matmul_bias_groups": bias_groups,
                 "parallel_matmul_groups": parallel_groups,
+                "rope_attention_groups": rope_attention_groups,
             },
             "cuda_launches": {
                 "fused_matmul_elementwise": elementwise_launches,
                 "fused_matmul_bias": bias_launches,
                 "fused_parallel_matmul": parallel_launches,
+                "fused_rope_attention": rope_attention_launches,
             },
         })
     }
 
     #[test]
     fn fusion_acceptance_requires_each_static_topology_and_counter_growth() {
-        let before = fusion_health(32, 0, 84, 7, 28, 2);
+        let before = fusion_health([(32, 0), (84, 7), (28, 2), (28, 3)]);
         let armed = arm_required_fusion_health(&before, &REQUIRED_FUSION_HEALTH).unwrap();
-        assert_eq!(armed.len(), 3);
+        assert_eq!(armed.len(), 4);
         assert_eq!(armed[0].initial_launches, 0);
         assert_eq!(armed[1].initial_launches, 7);
         assert_eq!(armed[2].initial_launches, 2);
+        assert_eq!(armed[3].initial_launches, 3);
 
-        let after = fusion_health(32, 96, 84, 259, 28, 30);
+        let after = fusion_health([(32, 96), (84, 259), (28, 30), (28, 31)]);
         validate_required_fusion_growth(&after, &armed).unwrap();
 
-        let stalled =
-            validate_required_fusion_growth(&fusion_health(32, 0, 84, 259, 28, 30), &armed)
-                .unwrap_err()
-                .to_string();
+        let stalled = validate_required_fusion_growth(
+            &fusion_health([(32, 0), (84, 259), (28, 30), (28, 31)]),
+            &armed,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(stalled.contains("did not advance"));
         assert!(stalled.contains("MatMul+Elementwise"));
         assert!(stalled.contains("before=0, after=0"));
@@ -5014,9 +5026,10 @@ mod bench_config_tests {
     #[test]
     fn fusion_acceptance_fails_closed_on_missing_or_zero_telemetry() {
         let bias = REQUIRED_FUSION_HEALTH[1];
-        let zero_groups = validate_fusion_health(&fusion_health(1, 0, 0, 0, 1, 0), bias)
-            .unwrap_err()
-            .to_string();
+        let zero_groups =
+            validate_fusion_health(&fusion_health([(1, 0), (0, 0), (1, 0), (1, 0)]), bias)
+                .unwrap_err()
+                .to_string();
         assert!(zero_groups.contains("no weighted MatMul+Bias fusion groups"));
 
         let missing_plan = validate_fusion_health(

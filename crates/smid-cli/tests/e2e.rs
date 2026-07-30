@@ -69,6 +69,25 @@ fn e2e_pipeline_smoke() {
         fused_qkv_projections, config.num_layers as usize,
         "every unbiased real Llama layer must expose one shared Q/K/V projection group"
     );
+    let fused_rope_attention = groups
+        .iter()
+        .filter(|group| {
+            group.nodes.len() == 3
+                && matches!(
+                    module.nodes[group.nodes[0].0 as usize].op,
+                    Op::RotaryPositionEmbedding(_)
+                )
+                && matches!(
+                    module.nodes[group.nodes[1].0 as usize].op,
+                    Op::RotaryPositionEmbedding(_)
+                )
+                && matches!(module.nodes[group.nodes[2].0 as usize].op, Op::Attention(_))
+        })
+        .count();
+    assert_eq!(
+        fused_rope_attention, config.num_layers as usize,
+        "every standard-RoPE Llama layer must expose one Q/K RoPE+attention group"
+    );
     let mut qwen_config = config.clone();
     qwen_config.architecture = Architecture::Qwen;
     qwen_config.attention_bias = true;
@@ -100,6 +119,28 @@ fn e2e_pipeline_smoke() {
     assert_eq!(
         fused_biased_qkv, qwen_config.num_layers as usize,
         "every biased real Qwen layer must expose one shared Q/K/V+Bias group"
+    );
+    let qwen_rope_attention = qwen_groups
+        .iter()
+        .filter(|group| {
+            group.nodes.len() == 3
+                && matches!(
+                    qwen_module.nodes[group.nodes[0].0 as usize].op,
+                    Op::RotaryPositionEmbedding(_)
+                )
+                && matches!(
+                    qwen_module.nodes[group.nodes[1].0 as usize].op,
+                    Op::RotaryPositionEmbedding(_)
+                )
+                && matches!(
+                    qwen_module.nodes[group.nodes[2].0 as usize].op,
+                    Op::Attention(_)
+                )
+        })
+        .count();
+    assert_eq!(
+        qwen_rope_attention, qwen_config.num_layers as usize,
+        "every standard-RoPE Qwen layer must expose one Q/K RoPE+attention group"
     );
     let fused_gate_activations = groups
         .iter()
@@ -203,6 +244,9 @@ fn e2e_pipeline_smoke() {
     let gpu_tmp = tempfile::tempdir().unwrap();
     let gpu_files = emit_gpu(&module, gpu_tmp.path()).expect("GPU codegen must succeed");
     assert!(!gpu_files.is_empty());
+    if let Ok(path) = std::env::var("SMID_TEST_CU_OUT") {
+        std::fs::copy(&gpu_files[0], path).expect("copy generated e2e CUDA source");
+    }
     for path in &gpu_files {
         assert!(
             path.exists(),

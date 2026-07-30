@@ -1251,6 +1251,159 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t use
     )
 }
 
+/// Emit standard split-half RoPE folded into device attention.
+///
+/// Q is rotated into shared memory, current K is rotated both when read for
+/// this invocation and when persisted to cache, and historical K is already
+/// cache-rotated. This removes both standalone RoPE launches without changing
+/// cache layout or requiring a grid-wide barrier.
+pub fn emit_standard_rope_attention_kernel(
+    q_rope: &RotaryPositionEmbedding,
+    a: &Attention,
+    name: &str,
+) -> String {
+    const BC: u32 = 16;
+    let softcap = if a.score_softcap > 0.0 {
+        format!("s = {0:e}f * tanhf(s / {0:e}f);", a.score_softcap)
+    } else {
+        String::new()
+    };
+    format!(
+        "__global__ void {name}(const float* Q_raw, const float* K_raw, const float* V_now,
+                  float* K_cache, float* V_cache, float* out,
+                  uint32_t num_rows, uint32_t seq_len, uint32_t past_len) {{
+    uint32_t q_row = blockIdx.y;
+    uint32_t q_head = blockIdx.x;
+    if (q_row >= num_rows) return;
+    uint32_t tid = threadIdx.x;
+    const uint32_t head_dim = {head_dim}u;
+    const uint32_t half = head_dim / 2u;
+    const uint32_t num_heads = {num_heads}u;
+    const uint32_t num_kv_heads = {num_kv_heads}u;
+    const uint32_t Bc = {Bc}u;
+    const uint32_t kv_stride = num_kv_heads * head_dim;
+    const uint32_t group = num_heads / (num_kv_heads > 0u ? num_kv_heads : 1u);
+    const uint32_t kv_h = q_head / group;
+    uint32_t position = past_len + q_row;
+
+    // One Q-head block per KV head rotates and persists current K/V.
+    if ((q_head % group) == 0u && tid < head_dim) {{
+        uint32_t pair = tid < half ? tid : tid - half;
+        uint32_t raw_base = (q_row * num_kv_heads + kv_h) * head_dim;
+        float k0 = K_raw[raw_base + pair];
+        float k1 = K_raw[raw_base + half + pair];
+        float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+        float angle = (float)position * freq;
+        float cs = cosf(angle);
+        float sn = sinf(angle);
+        float rotated = tid < half ? k0 * cs - k1 * sn : k1 * cs + k0 * sn;
+        uint32_t cache_idx =
+            ((past_len + q_row) * num_kv_heads + kv_h) * head_dim + tid;
+        K_cache[cache_idx] = rotated;
+        V_cache[cache_idx] = V_now[raw_base + tid];
+    }}
+
+    uint32_t allowed = past_len + q_row + 1u;
+    if (allowed > seq_len) allowed = seq_len;
+    uint32_t first = 0u;
+    if ({window_size}u > 0u && allowed > {window_size}u) first = allowed - {window_size}u;
+    const float score_scale = {score_scale:e}f;
+
+    __shared__ float q_tile[{head_dim}];
+    __shared__ float k_tile[{Bc} * {head_dim}];
+    __shared__ float v_tile[{Bc} * {head_dim}];
+    __shared__ float s_score[{Bc}];
+
+    // Rotate Q while loading it into the attention tile.
+    if (tid < head_dim) {{
+        uint32_t pair = tid < half ? tid : tid - half;
+        uint32_t raw_base = (q_row * num_heads + q_head) * head_dim;
+        float q0 = Q_raw[raw_base + pair];
+        float q1 = Q_raw[raw_base + half + pair];
+        float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+        float angle = (float)position * freq;
+        float cs = cosf(angle);
+        float sn = sinf(angle);
+        q_tile[tid] = tid < half ? q0 * cs - q1 * sn : q1 * cs + q0 * sn;
+    }}
+    __syncthreads();
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint32_t t0 = first; t0 < allowed; t0 += Bc) {{
+        uint32_t tile_end = t0 + Bc;
+        if (tile_end > allowed) tile_end = allowed;
+        uint32_t tile_n = tile_end - t0;
+
+        for (uint32_t i = tid; i < tile_n * head_dim; i += blockDim.x) {{
+            uint32_t t = i / head_dim;
+            uint32_t d = i % head_dim;
+            uint32_t absolute_row = t0 + t;
+            if (absolute_row < past_len) {{
+                uint32_t base = absolute_row * kv_stride + kv_h * head_dim + d;
+                k_tile[i] = K_cache[base];
+                v_tile[i] = V_cache[base];
+            }} else {{
+                uint32_t current_row = absolute_row - past_len;
+                uint32_t pair = d < half ? d : d - half;
+                uint32_t raw_base = (current_row * num_kv_heads + kv_h) * head_dim;
+                float k0 = K_raw[raw_base + pair];
+                float k1 = K_raw[raw_base + half + pair];
+                float freq =
+                    powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+                float angle = (float)(past_len + current_row) * freq;
+                float cs = cosf(angle);
+                float sn = sinf(angle);
+                k_tile[i] = d < half ? k0 * cs - k1 * sn : k1 * cs + k0 * sn;
+                v_tile[i] = V_now[raw_base + d];
+            }}
+        }}
+        __syncthreads();
+
+        for (uint32_t t = tid; t < tile_n; t += blockDim.x) {{
+            float s = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) {{
+                s += q_tile[d] * k_tile[t * head_dim + d];
+            }}
+            s *= score_scale;
+            {softcap}
+            s_score[t] = s;
+        }}
+        __syncthreads();
+
+        for (uint32_t t = 0; t < tile_n; ++t) {{
+            float s = s_score[t];
+            float m_new = fmaxf(m, s);
+            float alpha = expf(m - m_new);
+            float pt = expf(s - m_new);
+            l = l * alpha + pt;
+            if (tid < head_dim) {{
+                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+            }}
+            m = m_new;
+        }}
+        __syncthreads();
+    }}
+
+    if (tid < head_dim) {{
+        out[(q_row * num_heads + q_head) * head_dim + tid] =
+            (l > 0.0f) ? (acc / l) : 0.0f;
+    }}
+}}
+",
+        name = name,
+        head_dim = a.head_dim,
+        num_heads = a.num_heads,
+        num_kv_heads = a.num_kv_heads,
+        rope_theta = q_rope.rope_theta,
+        window_size = a.window_size,
+        score_scale = a.score_scale,
+        softcap = softcap,
+        Bc = BC,
+    )
+}
+
 /// Emit a flash-attention-style tiled CUDA kernel for `Op::Attention`.
 ///
 /// One thread block per (query row, Q head); launch with

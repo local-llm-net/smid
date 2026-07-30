@@ -186,6 +186,13 @@ correctly, **verified against live code** (not just docs):
   barrier is needed. This removes the two standalone K/V copies per layer for
   single-request decode/prefill (56 launches across Qwen2.5-7B's 28 layers)
   and the one packed append per layer for batched decode or ragged prefill.
+  Standard split-half RoPE is now also folded across the next boundary:
+  Q rotates while entering the attention tile, current K rotates once for
+  scoring plus cache persistence, and historical cache rows remain rotated.
+  This removes another two launches per layer for single-request
+  Llama/Mistral/Qwen graphs (56 across Qwen2.5-7B). Scaled RoPE and
+  multi-request position schedules deliberately retain the standalone path
+  until their factor/position metadata is carried by the fused ABI.
   Across 28 Qwen2.5-7B layers, the four pointwise
   epilogues remove 112 launches and 10,092,544 bytes (9.63 MiB) of intermediate
   write/read traffic per generated token when fusion is validated and enabled.

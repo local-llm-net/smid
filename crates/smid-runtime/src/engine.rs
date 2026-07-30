@@ -586,10 +586,23 @@ pub struct FusionPlanStats {
     pub multi_node_groups: usize,
     /// Three weighted MatMuls sharing one activation (Q/K/V).
     pub parallel_matmul_groups: usize,
+    /// Standard Q/K RoPE folded into attention.
+    pub rope_attention_groups: usize,
     /// Weighted MatMul followed by an elementwise epilogue.
     pub matmul_elementwise_groups: usize,
     /// Weighted MatMul followed by a learned BiasAdd epilogue.
     pub matmul_bias_groups: usize,
+}
+
+/// Per-invocation state needed by fused kernels whose behavior depends on
+/// sequence layout rather than only on their static fusion group.
+#[derive(Debug, Clone, Copy)]
+struct FusedExecContext {
+    dev_act: bool,
+    num_rows: usize,
+    position: u32,
+    position_stride: u32,
+    has_explicit_positions: bool,
 }
 
 fn executable_parallel_projection_ids(
@@ -634,14 +647,57 @@ fn executable_parallel_projection_ids(
     Some(ids)
 }
 
+fn executable_standard_rope_attention_ids(
+    module: &IrModule,
+    group: &smid_codegen_cuda::fusion::FusionGroup,
+) -> Option<[NodeId; 3]> {
+    if group.nodes.len() != 3 || group.inputs.len() != 3 || group.outputs.len() != 1 {
+        return None;
+    }
+    let q_node = module.nodes.iter().find(|node| node.id == group.nodes[0])?;
+    let k_node = module.nodes.iter().find(|node| node.id == group.nodes[1])?;
+    let attention_node = module.nodes.iter().find(|node| node.id == group.nodes[2])?;
+    let (
+        Op::RotaryPositionEmbedding(q_rope),
+        Op::RotaryPositionEmbedding(k_rope),
+        Op::Attention(attention),
+    ) = (&q_node.op, &k_node.op, &attention_node.op)
+    else {
+        return None;
+    };
+    if !matches!(q_rope.scaling, RopeScaling::None)
+        || !matches!(k_rope.scaling, RopeScaling::None)
+        || q_rope.head_dim != attention.head_dim
+        || k_rope.head_dim != attention.head_dim
+        || q_rope.num_heads != attention.num_heads
+        || k_rope.num_heads != attention.num_kv_heads
+        || q_rope.rope_theta != k_rope.rope_theta
+        || q_node.inputs.as_slice() != [group.inputs[0]]
+        || k_node.inputs.as_slice() != [group.inputs[1]]
+        || q_node.outputs.len() != 1
+        || k_node.outputs.len() != 1
+        || attention_node.inputs.as_slice()
+            != [q_node.outputs[0], k_node.outputs[0], group.inputs[2]]
+        || attention_node.outputs.as_slice() != group.outputs.as_slice()
+    {
+        return None;
+    }
+    Some([q_node.id, k_node.id, attention_node.id])
+}
+
 fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanStats {
     let mut stats = FusionPlanStats {
         multi_node_groups: index.multi_node_heads.len(),
         parallel_matmul_groups: 0,
+        rope_attention_groups: 0,
         matmul_elementwise_groups: 0,
         matmul_bias_groups: 0,
     };
     for group in &index.groups {
+        if executable_standard_rope_attention_ids(module, group).is_some() {
+            stats.rope_attention_groups += 1;
+            continue;
+        }
         if executable_parallel_projection_ids(module, group).is_some() {
             stats.parallel_matmul_groups += 1;
             continue;
@@ -840,6 +896,8 @@ pub struct Engine {
     batched_kvwrite_launches: std::sync::atomic::AtomicU64,
     /// Attention launches that also persisted current K/V rows.
     attention_kv_append_launches: std::sync::atomic::AtomicU64,
+    /// Standard Q/K RoPE plus attention fused launches.
+    fused_rope_attention_launches: std::sync::atomic::AtomicU64,
     /// Successful batched attention launches by this engine instance.
     batched_attention_launches: std::sync::atomic::AtomicU64,
 }
@@ -1676,6 +1734,7 @@ impl Engine {
             fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -1894,11 +1953,32 @@ impl Engine {
         &self,
         group: &smid_codegen_cuda::fusion::FusionGroup,
         tensors: &HashMap<TensorId, Activation>,
-        dev_act: bool,
+        kv_batch: &mut Option<KvBatchRef<'_>>,
+        context: FusedExecContext,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
+        if executable_standard_rope_attention_ids(&self.module, group).is_some() {
+            let Some(KvBatchRef::Single(cache)) = kv_batch.as_mut() else {
+                return Ok(None);
+            };
+            if cache.device.is_none() {
+                let Some(capacity_rows) = self.device_kv_capacity_rows else {
+                    return Ok(None);
+                };
+                cache.device = Some(DeviceKvCache {
+                    capacity_rows,
+                    ..DeviceKvCache::default()
+                });
+            }
+            return self.exec_standard_rope_attention_dev(
+                group,
+                tensors,
+                cache.device.as_mut().expect("initialized fused RoPE cache"),
+                context,
+            );
+        }
         if matches!(group.nodes.len(), 3 | 6) {
-            return self.exec_parallel_bf16_matmuls_dev(group, tensors, dev_act);
+            return self.exec_parallel_bf16_matmuls_dev(group, tensors, context.dev_act);
         }
         // Otherwise only the 2-node MatMul -> pointwise-epilogue shapes.
         if group.nodes.len() != 2 {
@@ -2185,7 +2265,7 @@ impl Engine {
         }
         self.fused_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let out = self.finish_dev_matmul(dev, out_dev, dev_act)?;
+        let out = self.finish_dev_matmul(dev, out_dev, context.dev_act)?;
         let mut outs = HashMap::new();
         outs.insert(epi_out, out);
         Ok(Some(outs))
@@ -2802,6 +2882,132 @@ impl Engine {
         self.finish_dev_matmul(dev, output, dev_act)
     }
 
+    /// Execute standard split-half Q/K RoPE and attention in one launch.
+    ///
+    /// Current Q/K are rotated while entering the attention tiles; rotated K
+    /// is persisted for future invocations by the same kernel.
+    fn exec_standard_rope_attention_dev(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        tensors: &HashMap<TensorId, Activation>,
+        device_kv: &mut DeviceKvCache,
+        context: FusedExecContext,
+    ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        use cudarc::driver::LaunchAsync;
+        let Some([_, _, attention_id]) =
+            executable_standard_rope_attention_ids(&self.module, group)
+        else {
+            return Ok(None);
+        };
+        let Some(attention_node) = self
+            .module
+            .nodes
+            .iter()
+            .find(|node| node.id == attention_id)
+        else {
+            return Ok(None);
+        };
+        let Op::Attention(attention) = &attention_node.op else {
+            return Ok(None);
+        };
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            return Ok(None);
+        };
+        let symbol = format!("smid_fused_{}", group.nodes[0].0);
+        let Some(func) = dev.get_func("smid_module", &symbol) else {
+            return Ok(None);
+        };
+        let Some(q) = tensors.get(&group.inputs[0]) else {
+            return Ok(None);
+        };
+        let Some(k) = tensors.get(&group.inputs[1]) else {
+            return Ok(None);
+        };
+        let Some(v) = tensors.get(&group.inputs[2]) else {
+            return Ok(None);
+        };
+        let q_row = attention.num_heads as usize * attention.head_dim as usize;
+        let kv_row = attention.num_kv_heads as usize * attention.head_dim as usize;
+        if q.len() != context.num_rows * q_row
+            || k.len() != context.num_rows * kv_row
+            || v.len() != context.num_rows * kv_row
+        {
+            return Ok(None);
+        }
+
+        let capacity_rows = device_kv.capacity_rows;
+        let past_len = device_kv
+            .layers
+            .get(&attention.cache_id)
+            .map(|layer| layer.step_count)
+            .unwrap_or(0);
+        if context.has_explicit_positions
+            || context.position != past_len
+            || (context.num_rows > 1 && context.position_stride != 1)
+        {
+            return Ok(None);
+        }
+        let seq_len = past_len
+            .checked_add(
+                u32::try_from(context.num_rows).context("fused RoPE row count exceeds u32")?,
+            )
+            .context("fused RoPE attention sequence length overflow")?;
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            device_kv.layers.entry(attention.cache_id)
+        {
+            entry.insert(allocate_device_layer_cache(
+                dev,
+                seq_len,
+                capacity_rows,
+                kv_row,
+            )?);
+        }
+        let layer = device_kv
+            .layers
+            .get_mut(&attention.cache_id)
+            .expect("fused RoPE attention layer initialized");
+        grow_device_layer_cache(dev, layer, seq_len, capacity_rows, kv_row)?;
+
+        let q_dev = q.device_arc(dev)?;
+        let k_dev = k.device_arc(dev)?;
+        let v_dev = v.device_arc(dev)?;
+        let mut output = unsafe { self.alloc_kernel_output(dev, context.num_rows * q_row)? };
+        let config = cudarc::driver::LaunchConfig {
+            grid_dim: (attention.num_heads, context.num_rows as u32, 1),
+            block_dim: (attention.head_dim, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let k_cache =
+            std::sync::Arc::get_mut(&mut layer.k).expect("fused RoPE K cache Arc must be unique");
+        let v_cache =
+            std::sync::Arc::get_mut(&mut layer.v).expect("fused RoPE V cache Arc must be unique");
+        unsafe {
+            func.launch(
+                config,
+                (
+                    q_dev.as_ref(),
+                    k_dev.as_ref(),
+                    v_dev.as_ref(),
+                    k_cache,
+                    v_cache,
+                    &mut output,
+                    context.num_rows as u32,
+                    seq_len,
+                    past_len,
+                ),
+            )?;
+        }
+        layer.step_count = seq_len;
+        self.fused_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.attention_kv_append_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_rope_attention_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let activation = self.finish_dev_matmul(dev, output, context.dev_act)?;
+        Ok(Some(HashMap::from([(group.outputs[0], activation)])))
+    }
+
     /// Device flash-attention with the device KV cache. The attention kernel
     /// reads current RoPE'd K/V rows directly and appends them to the
     /// geometrically grown per-layer cache in the same launch. `seq_len` is
@@ -2955,6 +3161,7 @@ impl Engine {
                 fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                 attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+                fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
             });
         };
@@ -3010,6 +3217,7 @@ impl Engine {
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
@@ -3043,6 +3251,7 @@ impl Engine {
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
@@ -3104,6 +3313,7 @@ impl Engine {
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
@@ -3147,6 +3357,7 @@ impl Engine {
                     fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
@@ -3260,6 +3471,7 @@ impl Engine {
             fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -3449,6 +3661,7 @@ impl Engine {
             fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -4327,7 +4540,18 @@ impl Engine {
                     .copied()
                     .expect("multi_node_heads entry has a group index");
                 let group = &fusion_index.groups[group_index];
-                if let Some(outs) = self.exec_fused_dev(group, &tensors, dev_act)? {
+                if let Some(outs) = self.exec_fused_dev(
+                    group,
+                    &tensors,
+                    &mut kv_batch,
+                    FusedExecContext {
+                        dev_act,
+                        num_rows: actual_m,
+                        position,
+                        position_stride,
+                        has_explicit_positions: row_positions.is_some(),
+                    },
+                )? {
                     // Materialise the group's external outputs.
                     let mut last_out = Activation::Host(Vec::new());
                     for &tid in &group.outputs {
@@ -5472,6 +5696,12 @@ impl Engine {
     /// Number of attention launches that also persisted current K/V rows.
     pub fn attention_kv_append_launch_count(&self) -> u64 {
         self.attention_kv_append_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of standard Q/K RoPE plus attention fused launches.
+    pub fn fused_rope_attention_launch_count(&self) -> u64 {
+        self.fused_rope_attention_launches
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -7231,6 +7461,7 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 parallel_matmul_groups: 0,
+                rope_attention_groups: 0,
                 matmul_elementwise_groups: 0,
                 matmul_bias_groups: 1,
             }
@@ -7274,6 +7505,7 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 parallel_matmul_groups: 0,
+                rope_attention_groups: 0,
                 matmul_elementwise_groups: 1,
                 matmul_bias_groups: 0,
             }
@@ -7312,6 +7544,7 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 parallel_matmul_groups: 1,
+                rope_attention_groups: 0,
                 matmul_elementwise_groups: 0,
                 matmul_bias_groups: 0,
             }
@@ -7364,6 +7597,7 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 parallel_matmul_groups: 1,
+                rope_attention_groups: 0,
                 matmul_elementwise_groups: 0,
                 matmul_bias_groups: 0,
             }
@@ -7407,6 +7641,7 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 parallel_matmul_groups: 0,
+                rope_attention_groups: 0,
                 matmul_elementwise_groups: 1,
                 matmul_bias_groups: 0,
             }
@@ -7454,6 +7689,7 @@ mod tests {
             FusionPlanStats {
                 multi_node_groups: 1,
                 parallel_matmul_groups: 0,
+                rope_attention_groups: 0,
                 matmul_elementwise_groups: 1,
                 matmul_bias_groups: 0,
             }

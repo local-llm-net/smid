@@ -68,7 +68,8 @@ pub fn fuse_module(module: &IrModule) -> Vec<FusionGroup> {
         groups.push(finalize_group(&current, module, &consumers));
     }
 
-    merge_parallel_bias_groups(groups, module)
+    let groups = merge_parallel_bias_groups(groups, module);
+    merge_standard_rope_attention_groups(groups, module)
 }
 
 /// Coalesce Q/K/V `MatMul -> BiasAdd` groups that share one activation.
@@ -126,6 +127,86 @@ fn merge_parallel_bias_groups(groups: Vec<FusionGroup>, module: &IrModule) -> Ve
                 index += 3;
                 continue;
             }
+        }
+        merged.push(groups[index].clone());
+        index += 1;
+    }
+    merged
+}
+
+/// Fuse the canonical `Q RoPE, K RoPE, Attention` tail for standard RoPE.
+///
+/// Attention can rotate Q/K while loading them, persist the rotated current K
+/// row, and read historical rotated K from cache. Keeping this as a post-pass
+/// preserves the greedy planner's simple producer/consumer rules while
+/// exposing one exact three-node launch boundary. Scaled RoPE variants retain
+/// their standalone kernels until the fused kernel carries their factor tables.
+fn merge_standard_rope_attention_groups(
+    groups: Vec<FusionGroup>,
+    module: &IrModule,
+) -> Vec<FusionGroup> {
+    let mut merged = Vec::with_capacity(groups.len());
+    let mut index = 0;
+    while index < groups.len() {
+        let candidate = groups.get(index..index + 3);
+        let topology = candidate.and_then(|triple| {
+            if triple.iter().any(|group| group.nodes.len() != 1) {
+                return None;
+            }
+            let q_node = module
+                .nodes
+                .iter()
+                .find(|node| node.id == triple[0].nodes[0])?;
+            let k_node = module
+                .nodes
+                .iter()
+                .find(|node| node.id == triple[1].nodes[0])?;
+            let attention_node = module
+                .nodes
+                .iter()
+                .find(|node| node.id == triple[2].nodes[0])?;
+            let (
+                Op::RotaryPositionEmbedding(q_rope),
+                Op::RotaryPositionEmbedding(k_rope),
+                Op::Attention(attention),
+            ) = (&q_node.op, &k_node.op, &attention_node.op)
+            else {
+                return None;
+            };
+            if !matches!(q_rope.scaling, smid_ir::ops::RopeScaling::None)
+                || !matches!(k_rope.scaling, smid_ir::ops::RopeScaling::None)
+                || q_rope.head_dim != attention.head_dim
+                || k_rope.head_dim != attention.head_dim
+                || q_rope.num_heads != attention.num_heads
+                || k_rope.num_heads != attention.num_kv_heads
+                || q_rope.rope_theta != k_rope.rope_theta
+                || q_node.inputs.len() != 1
+                || k_node.inputs.len() != 1
+                || q_node.outputs.len() != 1
+                || k_node.outputs.len() != 1
+                || attention_node.inputs.len() != 3
+                || attention_node.outputs.len() != 1
+                || attention_node.inputs[0] != q_node.outputs[0]
+                || attention_node.inputs[1] != k_node.outputs[0]
+            {
+                return None;
+            }
+            Some((
+                q_node.inputs[0],
+                k_node.inputs[0],
+                attention_node.inputs[2],
+                attention_node.outputs[0],
+            ))
+        });
+        if let (Some(triple), Some((q, k, v, output))) = (candidate, topology) {
+            merged.push(FusionGroup {
+                nodes: triple.iter().map(|group| group.nodes[0]).collect(),
+                inputs: vec![q, k, v],
+                outputs: vec![output],
+                has_matmul: false,
+            });
+            index += 3;
+            continue;
         }
         merged.push(groups[index].clone());
         index += 1;
@@ -383,7 +464,10 @@ mod tests {
     use super::*;
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
-        ops::{BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op},
+        ops::{
+            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op, RopeScaling,
+            RotaryPositionEmbedding,
+        },
     };
 
     fn matmul_node(id: u32, input: u32, output: u32) -> Node {
@@ -424,6 +508,53 @@ mod tests {
             inputs: vec![TensorId(input)],
             outputs: vec![TensorId(output)],
         }
+    }
+
+    #[test]
+    fn standard_qk_rope_and_attention_fuse() {
+        let rope = |id, input, output, heads| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim: 8,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 4096,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            nodes: vec![
+                rope(0, 0, 3, 4),
+                rope(1, 1, 4, 2),
+                Node {
+                    id: NodeId(2),
+                    op: Op::Attention(Attention {
+                        num_heads: 4,
+                        num_kv_heads: 2,
+                        head_dim: 8,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 8.0f32.sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(3), TensorId(4), TensorId(2)],
+                    outputs: vec![TensorId(5)],
+                },
+            ],
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2)],
+            outputs: vec![TensorId(5)],
+        };
+
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1), NodeId(2)]);
+        assert_eq!(
+            groups[0].inputs,
+            vec![TensorId(0), TensorId(1), TensorId(2)]
+        );
+        assert_eq!(groups[0].outputs, vec![TensorId(5)]);
     }
 
     fn bias_node(id: u32, input: u32, output: u32) -> Node {

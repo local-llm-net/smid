@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use smid_ir::{
     ir::{Node, NodeId, TensorId},
-    ops::{BiasAdd, DType, ElementwiseExpr, MatMul, Op},
+    ops::{BiasAdd, DType, ElementwiseExpr, MatMul, Op, RopeScaling},
 };
 
 use crate::{
@@ -24,6 +24,9 @@ use crate::{
 
 /// Emit a single fused CUDA kernel for a fusion group.
 pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMap) -> String {
+    if let Some(kernel) = emit_standard_rope_attention(group, nodes) {
+        return kernel;
+    }
     // Runtime bf16 projections keep weights in typed device buffers rather
     // than constant-folding them. Emit a matching fused ABI and, when the
     // projection is tile-aligned, preserve the production WMMA path with the
@@ -202,6 +205,45 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 
     out.push_str("}\n");
     out
+}
+
+fn emit_standard_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    if group.nodes.len() != 3 || group.inputs.len() != 3 || group.outputs.len() != 1 {
+        return None;
+    }
+    let q_node = nodes.iter().find(|node| node.id == group.nodes[0])?;
+    let k_node = nodes.iter().find(|node| node.id == group.nodes[1])?;
+    let attention_node = nodes.iter().find(|node| node.id == group.nodes[2])?;
+    let (
+        Op::RotaryPositionEmbedding(q_rope),
+        Op::RotaryPositionEmbedding(k_rope),
+        Op::Attention(attention),
+    ) = (&q_node.op, &k_node.op, &attention_node.op)
+    else {
+        return None;
+    };
+    if !matches!(q_rope.scaling, RopeScaling::None)
+        || !matches!(k_rope.scaling, RopeScaling::None)
+        || q_rope.head_dim != attention.head_dim
+        || k_rope.head_dim != attention.head_dim
+        || q_rope.num_heads != attention.num_heads
+        || k_rope.num_heads != attention.num_kv_heads
+        || q_rope.rope_theta != k_rope.rope_theta
+        || q_node.outputs.len() != 1
+        || k_node.outputs.len() != 1
+        || q_node.inputs.as_slice() != [group.inputs[0]]
+        || k_node.inputs.as_slice() != [group.inputs[1]]
+        || attention_node.inputs.as_slice()
+            != [q_node.outputs[0], k_node.outputs[0], group.inputs[2]]
+        || attention_node.outputs.as_slice() != group.outputs.as_slice()
+    {
+        return None;
+    }
+    Some(crate::kernels::emit_standard_rope_attention_kernel(
+        q_rope,
+        attention,
+        &format!("smid_fused_{}", q_node.id.0),
+    ))
 }
 
 /// Exact BF16-weight fusion for three projections sharing one activation.
@@ -1230,7 +1272,10 @@ mod tests {
     use crate::fusion::fuse_module;
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
-        ops::{BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op},
+        ops::{
+            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op, RopeScaling,
+            RotaryPositionEmbedding,
+        },
     };
 
     fn matmul_node(id: u32, input: u32, output: u32) -> Node {
@@ -1271,6 +1316,51 @@ mod tests {
             inputs: vec![TensorId(lhs), TensorId(rhs)],
             outputs: vec![TensorId(output)],
         }
+    }
+
+    #[test]
+    fn emit_standard_rope_attention_rotates_q_and_persists_rotated_k() {
+        let rope = |id, input, output, heads| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim: 8,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 4096,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            nodes: vec![
+                rope(0, 0, 3, 4),
+                rope(1, 1, 4, 2),
+                Node {
+                    id: NodeId(2),
+                    op: Op::Attention(Attention {
+                        num_heads: 4,
+                        num_kv_heads: 2,
+                        head_dim: 8,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 8.0f32.sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(3), TensorId(4), TensorId(2)],
+                    outputs: vec![TensorId(5)],
+                },
+            ],
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2)],
+            outputs: vec![TensorId(5)],
+        };
+        let groups = fuse_module(&module);
+        let source = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(source.contains("__global__ void smid_fused_0("));
+        assert!(source.contains("q_tile[tid] = tid < half"));
+        assert!(source.contains("K_cache[cache_idx] = rotated"));
+        assert!(source.contains("absolute_row < past_len"));
+        assert!(source.contains("K_raw[raw_base + half + pair]"));
     }
 
     fn add_node(id: u32, lhs: u32, rhs: u32, output: u32) -> Node {

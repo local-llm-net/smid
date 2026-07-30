@@ -15,7 +15,7 @@ use smid_ir::{
     ir::{Node, NodeId},
     ops::{
         Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, Reduce,
-        ReduceOp, RotaryPositionEmbedding, Softmax,
+        ReduceOp, RopeScaling, RotaryPositionEmbedding, Softmax,
     },
     IrModule, TensorId,
 };
@@ -1152,6 +1152,71 @@ impl KernelCase {
         Self::attention(num_heads, num_kv_heads, head_dim, num_steps, seed)
     }
 
+    /// Standard split-half Q/K RoPE folded into GQA attention.
+    ///
+    /// The GPU fused path rotates Q/K while loading attention tiles and
+    /// persists rotated K in the same launch. CPU fallback executes the
+    /// explicit three-node graph, giving the case an independent reference
+    /// path before paid silicon validation.
+    pub fn fused_rope_attention_gqa(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        let mut case = Self::attention(num_heads, num_kv_heads, head_dim, num_steps, seed);
+        case.name = format!(
+            "fused-rope-attention-gqa-{num_heads}h{num_kv_heads}kvh{head_dim}d-steps{num_steps}-seed{seed}"
+        );
+        case.op_kind = "FusedRopeAttention".into();
+        case.module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(3)],
+            outputs: vec![TensorId(6)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                        num_heads: num_heads as u32,
+                        head_dim: head_dim as u32,
+                        rope_theta: 10_000.0,
+                        max_position_embeddings: 4096,
+                        scaling: RopeScaling::None,
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(4)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                        num_heads: num_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        rope_theta: 10_000.0,
+                        max_position_embeddings: 4096,
+                        scaling: RopeScaling::None,
+                    }),
+                    inputs: vec![TensorId(2)],
+                    outputs: vec![TensorId(5)],
+                },
+                Node {
+                    id: NodeId(2),
+                    op: Op::Attention(Attention {
+                        num_heads: num_heads as u32,
+                        num_kv_heads: num_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: (head_dim as f32).sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
+                    outputs: vec![TensorId(6)],
+                },
+            ],
+        };
+        case
+    }
+
     /// Batched GQA decode with one independent KV cache per request.
     ///
     /// Distinct Q/K/V rows make pointer aliasing, incorrect request strides,
@@ -1471,6 +1536,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulBiasBf16W"
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
+            | "FusedRopeAttention"
     );
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
@@ -1710,7 +1776,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         // Attention builds a KV cache over `num_kv_steps` steps. The
         // engine appends K/V each call and attends over the full
         // history; the final step's output is what we compare.
-        "Attention" => {
+        "Attention" | "FusedRopeAttention" => {
             let steps = case.num_kv_steps.max(1);
             let mut cache = RequestKvCache::new();
             let mut last = Vec::new();
@@ -1730,7 +1796,12 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     case.module.inputs[3],
                     attention_history_row(base_v, step, -0.010),
                 );
-                last = engine.run_module_with_kv_cache(&step_inputs, case.position, &mut cache)?;
+                let position = if case.op_kind == "FusedRopeAttention" {
+                    case.position + step
+                } else {
+                    case.position
+                };
+                last = engine.run_module_with_kv_cache(&step_inputs, position, &mut cache)?;
             }
             last
         }
@@ -1909,13 +1980,23 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             batched_metadata_allocations
         );
     }
-    if strict && case.op_kind == "Attention" {
+    if strict && matches!(case.op_kind.as_str(), "Attention" | "FusedRopeAttention") {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(
             engine.attention_kv_append_launch_count() == expected_launches,
             "L1 strict mode: {} fused K/V persistence into attention {} times, expected {}",
             case.name,
             engine.attention_kv_append_launch_count(),
+            expected_launches
+        );
+    }
+    if strict && case.op_kind == "FusedRopeAttention" {
+        let expected_launches = u64::from(case.num_kv_steps.max(1));
+        anyhow::ensure!(
+            engine.fused_rope_attention_launch_count() == expected_launches,
+            "L1 strict mode: {} launched fused RoPE+attention {} times, expected {}",
+            case.name,
+            engine.fused_rope_attention_launch_count(),
             expected_launches
         );
     }
@@ -2142,7 +2223,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             }
             output
         }
-        "Attention" => {
+        "Attention" | "FusedRopeAttention" => {
             // shape = [num_heads, num_kv_heads, head_dim, num_steps]
             let num_heads = case.shape[0] as usize;
             let num_kv_heads = case.shape[1] as usize;
@@ -2161,11 +2242,19 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             for step in 0..steps.max(1) {
                 let step_k = attention_history_row(&k, step as u32, 0.015);
                 let step_v = attention_history_row(&v, step as u32, -0.010);
+                let (step_q, step_k) = if case.op_kind == "FusedRopeAttention" {
+                    (
+                        reference::rope_f32(&q, head_dim, step as u32, 10_000.0),
+                        reference::rope_f32(&step_k, head_dim, step as u32, 10_000.0),
+                    )
+                } else {
+                    (q.clone(), step_k)
+                };
                 last = reference::attention_step(
                     num_heads,
                     num_kv_heads,
                     head_dim,
-                    &q,
+                    &step_q,
                     &step_k,
                     &step_v,
                     &mut layer,
@@ -2392,12 +2481,13 @@ mod tests {
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
+            KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 5);
-        assert_eq!(report.passed, 5);
+        assert_eq!(report.total, 6);
+        assert_eq!(report.passed, 6);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -2471,6 +2561,7 @@ mod tests {
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
+            KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
             KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 74),
             KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 75),
@@ -2487,8 +2578,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 33);
-        assert_eq!(report.passed, 33);
+        assert_eq!(report.total, 34);
+        assert_eq!(report.passed, 34);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
