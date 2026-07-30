@@ -1217,6 +1217,110 @@ impl KernelCase {
         case
     }
 
+    /// Single-token BF16 Q/K/V projection, standard RoPE, KV persistence, and
+    /// GQA attention executed as one megakernel.
+    pub fn fused_decode_qkv_rope_attention(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        hidden_size: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        assert_eq!(num_heads % num_kv_heads, 0, "GQA heads must divide");
+        assert!(
+            head_dim * (num_heads / num_kv_heads) <= 1024,
+            "decode megakernel block exceeds CUDA thread limit"
+        );
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let input = (0..hidden_size)
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect::<Vec<_>>();
+        let q_width = num_heads * head_dim;
+        let kv_width = num_kv_heads * head_dim;
+        let mut packed_weights = Vec::with_capacity((q_width + 2 * kv_width) * hidden_size);
+        packed_weights.extend((0..q_width * hidden_size).map(|_| (rng.f32() - 0.5) * 0.125));
+        packed_weights.extend((0..kv_width * hidden_size).map(|_| (rng.f32() - 0.5) * 0.125));
+        packed_weights.extend((0..kv_width * hidden_size).map(|_| (rng.f32() - 0.5) * 0.125));
+        let projection = |id: u32, output: u32, width: usize, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n: width as u32,
+                k: hidden_size as u32,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(7)],
+            outputs: vec![TensorId(output)],
+        };
+        let rope = |id: u32, input: u32, output: u32, heads: usize| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads as u32,
+                head_dim: head_dim as u32,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 4096,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(7)],
+            outputs: vec![TensorId(6)],
+            nodes: vec![
+                projection(0, 1, q_width, "WQ"),
+                projection(1, 2, kv_width, "WK"),
+                projection(2, 3, kv_width, "WV"),
+                rope(3, 1, 4, num_heads),
+                rope(4, 2, 5, num_kv_heads),
+                Node {
+                    id: NodeId(5),
+                    op: Op::Attention(Attention {
+                        num_heads: num_heads as u32,
+                        num_kv_heads: num_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: (head_dim as f32).sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
+                    outputs: vec![TensorId(6)],
+                },
+            ],
+        };
+        Self {
+            name: format!(
+                "fused-decode-qkv-rope-attention-{num_heads}h{num_kv_heads}kvh{head_dim}d-hidden{hidden_size}-steps{num_steps}-seed{seed}"
+            ),
+            op_kind: "FusedDecodeQkvRopeAttention".into(),
+            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            shape: vec![
+                num_heads as u32,
+                num_kv_heads as u32,
+                head_dim as u32,
+                hidden_size as u32,
+                num_steps,
+            ],
+            dtypes: ["f32".into(), "bf16".into(), "f32".into()],
+            module,
+            input_bytes: f32_slice_to_bytes(&[0.0]),
+            weight_bytes: f32_slice_to_bytes(&packed_weights),
+            reference_weight_bytes: None,
+            atol: 2e-3,
+            rtol: 2e-2,
+            weight_name: "WQ".into(),
+            extra_input_bytes: vec![f32_slice_to_bytes(&input)],
+            position: 0,
+            num_kv_steps: num_steps,
+        }
+    }
+
     /// Batched GQA decode with one independent KV cache per request.
     ///
     /// Distinct Q/K/V rows make pointer aliasing, incorrect request strides,
@@ -1537,6 +1641,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
             | "FusedRopeAttention"
+            | "FusedDecodeQkvRopeAttention"
     );
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
@@ -1553,6 +1658,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulBiasBf16W"
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
+            | "FusedDecodeQkvRopeAttention"
     );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
@@ -1570,6 +1676,8 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     } else {
         None
     };
+    let _decode_megakernel = (case.op_kind == "FusedDecodeQkvRopeAttention")
+        .then(|| EnvOverride::set("SMID_FUSED_DECODE_MEGAKERNEL", "1"));
     let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
     let (weights, bias_weights) = if matches!(
         case.op_kind.as_str(),
@@ -1641,6 +1749,28 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 packed_weights[projection_values + 2 * bias_len..].to_vec(),
             );
         }
+    }
+    if case.op_kind == "FusedDecodeQkvRopeAttention" {
+        let num_heads = case.shape[0] as usize;
+        let num_kv_heads = case.shape[1] as usize;
+        let head_dim = case.shape[2] as usize;
+        let hidden_size = case.shape[3] as usize;
+        let q_values = num_heads * head_dim * hidden_size;
+        let kv_values = num_kv_heads * head_dim * hidden_size;
+        anyhow::ensure!(
+            packed_weights.len() == q_values + 2 * kv_values,
+            "{} packed {} values, expected {} Q + 2*{} KV values",
+            case.name,
+            packed_weights.len(),
+            q_values,
+            kv_values
+        );
+        case_weights.insert("WQ".into(), packed_weights[..q_values].to_vec());
+        case_weights.insert(
+            "WK".into(),
+            packed_weights[q_values..q_values + kv_values].to_vec(),
+        );
+        case_weights.insert("WV".into(), packed_weights[q_values + kv_values..].to_vec());
     }
     if let Some(bias) = &bias_weights {
         case_weights.insert("B".into(), bias.clone());
@@ -1718,18 +1848,20 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             missing
         );
         if is_bf16_case {
-            let bf16_node_ids =
-                if matches!(case.op_kind.as_str(), "FusedQkvBf16W" | "FusedQkvBiasBf16W") {
-                    case.module
-                        .nodes
-                        .iter()
-                        .filter(|node| matches!(node.op, Op::MatMul(_)))
-                        .take(3)
-                        .map(|node| node.id)
-                        .collect::<Vec<_>>()
-                } else {
-                    vec![case.module.nodes[0].id]
-                };
+            let bf16_node_ids = if matches!(
+                case.op_kind.as_str(),
+                "FusedQkvBf16W" | "FusedQkvBiasBf16W" | "FusedDecodeQkvRopeAttention"
+            ) {
+                case.module
+                    .nodes
+                    .iter()
+                    .filter(|node| matches!(node.op, Op::MatMul(_)))
+                    .take(3)
+                    .map(|node| node.id)
+                    .collect::<Vec<_>>()
+            } else {
+                vec![case.module.nodes[0].id]
+            };
             for node_id in bf16_node_ids {
                 anyhow::ensure!(
                     engine.has_bf16_device_weight(node_id),
@@ -1773,6 +1905,23 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     let mut batched_metadata_allocations = None;
     let smid_out = match case.op_kind.as_str() {
         "MatMulBf16W" | "MatMulBf16AB" => engine.run_module(&inputs)?,
+        "FusedDecodeQkvRopeAttention" => {
+            let steps = case.num_kv_steps.max(1);
+            let mut cache = RequestKvCache::new();
+            let mut last = Vec::new();
+            let base_input = inputs
+                .get(&case.module.inputs[1])
+                .expect("decode megakernel input");
+            for step in 0..steps {
+                let mut step_inputs = inputs.clone();
+                step_inputs.insert(
+                    case.module.inputs[1],
+                    attention_history_row(base_input, step, 0.01),
+                );
+                last = engine.run_module_with_kv_cache(&step_inputs, step, &mut cache)?;
+            }
+            last
+        }
         // Attention builds a KV cache over `num_kv_steps` steps. The
         // engine appends K/V each call and attends over the full
         // history; the final step's output is what we compare.
@@ -1890,7 +2039,12 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.name
         );
     }
-    if strict && matches!(case.op_kind.as_str(), "FusedQkvBf16W" | "FusedQkvBiasBf16W") {
+    if strict
+        && matches!(
+            case.op_kind.as_str(),
+            "FusedQkvBf16W" | "FusedQkvBiasBf16W" | "FusedDecodeQkvRopeAttention"
+        )
+    {
         anyhow::ensure!(
             engine.fused_parallel_matmul_launch_count() > 0,
             "L1 strict mode: {} registered shared Q/K/V but never launched it",
@@ -1980,7 +2134,12 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             batched_metadata_allocations
         );
     }
-    if strict && matches!(case.op_kind.as_str(), "Attention" | "FusedRopeAttention") {
+    if strict
+        && matches!(
+            case.op_kind.as_str(),
+            "Attention" | "FusedRopeAttention" | "FusedDecodeQkvRopeAttention"
+        )
+    {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(
             engine.attention_kv_append_launch_count() == expected_launches,
@@ -1990,13 +2149,28 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             expected_launches
         );
     }
-    if strict && case.op_kind == "FusedRopeAttention" {
+    if strict
+        && matches!(
+            case.op_kind.as_str(),
+            "FusedRopeAttention" | "FusedDecodeQkvRopeAttention"
+        )
+    {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(
             engine.fused_rope_attention_launch_count() == expected_launches,
             "L1 strict mode: {} launched fused RoPE+attention {} times, expected {}",
             case.name,
             engine.fused_rope_attention_launch_count(),
+            expected_launches
+        );
+    }
+    if strict && case.op_kind == "FusedDecodeQkvRopeAttention" {
+        let expected_launches = u64::from(case.num_kv_steps.max(1));
+        anyhow::ensure!(
+            engine.fused_decode_qkv_rope_attention_launch_count() == expected_launches,
+            "L1 strict mode: {} launched decode QKV→RoPE→attention {} times, expected {}",
+            case.name,
+            engine.fused_decode_qkv_rope_attention_launch_count(),
             expected_launches
         );
     }
@@ -2222,6 +2396,54 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 output.push(best_index as f32);
             }
             output
+        }
+        "FusedDecodeQkvRopeAttention" => {
+            let num_heads = case.shape[0] as usize;
+            let num_kv_heads = case.shape[1] as usize;
+            let head_dim = case.shape[2] as usize;
+            let hidden_size = case.shape[3] as usize;
+            let steps = case.shape[4] as usize;
+            let q_width = num_heads * head_dim;
+            let kv_width = num_kv_heads * head_dim;
+            let q_values = q_width * hidden_size;
+            let kv_values = kv_width * hidden_size;
+            let q_weight = &packed_weights[..q_values];
+            let k_weight = &packed_weights[q_values..q_values + kv_values];
+            let v_weight = &packed_weights[q_values + kv_values..];
+            let base_input = bytes_to_f32_vec(&case.extra_input_bytes[0]);
+            let mut layer = reference::RefKvLayer::default();
+            let mut last = Vec::new();
+            for step in 0..steps.max(1) {
+                let step_input = attention_history_row(&base_input, step as u32, 0.01);
+                let q =
+                    reference::matmul_xwt_bf16w_f32(&step_input, q_weight, 1, q_width, hidden_size);
+                let k = reference::matmul_xwt_bf16w_f32(
+                    &step_input,
+                    k_weight,
+                    1,
+                    kv_width,
+                    hidden_size,
+                );
+                let v = reference::matmul_xwt_bf16w_f32(
+                    &step_input,
+                    v_weight,
+                    1,
+                    kv_width,
+                    hidden_size,
+                );
+                let q = reference::rope_f32(&q, head_dim, step as u32, 10_000.0);
+                let k = reference::rope_f32(&k, head_dim, step as u32, 10_000.0);
+                last = reference::attention_step(
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    &q,
+                    &k,
+                    &v,
+                    &mut layer,
+                );
+            }
+            last
         }
         "Attention" | "FusedRopeAttention" => {
             // shape = [num_heads, num_kv_heads, head_dim, num_steps]
@@ -2482,12 +2704,17 @@ mod tests {
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
+            KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 6);
-        assert_eq!(report.passed, 6);
+        assert_eq!(report.total, 7);
+        assert_eq!(
+            report.passed, 7,
+            "attention failures: {:?}",
+            report.reproducers
+        );
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -2562,6 +2789,7 @@ mod tests {
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
+            KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
             KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 74),
             KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 75),
@@ -2578,8 +2806,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 34);
-        assert_eq!(report.passed, 34);
+        assert_eq!(report.total, 35);
+        assert_eq!(report.passed, 35);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

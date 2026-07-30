@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use smid_ir::{
     ir::{IrModule, Node, NodeId, TensorId},
-    ops::Op,
+    ops::{DType, Op, RopeScaling},
 };
 
 /// A group of IR nodes fused into a single kernel.
@@ -69,6 +69,7 @@ pub fn fuse_module(module: &IrModule) -> Vec<FusionGroup> {
     }
 
     let groups = merge_parallel_bias_groups(groups, module);
+    let groups = merge_decode_qkv_rope_attention_groups(groups, module);
     merge_standard_rope_attention_groups(groups, module)
 }
 
@@ -125,6 +126,209 @@ fn merge_parallel_bias_groups(groups: Vec<FusionGroup>, module: &IrModule) -> Ve
                     has_matmul: true,
                 });
                 index += 3;
+                continue;
+            }
+        }
+        merged.push(groups[index].clone());
+        index += 1;
+    }
+    merged
+}
+
+/// Node identities for the exact decode QKV→RoPE→attention megakernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeQkvRopeAttentionIds {
+    /// Q, K, and V weighted projections.
+    pub projections: [NodeId; 3],
+    /// Optional learned Q, K, and V biases (Qwen-family topology).
+    pub biases: Option<[NodeId; 3]>,
+    /// Q and K standard split-half RoPE nodes.
+    pub ropes: [NodeId; 2],
+    /// Attention node that consumes rotated Q/K and projected V.
+    pub attention: NodeId,
+}
+
+/// Recognize the production BF16 decode topology implemented by the
+/// projection-to-attention megakernel.
+///
+/// The kernel uses one block per KV head and places every Q head sharing that
+/// KV head in the block's second thread dimension. This computes K/V exactly
+/// once under GQA. The block-size guard is part of recognition so an
+/// unsupported architecture retains the per-node fallback instead of emitting
+/// an unlaunchable CUDA kernel.
+pub fn decode_qkv_rope_attention_ids(
+    module: &IrModule,
+    group: &FusionGroup,
+) -> Option<DecodeQkvRopeAttentionIds> {
+    if group.inputs.len() != 1 || group.outputs.len() != 1 {
+        return None;
+    }
+    let biased = match group.nodes.len() {
+        6 => false,
+        9 => true,
+        _ => return None,
+    };
+    let projection_ids = if biased {
+        [group.nodes[0], group.nodes[2], group.nodes[4]]
+    } else {
+        [group.nodes[0], group.nodes[1], group.nodes[2]]
+    };
+    let bias_ids = biased.then_some([group.nodes[1], group.nodes[3], group.nodes[5]]);
+    let rope_offset = if biased { 6 } else { 3 };
+    let rope_ids = [group.nodes[rope_offset], group.nodes[rope_offset + 1]];
+    let attention_id = group.nodes[rope_offset + 2];
+
+    let projection_nodes = projection_ids
+        .iter()
+        .map(|id| module.nodes.iter().find(|node| node.id == *id))
+        .collect::<Option<Vec<_>>>()?;
+    let projections = projection_nodes
+        .iter()
+        .map(|node| match &node.op {
+            Op::MatMul(matmul) => Some(matmul),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if projections.iter().any(|matmul| {
+        !matmul.b_is_weight
+            || matmul.a_dtype != DType::F32
+            || !matches!(matmul.b_dtype, DType::F32 | DType::Bf16)
+            || matmul.c_dtype != DType::F32
+    }) || projections
+        .iter()
+        .any(|matmul| matmul.k != projections[0].k)
+        || projection_nodes
+            .iter()
+            .any(|node| node.inputs.as_slice() != group.inputs.as_slice())
+    {
+        return None;
+    }
+
+    let projected_outputs = if let Some(ids) = bias_ids {
+        let mut outputs = [TensorId(0); 3];
+        for index in 0..3 {
+            let bias_node = module.nodes.iter().find(|node| node.id == ids[index])?;
+            let Op::BiasAdd(bias) = &bias_node.op else {
+                return None;
+            };
+            if bias.dim != projections[index].n
+                || projection_nodes[index].outputs.as_slice() != bias_node.inputs.as_slice()
+                || bias_node.outputs.len() != 1
+            {
+                return None;
+            }
+            outputs[index] = bias_node.outputs[0];
+        }
+        outputs
+    } else {
+        if projection_nodes.iter().any(|node| node.outputs.len() != 1) {
+            return None;
+        }
+        [
+            projection_nodes[0].outputs[0],
+            projection_nodes[1].outputs[0],
+            projection_nodes[2].outputs[0],
+        ]
+    };
+
+    let q_rope_node = module.nodes.iter().find(|node| node.id == rope_ids[0])?;
+    let k_rope_node = module.nodes.iter().find(|node| node.id == rope_ids[1])?;
+    let attention_node = module.nodes.iter().find(|node| node.id == attention_id)?;
+    let (
+        Op::RotaryPositionEmbedding(q_rope),
+        Op::RotaryPositionEmbedding(k_rope),
+        Op::Attention(attention),
+    ) = (&q_rope_node.op, &k_rope_node.op, &attention_node.op)
+    else {
+        return None;
+    };
+    if !matches!(q_rope.scaling, RopeScaling::None)
+        || !matches!(k_rope.scaling, RopeScaling::None)
+        || q_rope.rope_theta != k_rope.rope_theta
+        || q_rope.head_dim != attention.head_dim
+        || k_rope.head_dim != attention.head_dim
+        || q_rope.num_heads != attention.num_heads
+        || k_rope.num_heads != attention.num_kv_heads
+        || attention.num_kv_heads == 0
+        || attention.num_heads % attention.num_kv_heads != 0
+        || attention.head_dim == 0
+        || attention.head_dim % 2 != 0
+        || attention
+            .head_dim
+            .checked_mul(attention.num_heads / attention.num_kv_heads)?
+            > 1024
+        || projections[0].n != attention.num_heads.checked_mul(attention.head_dim)?
+        || projections[1].n != attention.num_kv_heads.checked_mul(attention.head_dim)?
+        || projections[2].n != projections[1].n
+        || q_rope_node.inputs.as_slice() != [projected_outputs[0]]
+        || k_rope_node.inputs.as_slice() != [projected_outputs[1]]
+        || q_rope_node.outputs.len() != 1
+        || k_rope_node.outputs.len() != 1
+        || attention_node.inputs.as_slice()
+            != [
+                q_rope_node.outputs[0],
+                k_rope_node.outputs[0],
+                projected_outputs[2],
+            ]
+        || attention_node.outputs.as_slice() != group.outputs.as_slice()
+    {
+        return None;
+    }
+
+    let sole_consumer = |tensor: TensorId, expected: NodeId| {
+        module
+            .nodes
+            .iter()
+            .filter(|node| node.inputs.contains(&tensor))
+            .map(|node| node.id)
+            .eq(std::iter::once(expected))
+    };
+    if !sole_consumer(projected_outputs[0], q_rope_node.id)
+        || !sole_consumer(projected_outputs[1], k_rope_node.id)
+        || !sole_consumer(projected_outputs[2], attention_node.id)
+        || !sole_consumer(q_rope_node.outputs[0], attention_node.id)
+        || !sole_consumer(k_rope_node.outputs[0], attention_node.id)
+    {
+        return None;
+    }
+
+    Some(DecodeQkvRopeAttentionIds {
+        projections: projection_ids,
+        biases: bias_ids,
+        ropes: rope_ids,
+        attention: attention_id,
+    })
+}
+
+/// Merge adjacent QKV, Q-RoPE, K-RoPE, and attention groups when their full
+/// decode topology is executable as one kernel.
+fn merge_decode_qkv_rope_attention_groups(
+    groups: Vec<FusionGroup>,
+    module: &IrModule,
+) -> Vec<FusionGroup> {
+    let mut merged = Vec::with_capacity(groups.len());
+    let mut index = 0;
+    while index < groups.len() {
+        let Some(candidate) = groups.get(index..index + 4) else {
+            merged.push(groups[index].clone());
+            index += 1;
+            continue;
+        };
+        if candidate[1..].iter().all(|group| group.nodes.len() == 1)
+            && matches!(candidate[0].nodes.len(), 3 | 6)
+        {
+            let prospective = FusionGroup {
+                nodes: candidate
+                    .iter()
+                    .flat_map(|group| group.nodes.iter().copied())
+                    .collect(),
+                inputs: candidate[0].inputs.clone(),
+                outputs: candidate[3].outputs.clone(),
+                has_matmul: true,
+            };
+            if decode_qkv_rope_attention_ids(module, &prospective).is_some() {
+                merged.push(prospective);
+                index += 4;
                 continue;
             }
         }
@@ -555,6 +759,88 @@ mod tests {
             vec![TensorId(0), TensorId(1), TensorId(2)]
         );
         assert_eq!(groups[0].outputs, vec![TensorId(5)]);
+    }
+
+    fn decode_qkv_rope_module(scaling: RopeScaling) -> IrModule {
+        let projection = |id: u32, output: u32, n: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n,
+                k: 16,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(output)],
+        };
+        let rope = |id, input, output, heads| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim: 8,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 4096,
+                scaling: scaling.clone(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        IrModule {
+            nodes: vec![
+                projection(0, 1, 32, "WQ"),
+                projection(1, 2, 16, "WK"),
+                projection(2, 3, 16, "WV"),
+                rope(3, 1, 4, 4),
+                rope(4, 2, 5, 2),
+                Node {
+                    id: NodeId(5),
+                    op: Op::Attention(Attention {
+                        num_heads: 4,
+                        num_kv_heads: 2,
+                        head_dim: 8,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 8.0f32.sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
+                    outputs: vec![TensorId(6)],
+                },
+            ],
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(6)],
+        }
+    }
+
+    #[test]
+    fn decode_qkv_standard_rope_attention_fuses_end_to_end() {
+        let module = decode_qkv_rope_module(RopeScaling::None);
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes, (0..6).map(NodeId).collect::<Vec<_>>());
+        assert_eq!(groups[0].inputs, vec![TensorId(0)]);
+        assert_eq!(groups[0].outputs, vec![TensorId(6)]);
+        let ids = decode_qkv_rope_attention_ids(&module, &groups[0]).unwrap();
+        assert_eq!(ids.projections, [NodeId(0), NodeId(1), NodeId(2)]);
+        assert_eq!(ids.ropes, [NodeId(3), NodeId(4)]);
+        assert_eq!(ids.attention, NodeId(5));
+        assert!(ids.biases.is_none());
+    }
+
+    #[test]
+    fn scaled_rope_keeps_decode_projection_and_attention_fallbacks() {
+        let module = decode_qkv_rope_module(RopeScaling::Linear(smid_ir::ops::LinearRopeScaling {
+            factor: 2.0,
+        }));
+        let groups = fuse_module(&module);
+        assert!(groups
+            .iter()
+            .all(|group| decode_qkv_rope_attention_ids(&module, group).is_none()));
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1), NodeId(2)]);
     }
 
     fn bias_node(id: u32, input: u32, output: u32) -> Node {

@@ -15,7 +15,7 @@ use smid_ir::{
 
 use crate::{
     emitter::WeightMap,
-    fusion::FusionGroup,
+    fusion::{decode_qkv_rope_attention_ids, FusionGroup},
     kernels::{
         BF16_GEMM_K_TILE, BF16_GEMM_OUTPUT_TILE, BF16_GEMM_THREADS_AXIS, BF16_GEMV_K_TILE,
         BF16_GEMV_WARPS_PER_BLOCK,
@@ -24,6 +24,9 @@ use crate::{
 
 /// Emit a single fused CUDA kernel for a fusion group.
 pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMap) -> String {
+    if let Some(kernel) = emit_decode_qkv_rope_attention(group, nodes) {
+        return kernel;
+    }
     if let Some(kernel) = emit_standard_rope_attention(group, nodes) {
         return kernel;
     }
@@ -205,6 +208,41 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 
     out.push_str("}\n");
     out
+}
+
+fn emit_decode_qkv_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    let module = smid_ir::ir::IrModule {
+        inputs: group.inputs.clone(),
+        outputs: group.outputs.clone(),
+        nodes: nodes.to_vec(),
+    };
+    let ids = decode_qkv_rope_attention_ids(&module, group)?;
+    let projection = |id| {
+        let node = nodes.iter().find(|node| node.id == id)?;
+        let Op::MatMul(matmul) = &node.op else {
+            return None;
+        };
+        Some(matmul)
+    };
+    let q = projection(ids.projections[0])?;
+    let k = projection(ids.projections[1])?;
+    let v = projection(ids.projections[2])?;
+    let q_rope_node = nodes.iter().find(|node| node.id == ids.ropes[0])?;
+    let attention_node = nodes.iter().find(|node| node.id == ids.attention)?;
+    let (Op::RotaryPositionEmbedding(q_rope), Op::Attention(attention)) =
+        (&q_rope_node.op, &attention_node.op)
+    else {
+        return None;
+    };
+    Some(crate::kernels::emit_decode_qkv_rope_attention_kernel(
+        q,
+        k,
+        v,
+        q_rope,
+        attention,
+        ids.biases.is_some(),
+        &format!("smid_fused_{}", ids.projections[0].0),
+    ))
 }
 
 fn emit_standard_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
@@ -1361,6 +1399,57 @@ mod tests {
         assert!(source.contains("K_cache[cache_idx] = rotated"));
         assert!(source.contains("absolute_row < past_len"));
         assert!(source.contains("K_raw[raw_base + half + pair]"));
+    }
+
+    #[test]
+    fn emit_decode_qkv_rope_attention_reuses_kv_projection_per_group() {
+        let rope = |id, input, output, heads| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim: 8,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 4096,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            nodes: vec![
+                bf16_matmul_node(0, 0, 1, 32, 16),
+                bf16_matmul_node(1, 0, 2, 16, 16),
+                bf16_matmul_node(2, 0, 3, 16, 16),
+                rope(3, 1, 4, 4),
+                rope(4, 2, 5, 2),
+                Node {
+                    id: NodeId(5),
+                    op: Op::Attention(Attention {
+                        num_heads: 4,
+                        num_kv_heads: 2,
+                        head_dim: 8,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 8.0f32.sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
+                    outputs: vec![TensorId(6)],
+                },
+            ],
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(6)],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        let source = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(source.contains("__global__ void smid_fused_0("));
+        assert!(source.contains("const uint32_t q_per_kv = num_heads / num_kv_heads"));
+        assert!(source.contains("if (q_local == 0u)"));
+        assert!(source.contains("__bfloat162float(K_weight["));
+        assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
+        assert!(source.contains("out[q_col] = running_sum > 0.0f"));
+        assert!(!source.contains("float* output_0"));
     }
 
     fn add_node(id: u32, lhs: u32, rhs: u32, output: u32) -> Node {

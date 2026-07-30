@@ -538,6 +538,18 @@ fn fused_matmul_epilogue() -> bool {
         .unwrap_or(false)
 }
 
+/// Experimental single-token projection-to-attention megakernel.
+///
+/// It is correctness-gated independently from the established local fusions
+/// because its one-block-per-KV-head topology trades launch/intermediate
+/// savings against lower decode occupancy. Cross-SKU A/B measurements decide
+/// whether a model/SKU policy should enable it.
+fn fused_decode_qkv_rope_attention() -> bool {
+    std::env::var("SMID_FUSED_DECODE_MEGAKERNEL")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
 fn op_label(op: &smid_ir::ops::Op) -> &'static str {
     use smid_ir::ops::Op;
     match op {
@@ -584,6 +596,8 @@ pub struct FusionIndex {
 pub struct FusionPlanStats {
     /// All groups containing more than one IR node.
     pub multi_node_groups: usize,
+    /// Decode Q/K/V projection, standard RoPE, and attention megakernels.
+    pub decode_qkv_rope_attention_groups: usize,
     /// Three weighted MatMuls sharing one activation (Q/K/V).
     pub parallel_matmul_groups: usize,
     /// Standard Q/K RoPE folded into attention.
@@ -688,12 +702,21 @@ fn executable_standard_rope_attention_ids(
 fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanStats {
     let mut stats = FusionPlanStats {
         multi_node_groups: index.multi_node_heads.len(),
+        decode_qkv_rope_attention_groups: 0,
         parallel_matmul_groups: 0,
         rope_attention_groups: 0,
         matmul_elementwise_groups: 0,
         matmul_bias_groups: 0,
     };
     for group in &index.groups {
+        if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group).is_some() {
+            stats.decode_qkv_rope_attention_groups += 1;
+            // The single launch subsumes both independently monitored fusion
+            // boundaries, so existing acceptance gates remain meaningful.
+            stats.parallel_matmul_groups += 1;
+            stats.rope_attention_groups += 1;
+            continue;
+        }
         if executable_standard_rope_attention_ids(module, group).is_some() {
             stats.rope_attention_groups += 1;
             continue;
@@ -898,6 +921,8 @@ pub struct Engine {
     attention_kv_append_launches: std::sync::atomic::AtomicU64,
     /// Standard Q/K RoPE plus attention fused launches.
     fused_rope_attention_launches: std::sync::atomic::AtomicU64,
+    /// Decode launches spanning Q/K/V projection through attention.
+    fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64,
     /// Successful batched attention launches by this engine instance.
     batched_attention_launches: std::sync::atomic::AtomicU64,
 }
@@ -1735,6 +1760,7 @@ impl Engine {
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
             fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -1957,6 +1983,29 @@ impl Engine {
         context: FusedExecContext,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
+        if fused_decode_qkv_rope_attention()
+            && smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group)
+                .is_some()
+        {
+            let Some(KvBatchRef::Single(cache)) = kv_batch.as_mut() else {
+                return Ok(None);
+            };
+            if cache.device.is_none() {
+                let Some(capacity_rows) = self.device_kv_capacity_rows else {
+                    return Ok(None);
+                };
+                cache.device = Some(DeviceKvCache {
+                    capacity_rows,
+                    ..DeviceKvCache::default()
+                });
+            }
+            return self.exec_decode_qkv_rope_attention_dev(
+                group,
+                tensors,
+                cache.device.as_mut().expect("initialized decode KV cache"),
+                context,
+            );
+        }
         if executable_standard_rope_attention_ids(&self.module, group).is_some() {
             let Some(KvBatchRef::Single(cache)) = kv_batch.as_mut() else {
                 return Ok(None);
@@ -2471,6 +2520,191 @@ impl Engine {
             self.finish_dev_matmul(dev, out2, dev_act)?,
         ];
         Ok(Some(group.outputs.iter().copied().zip(outputs).collect()))
+    }
+
+    /// Execute the single-token Q/K/V projection → standard RoPE → attention
+    /// megakernel. Multi-row prefill deliberately returns `None` so the
+    /// existing tiled projection and attention kernels retain their superior
+    /// row reuse.
+    fn exec_decode_qkv_rope_attention_dev(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        tensors: &HashMap<TensorId, Activation>,
+        device_kv: &mut DeviceKvCache,
+        context: FusedExecContext,
+    ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        use cudarc::driver::LaunchAsync;
+        let Some(ids) =
+            smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group)
+        else {
+            return Ok(None);
+        };
+        if context.num_rows != 1 || context.has_explicit_positions {
+            return Ok(None);
+        }
+        let projection_nodes = ids
+            .projections
+            .iter()
+            .map(|id| self.module.nodes.iter().find(|node| node.id == *id))
+            .collect::<Option<Vec<_>>>();
+        let Some(projection_nodes) = projection_nodes else {
+            return Ok(None);
+        };
+        let projections = projection_nodes
+            .iter()
+            .map(|node| match &node.op {
+                Op::MatMul(matmul) => Some(matmul),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(projections) = projections else {
+            return Ok(None);
+        };
+        let Some(attention_node) = self
+            .module
+            .nodes
+            .iter()
+            .find(|node| node.id == ids.attention)
+        else {
+            return Ok(None);
+        };
+        let Op::Attention(attention) = &attention_node.op else {
+            return Ok(None);
+        };
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            return Ok(None);
+        };
+        let Some(func) = dev.get_func(
+            "smid_module",
+            &format!("smid_fused_{}", ids.projections[0].0),
+        ) else {
+            return Ok(None);
+        };
+        let Some(input) = tensors.get(&group.inputs[0]) else {
+            return Ok(None);
+        };
+        let hidden_size = projections[0].k as usize;
+        if hidden_size == 0 || input.len() != hidden_size {
+            return Ok(None);
+        }
+        let weights = ids
+            .projections
+            .iter()
+            .map(|id| self.device_weights_bf16.get(id))
+            .collect::<Option<Vec<_>>>();
+        let Some(weights) = weights else {
+            return Ok(None);
+        };
+        let biases = if let Some(bias_ids) = ids.biases {
+            let values = bias_ids
+                .iter()
+                .map(|id| self.device_bias.get(id))
+                .collect::<Option<Vec<_>>>();
+            let Some(values) = values else {
+                return Ok(None);
+            };
+            Some(values)
+        } else {
+            None
+        };
+
+        let capacity_rows = device_kv.capacity_rows;
+        let past_len = device_kv
+            .layers
+            .get(&attention.cache_id)
+            .map(|layer| layer.step_count)
+            .unwrap_or(0);
+        if context.position != past_len {
+            return Ok(None);
+        }
+        let seq_len = past_len
+            .checked_add(1)
+            .context("decode QKV-RoPE-attention sequence length overflow")?;
+        let kv_row = attention.num_kv_heads as usize * attention.head_dim as usize;
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            device_kv.layers.entry(attention.cache_id)
+        {
+            entry.insert(allocate_device_layer_cache(
+                dev,
+                seq_len,
+                capacity_rows,
+                kv_row,
+            )?);
+        }
+        let layer = device_kv
+            .layers
+            .get_mut(&attention.cache_id)
+            .expect("decode megakernel layer initialized");
+        grow_device_layer_cache(dev, layer, seq_len, capacity_rows, kv_row)?;
+
+        let input_dev = input.device_arc(dev)?;
+        let output_len = attention.num_heads as usize * attention.head_dim as usize;
+        let mut output = unsafe { self.alloc_kernel_output(dev, output_len)? };
+        let q_per_kv = attention.num_heads / attention.num_kv_heads;
+        let config = cudarc::driver::LaunchConfig {
+            grid_dim: (attention.num_kv_heads, 1, 1),
+            block_dim: (attention.head_dim, q_per_kv, 1),
+            shared_mem_bytes: 0,
+        };
+        let k_cache =
+            std::sync::Arc::get_mut(&mut layer.k).expect("decode K cache Arc must be unique");
+        let v_cache =
+            std::sync::Arc::get_mut(&mut layer.v).expect("decode V cache Arc must be unique");
+        unsafe {
+            if let Some(biases) = biases {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        biases[0],
+                        biases[1],
+                        biases[2],
+                        k_cache,
+                        v_cache,
+                        &mut output,
+                        hidden_size as u32,
+                        seq_len,
+                        past_len,
+                    ),
+                )?;
+            } else {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        k_cache,
+                        v_cache,
+                        &mut output,
+                        hidden_size as u32,
+                        seq_len,
+                        past_len,
+                    ),
+                )?;
+            }
+        }
+        layer.step_count = seq_len;
+        self.fused_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_parallel_matmul_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if ids.biases.is_some() {
+            self.fused_bias_launches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.attention_kv_append_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_rope_attention_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_decode_qkv_rope_attention_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let activation = self.finish_dev_matmul(dev, output, context.dev_act)?;
+        Ok(Some(HashMap::from([(group.outputs[0], activation)])))
     }
 
     // -----------------------------------------------------------------
@@ -3162,6 +3396,7 @@ impl Engine {
                 batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                 attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+                fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
             });
         };
@@ -3218,6 +3453,7 @@ impl Engine {
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
@@ -3252,6 +3488,7 @@ impl Engine {
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
             }
@@ -3314,6 +3551,7 @@ impl Engine {
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
@@ -3358,6 +3596,7 @@ impl Engine {
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
             }
@@ -3472,6 +3711,7 @@ impl Engine {
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
             fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -3662,6 +3902,7 @@ impl Engine {
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             attention_kv_append_launches: std::sync::atomic::AtomicU64::new(0),
             fused_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_decode_qkv_rope_attention_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -5705,6 +5946,12 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Number of decode launches spanning Q/K/V projection through attention.
+    pub fn fused_decode_qkv_rope_attention_launch_count(&self) -> u64 {
+        self.fused_decode_qkv_rope_attention_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Number of successful batched attention launches.
     pub fn batched_attention_launch_count(&self) -> u64 {
         self.batched_attention_launches
@@ -7460,6 +7707,7 @@ mod tests {
             stats,
             FusionPlanStats {
                 multi_node_groups: 1,
+                decode_qkv_rope_attention_groups: 0,
                 parallel_matmul_groups: 0,
                 rope_attention_groups: 0,
                 matmul_elementwise_groups: 0,
@@ -7504,6 +7752,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                decode_qkv_rope_attention_groups: 0,
                 parallel_matmul_groups: 0,
                 rope_attention_groups: 0,
                 matmul_elementwise_groups: 1,
@@ -7543,6 +7792,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                decode_qkv_rope_attention_groups: 0,
                 parallel_matmul_groups: 1,
                 rope_attention_groups: 0,
                 matmul_elementwise_groups: 0,
@@ -7596,6 +7846,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                decode_qkv_rope_attention_groups: 0,
                 parallel_matmul_groups: 1,
                 rope_attention_groups: 0,
                 matmul_elementwise_groups: 0,
@@ -7640,6 +7891,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                decode_qkv_rope_attention_groups: 0,
                 parallel_matmul_groups: 0,
                 rope_attention_groups: 0,
                 matmul_elementwise_groups: 1,
@@ -7688,6 +7940,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                decode_qkv_rope_attention_groups: 0,
                 parallel_matmul_groups: 0,
                 rope_attention_groups: 0,
                 matmul_elementwise_groups: 1,

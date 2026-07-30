@@ -1404,6 +1404,202 @@ pub fn emit_standard_rope_attention_kernel(
     )
 }
 
+/// Emit a single-token BF16 Q/K/V projection → standard RoPE → attention
+/// megakernel.
+///
+/// One block owns one KV head and all Q heads that share it. The input
+/// activation tile is therefore reused across those Q projections while K/V
+/// are projected exactly once. Rotated K and V are persisted before the same
+/// block consumes the complete cache, avoiding Q/K/V output allocations and
+/// every launch between the input projection and attention output.
+pub fn emit_decode_qkv_rope_attention_kernel(
+    _q: &MatMul,
+    _k: &MatMul,
+    _v: &MatMul,
+    q_rope: &RotaryPositionEmbedding,
+    a: &Attention,
+    biased: bool,
+    name: &str,
+) -> String {
+    const K_TILE: u32 = 256;
+    const CACHE_TILE: u32 = 16;
+    let bias_args = if biased {
+        ", const float* Q_bias, const float* K_bias, const float* V_bias"
+    } else {
+        ""
+    };
+    let q_bias = if biased { " + Q_bias[q_col]" } else { "" };
+    let k_bias = if biased { " + K_bias[kv_col]" } else { "" };
+    let v_bias = if biased { " + V_bias[kv_col]" } else { "" };
+    let softcap = if a.score_softcap > 0.0 {
+        format!("score = {0:e}f * tanhf(score / {0:e}f);", a.score_softcap)
+    } else {
+        String::new()
+    };
+    format!(
+        "__global__ void {name}(
+    const float* input,
+    const __nv_bfloat16* Q_weight,
+    const __nv_bfloat16* K_weight,
+    const __nv_bfloat16* V_weight{bias_args},
+    float* K_cache,
+    float* V_cache,
+    float* out,
+    uint32_t hidden_size,
+    uint32_t seq_len,
+    uint32_t past_len) {{
+    const uint32_t head_dim = {head_dim}u;
+    const uint32_t half = head_dim / 2u;
+    const uint32_t num_heads = {num_heads}u;
+    const uint32_t num_kv_heads = {num_kv_heads}u;
+    const uint32_t q_per_kv = num_heads / num_kv_heads;
+    const uint32_t kv_head = blockIdx.x;
+    const uint32_t dim = threadIdx.x;
+    const uint32_t q_local = threadIdx.y;
+    const uint32_t q_head = kv_head * q_per_kv + q_local;
+    const uint32_t linear_tid = q_local * head_dim + dim;
+    const uint32_t block_threads = head_dim * q_per_kv;
+    const uint32_t kv_stride = num_kv_heads * head_dim;
+    const uint32_t q_col = q_head * head_dim + dim;
+    const uint32_t kv_col = kv_head * head_dim + dim;
+
+    __shared__ float activation_tile[{K_TILE}];
+    __shared__ float q_projected[{q_shared}];
+    __shared__ float q_rotated[{q_shared}];
+    __shared__ float k_projected[{head_dim}];
+    __shared__ float k_rotated[{head_dim}];
+    __shared__ float v_projected[{head_dim}];
+    __shared__ float k_tile[{CACHE_TILE} * {head_dim}];
+    __shared__ float v_tile[{CACHE_TILE} * {head_dim}];
+    __shared__ float scores[{q_per_kv}];
+
+    float q_acc = 0.0f;
+    float k_acc = 0.0f;
+    float v_acc = 0.0f;
+    for (uint32_t tile_k = 0; tile_k < hidden_size; tile_k += {K_TILE}u) {{
+        for (uint32_t load = linear_tid; load < {K_TILE}u; load += block_threads) {{
+            uint32_t source_k = tile_k + load;
+            activation_tile[load] = source_k < hidden_size ? input[source_k] : 0.0f;
+        }}
+        __syncthreads();
+        uint32_t tile_n = hidden_size - tile_k;
+        if (tile_n > {K_TILE}u) tile_n = {K_TILE}u;
+        for (uint32_t local_k = 0; local_k < tile_n; ++local_k) {{
+            uint32_t weight_k = tile_k + local_k;
+            float activation = activation_tile[local_k];
+            q_acc = fmaf(
+                activation,
+                __bfloat162float(Q_weight[q_col * hidden_size + weight_k]),
+                q_acc);
+            if (q_local == 0u) {{
+                k_acc = fmaf(
+                    activation,
+                    __bfloat162float(K_weight[kv_col * hidden_size + weight_k]),
+                    k_acc);
+                v_acc = fmaf(
+                    activation,
+                    __bfloat162float(V_weight[kv_col * hidden_size + weight_k]),
+                    v_acc);
+            }}
+        }}
+        __syncthreads();
+    }}
+
+    q_projected[q_local * head_dim + dim] = q_acc{q_bias};
+    if (q_local == 0u) {{
+        k_projected[dim] = k_acc{k_bias};
+        v_projected[dim] = v_acc{v_bias};
+    }}
+    __syncthreads();
+
+    uint32_t pair = dim < half ? dim : dim - half;
+    float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+    float angle = (float)past_len * freq;
+    float cs = cosf(angle);
+    float sn = sinf(angle);
+    uint32_t q_base = q_local * head_dim;
+    float q0 = q_projected[q_base + pair];
+    float q1 = q_projected[q_base + half + pair];
+    q_rotated[q_base + dim] = dim < half ? q0 * cs - q1 * sn : q1 * cs + q0 * sn;
+    if (q_local == 0u) {{
+        float k0 = k_projected[pair];
+        float k1 = k_projected[half + pair];
+        k_rotated[dim] = dim < half ? k0 * cs - k1 * sn : k1 * cs + k0 * sn;
+    }}
+    __syncthreads();
+
+    if (q_local == 0u) {{
+        uint32_t cache_index = past_len * kv_stride + kv_col;
+        K_cache[cache_index] = k_rotated[dim];
+        V_cache[cache_index] = v_projected[dim];
+    }}
+    __syncthreads();
+
+    uint32_t first = 0u;
+    if ({window_size}u > 0u && seq_len > {window_size}u) first = seq_len - {window_size}u;
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float accumulator = 0.0f;
+    for (uint32_t tile_start = first; tile_start < seq_len; tile_start += {CACHE_TILE}u) {{
+        uint32_t tile_n = seq_len - tile_start;
+        if (tile_n > {CACHE_TILE}u) tile_n = {CACHE_TILE}u;
+        uint32_t tile_values = tile_n * head_dim;
+        for (uint32_t load = linear_tid; load < tile_values; load += block_threads) {{
+            uint32_t cache_row = tile_start + load / head_dim;
+            uint32_t cache_dim = load % head_dim;
+            uint32_t cache_index = cache_row * kv_stride + kv_head * head_dim + cache_dim;
+            k_tile[load] = K_cache[cache_index];
+            v_tile[load] = V_cache[cache_index];
+        }}
+        __syncthreads();
+
+        for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {{
+            if (dim == 0u) {{
+                float score = 0.0f;
+                for (uint32_t d = 0; d < head_dim; ++d) {{
+                    score = fmaf(
+                        q_rotated[q_base + d],
+                        k_tile[tile_row * head_dim + d],
+                        score);
+                }}
+                score *= {score_scale:e}f;
+                {softcap}
+                scores[q_local] = score;
+            }}
+            __syncthreads();
+            float score = scores[q_local];
+            float next_max = fmaxf(running_max, score);
+            float alpha = expf(running_max - next_max);
+            float probability = expf(score - next_max);
+            running_sum = running_sum * alpha + probability;
+            accumulator =
+                accumulator * alpha + probability * v_tile[tile_row * head_dim + dim];
+            running_max = next_max;
+            __syncthreads();
+        }}
+    }}
+    out[q_col] = running_sum > 0.0f ? accumulator / running_sum : 0.0f;
+}}
+",
+        name = name,
+        bias_args = bias_args,
+        q_bias = q_bias,
+        k_bias = k_bias,
+        v_bias = v_bias,
+        head_dim = a.head_dim,
+        num_heads = a.num_heads,
+        num_kv_heads = a.num_kv_heads,
+        q_per_kv = a.num_heads / a.num_kv_heads,
+        q_shared = a.num_heads / a.num_kv_heads * a.head_dim,
+        rope_theta = q_rope.rope_theta,
+        window_size = a.window_size,
+        score_scale = a.score_scale,
+        softcap = softcap,
+        K_TILE = K_TILE,
+        CACHE_TILE = CACHE_TILE,
+    )
+}
+
 /// Emit a flash-attention-style tiled CUDA kernel for `Op::Attention`.
 ///
 /// One thread block per (query row, Q head); launch with

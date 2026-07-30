@@ -10,14 +10,17 @@ strict telemetry are green.
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
 1. **Cross-SKU L1 correctness** on H100 and L4. Run the complete kernel matrix,
-   currently 37 cases, with strict CUDA dispatch. The new discriminating cases
+   currently 38 cases, with strict CUDA dispatch. The new discriminating cases
    cover biased/unbiased QKV fusion, attention-owned K/V persistence, and
-   standard RoPE folded into attention over multiple cache steps.
+   standard RoPE folded into attention over multiple cache steps. The newest
+   four-step case crosses the full BF16 QKV→RoPE→attention boundary with every
+   projection above the production promotion threshold.
 2. **Real-graph L2 fingerprints** for Qwen2.5, Llama/Mistral-compatible
    standard RoPE, and a scaled-RoPE family that must retain the fallback path.
    This separates fusion errors from ingestion or model-family errors.
 3. **Paired A/B performance measurements** on the same hosts and inputs:
-   exact BF16 device residency with fusion disabled, then enabled. Record
+   exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled,
+   then enabled. Record
    kernel counters, output-pool reuse, TTFT, decode tokens/s, batch throughput,
    and GPU identity. A fused run is invalid if its required static topology or
    launch counter is absent.
@@ -32,8 +35,9 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
 - Keep H100 and L4 results separate; never average architecture-specific
   regressions into one number.
 - Promote a fusion by measured end-to-end improvement, not launch count alone.
-  RoPE-attention fusion may trade two launches for repeated current-K rotation
-  under GQA, so the A/B result decides whether it remains enabled.
+  The full decode megakernel removes the repeated current-K rotation and all
+  Q/K/V intermediates, but one block per KV head may reduce occupancy; the A/B
+  result decides whether it remains enabled per model/SKU.
 - If one case fails, upload its source, PTX, launch telemetry, reproducer, and
   first divergent boundary while the remaining matrix continues.
 - Package once per confidence batch, not once per micro-change.

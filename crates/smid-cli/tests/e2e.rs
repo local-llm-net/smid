@@ -45,14 +45,13 @@ fn e2e_pipeline_smoke() {
     let module = build_model_ir(&config, &[]).unwrap();
     module.validate_ssa().expect("IR must be valid SSA");
     let groups = fuse_module(&module);
-    let fused_qkv_projections = groups
+    let fused_decode_attention = groups
         .iter()
         .filter(|group| {
-            if group.nodes.len() != 3 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+            if group.nodes.len() != 6 || group.inputs.len() != 1 || group.outputs.len() != 1 {
                 return false;
             }
-            let names = group
-                .nodes
+            let names = group.nodes[..3]
                 .iter()
                 .filter_map(|node_id| match &module.nodes[node_id.0 as usize].op {
                     Op::MatMul(matmul) => matmul.weight_name.as_deref(),
@@ -63,44 +62,33 @@ fn e2e_pipeline_smoke() {
                 && names[0].ends_with("self_attn.q_proj.weight")
                 && names[1].ends_with("self_attn.k_proj.weight")
                 && names[2].ends_with("self_attn.v_proj.weight")
-        })
-        .count();
-    assert_eq!(
-        fused_qkv_projections, config.num_layers as usize,
-        "every unbiased real Llama layer must expose one shared Q/K/V projection group"
-    );
-    let fused_rope_attention = groups
-        .iter()
-        .filter(|group| {
-            group.nodes.len() == 3
                 && matches!(
-                    module.nodes[group.nodes[0].0 as usize].op,
+                    module.nodes[group.nodes[3].0 as usize].op,
                     Op::RotaryPositionEmbedding(_)
                 )
                 && matches!(
-                    module.nodes[group.nodes[1].0 as usize].op,
+                    module.nodes[group.nodes[4].0 as usize].op,
                     Op::RotaryPositionEmbedding(_)
                 )
-                && matches!(module.nodes[group.nodes[2].0 as usize].op, Op::Attention(_))
+                && matches!(module.nodes[group.nodes[5].0 as usize].op, Op::Attention(_))
         })
         .count();
     assert_eq!(
-        fused_rope_attention, config.num_layers as usize,
-        "every standard-RoPE Llama layer must expose one Q/K RoPE+attention group"
+        fused_decode_attention, config.num_layers as usize,
+        "every standard-RoPE Llama layer must expose one Q/K/V→RoPE→attention group"
     );
     let mut qwen_config = config.clone();
     qwen_config.architecture = Architecture::Qwen;
     qwen_config.attention_bias = true;
     let qwen_module = build_model_ir(&qwen_config, &[]).unwrap();
     let qwen_groups = fuse_module(&qwen_module);
-    let fused_biased_qkv = qwen_groups
+    let fused_biased_decode_attention = qwen_groups
         .iter()
         .filter(|group| {
-            if group.nodes.len() != 6 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+            if group.nodes.len() != 9 || group.inputs.len() != 1 || group.outputs.len() != 1 {
                 return false;
             }
-            let names = group
-                .nodes
+            let names = group.nodes[..6]
                 .iter()
                 .filter_map(|node_id| match &qwen_module.nodes[node_id.0 as usize].op {
                     Op::MatMul(matmul) => matmul.weight_name.as_deref(),
@@ -111,37 +99,33 @@ fn e2e_pipeline_smoke() {
                 && names[0].ends_with("self_attn.q_proj.weight")
                 && names[1].ends_with("self_attn.k_proj.weight")
                 && names[2].ends_with("self_attn.v_proj.weight")
-                && group.nodes.iter().skip(1).step_by(2).all(|node_id| {
+                && group.nodes[..6].iter().skip(1).step_by(2).all(|node_id| {
                     matches!(qwen_module.nodes[node_id.0 as usize].op, Op::BiasAdd(_))
                 })
-        })
-        .count();
-    assert_eq!(
-        fused_biased_qkv, qwen_config.num_layers as usize,
-        "every biased real Qwen layer must expose one shared Q/K/V+Bias group"
-    );
-    let qwen_rope_attention = qwen_groups
-        .iter()
-        .filter(|group| {
-            group.nodes.len() == 3
                 && matches!(
-                    qwen_module.nodes[group.nodes[0].0 as usize].op,
+                    qwen_module.nodes[group.nodes[6].0 as usize].op,
                     Op::RotaryPositionEmbedding(_)
                 )
                 && matches!(
-                    qwen_module.nodes[group.nodes[1].0 as usize].op,
+                    qwen_module.nodes[group.nodes[7].0 as usize].op,
                     Op::RotaryPositionEmbedding(_)
                 )
                 && matches!(
-                    qwen_module.nodes[group.nodes[2].0 as usize].op,
+                    qwen_module.nodes[group.nodes[8].0 as usize].op,
                     Op::Attention(_)
                 )
         })
         .count();
     assert_eq!(
-        qwen_rope_attention, qwen_config.num_layers as usize,
-        "every standard-RoPE Qwen layer must expose one Q/K RoPE+attention group"
+        fused_biased_decode_attention, qwen_config.num_layers as usize,
+        "every standard-RoPE Qwen layer must expose one biased Q/K/V→RoPE→attention group"
     );
+    if let Ok(path) = std::env::var("SMID_TEST_QWEN_CU_OUT") {
+        let qwen_gpu_tmp = tempfile::tempdir().unwrap();
+        let qwen_gpu_files =
+            emit_gpu(&qwen_module, qwen_gpu_tmp.path()).expect("Qwen GPU codegen must succeed");
+        std::fs::copy(&qwen_gpu_files[0], path).expect("copy generated Qwen CUDA source");
+    }
     let fused_gate_activations = groups
         .iter()
         .filter(|group| {

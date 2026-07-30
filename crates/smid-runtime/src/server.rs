@@ -452,6 +452,7 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
         let stats = engine.fusion_plan_stats();
         json!({
             "multi_node_groups": stats.multi_node_groups,
+            "decode_qkv_rope_attention_groups": stats.decode_qkv_rope_attention_groups,
             "parallel_matmul_groups": stats.parallel_matmul_groups,
             "rope_attention_groups": stats.rope_attention_groups,
             "matmul_elementwise_groups": stats.matmul_elementwise_groups,
@@ -466,6 +467,7 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
             "fused_matmul_bias": engine.fused_bias_launch_count(),
             "fused_parallel_matmul": engine.fused_parallel_matmul_launch_count(),
             "fused_rope_attention": engine.fused_rope_attention_launch_count(),
+            "fused_decode_qkv_rope_attention": engine.fused_decode_qkv_rope_attention_launch_count(),
             "attention_kv_append": engine.attention_kv_append_launch_count(),
             "batched_kvwrite": engine.batched_kvwrite_launch_count(),
             "batched_attention": engine.batched_attention_launch_count(),

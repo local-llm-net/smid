@@ -193,6 +193,16 @@ correctly, **verified against live code** (not just docs):
   Llama/Mistral/Qwen graphs (56 across Qwen2.5-7B). Scaled RoPE and
   multi-request position schedules deliberately retain the standalone path
   until their factor/position metadata is carried by the fused ABI.
+  A separately gated decode megakernel now crosses the complete remaining
+  attention boundary: one block owns a KV head and all Q heads that share it,
+  reuses the input tile across exact BF16 Q/K/V projections, rotates Q/K,
+  persists K/V, and computes attention without allocating projection outputs.
+  It replaces the two established QKV and RoPE-attention launches with one and
+  removes their intermediate Q/K/V traffic. `SMID_FUSED_DECODE_MEGAKERNEL=1`
+  remains experimental because one block per KV head reduces available
+  parallelism; paired H100/L4 measurements, not launch count, decide promotion.
+  Multi-row prefill, scaled RoPE, explicit positions, oversized head groups,
+  and multi-request batches retain the established kernels.
   Across 28 Qwen2.5-7B layers, the four pointwise
   epilogues remove 112 launches and 10,092,544 bytes (9.63 MiB) of intermediate
   write/read traffic per generated token when fusion is validated and enabled.
