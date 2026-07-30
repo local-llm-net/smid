@@ -171,7 +171,14 @@ correctly, **verified against live code** (not just docs):
   variants. The same two-input ABI adds the residual stream in the sole output
   store of attention `o_proj` and MLP `down_proj` for canonical pre-norm
   blocks; Gemma 2/3 post-normalization remains separate because its Norm is a
-  real intervening dependency. Across 28 Qwen2.5-7B layers, these four
+  real intervening dependency. Unbiased Llama, Mistral, and Gemma-family
+  attention now also dispatches adjacent Q/K/V projections as one exact BF16
+  multi-output launch. The kernel treats the three widths as one logical
+  output axis while retaining separate allocations, has decode-GEMV and
+  tiled-prefill variants, and removes two launches per layer (64 per token for
+  a 32-layer model). Biased Qwen-family projections retain the separately
+  validated MatMul→Bias path rather than being misreported as shared-QKV
+  fusion. Across 28 Qwen2.5-7B layers, the four pointwise
   epilogues remove 112 launches and 10,092,544 bytes (9.63 MiB) of intermediate
   write/read traffic per generated token when fusion is validated and enabled.
   The opt-in

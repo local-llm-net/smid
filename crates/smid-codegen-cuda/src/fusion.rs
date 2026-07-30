@@ -103,7 +103,7 @@ fn can_add_to_group(
     consumers: &HashMap<TensorId, Vec<NodeId>>,
 ) -> bool {
     let mut has_producer_consumer = false;
-    let mut shares_module_input = false;
+    let mut shares_external_input = false;
 
     // Check all inputs of this node.
     for &input in &node.inputs {
@@ -118,8 +118,13 @@ fn can_add_to_group(
             }
         }
 
-        // Shared module input: input is a module input also used by the group.
-        if module.inputs.contains(&input)
+        // Shared external input: the tensor is also read by the existing
+        // group but is not produced inside it. Real Q/K/V projections share
+        // the preceding RMSNorm output, which is not a module input.
+        let produced_inside_group = producer
+            .get(&input)
+            .is_some_and(|producer_id| group_set.contains(producer_id));
+        if !produced_inside_group
             && group.iter().any(|&gid| {
                 module
                     .nodes
@@ -130,7 +135,7 @@ fn can_add_to_group(
                     .contains(&input)
             })
         {
-            shares_module_input = true;
+            shares_external_input = true;
         }
     }
 
@@ -143,14 +148,30 @@ fn can_add_to_group(
         }
     }
 
-    // Must have a producer-consumer link, OR share a module input and support parallel fusion.
-    has_producer_consumer || (shares_module_input && can_fuse_parallel(&node.op, group, module))
+    // A completed parallel projection group is an executable three-output
+    // kernel. Do not absorb a consumer epilogue into that group: the runtime
+    // must still dispatch the Q/K/V launch and then schedule the consumer.
+    if has_producer_consumer
+        && group.len() > 1
+        && group.iter().all(|&gid| {
+            matches!(
+                module.nodes.iter().find(|n| n.id == gid).unwrap().op,
+                Op::MatMul(_)
+            )
+        })
+    {
+        return false;
+    }
+
+    // Must have a producer-consumer link, OR share an external input and
+    // support parallel fusion.
+    has_producer_consumer || (shares_external_input && can_fuse_parallel(&node.op, group, module))
 }
 
 /// Parallel fusion: can this op be fused side-by-side with existing group nodes?
 fn can_fuse_parallel(op: &Op, group: &[NodeId], module: &IrModule) -> bool {
     // Phase 1: only MatMul supports parallel fusion (QKV projections).
-    if !matches!(op, Op::MatMul(_)) {
+    if !matches!(op, Op::MatMul(_)) || group.len() >= 3 {
         return false;
     }
     // Parallel projection fusion is only valid while the existing group is
@@ -527,6 +548,67 @@ mod tests {
             groups[0].outputs,
             vec![TensorId(1), TensorId(2), TensorId(3)]
         );
+    }
+
+    #[test]
+    fn qkv_matmuls_fuse_when_shared_input_is_an_intermediate() {
+        // Real decoder blocks project Q/K/V from the preceding norm output,
+        // not directly from a module input.
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2), TensorId(3), TensorId(4)],
+            nodes: vec![
+                silu_node(0, 0, 1),
+                matmul_node(1, 1, 2),
+                matmul_node(2, 1, 3),
+                matmul_node(3, 1, 4),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].nodes, vec![NodeId(0)]);
+        assert_eq!(groups[1].nodes, vec![NodeId(1), NodeId(2), NodeId(3)]);
+        assert_eq!(groups[1].inputs, vec![TensorId(1)]);
+        assert_eq!(
+            groups[1].outputs,
+            vec![TensorId(2), TensorId(3), TensorId(4)]
+        );
+    }
+
+    #[test]
+    fn qkv_group_does_not_absorb_a_projection_consumer() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(2), TensorId(3), TensorId(4)],
+            nodes: vec![
+                matmul_node(0, 0, 1),
+                matmul_node(1, 0, 2),
+                matmul_node(2, 0, 3),
+                silu_node(3, 1, 4),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1), NodeId(2)]);
+        assert_eq!(groups[1].nodes, vec![NodeId(3)]);
+    }
+
+    #[test]
+    fn parallel_matmul_group_is_capped_at_three_outputs() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1), TensorId(2), TensorId(3), TensorId(4)],
+            nodes: vec![
+                matmul_node(0, 0, 1),
+                matmul_node(1, 0, 2),
+                matmul_node(2, 0, 3),
+                matmul_node(3, 0, 4),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1), NodeId(2)]);
+        assert_eq!(groups[1].nodes, vec![NodeId(3)]);
     }
 
     #[test]

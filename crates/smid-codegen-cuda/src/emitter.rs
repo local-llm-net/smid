@@ -734,7 +734,7 @@ mod tests {
         }
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(6)],
+            outputs: vec![TensorId(6), TensorId(7), TensorId(8), TensorId(9)],
             nodes: vec![
                 Node {
                     id: NodeId(0),
@@ -805,6 +805,51 @@ mod tests {
                     inputs: vec![TensorId(0), TensorId(5)],
                     outputs: vec![TensorId(6)],
                 },
+                Node {
+                    id: NodeId(6),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 576,
+                        k: 576,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("test.q.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(7)],
+                },
+                Node {
+                    id: NodeId(7),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 288,
+                        k: 576,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("test.k.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(8)],
+                },
+                Node {
+                    id: NodeId(8),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: 288,
+                        k: 576,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("test.v.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(9)],
+                },
             ],
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -819,6 +864,8 @@ mod tests {
         assert!(source.contains("smid_fused_2_exact"));
         assert!(source.contains("smid_fused_4_gemv"));
         assert!(source.contains("smid_fused_4_exact"));
+        assert!(source.contains("smid_fused_6_gemv"));
+        assert!(source.contains("smid_fused_6_exact"));
         assert!(source.contains("input_1[row * n + col]"));
     }
 

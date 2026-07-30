@@ -29,6 +29,9 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
     // projection is tile-aligned, preserve the production WMMA path with the
     // unary epilogue applied directly to accumulator fragments.
     if weights.is_empty() {
+        if let Some(kernel) = emit_bf16_parallel_matmuls(group, nodes) {
+            return kernel;
+        }
         if let Some(kernel) = emit_bf16_matmul_bias(group, nodes) {
             return kernel;
         }
@@ -199,6 +202,238 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
 
     out.push_str("}\n");
     out
+}
+
+/// Exact BF16-weight fusion for three projections sharing one activation.
+///
+/// Q/K/V widths are treated as one logical concatenated output axis while
+/// retaining separate weight and output pointers. Decode assigns one warp to
+/// each logical output column and shares the F32 activation tile across eight
+/// warps. Prefill computes a 32×32 tile over that same concatenated axis, so a
+/// tile may cross a Q/K/V boundary without materialising a concatenated tensor.
+fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    if group.nodes.len() != 3 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+        return None;
+    }
+    let projections = group
+        .nodes
+        .iter()
+        .map(|node_id| {
+            let node = nodes.iter().find(|node| node.id == *node_id)?;
+            let Op::MatMul(matmul) = &node.op else {
+                return None;
+            };
+            Some((node, matmul))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let first_input = projections[0].0.inputs.first().copied()?;
+    let k = projections[0].1.k;
+    for (index, (node, matmul)) in projections.iter().enumerate() {
+        if !matmul.b_is_weight
+            || matmul.a_dtype != DType::F32
+            || matmul.b_dtype != DType::Bf16
+            || matmul.c_dtype != DType::F32
+            || matmul.k != k
+            || node.inputs.as_slice() != [first_input]
+            || node.outputs.as_slice() != [group.outputs[index]]
+        {
+            return None;
+        }
+    }
+
+    let kernel_name = format!("smid_fused_{}", projections[0].0.id.0);
+    let output_args = projections
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!(", float* output_{index}"))
+        .collect::<String>();
+    let weight_args = projections
+        .iter()
+        .map(|(node, _)| format!(", const __nv_bfloat16* weight_{}", node.id.0))
+        .collect::<String>();
+    let n_args = projections
+        .iter()
+        .map(|(node, _)| format!(", uint32_t n_{}", node.id.0))
+        .collect::<String>();
+    let n_names = projections
+        .iter()
+        .map(|(node, _)| format!("n_{}", node.id.0))
+        .collect::<Vec<_>>();
+    let total_n = n_names.join(" + ");
+
+    let select_projection = |suffix: &str, combined_col: &str| {
+        let (first_node, _) = projections[0];
+        let mut source = format!(
+            "    uint32_t local_col{suffix} = {combined_col};\n\
+    uint32_t local_n{suffix} = {n0};\n\
+    const __nv_bfloat16* weight_ptr{suffix} = weight_{first_id};\n\
+    float* output_ptr{suffix} = output_0;\n",
+            n0 = n_names[0],
+            first_id = first_node.id.0,
+        );
+        let mut prefix = n_names[0].clone();
+        for (index, (node, _)) in projections.iter().enumerate().skip(1) {
+            source.push_str(&format!(
+                "    if ({combined_col} >= {prefix}) {{\n\
+        local_col{suffix} = {combined_col} - ({prefix});\n\
+        local_n{suffix} = {n_name};\n\
+        weight_ptr{suffix} = weight_{node_id};\n\
+        output_ptr{suffix} = output_{index};\n\
+    }}\n",
+                n_name = n_names[index],
+                node_id = node.id.0,
+            ));
+            prefix = format!("{prefix} + {}", n_names[index]);
+        }
+        source
+    };
+
+    let signature =
+        format!("const float* input_0{output_args}{weight_args}, uint32_t m, uint32_t k{n_args}");
+    let gemv_select = select_projection("", "combined_col");
+    let gemv = format!(
+        "__global__ void {kernel_name}_gemv({signature}) {{
+    constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
+    constexpr uint32_t K_TILE = {gemv_k_tile}u;
+    __shared__ float a_tile[K_TILE];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t combined_col = blockIdx.x * WARPS_PER_BLOCK + warp;
+    uint32_t row = blockIdx.y;
+    uint32_t total_n = {total_n};
+    if (row >= m) return;
+    bool active = combined_col < total_n;
+{gemv_select}
+    float acc = 0.0f;
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
+        uint32_t activation_k = tile_k + tid;
+        a_tile[tid] = activation_k < k
+            ? input_0[row * k + activation_k]
+            : 0.0f;
+        __syncthreads();
+        if (active) {{
+            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {{
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k < k) {{
+                    float wv = __bfloat162float(weight_ptr[local_col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], wv, acc);
+                }}
+            }}
+        }}
+        __syncthreads();
+    }}
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }}
+    if (active && lane == 0) {{
+        output_ptr[row * local_n + local_col] = acc;
+    }}
+}}\n",
+        warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
+        gemv_k_tile = BF16_GEMV_K_TILE,
+    );
+
+    let emit_tiled = |name: &str| {
+        let select0 = select_projection("0", "combined_col0");
+        let select1 = select_projection("1", "combined_col1");
+        format!(
+            "__global__ void {name}({signature}) {{
+    constexpr uint32_t OUT_TILE = {out_tile}u;
+    constexpr uint32_t THREADS = {threads}u;
+    constexpr uint32_t K_TILE = {gemm_k_tile}u;
+    __shared__ float a_tile[OUT_TILE][K_TILE];
+    __shared__ __nv_bfloat16 w_tile[OUT_TILE][K_TILE + 1];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t row0 = blockIdx.y * OUT_TILE + ty;
+    uint32_t row1 = row0 + THREADS;
+    uint32_t combined_col0 = blockIdx.x * OUT_TILE + tx;
+    uint32_t combined_col1 = combined_col0 + THREADS;
+    uint32_t total_n = {total_n};
+{select0}{select1}
+    float acc00 = 0.0f;
+    float acc01 = 0.0f;
+    float acc10 = 0.0f;
+    float acc11 = 0.0f;
+
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
+        uint32_t operand_k = tile_k + tx;
+        a_tile[ty][tx] = row0 < m && operand_k < k
+            ? input_0[row0 * k + operand_k]
+            : 0.0f;
+        a_tile[ty + THREADS][tx] = row1 < m && operand_k < k
+            ? input_0[row1 * k + operand_k]
+            : 0.0f;
+        uint32_t weight_combined_col0 = blockIdx.x * OUT_TILE + ty;
+        uint32_t weight_combined_col1 = weight_combined_col0 + THREADS;
+        uint32_t weight_local_col0 = weight_combined_col0;
+        uint32_t weight_local_col1 = weight_combined_col1;
+        const __nv_bfloat16* weight_load_ptr0 = weight_{first_id};
+        const __nv_bfloat16* weight_load_ptr1 = weight_{first_id};
+{weight_selection}
+        w_tile[ty][tx] = weight_combined_col0 < total_n && operand_k < k
+            ? weight_load_ptr0[weight_local_col0 * k + operand_k]
+            : __float2bfloat16(0.0f);
+        w_tile[ty + THREADS][tx] = weight_combined_col1 < total_n && operand_k < k
+            ? weight_load_ptr1[weight_local_col1 * k + operand_k]
+            : __float2bfloat16(0.0f);
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t local_k = 0; local_k < K_TILE; ++local_k) {{
+            float a0 = a_tile[ty][local_k];
+            float a1 = a_tile[ty + THREADS][local_k];
+            float w0 = __bfloat162float(w_tile[tx][local_k]);
+            float w1 = __bfloat162float(w_tile[tx + THREADS][local_k]);
+            acc00 = fmaf(a0, w0, acc00);
+            acc01 = fmaf(a0, w1, acc01);
+            acc10 = fmaf(a1, w0, acc10);
+            acc11 = fmaf(a1, w1, acc11);
+        }}
+        __syncthreads();
+    }}
+    if (row0 < m && combined_col0 < total_n)
+        output_ptr0[row0 * local_n0 + local_col0] = acc00;
+    if (row0 < m && combined_col1 < total_n)
+        output_ptr1[row0 * local_n1 + local_col1] = acc01;
+    if (row1 < m && combined_col0 < total_n)
+        output_ptr0[row1 * local_n0 + local_col0] = acc10;
+    if (row1 < m && combined_col1 < total_n)
+        output_ptr1[row1 * local_n1 + local_col1] = acc11;
+}}\n",
+            out_tile = BF16_GEMM_OUTPUT_TILE,
+            threads = BF16_GEMM_THREADS_AXIS,
+            gemm_k_tile = BF16_GEMM_K_TILE,
+            first_id = projections[0].0.id.0,
+            weight_selection = emit_parallel_weight_selection(&projections, &n_names),
+        )
+    };
+
+    let unsuffixed = emit_tiled(&kernel_name);
+    let exact = emit_tiled(&format!("{kernel_name}_exact"));
+    Some(format!("{unsuffixed}{gemv}{exact}"))
+}
+
+fn emit_parallel_weight_selection(projections: &[(&Node, &MatMul)], n_names: &[String]) -> String {
+    let mut source = String::new();
+    let mut prefix = n_names[0].clone();
+    for (index, (node, _)) in projections.iter().enumerate().skip(1) {
+        source.push_str(&format!(
+            "        if (weight_combined_col0 >= {prefix}) {{\n\
+            weight_local_col0 = weight_combined_col0 - ({prefix});\n\
+            weight_load_ptr0 = weight_{node_id};\n\
+        }}\n\
+        if (weight_combined_col1 >= {prefix}) {{\n\
+            weight_local_col1 = weight_combined_col1 - ({prefix});\n\
+            weight_load_ptr1 = weight_{node_id};\n\
+        }}\n",
+            node_id = node.id.0,
+        ));
+        prefix = format!("{prefix} + {}", n_names[index]);
+    }
+    source
 }
 
 /// Emit exact-quality BF16-weight companions for a fused pointwise epilogue.
@@ -1225,6 +1460,30 @@ mod tests {
         assert!(kernel.contains("output_0[row * n_0 + col]"));
         assert!(kernel.contains("output_1[row * n_1 + col]"));
         assert!(kernel.contains("output_2[row * n_2 + col]"));
+    }
+
+    #[test]
+    fn emit_bf16_qkv_uses_one_concatenated_exact_output_axis() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1), TensorId(2), TensorId(3)],
+            nodes: vec![
+                bf16_matmul_node(0, 0, 1, 320, 320),
+                bf16_matmul_node(1, 0, 2, 160, 320),
+                bf16_matmul_node(2, 0, 3, 160, 320),
+            ],
+        };
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
+        assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
+        assert!(kernel.contains("__global__ void smid_fused_0_exact"));
+        assert!(kernel.contains("uint32_t total_n = n_0 + n_1 + n_2"));
+        assert!(kernel.contains("combined_col >= n_0 + n_1"));
+        assert!(kernel.contains("weight_ptr = weight_2"));
+        assert!(kernel.contains("output_ptr = output_2"));
+        assert!(kernel.contains("output_ptr0[row0 * local_n0 + local_col0] = acc00"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
     }
 
     #[test]

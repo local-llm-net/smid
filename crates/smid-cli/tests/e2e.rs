@@ -45,6 +45,30 @@ fn e2e_pipeline_smoke() {
     let module = build_model_ir(&config, &[]).unwrap();
     module.validate_ssa().expect("IR must be valid SSA");
     let groups = fuse_module(&module);
+    let fused_qkv_projections = groups
+        .iter()
+        .filter(|group| {
+            if group.nodes.len() != 3 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+                return false;
+            }
+            let names = group
+                .nodes
+                .iter()
+                .filter_map(|node_id| match &module.nodes[node_id.0 as usize].op {
+                    Op::MatMul(matmul) => matmul.weight_name.as_deref(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            names.len() == 3
+                && names[0].ends_with("self_attn.q_proj.weight")
+                && names[1].ends_with("self_attn.k_proj.weight")
+                && names[2].ends_with("self_attn.v_proj.weight")
+        })
+        .count();
+    assert_eq!(
+        fused_qkv_projections, config.num_layers as usize,
+        "every unbiased real Llama layer must expose one shared Q/K/V projection group"
+    );
     let fused_gate_activations = groups
         .iter()
         .filter(|group| {

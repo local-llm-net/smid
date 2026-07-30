@@ -584,7 +584,9 @@ pub struct FusionIndex {
 pub struct FusionPlanStats {
     /// All groups containing more than one IR node.
     pub multi_node_groups: usize,
-    /// Weighted MatMul followed by a unary elementwise epilogue.
+    /// Three weighted MatMuls sharing one activation (Q/K/V).
+    pub parallel_matmul_groups: usize,
+    /// Weighted MatMul followed by an elementwise epilogue.
     pub matmul_elementwise_groups: usize,
     /// Weighted MatMul followed by a learned BiasAdd epilogue.
     pub matmul_bias_groups: usize,
@@ -593,10 +595,25 @@ pub struct FusionPlanStats {
 fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanStats {
     let mut stats = FusionPlanStats {
         multi_node_groups: index.multi_node_heads.len(),
+        parallel_matmul_groups: 0,
         matmul_elementwise_groups: 0,
         matmul_bias_groups: 0,
     };
     for group in &index.groups {
+        if group.nodes.len() == 3
+            && group.inputs.len() == 1
+            && group.outputs.len() == 3
+            && group.nodes.iter().all(|node_id| {
+                module.nodes.iter().any(|node| {
+                    node.id == *node_id
+                        && matches!(&node.op, Op::MatMul(matmul) if matmul.b_is_weight)
+                        && node.inputs == group.inputs
+                })
+            })
+        {
+            stats.parallel_matmul_groups += 1;
+            continue;
+        }
         if group.nodes.len() != 2 {
             continue;
         }
@@ -784,6 +801,8 @@ pub struct Engine {
     fused_elementwise_launches: std::sync::atomic::AtomicU64,
     /// Successful weighted MatMul+learned-Bias fused launches.
     fused_bias_launches: std::sync::atomic::AtomicU64,
+    /// Successful three-output shared-activation MatMul launches.
+    fused_parallel_matmul_launches: std::sync::atomic::AtomicU64,
     /// Successful packed batched K/V append launches by this engine instance.
     batched_kvwrite_launches: std::sync::atomic::AtomicU64,
     /// Successful batched attention launches by this engine instance.
@@ -1441,7 +1460,17 @@ impl Engine {
                     node.id == group.nodes[1]
                         && matches!(&node.op, Op::Elementwise(_) | Op::BiasAdd(_))
                 });
-            if bf16_node_ids.contains(&head) && has_pointwise_tail {
+            let has_parallel_bf16_projections = group.nodes.len() == 3
+                && group.nodes.iter().all(|node_id| {
+                    bf16_node_ids.contains(node_id)
+                        && module
+                            .nodes
+                            .iter()
+                            .any(|node| node.id == *node_id && matches!(node.op, Op::MatMul(_)))
+                });
+            if bf16_node_ids.contains(&head)
+                && (has_pointwise_tail || has_parallel_bf16_projections)
+            {
                 for suffix in ["gemv", "exact"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -1616,6 +1645,7 @@ impl Engine {
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
@@ -1821,17 +1851,16 @@ impl Engine {
     /// `smid_kernel_<id>` symbols are emitted for every folded node (see
     /// `emit_group_node_kernels`).
     ///
-    /// Handles 2-node `(MatMul(b_is_weight) -> unary Elementwise)` and
-    /// `(MatMul(b_is_weight) -> BiasAdd)` groups. The former covers MLP
-    /// activation epilogues; the latter covers learned Q/K/V projection
-    /// biases in Qwen-family models. The fused kernel avoids materialising the
-    /// matmul intermediate and performs one global output store.
+    /// Handles three weighted MatMuls sharing one activation (unbiased Q/K/V)
+    /// and 2-node `(MatMul(b_is_weight) -> pointwise epilogue)` groups. The
+    /// fused kernels consolidate launch scheduling and avoid intermediate
+    /// materialisation where an epilogue permits it, while retaining separate
+    /// logical Q/K/V outputs.
     /// Bf16 projections preserve the WMMA path for aligned N/K and apply the
     /// epilogue directly to accumulator fragments before the sole store.
-    /// QKV (multi-matmul), binary-elementwise, and groups whose
-    /// matmul intermediate is consumed outside the group (a residual tap)
-    /// return `None` → per-node fallback, since the fused kernel never
-    /// materialises the intermediate.
+    /// Other multi-matmul shapes and groups whose matmul intermediate is
+    /// consumed outside the group (a residual tap) return `None` → per-node
+    /// fallback, since the fused kernel never materialises the intermediate.
     fn exec_fused_dev(
         &self,
         group: &smid_codegen_cuda::fusion::FusionGroup,
@@ -1839,7 +1868,10 @@ impl Engine {
         dev_act: bool,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
-        // Only the 2-node MatMul -> pointwise-epilogue shapes.
+        if group.nodes.len() == 3 {
+            return self.exec_parallel_bf16_matmuls_dev(group, tensors, dev_act);
+        }
+        // Otherwise only the 2-node MatMul -> pointwise-epilogue shapes.
         if group.nodes.len() != 2 {
             return Ok(None);
         }
@@ -2128,6 +2160,132 @@ impl Engine {
         let mut outs = HashMap::new();
         outs.insert(epi_out, out);
         Ok(Some(outs))
+    }
+
+    /// Execute an exact BF16 Q/K/V projection group as one multi-output
+    /// launch. The generated kernel treats the three widths as one logical
+    /// output axis but writes each projection to its own allocation.
+    fn exec_parallel_bf16_matmuls_dev(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        tensors: &HashMap<TensorId, Activation>,
+        dev_act: bool,
+    ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        use smid_ir::ops::Op;
+        if group.nodes.len() != 3 || group.inputs.len() != 1 || group.outputs.len() != 3 {
+            return Ok(None);
+        }
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            return Ok(None);
+        };
+        let mut projections = Vec::with_capacity(3);
+        for (index, node_id) in group.nodes.iter().enumerate() {
+            let Some(node) = self.module.nodes.iter().find(|node| node.id == *node_id) else {
+                return Ok(None);
+            };
+            let Op::MatMul(matmul) = &node.op else {
+                return Ok(None);
+            };
+            if !matmul.b_is_weight
+                || node.inputs.as_slice() != group.inputs.as_slice()
+                || node.outputs.as_slice() != [group.outputs[index]]
+            {
+                return Ok(None);
+            }
+            projections.push((node, matmul));
+        }
+        let k = projections[0].1.k as usize;
+        if k == 0 || projections.iter().any(|(_, matmul)| matmul.k as usize != k) {
+            return Ok(None);
+        }
+        let Some(a) = tensors.get(&group.inputs[0]) else {
+            return Ok(None);
+        };
+        if a.is_empty() || a.len() % k != 0 {
+            return Ok(None);
+        }
+        let m = a.len() / k;
+        let n0 = projections[0].1.n as usize;
+        let n1 = projections[1].1.n as usize;
+        let n2 = projections[2].1.n as usize;
+        let Some(total_n) = n0.checked_add(n1).and_then(|sum| sum.checked_add(n2)) else {
+            return Ok(None);
+        };
+        if total_n == 0 {
+            return Ok(None);
+        }
+        let Some(weight0) = self.device_weights_bf16.get(&projections[0].0.id) else {
+            return Ok(None);
+        };
+        let Some(weight1) = self.device_weights_bf16.get(&projections[1].0.id) else {
+            return Ok(None);
+        };
+        let Some(weight2) = self.device_weights_bf16.get(&projections[2].0.id) else {
+            return Ok(None);
+        };
+        let gemv = use_bf16_gemv(m, false);
+        let symbol = if gemv {
+            format!("smid_fused_{}_gemv", projections[0].0.id.0)
+        } else {
+            format!("smid_fused_{}_exact", projections[0].0.id.0)
+        };
+        let Some(func) = dev.get_func("smid_module", &symbol) else {
+            return Ok(None);
+        };
+        let a_dev = a.device_arc(dev)?;
+        // SAFETY: each exact fused kernel fully writes its distinct m*n output.
+        let mut out0 = unsafe { self.alloc_kernel_output(dev, m * n0)? };
+        let mut out1 = unsafe { self.alloc_kernel_output(dev, m * n1)? };
+        let mut out2 = unsafe { self.alloc_kernel_output(dev, m * n2)? };
+        let (grid_dim, block_dim) = if gemv {
+            bf16_gemv_launch_dims(m, total_n)
+        } else {
+            bf16_gemm_launch_dims(m, total_n)
+        };
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim,
+            block_dim,
+            shared_mem_bytes: 0,
+        };
+        use cudarc::driver::LaunchAsync;
+        unsafe {
+            func.launch(
+                cfg,
+                (
+                    a_dev.as_ref(),
+                    &mut out0,
+                    &mut out1,
+                    &mut out2,
+                    weight0,
+                    weight1,
+                    weight2,
+                    m as u32,
+                    k as u32,
+                    n0 as u32,
+                    n1 as u32,
+                    n2 as u32,
+                ),
+            )?;
+        }
+        tracing::trace!(
+            "fused parallel BF16 projections: head={:?} m={} widths=[{},{},{}] k={}",
+            projections[0].0.id,
+            m,
+            n0,
+            n1,
+            n2,
+            k
+        );
+        self.fused_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_parallel_matmul_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let outputs = [
+            self.finish_dev_matmul(dev, out0, dev_act)?,
+            self.finish_dev_matmul(dev, out1, dev_act)?,
+            self.finish_dev_matmul(dev, out2, dev_act)?,
+        ];
+        Ok(Some(group.outputs.iter().copied().zip(outputs).collect()))
     }
 
     // -----------------------------------------------------------------
@@ -2719,6 +2877,7 @@ impl Engine {
                 fused_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+                fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                 batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
             });
@@ -2772,6 +2931,7 @@ impl Engine {
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
@@ -2803,6 +2963,7 @@ impl Engine {
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 })
@@ -2862,6 +3023,7 @@ impl Engine {
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -2903,6 +3065,7 @@ impl Engine {
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+                    fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
                     batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -2935,19 +3098,33 @@ impl Engine {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
             let group = &fusion_index.groups[fusion_index.head_to_group[&head]];
-            let bf16_pointwise =
-                group.nodes.len() == 2 && module.nodes.iter().any(|node| {
-                    node.id == head
-                        && matches!(
-                            &node.op,
-                            Op::MatMul(matmul)
-                                if matmul.b_is_weight && matmul.b_dtype == smid_ir::ops::DType::Bf16
-                        )
-                }) && module.nodes.iter().any(|node| {
+            let bf16_head = module.nodes.iter().any(|node| {
+                node.id == head
+                    && matches!(
+                        &node.op,
+                        Op::MatMul(matmul)
+                            if matmul.b_is_weight && matmul.b_dtype == smid_ir::ops::DType::Bf16
+                    )
+            });
+            let bf16_pointwise = group.nodes.len() == 2
+                && bf16_head
+                && module.nodes.iter().any(|node| {
                     node.id == group.nodes[1]
                         && matches!(&node.op, Op::Elementwise(_) | Op::BiasAdd(_))
                 });
-            if bf16_pointwise {
+            let bf16_parallel = group.nodes.len() == 3
+                && group.nodes.iter().all(|node_id| {
+                    module.nodes.iter().any(|node| {
+                        node.id == *node_id
+                            && matches!(
+                                &node.op,
+                                Op::MatMul(matmul)
+                                    if matmul.b_is_weight
+                                        && matmul.b_dtype == smid_ir::ops::DType::Bf16
+                            )
+                    })
+                });
+            if bf16_pointwise || bf16_parallel {
                 for suffix in ["gemv", "exact"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -3002,6 +3179,7 @@ impl Engine {
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
@@ -3189,6 +3367,7 @@ impl Engine {
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
+            fused_parallel_matmul_launches: std::sync::atomic::AtomicU64::new(0),
             batched_kvwrite_launches: std::sync::atomic::AtomicU64::new(0),
             batched_attention_launches: std::sync::atomic::AtomicU64::new(0),
         })
@@ -5258,6 +5437,12 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Number of successful three-output shared-activation MatMul launches.
+    pub fn fused_parallel_matmul_launch_count(&self) -> u64 {
+        self.fused_parallel_matmul_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Static multi-node fusion opportunities compiled for this module.
     pub fn fusion_plan_stats(&self) -> FusionPlanStats {
         summarize_fusion_plan(&self.module, &self.fusion_index)
@@ -7024,6 +7209,7 @@ mod tests {
             stats,
             FusionPlanStats {
                 multi_node_groups: 1,
+                parallel_matmul_groups: 0,
                 matmul_elementwise_groups: 0,
                 matmul_bias_groups: 1,
             }
@@ -7066,7 +7252,46 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                parallel_matmul_groups: 0,
                 matmul_elementwise_groups: 1,
+                matmul_bias_groups: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn fusion_plan_counts_executable_parallel_qkv() {
+        let projection = |id: u32, output: u32, n: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n,
+                k: 32,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1), TensorId(2), TensorId(3)],
+            nodes: vec![
+                projection(0, 1, 64, "q_proj.weight"),
+                projection(1, 2, 32, "k_proj.weight"),
+                projection(2, 3, 32, "v_proj.weight"),
+            ],
+        };
+        let index = build_fusion_index(&module);
+        assert_eq!(
+            summarize_fusion_plan(&module, &index),
+            FusionPlanStats {
+                multi_node_groups: 1,
+                parallel_matmul_groups: 1,
+                matmul_elementwise_groups: 0,
                 matmul_bias_groups: 0,
             }
         );
@@ -7108,6 +7333,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                parallel_matmul_groups: 0,
                 matmul_elementwise_groups: 1,
                 matmul_bias_groups: 0,
             }
@@ -7154,6 +7380,7 @@ mod tests {
             summarize_fusion_plan(&module, &index),
             FusionPlanStats {
                 multi_node_groups: 1,
+                parallel_matmul_groups: 0,
                 matmul_elementwise_groups: 1,
                 matmul_bias_groups: 0,
             }

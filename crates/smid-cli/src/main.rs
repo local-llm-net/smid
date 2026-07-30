@@ -2185,6 +2185,10 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Exact projection + residual boundaries at decode and prefill M.
         KernelCase::fused_matmul_add_bf16w(1, 320, 320, 34),
         KernelCase::fused_matmul_add_bf16w(16, 320, 320, 35),
+        // One exact multi-output launch for unbiased Q/K/V. The trailing
+        // elementwise sum makes all three projection results observable.
+        KernelCase::fused_qkv_bf16w(1, 320, 320, 36),
+        KernelCase::fused_qkv_bf16w(16, 320, 320, 37),
     ]
 }
 
@@ -3763,7 +3767,7 @@ struct RequiredFusionHealth {
     launch_field: &'static str,
 }
 
-const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 2] = [
+const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 3] = [
     RequiredFusionHealth {
         env_name: "SMID_REQUIRE_FUSED_MATMUL_ELEMENTWISE",
         label: "MatMul+Elementwise",
@@ -3775,6 +3779,12 @@ const REQUIRED_FUSION_HEALTH: [RequiredFusionHealth; 2] = [
         label: "MatMul+Bias",
         plan_field: "matmul_bias_groups",
         launch_field: "fused_matmul_bias",
+    },
+    RequiredFusionHealth {
+        env_name: "SMID_REQUIRE_FUSED_PARALLEL_MATMUL",
+        label: "shared Q/K/V MatMul",
+        plan_field: "parallel_matmul_groups",
+        launch_field: "fused_parallel_matmul",
     },
 ];
 
@@ -4359,13 +4369,13 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 32);
+        assert_eq!(cases.len(), 34);
         assert_eq!(
             cases
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_NAIVE)
                 .count(),
-            9
+            11
         );
         assert_eq!(
             cases
@@ -4414,6 +4424,13 @@ mod onstart_tests {
             cases
                 .iter()
                 .filter(|case| case.op_kind == "FusedMatmulAddBf16W")
+                .count(),
+            2
+        );
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|case| case.op_kind == "FusedQkvBf16W")
                 .count(),
             2
         );
@@ -4946,33 +4963,39 @@ mod bench_config_tests {
         elementwise_launches: u64,
         bias_groups: u64,
         bias_launches: u64,
+        parallel_groups: u64,
+        parallel_launches: u64,
     ) -> serde_json::Value {
         serde_json::json!({
             "fusion_plan": {
                 "matmul_elementwise_groups": elementwise_groups,
                 "matmul_bias_groups": bias_groups,
+                "parallel_matmul_groups": parallel_groups,
             },
             "cuda_launches": {
                 "fused_matmul_elementwise": elementwise_launches,
                 "fused_matmul_bias": bias_launches,
+                "fused_parallel_matmul": parallel_launches,
             },
         })
     }
 
     #[test]
     fn fusion_acceptance_requires_each_static_topology_and_counter_growth() {
-        let before = fusion_health(32, 0, 84, 7);
+        let before = fusion_health(32, 0, 84, 7, 28, 2);
         let armed = arm_required_fusion_health(&before, &REQUIRED_FUSION_HEALTH).unwrap();
-        assert_eq!(armed.len(), 2);
+        assert_eq!(armed.len(), 3);
         assert_eq!(armed[0].initial_launches, 0);
         assert_eq!(armed[1].initial_launches, 7);
+        assert_eq!(armed[2].initial_launches, 2);
 
-        let after = fusion_health(32, 96, 84, 259);
+        let after = fusion_health(32, 96, 84, 259, 28, 30);
         validate_required_fusion_growth(&after, &armed).unwrap();
 
-        let stalled = validate_required_fusion_growth(&fusion_health(32, 0, 84, 259), &armed)
-            .unwrap_err()
-            .to_string();
+        let stalled =
+            validate_required_fusion_growth(&fusion_health(32, 0, 84, 259, 28, 30), &armed)
+                .unwrap_err()
+                .to_string();
         assert!(stalled.contains("did not advance"));
         assert!(stalled.contains("MatMul+Elementwise"));
         assert!(stalled.contains("before=0, after=0"));
@@ -4981,7 +5004,7 @@ mod bench_config_tests {
     #[test]
     fn fusion_acceptance_fails_closed_on_missing_or_zero_telemetry() {
         let bias = REQUIRED_FUSION_HEALTH[1];
-        let zero_groups = validate_fusion_health(&fusion_health(1, 0, 0, 0), bias)
+        let zero_groups = validate_fusion_health(&fusion_health(1, 0, 0, 0, 1, 0), bias)
             .unwrap_err()
             .to_string();
         assert!(zero_groups.contains("no weighted MatMul+Bias fusion groups"));

@@ -3333,6 +3333,27 @@ mod tests {
                 gate_activation_is_adjacent,
                 "{arch:?}: gate projection must be adjacent to its activation for executable fusion"
             );
+            let shared_qkv_is_adjacent = module.nodes.windows(3).any(|triple| {
+                let [Op::MatMul(q), Op::MatMul(k), Op::MatMul(v)] =
+                    [&triple[0].op, &triple[1].op, &triple[2].op]
+                else {
+                    return false;
+                };
+                let names = [
+                    q.weight_name.as_deref(),
+                    k.weight_name.as_deref(),
+                    v.weight_name.as_deref(),
+                ];
+                names[0].is_some_and(|name| name.ends_with("self_attn.q_proj.weight"))
+                    && names[1].is_some_and(|name| name.ends_with("self_attn.k_proj.weight"))
+                    && names[2].is_some_and(|name| name.ends_with("self_attn.v_proj.weight"))
+                    && triple[0].inputs == triple[1].inputs
+                    && triple[1].inputs == triple[2].inputs
+            });
+            assert!(
+                shared_qkv_is_adjacent,
+                "{arch:?}: unbiased Q/K/V projections must remain adjacent with one shared activation"
+            );
             let up_mul_is_adjacent = module.nodes.windows(2).any(|pair| {
                 let (Op::MatMul(up), Op::Elementwise(mul)) = (&pair[0].op, &pair[1].op) else {
                     return false;
