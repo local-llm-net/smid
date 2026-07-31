@@ -4524,6 +4524,38 @@ impl Engine {
         base_positions: &[u32],
         caches: &mut [RequestKvCache],
     ) -> Result<Vec<Vec<f32>>> {
+        self.run_batched_prefill_outputs(prompt_token_ids, base_positions, caches, true)
+    }
+
+    /// Greedy counterpart to [`Self::run_batched_prefill_logits`]. Executes
+    /// through the trailing device ArgMax and transfers only one f32 token
+    /// index per prompt row, then retains each request's final row.
+    pub fn run_batched_prefill_tokens(
+        &self,
+        prompt_token_ids: &[&[u32]],
+        base_positions: &[u32],
+        caches: &mut [RequestKvCache],
+    ) -> Result<Vec<u32>> {
+        self.run_batched_prefill_outputs(prompt_token_ids, base_positions, caches, false)?
+            .into_iter()
+            .map(|row| {
+                anyhow::ensure!(
+                    row.len() == 1,
+                    "greedy prefill returned {} values",
+                    row.len()
+                );
+                Ok(row[0] as u32)
+            })
+            .collect()
+    }
+
+    fn run_batched_prefill_outputs(
+        &self,
+        prompt_token_ids: &[&[u32]],
+        base_positions: &[u32],
+        caches: &mut [RequestKvCache],
+        return_logits: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(
             !prompt_token_ids.is_empty(),
             "run_batched_prefill_logits: prompts must not be empty"
@@ -4564,34 +4596,53 @@ impl Engine {
             .copied()
             .ok_or_else(|| anyhow::anyhow!("module has no inputs"))?;
         let inputs = HashMap::from([(input_tensor, flat_tokens)]);
-        let logits_node_id = self.logits_node_id()?;
-        let full = self.run_module_inner_until(
-            &inputs,
-            &self.weights,
-            RowPositionSpec::Explicit(&positions),
-            Some(KvBatchRef::Prefill {
-                caches,
-                row_counts: &row_counts,
-            }),
-            Some(logits_node_id),
-            |_, _, _| {},
-        )?;
+        let full = if return_logits {
+            let logits_node_id = self.logits_node_id()?;
+            self.run_module_inner_until(
+                &inputs,
+                &self.weights,
+                RowPositionSpec::Explicit(&positions),
+                Some(KvBatchRef::Prefill {
+                    caches,
+                    row_counts: &row_counts,
+                }),
+                Some(logits_node_id),
+                |_, _, _| {},
+            )?
+        } else {
+            self.run_module_inner(
+                &inputs,
+                &self.weights,
+                RowPositionSpec::Explicit(&positions),
+                Some(KvBatchRef::Prefill {
+                    caches,
+                    row_counts: &row_counts,
+                }),
+                |_, _, _| {},
+            )?
+        };
         anyhow::ensure!(
             !full.is_empty() && full.len() % total_rows == 0,
-            "batched prefill logits length {} is not divisible by total rows {}",
+            "batched prefill output length {} is not divisible by total rows {}",
             full.len(),
             total_rows
         );
-        let vocab_size = full.len() / total_rows;
+        let row_width = full.len() / total_rows;
+        if !return_logits {
+            anyhow::ensure!(
+                row_width == 1,
+                "greedy prefill expected one token per row, got {row_width}"
+            );
+        }
         let mut row_start = 0usize;
-        let mut last_logits = Vec::with_capacity(row_counts.len());
+        let mut last_outputs = Vec::with_capacity(row_counts.len());
         for row_count in row_counts {
             let last_row = row_start + row_count - 1;
-            let start = last_row * vocab_size;
-            last_logits.push(full[start..start + vocab_size].to_vec());
+            let start = last_row * row_width;
+            last_outputs.push(full[start..start + row_width].to_vec());
             row_start += row_count;
         }
-        Ok(last_logits)
+        Ok(last_outputs)
     }
 
     /// Prefill prompts through one or more ragged passes capped at
@@ -4607,6 +4658,50 @@ impl Engine {
         base_positions: &[u32],
         caches: &mut [RequestKvCache],
         max_rows_per_pass: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.run_chunked_prefill_outputs(
+            prompt_token_ids,
+            base_positions,
+            caches,
+            max_rows_per_pass,
+            true,
+        )
+    }
+
+    /// Chunked greedy prefill that keeps the vocabulary reduction on device.
+    pub fn run_chunked_prefill_tokens(
+        &self,
+        prompt_token_ids: &[&[u32]],
+        base_positions: &[u32],
+        caches: &mut [RequestKvCache],
+        max_rows_per_pass: usize,
+    ) -> Result<Vec<u32>> {
+        self.run_chunked_prefill_outputs(
+            prompt_token_ids,
+            base_positions,
+            caches,
+            max_rows_per_pass,
+            false,
+        )?
+        .into_iter()
+        .map(|row| {
+            anyhow::ensure!(
+                row.len() == 1,
+                "greedy prefill returned {} values",
+                row.len()
+            );
+            Ok(row[0] as u32)
+        })
+        .collect()
+    }
+
+    fn run_chunked_prefill_outputs(
+        &self,
+        prompt_token_ids: &[&[u32]],
+        base_positions: &[u32],
+        caches: &mut [RequestKvCache],
+        max_rows_per_pass: usize,
+        return_logits: bool,
     ) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(
             max_rows_per_pass > 0,
@@ -4628,7 +4723,7 @@ impl Engine {
         let prompt_lengths: Vec<usize> =
             prompt_token_ids.iter().map(|tokens| tokens.len()).collect();
         let mut offsets = vec![0usize; request_count];
-        let mut final_logits: Vec<Option<Vec<f32>>> = vec![None; request_count];
+        let mut final_outputs: Vec<Option<Vec<f32>>> = vec![None; request_count];
         let mut cursor = 0usize;
 
         while offsets
@@ -4662,20 +4757,21 @@ impl Engine {
                 .iter()
                 .map(|&(slot, _, _)| std::mem::take(&mut caches[slot]))
                 .collect();
-            let round_result = self.run_batched_prefill_logits(
+            let round_result = self.run_batched_prefill_outputs(
                 &round_prompts,
                 &round_positions,
                 &mut round_caches,
+                return_logits,
             );
             match round_result {
-                Ok(logits_rows) => {
-                    for ((&(slot, start, rows), cache), logits) in
-                        selected.iter().zip(round_caches).zip(logits_rows)
+                Ok(output_rows) => {
+                    for ((&(slot, start, rows), cache), output) in
+                        selected.iter().zip(round_caches).zip(output_rows)
                     {
                         caches[slot] = cache;
                         offsets[slot] = start + rows;
                         if offsets[slot] == prompt_token_ids[slot].len() {
-                            final_logits[slot] = Some(logits);
+                            final_outputs[slot] = Some(output);
                         }
                     }
                 }
@@ -4686,12 +4782,12 @@ impl Engine {
             }
         }
 
-        final_logits
+        final_outputs
             .into_iter()
             .enumerate()
-            .map(|(request, logits)| {
-                logits.with_context(|| {
-                    format!("chunked prefill produced no final logits for request {request}")
+            .map(|(request, output)| {
+                output.with_context(|| {
+                    format!("chunked prefill produced no final output for request {request}")
                 })
             })
             .collect()
@@ -7674,6 +7770,22 @@ mod tests {
         assert_eq!(chunked_caches[1].layers[&0].step_count, 3);
         assert_eq!(chunked_caches[0].layers[&0].k, vec![1.0, 2.0]);
         assert_eq!(chunked_caches[1].layers[&0].k, vec![3.0, 4.0, 5.0]);
+
+        let mut greedy_caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        let greedy = engine
+            .run_batched_prefill_tokens(&prompt_refs, &[0, 0], &mut greedy_caches)
+            .unwrap();
+        assert_eq!(greedy, vec![0, 0]);
+        assert_eq!(greedy_caches[0].layers[&0].k, vec![1.0, 2.0]);
+        assert_eq!(greedy_caches[1].layers[&0].k, vec![3.0, 4.0, 5.0]);
+
+        let mut chunked_greedy_caches = vec![RequestKvCache::new(), RequestKvCache::new()];
+        let chunked_greedy = engine
+            .run_chunked_prefill_tokens(&prompt_refs, &[0, 0], &mut chunked_greedy_caches, 2)
+            .unwrap();
+        assert_eq!(chunked_greedy, greedy);
+        assert_eq!(chunked_greedy_caches[0].layers[&0].k, vec![1.0, 2.0]);
+        assert_eq!(chunked_greedy_caches[1].layers[&0].k, vec![3.0, 4.0, 5.0]);
     }
 
     #[test]

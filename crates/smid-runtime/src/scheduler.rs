@@ -5,6 +5,7 @@
 //! loop generates placeholder tokens), but the batching infrastructure
 //! is real and tested.
 
+use anyhow::Context;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
@@ -655,28 +656,49 @@ impl Scheduler {
                         .map(|&idx| self.running[idx].prompt_tokens.as_slice())
                         .collect();
                     let base_positions = vec![0; prompts.len()];
-                    let batch_result = eng.run_chunked_prefill_logits(
-                        &prompts,
-                        &base_positions,
-                        &mut batch_caches,
-                        self.max_prefill_tokens_per_pass,
-                    );
+                    let has_sampling = prefill_indices
+                        .iter()
+                        .any(|&idx| self.running[idx].sampling.is_sampling());
+                    let batch_result = if has_sampling {
+                        eng.run_chunked_prefill_logits(
+                            &prompts,
+                            &base_positions,
+                            &mut batch_caches,
+                            self.max_prefill_tokens_per_pass,
+                        )
+                        .map(|logits_rows| {
+                            logits_rows
+                                .into_iter()
+                                .enumerate()
+                                .map(|(row, logits)| {
+                                    let idx = prefill_indices[row];
+                                    if self.running[idx].sampling.is_sampling() {
+                                        let sampling = self.running[idx].sampling.clone();
+                                        crate::sampling::sample(
+                                            &logits,
+                                            &sampling,
+                                            &mut self.running[idx].rng,
+                                        )
+                                    } else {
+                                        crate::sampling::greedy_argmax(&logits)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    } else {
+                        eng.run_chunked_prefill_tokens(
+                            &prompts,
+                            &base_positions,
+                            &mut batch_caches,
+                            self.max_prefill_tokens_per_pass,
+                        )
+                    };
                     match batch_result {
-                        Ok(logits_rows) => {
+                        Ok(next_tokens) => {
                             for (&idx, cache) in prefill_indices.iter().zip(batch_caches) {
                                 self.caches[idx] = cache;
                             }
-                            for (&idx, logits) in prefill_indices.iter().zip(logits_rows) {
-                                let next = if self.running[idx].sampling.is_sampling() {
-                                    let sampling = self.running[idx].sampling.clone();
-                                    crate::sampling::sample(
-                                        &logits,
-                                        &sampling,
-                                        &mut self.running[idx].rng,
-                                    )
-                                } else {
-                                    crate::sampling::greedy_argmax(&logits)
-                                };
+                            for (&idx, next) in prefill_indices.iter().zip(next_tokens) {
                                 self.running[idx].last_token_id = next;
                                 self.running[idx].prefill_done = true;
                                 just_prefilled[idx] = true;
@@ -1128,29 +1150,43 @@ fn run_prefill_request(
 ) -> Result<u32, String> {
     let prompt_tokens = request.prompt_tokens.clone();
     let pristine_cache = cache.clone();
-    match engine.run_chunked_prefill_logits(
-        &[prompt_tokens.as_slice()],
-        &[0],
-        std::slice::from_mut(cache),
-        max_prefill_tokens_per_pass,
-    ) {
-        Ok(mut logits_rows) if logits_rows.first().is_some_and(|logits| !logits.is_empty()) => {
-            let logits = logits_rows.remove(0);
-            if request.sampling.is_sampling() {
+    let prefill_result = if request.sampling.is_sampling() {
+        engine
+            .run_chunked_prefill_logits(
+                &[prompt_tokens.as_slice()],
+                &[0],
+                std::slice::from_mut(cache),
+                max_prefill_tokens_per_pass,
+            )
+            .and_then(|mut logits_rows| {
+                let logits = logits_rows
+                    .pop()
+                    .filter(|logits| !logits.is_empty())
+                    .context("prefill returned empty logits")?;
                 let sampling = request.sampling.clone();
                 Ok(crate::sampling::sample(
                     &logits,
                     &sampling,
                     &mut request.rng,
                 ))
-            } else {
-                Ok(crate::sampling::greedy_argmax(&logits))
-            }
-        }
-        Ok(_) => {
-            *cache = pristine_cache;
-            Err("prefill returned empty logits".into())
-        }
+            })
+    } else {
+        engine
+            .run_chunked_prefill_tokens(
+                &[prompt_tokens.as_slice()],
+                &[0],
+                std::slice::from_mut(cache),
+                max_prefill_tokens_per_pass,
+            )
+            .and_then(|tokens| {
+                tokens
+                    .first()
+                    .copied()
+                    .context("prefill returned no greedy token")
+            })
+    };
+    match prefill_result {
+        Ok(token) => Ok(token),
         Err(prefill_error) => {
             warn!("prefill failed for {:?}: {}", request.id, prefill_error);
             *cache = pristine_cache;
