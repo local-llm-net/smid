@@ -699,6 +699,61 @@ fn executable_standard_rope_attention_ids(
     Some([q_node.id, k_node.id, attention_node.id])
 }
 
+fn decode_qkv_rope_attention_fallback_groups(
+    module: &IrModule,
+    group: &smid_codegen_cuda::fusion::FusionGroup,
+) -> Option<(
+    smid_codegen_cuda::fusion::FusionGroup,
+    smid_codegen_cuda::fusion::FusionGroup,
+)> {
+    let ids = smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group)?;
+    let projection_nodes = if ids.biases.is_some() {
+        group.nodes[..6].to_vec()
+    } else {
+        group.nodes[..3].to_vec()
+    };
+    let projection_outputs = if let Some(biases) = ids.biases {
+        biases
+            .iter()
+            .map(|id| {
+                module
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *id)?
+                    .outputs
+                    .first()
+                    .copied()
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        ids.projections
+            .iter()
+            .map(|id| {
+                module
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *id)?
+                    .outputs
+                    .first()
+                    .copied()
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    let projections = smid_codegen_cuda::fusion::FusionGroup {
+        nodes: projection_nodes,
+        inputs: group.inputs.clone(),
+        outputs: projection_outputs.clone(),
+        has_matmul: true,
+    };
+    let rope_attention = smid_codegen_cuda::fusion::FusionGroup {
+        nodes: vec![ids.ropes[0], ids.ropes[1], ids.attention],
+        inputs: projection_outputs,
+        outputs: group.outputs.clone(),
+        has_matmul: false,
+    };
+    Some((projections, rope_attention))
+}
+
 fn summarize_fusion_plan(module: &IrModule, index: &FusionIndex) -> FusionPlanStats {
     let mut stats = FusionPlanStats {
         multi_node_groups: index.multi_node_heads.len(),
@@ -1587,6 +1642,18 @@ impl Engine {
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }
+            if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group).is_some_and(
+                |ids| {
+                    ids.projections
+                        .iter()
+                        .all(|node_id| bf16_node_ids.contains(node_id))
+                },
+            ) {
+                for suffix in ["qkv", "qkv_gemv", "qkv_exact", "rope_attention"] {
+                    let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+            }
         }
         // Batched attention kernels (one per Attention node). Registered
         // so `dev.get_func("smid_module", "smid_batched_attn_<id>")`
@@ -1983,10 +2050,7 @@ impl Engine {
         context: FusedExecContext,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
-        if fused_decode_qkv_rope_attention()
-            && smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group)
-                .is_some()
-        {
+        if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group).is_some() {
             let Some(KvBatchRef::Single(cache)) = kv_batch.as_mut() else {
                 return Ok(None);
             };
@@ -1999,12 +2063,16 @@ impl Engine {
                     ..DeviceKvCache::default()
                 });
             }
-            return self.exec_decode_qkv_rope_attention_dev(
-                group,
-                tensors,
-                cache.device.as_mut().expect("initialized decode KV cache"),
-                context,
-            );
+            let device_kv = cache.device.as_mut().expect("initialized decode KV cache");
+            if fused_decode_qkv_rope_attention() {
+                if let Some(outputs) =
+                    self.exec_decode_qkv_rope_attention_dev(group, tensors, device_kv, context)?
+                {
+                    return Ok(Some(outputs));
+                }
+            }
+            return self
+                .exec_decode_qkv_rope_attention_fallback_dev(group, tensors, device_kv, context);
         }
         if executable_standard_rope_attention_ids(&self.module, group).is_some() {
             let Some(KvBatchRef::Single(cache)) = kv_batch.as_mut() else {
@@ -2024,10 +2092,11 @@ impl Engine {
                 tensors,
                 cache.device.as_mut().expect("initialized fused RoPE cache"),
                 context,
+                None,
             );
         }
         if matches!(group.nodes.len(), 3 | 6) {
-            return self.exec_parallel_bf16_matmuls_dev(group, tensors, context.dev_act);
+            return self.exec_parallel_bf16_matmuls_dev(group, tensors, context.dev_act, None);
         }
         // Otherwise only the 2-node MatMul -> pointwise-epilogue shapes.
         if group.nodes.len() != 2 {
@@ -2328,6 +2397,7 @@ impl Engine {
         group: &smid_codegen_cuda::fusion::FusionGroup,
         tensors: &HashMap<TensorId, Activation>,
         dev_act: bool,
+        symbol_prefix: Option<&str>,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
         let biased = group.nodes.len() == 6;
@@ -2431,10 +2501,13 @@ impl Engine {
             None
         };
         let gemv = use_bf16_gemv(m, false);
+        let symbol_prefix = symbol_prefix
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("smid_fused_{}", projections[0].0.id.0));
         let symbol = if gemv {
-            format!("smid_fused_{}_gemv", projections[0].0.id.0)
+            format!("{symbol_prefix}_gemv")
         } else {
-            format!("smid_fused_{}_exact", projections[0].0.id.0)
+            format!("{symbol_prefix}_exact")
         };
         let Some(func) = dev.get_func("smid_module", &symbol) else {
             return Ok(None);
@@ -2705,6 +2778,86 @@ impl Engine {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let activation = self.finish_dev_matmul(dev, output, context.dev_act)?;
         Ok(Some(HashMap::from([(group.outputs[0], activation)])))
+    }
+
+    /// Execute a full decode fusion group through its two nested production
+    /// boundaries: fused Q/K/V projection followed by fused standard
+    /// RoPE-attention. This is both the default path for the statically merged
+    /// group and the paired baseline for the opt-in one-launch megakernel.
+    fn exec_decode_qkv_rope_attention_fallback_dev(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        tensors: &HashMap<TensorId, Activation>,
+        device_kv: &mut DeviceKvCache,
+        context: FusedExecContext,
+    ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        let Some((projection_group, rope_attention_group)) =
+            decode_qkv_rope_attention_fallback_groups(&self.module, group)
+        else {
+            return Ok(None);
+        };
+        let Some(attention_id) = rope_attention_group.nodes.last().copied() else {
+            return Ok(None);
+        };
+        let Some(attention_node) = self
+            .module
+            .nodes
+            .iter()
+            .find(|node| node.id == attention_id)
+        else {
+            return Ok(None);
+        };
+        let Op::Attention(attention) = &attention_node.op else {
+            return Ok(None);
+        };
+        let past_len = device_kv
+            .layers
+            .get(&attention.cache_id)
+            .map(|layer| layer.step_count)
+            .unwrap_or(0);
+        if context.has_explicit_positions
+            || context.position != past_len
+            || (context.num_rows > 1 && context.position_stride != 1)
+        {
+            return Ok(None);
+        }
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            return Ok(None);
+        };
+        let head = group.nodes[0].0;
+        let qkv_prefix = format!("smid_fused_{head}_qkv");
+        let qkv_symbol = if use_bf16_gemv(context.num_rows, false) {
+            format!("{qkv_prefix}_gemv")
+        } else {
+            format!("{qkv_prefix}_exact")
+        };
+        let rope_attention_symbol = format!("smid_fused_{head}_rope_attention");
+        if dev.get_func("smid_module", &qkv_symbol).is_none()
+            || dev
+                .get_func("smid_module", &rope_attention_symbol)
+                .is_none()
+        {
+            return Ok(None);
+        }
+
+        let Some(projections) = self.exec_parallel_bf16_matmuls_dev(
+            &projection_group,
+            tensors,
+            context.dev_act,
+            Some(&qkv_prefix),
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut nested_tensors = tensors.clone();
+        nested_tensors.extend(projections);
+        self.exec_standard_rope_attention_dev(
+            &rope_attention_group,
+            &nested_tensors,
+            device_kv,
+            context,
+            Some(&rope_attention_symbol),
+        )
     }
 
     // -----------------------------------------------------------------
@@ -3126,6 +3279,7 @@ impl Engine {
         tensors: &HashMap<TensorId, Activation>,
         device_kv: &mut DeviceKvCache,
         context: FusedExecContext,
+        symbol_override: Option<&str>,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use cudarc::driver::LaunchAsync;
         let Some([_, _, attention_id]) =
@@ -3147,7 +3301,9 @@ impl Engine {
         let Some(dev) = self._cuda_dev.as_ref() else {
             return Ok(None);
         };
-        let symbol = format!("smid_fused_{}", group.nodes[0].0);
+        let symbol = symbol_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("smid_fused_{}", group.nodes[0].0));
         let Some(func) = dev.get_func("smid_module", &symbol) else {
             return Ok(None);
         };
@@ -3654,6 +3810,26 @@ impl Engine {
                 });
             if bf16_pointwise || bf16_parallel {
                 for suffix in ["gemv", "exact"] {
+                    let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+            }
+            if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group).is_some_and(
+                |ids| {
+                    ids.projections.iter().all(|node_id| {
+                        module.nodes.iter().any(|node| {
+                            node.id == *node_id
+                                && matches!(
+                                    &node.op,
+                                    Op::MatMul(matmul)
+                                        if matmul.b_is_weight
+                                            && matmul.b_dtype == smid_ir::ops::DType::Bf16
+                                )
+                        })
+                    })
+                },
+            ) {
+                for suffix in ["qkv", "qkv_gemv", "qkv_exact", "rope_attention"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }

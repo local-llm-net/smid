@@ -1,0 +1,28 @@
+name: megakernel-confidence
+# One provision per architecture runs the complete confidence batch:
+# 38 L1 kernel cases, 17 L2 real-family module fingerprints, and an
+# alternating same-engine comparison of the established two-launch
+# QKV + RoPE-attention path against the full one-launch decode megakernel.
+#
+# The command uploads a structured confidence.json containing every timing
+# sample, launch-counter deltas, numerical A/B error, and throughput speedup.
+# Strict CUDA/device-residency gates make CPU fallback a hard failure.
+
+models:    ["n/a"]
+gpus:      ["h100-sxm-80gb", "l4-24gb"]
+workloads: ["component-tests-confidence"]
+layers:    ["L2"]
+max_cost_per_job_usd:     10.00
+max_cost_per_session_usd: 20.00
+idle_timeout_s: 600
+max_wall_s:     2400
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"

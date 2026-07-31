@@ -386,6 +386,30 @@ enum ComponentTestsCmd {
         #[arg(long, default_value = "local")]
         run_id: String,
     },
+    /// Run the complete GPU confidence batch in one provisioned job: L1
+    /// kernel correctness, L2 real-family fingerprints, then an alternating
+    /// two-launch versus one-launch decode megakernel benchmark.
+    Confidence {
+        /// Stable run id used in storage keys and the result document.
+        #[arg(long, default_value = "local")]
+        run_id: String,
+        /// Upload the successful structured result to
+        /// `runs/<run_id>/confidence.json`.
+        #[arg(long, default_value_t = false)]
+        upload: bool,
+        /// Local path for the structured result.
+        #[arg(long, default_value = "/tmp/smid-confidence.json")]
+        output: PathBuf,
+        /// Number of alternating timed A/B pairs.
+        #[arg(long, default_value_t = 20)]
+        measured_pairs: u32,
+        /// Number of alternating warmup pairs excluded from telemetry.
+        #[arg(long, default_value_t = 4)]
+        warmup_pairs: u32,
+        /// Autoregressive decode steps in each timed trial.
+        #[arg(long, default_value_t = 32)]
+        steps_per_trial: u32,
+    },
     /// Compare smid's per-step logits against a HuggingFace reference
     /// dumped by `scripts/dump_hf_reference.py`. Reports the
     /// first sequence position where the absolute / relative error
@@ -522,6 +546,24 @@ async fn main() -> Result<()> {
                 upload_on_failure,
                 run_id,
             } => cmd_component_tests_fingerprint(upload_on_failure, run_id).await,
+            ComponentTestsCmd::Confidence {
+                run_id,
+                upload,
+                output,
+                measured_pairs,
+                warmup_pairs,
+                steps_per_trial,
+            } => {
+                cmd_component_tests_confidence(
+                    run_id,
+                    upload,
+                    output,
+                    measured_pairs,
+                    warmup_pairs,
+                    steps_per_trial,
+                )
+                .await
+            }
             ComponentTestsCmd::CompareHf {
                 binary,
                 reference,
@@ -1272,6 +1314,9 @@ fn orchestrate_onstart_script(
         TestLayer::L1 => format!(
             "/usr/local/bin/smid component-tests kernels --upload-on-failure --run-id \"$SMID_RUN_ID\"{only_tag_args}"
         ),
+        TestLayer::L2 if ctx.workload == "component-tests-confidence" => {
+            "/usr/local/bin/smid component-tests confidence --upload --run-id \"$SMID_RUN_ID\" --output /tmp/smid-confidence.json".into()
+        }
         TestLayer::L2 => "/usr/local/bin/smid component-tests fingerprint --upload-on-failure --run-id \"$SMID_RUN_ID\"".into(),
         TestLayer::L3 => {
             // L3 = serve + probe. Starts the runtime as a background
@@ -2479,6 +2524,73 @@ async fn cmd_component_tests_fingerprint(upload_on_failure: bool, run_id: String
         report.failed,
         total
     );
+}
+
+async fn cmd_component_tests_confidence(
+    run_id: String,
+    upload: bool,
+    output: PathBuf,
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+) -> Result<()> {
+    let l1_total = l1_kernel_cases().len();
+    cmd_component_tests_kernels(true, run_id.clone(), Vec::new()).await?;
+    let l2_total = l2_module_cases().len();
+    cmd_component_tests_fingerprint(true, run_id.clone()).await?;
+
+    let megakernel = smid_component_tests::run_decode_megakernel_ab(
+        measured_pairs,
+        warmup_pairs,
+        steps_per_trial,
+    )?;
+    let report = serde_json::json!({
+        "schema": "smid.confidence-batch.v1",
+        "run_id": run_id,
+        "campaign": std::env::var("SMID_CAMPAIGN").unwrap_or_else(|_| "local".into()),
+        "git_sha": std::env::var("SMID_GIT_SHA").unwrap_or_else(|_| "unknown".into()),
+        "captured_at": chrono::Utc::now(),
+        "l1": {
+            "total": l1_total,
+            "passed": l1_total,
+            "failed": 0,
+        },
+        "l2": {
+            "total": l2_total,
+            "passed": l2_total,
+            "failed": 0,
+        },
+        "megakernel_ab": megakernel,
+    });
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create confidence output directory {}", parent.display()))?;
+    }
+    let encoded = serde_json::to_vec_pretty(&report)?;
+    std::fs::write(&output, &encoded)
+        .with_context(|| format!("write confidence result {}", output.display()))?;
+
+    let speedup = report["megakernel_ab"]["speedup"].as_f64().unwrap_or(0.0);
+    println!(
+        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_speedup={:.4} output={}",
+        report["run_id"].as_str().unwrap_or("unknown"),
+        l1_total,
+        l1_total,
+        l2_total,
+        l2_total,
+        speedup,
+        output.display(),
+    );
+    if upload {
+        use smid_storage::backend::ObjectStore;
+        let key = format!(
+            "runs/{}/confidence.json",
+            report["run_id"].as_str().unwrap_or("unknown")
+        );
+        open_storage().await?.put(&key, encoded).await?;
+        println!("uploaded confidence result to {key}");
+    }
+    Ok(())
 }
 
 async fn cmd_storage_vastai_orphans(destroy: bool) -> Result<()> {
@@ -4998,6 +5110,16 @@ mod onstart_tests {
         assert!(s.contains("export SMID_STRICT_KERNELS=1"));
         assert!(s.contains("export SMID_DEVICE_ACTIVATIONS=1"));
         assert!(s.contains("component-tests fingerprint"));
+    }
+
+    #[test]
+    fn confidence_onstart_batches_l1_l2_and_megakernel_ab() {
+        let s = script(TestLayer::L2, "component-tests-confidence", "h100-sxm-80gb");
+        assert!(s.contains("export SMID_STRICT_KERNELS=1"));
+        assert!(s.contains("export SMID_DEVICE_ACTIVATIONS=1"));
+        assert!(s.contains("component-tests confidence"));
+        assert!(s.contains("--upload"));
+        assert!(s.contains("/tmp/smid-confidence.json"));
     }
 
     #[test]

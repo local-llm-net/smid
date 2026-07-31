@@ -1523,6 +1523,289 @@ pub struct VerifierReport {
     pub diff_report: KernelDiffReport,
 }
 
+/// Runtime launch deltas observed during one side of a paired decode
+/// megakernel experiment.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct MegakernelLaunchCounts {
+    /// Total fused kernel launches.
+    pub fused: u64,
+    /// Fused Q/K/V projection launches.
+    pub parallel_qkv: u64,
+    /// Fused RoPE-attention launches.
+    pub rope_attention: u64,
+    /// Attention launches that append current K/V.
+    pub kv_append: u64,
+    /// Full projection-to-attention megakernel launches.
+    pub full_decode: u64,
+}
+
+impl MegakernelLaunchCounts {
+    fn read(engine: &Engine) -> Self {
+        Self {
+            fused: engine.fused_launch_count(),
+            parallel_qkv: engine.fused_parallel_matmul_launch_count(),
+            rope_attention: engine.fused_rope_attention_launch_count(),
+            kv_append: engine.attention_kv_append_launch_count(),
+            full_decode: engine.fused_decode_qkv_rope_attention_launch_count(),
+        }
+    }
+
+    fn delta(self, before: Self) -> Self {
+        Self {
+            fused: self.fused - before.fused,
+            parallel_qkv: self.parallel_qkv - before.parallel_qkv,
+            rope_attention: self.rope_attention - before.rope_attention,
+            kv_append: self.kv_append - before.kv_append,
+            full_decode: self.full_decode - before.full_decode,
+        }
+    }
+
+    fn add_assign(&mut self, other: Self) {
+        self.fused += other.fused;
+        self.parallel_qkv += other.parallel_qkv;
+        self.rope_attention += other.rope_attention;
+        self.kv_append += other.kv_append;
+        self.full_decode += other.full_decode;
+    }
+}
+
+/// Timing and launch telemetry for one side of a paired decode experiment.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MegakernelArmReport {
+    /// Whether the full one-launch megakernel was enabled.
+    pub enabled: bool,
+    /// One elapsed nanosecond value per timed trial.
+    pub elapsed_ns: Vec<u64>,
+    /// Median elapsed time for a trial.
+    pub median_ns: u64,
+    /// Decode tokens per second derived from the median trial.
+    pub tokens_per_second: f64,
+    /// Launch-counter deltas across all timed trials.
+    pub launches: MegakernelLaunchCounts,
+}
+
+/// Structured paired result for the full decode megakernel hypothesis.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MegakernelAbReport {
+    /// Stable schema identifier for uploaded results.
+    pub schema: &'static str,
+    /// Marketplace SKU reported by the campaign environment.
+    pub gpu_sku: String,
+    /// CUDA architecture selected by the engine.
+    pub cuda_arch: String,
+    /// Number of warmup pairs excluded from telemetry.
+    pub warmup_pairs: u32,
+    /// Number of timed pairs.
+    pub measured_pairs: u32,
+    /// Decode steps in each timed trial.
+    pub steps_per_trial: u32,
+    /// Two-launch QKV plus RoPE-attention baseline.
+    pub baseline: MegakernelArmReport,
+    /// One-launch projection-to-attention megakernel.
+    pub megakernel: MegakernelArmReport,
+    /// `megakernel.tokens_per_second / baseline.tokens_per_second`.
+    pub speedup: f64,
+    /// Maximum absolute difference between the paired final outputs.
+    pub max_abs_error: f64,
+    /// Maximum relative difference between the paired final outputs.
+    pub max_rel_error: f64,
+}
+
+fn median_u64(values: &[u64]) -> u64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        sorted[middle - 1] / 2
+            + sorted[middle] / 2
+            + (sorted[middle - 1] % 2 + sorted[middle] % 2) / 2
+    } else {
+        sorted[middle]
+    }
+}
+
+fn run_decode_megakernel_arm(
+    engine: &mut Engine,
+    case: &KernelCase,
+    enabled: bool,
+    steps: u32,
+) -> Result<(Vec<f32>, u64, MegakernelLaunchCounts)> {
+    let _mode = EnvOverride::set(
+        "SMID_FUSED_DECODE_MEGAKERNEL",
+        if enabled { "1" } else { "0" },
+    );
+    let base_input = bytes_to_f32_vec(
+        case.extra_input_bytes
+            .first()
+            .context("decode megakernel case has no activation input")?,
+    );
+    let mut inputs = HashMap::from([(case.module.inputs[0], bytes_to_f32_vec(&case.input_bytes))]);
+    let mut cache = RequestKvCache::new();
+    let before = MegakernelLaunchCounts::read(engine);
+    let started = std::time::Instant::now();
+    let mut output = Vec::new();
+    for step in 0..steps {
+        inputs.insert(
+            case.module.inputs[1],
+            attention_history_row(&base_input, step, 0.01),
+        );
+        output = engine.run_module_with_kv_cache(&inputs, step, &mut cache)?;
+    }
+    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let launches = MegakernelLaunchCounts::read(engine).delta(before);
+    Ok((output, elapsed_ns, launches))
+}
+
+/// Run an alternating, same-engine comparison of the two-launch decode path
+/// and the full one-launch megakernel.
+///
+/// Every trial starts with a fresh request cache and executes the same
+/// deterministic token sequence. Alternating arm order limits thermal and
+/// clock drift, while compiling only once holds code generation, weights, and
+/// device selection constant.
+pub fn run_decode_megakernel_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+) -> Result<MegakernelAbReport> {
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
+    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
+    let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
+
+    let case =
+        KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, steps_per_trial, 0x5A17);
+    let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
+    let hidden_size = case.shape[3] as usize;
+    let q_values = case.shape[0] as usize * case.shape[2] as usize * hidden_size;
+    let kv_values = case.shape[1] as usize * case.shape[2] as usize * hidden_size;
+    anyhow::ensure!(
+        packed_weights.len() == q_values + 2 * kv_values,
+        "decode benchmark packed-weight length mismatch"
+    );
+    let weights = HashMap::from([
+        ("WQ".into(), packed_weights[..q_values].to_vec()),
+        (
+            "WK".into(),
+            packed_weights[q_values..q_values + kv_values].to_vec(),
+        ),
+        ("WV".into(), packed_weights[q_values + kv_values..].to_vec()),
+    ]);
+    let mut engine = Engine::compile_cuda_with_weights(&case.module, &weights)?;
+    let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
+    anyhow::ensure!(
+        engine.cuda_dev().is_some() || !strict,
+        "strict megakernel A/B requires an initialized CUDA device"
+    );
+    anyhow::ensure!(
+        engine.cuda_dev().is_some(),
+        "decode megakernel A/B requires CUDA; run it in an L1/L2 GPU confidence job"
+    );
+    let cuda_arch = engine.cuda_arch().unwrap_or("unknown").to_owned();
+
+    for pair in 0..warmup_pairs {
+        let order = if pair % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        for enabled in order {
+            let _ = run_decode_megakernel_arm(&mut engine, &case, enabled, steps_per_trial)?;
+        }
+    }
+
+    let mut baseline_ns = Vec::with_capacity(measured_pairs as usize);
+    let mut megakernel_ns = Vec::with_capacity(measured_pairs as usize);
+    let mut baseline_launches = MegakernelLaunchCounts::default();
+    let mut megakernel_launches = MegakernelLaunchCounts::default();
+    let mut paired_baseline = Vec::new();
+    let mut paired_megakernel = Vec::new();
+    for pair in 0..measured_pairs {
+        let order = if pair % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        for enabled in order {
+            let (output, elapsed_ns, launches) =
+                run_decode_megakernel_arm(&mut engine, &case, enabled, steps_per_trial)?;
+            if enabled {
+                megakernel_ns.push(elapsed_ns);
+                megakernel_launches.add_assign(launches);
+                paired_megakernel = output;
+            } else {
+                baseline_ns.push(elapsed_ns);
+                baseline_launches.add_assign(launches);
+                paired_baseline = output;
+            }
+        }
+    }
+
+    let compare = reference::compare(&paired_megakernel, &paired_baseline, case.rtol, case.atol);
+    anyhow::ensure!(
+        compare.passed,
+        "decode megakernel A/B output mismatch: max_abs={:.3e} max_rel={:.3e}",
+        compare.max_abs_error,
+        compare.max_rel_error
+    );
+    let expected_steps = u64::from(measured_pairs) * u64::from(steps_per_trial);
+    anyhow::ensure!(
+        baseline_launches.full_decode == 0
+            && baseline_launches.fused == 2 * expected_steps
+            && baseline_launches.parallel_qkv == expected_steps
+            && baseline_launches.rope_attention == expected_steps
+            && baseline_launches.kv_append == expected_steps,
+        "invalid two-launch baseline telemetry: {baseline_launches:?}"
+    );
+    anyhow::ensure!(
+        megakernel_launches.full_decode == expected_steps
+            && megakernel_launches.fused == expected_steps
+            && megakernel_launches.parallel_qkv == expected_steps
+            && megakernel_launches.rope_attention == expected_steps
+            && megakernel_launches.kv_append == expected_steps,
+        "invalid one-launch megakernel telemetry: {megakernel_launches:?}"
+    );
+
+    let baseline_median = median_u64(&baseline_ns);
+    let megakernel_median = median_u64(&megakernel_ns);
+    let throughput =
+        |median_ns: u64| f64::from(steps_per_trial) * 1_000_000_000.0 / median_ns.max(1) as f64;
+    let baseline = MegakernelArmReport {
+        enabled: false,
+        elapsed_ns: baseline_ns,
+        median_ns: baseline_median,
+        tokens_per_second: throughput(baseline_median),
+        launches: baseline_launches,
+    };
+    let megakernel = MegakernelArmReport {
+        enabled: true,
+        elapsed_ns: megakernel_ns,
+        median_ns: megakernel_median,
+        tokens_per_second: throughput(megakernel_median),
+        launches: megakernel_launches,
+    };
+    Ok(MegakernelAbReport {
+        schema: "smid.megakernel-ab.v1",
+        gpu_sku: std::env::var("SMID_GPU_SKU")
+            .or_else(|_| std::env::var("SMID_TARGET"))
+            .unwrap_or_else(|_| "unknown".into()),
+        cuda_arch,
+        warmup_pairs,
+        measured_pairs,
+        steps_per_trial,
+        speedup: megakernel.tokens_per_second / baseline.tokens_per_second,
+        baseline,
+        megakernel,
+        max_abs_error: compare.max_abs_error,
+        max_rel_error: compare.max_rel_error,
+    })
+}
+
 /// Run a list of kernel cases, return a verifier report.
 ///
 /// `run_id` ties the report to a storage location; the caller is
@@ -2560,6 +2843,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn megakernel_median_handles_odd_even_and_large_samples() {
+        assert_eq!(median_u64(&[9, 1, 5]), 5);
+        assert_eq!(median_u64(&[10, 4, 8, 2]), 6);
+        assert_eq!(median_u64(&[u64::MAX, u64::MAX]), u64::MAX);
+    }
+
+    #[test]
     #[ignore = "diagnostic: print emitted .cu for the L1 suite — run with `--ignored --nocapture`"]
     fn dump_l1_suite_cu_source() {
         for case in [
@@ -2575,6 +2865,24 @@ mod tests {
                 println!("{}", std::fs::read_to_string(p).unwrap());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "diagnostic: emit the paired decode CUDA source into SMID_MEGAKERNEL_CUDA_DIR"]
+    fn dump_decode_megakernel_cuda_source() {
+        let output_dir = std::env::var_os("SMID_MEGAKERNEL_CUDA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("SMID_MEGAKERNEL_CUDA_DIR must name an output directory");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let case = KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 0x5A17);
+        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+            &case.module,
+            &smid_codegen_cuda::emitter::WeightMap::new(),
+            "sm_90",
+        );
+        let path = output_dir.join("decode-megakernel-ab.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
     }
 
     #[test]

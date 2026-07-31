@@ -210,6 +210,85 @@ pub fn emit_fused_kernel(group: &FusionGroup, nodes: &[Node], weights: &WeightMa
     out
 }
 
+/// Emit the two established fused boundaries nested inside a recognized
+/// projection-to-attention decode group.
+///
+/// The full group remains one fusion-planner unit and keeps
+/// `smid_fused_<head>` as its opt-in one-launch implementation. These
+/// companions give the runtime a faithful two-launch baseline:
+///
+/// 1. `smid_fused_<head>_qkv_{gemv,exact}` projects Q/K/V.
+/// 2. `smid_fused_<head>_rope_attention` rotates Q/K, appends K/V, and
+///    computes attention.
+///
+/// Keeping both paths in the same generated module makes paired megakernel
+/// experiments differ only in the boundary between those kernels.
+pub fn emit_decode_qkv_rope_attention_fallbacks(
+    group: &FusionGroup,
+    nodes: &[Node],
+) -> Option<String> {
+    let module = smid_ir::ir::IrModule {
+        inputs: group.inputs.clone(),
+        outputs: group.outputs.clone(),
+        nodes: nodes.to_vec(),
+    };
+    let ids = decode_qkv_rope_attention_ids(&module, group)?;
+    let head = ids.projections[0].0;
+    let projection_nodes = if ids.biases.is_some() {
+        group.nodes[..6].to_vec()
+    } else {
+        group.nodes[..3].to_vec()
+    };
+    let projection_outputs = if let Some(biases) = ids.biases {
+        biases
+            .iter()
+            .map(|id| {
+                nodes
+                    .iter()
+                    .find(|node| node.id == *id)?
+                    .outputs
+                    .first()
+                    .copied()
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        ids.projections
+            .iter()
+            .map(|id| {
+                nodes
+                    .iter()
+                    .find(|node| node.id == *id)?
+                    .outputs
+                    .first()
+                    .copied()
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    let projection_group = FusionGroup {
+        nodes: projection_nodes,
+        inputs: group.inputs.clone(),
+        outputs: projection_outputs.clone(),
+        has_matmul: true,
+    };
+    let rope_attention_group = FusionGroup {
+        nodes: vec![ids.ropes[0], ids.ropes[1], ids.attention],
+        inputs: projection_outputs,
+        outputs: group.outputs.clone(),
+        has_matmul: false,
+    };
+    let qkv = emit_bf16_parallel_matmuls_named(
+        &projection_group,
+        nodes,
+        &format!("smid_fused_{head}_qkv"),
+    )?;
+    let rope_attention = emit_standard_rope_attention_named(
+        &rope_attention_group,
+        nodes,
+        &format!("smid_fused_{head}_rope_attention"),
+    )?;
+    Some(format!("{qkv}{rope_attention}"))
+}
+
 fn emit_decode_qkv_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
     let module = smid_ir::ir::IrModule {
         inputs: group.inputs.clone(),
@@ -246,6 +325,15 @@ fn emit_decode_qkv_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option
 }
 
 fn emit_standard_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    let q_node = nodes.iter().find(|node| node.id == group.nodes[0])?;
+    emit_standard_rope_attention_named(group, nodes, &format!("smid_fused_{}", q_node.id.0))
+}
+
+fn emit_standard_rope_attention_named(
+    group: &FusionGroup,
+    nodes: &[Node],
+    kernel_name: &str,
+) -> Option<String> {
     if group.nodes.len() != 3 || group.inputs.len() != 3 || group.outputs.len() != 1 {
         return None;
     }
@@ -280,7 +368,7 @@ fn emit_standard_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<S
     Some(crate::kernels::emit_standard_rope_attention_kernel(
         q_rope,
         attention,
-        &format!("smid_fused_{}", q_node.id.0),
+        kernel_name,
     ))
 }
 
@@ -292,6 +380,15 @@ fn emit_standard_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option<S
 /// warps. Prefill computes a 32×32 tile over that same concatenated axis, so a
 /// tile may cross a Q/K/V boundary without materialising a concatenated tensor.
 fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<String> {
+    let head = group.nodes.first()?;
+    emit_bf16_parallel_matmuls_named(group, nodes, &format!("smid_fused_{}", head.0))
+}
+
+fn emit_bf16_parallel_matmuls_named(
+    group: &FusionGroup,
+    nodes: &[Node],
+    kernel_name: &str,
+) -> Option<String> {
     let biased = group.nodes.len() == 6;
     if (!biased && group.nodes.len() != 3) || group.inputs.len() != 1 || group.outputs.len() != 3 {
         return None;
@@ -351,7 +448,6 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
         }
     }
 
-    let kernel_name = format!("smid_fused_{}", projections[0].0.id.0);
     let output_args = projections
         .iter()
         .enumerate()
@@ -562,7 +658,7 @@ fn emit_bf16_parallel_matmuls(group: &FusionGroup, nodes: &[Node]) -> Option<Str
         )
     };
 
-    let unsuffixed = emit_tiled(&kernel_name);
+    let unsuffixed = emit_tiled(kernel_name);
     let exact = emit_tiled(&format!("{kernel_name}_exact"));
     Some(format!("{unsuffixed}{gemv}{exact}"))
 }
@@ -1450,6 +1546,13 @@ mod tests {
         assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
         assert!(source.contains("out[q_col] = running_sum > 0.0f"));
         assert!(!source.contains("float* output_0"));
+
+        let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &module.nodes).unwrap();
+        assert!(fallback.contains("__global__ void smid_fused_0_qkv_gemv("));
+        assert!(fallback.contains("__global__ void smid_fused_0_qkv_exact("));
+        assert!(fallback.contains("__global__ void smid_fused_0_rope_attention("));
+        assert!(fallback.contains("float* output_0"));
+        assert!(fallback.contains("K_cache[cache_idx] = rotated"));
     }
 
     fn add_node(id: u32, lhs: u32, rhs: u32, output: u32) -> Node {

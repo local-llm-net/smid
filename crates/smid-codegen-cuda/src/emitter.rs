@@ -87,6 +87,11 @@ pub fn emit_and_compile_with_target(
             let fused =
                 crate::fused_kernels::emit_fused_kernel(group, &module.nodes, &WeightMap::new());
             out.push_str(&fused);
+            if let Some(fallbacks) =
+                crate::fused_kernels::emit_decode_qkv_rope_attention_fallbacks(group, &module.nodes)
+            {
+                out.push_str(&fallbacks);
+            }
             out.push('\n');
         }
     }
@@ -177,6 +182,11 @@ pub fn emit_and_compile_with_weights_and_target(
             emit_group_node_kernels(group, module, weights, &mut out);
             let fused = crate::fused_kernels::emit_fused_kernel(group, &module.nodes, weights);
             out.push_str(&fused);
+            if let Some(fallbacks) =
+                crate::fused_kernels::emit_decode_qkv_rope_attention_fallbacks(group, &module.nodes)
+            {
+                out.push_str(&fallbacks);
+            }
             out.push('\n');
         }
     }
@@ -296,6 +306,11 @@ fn build_cu_source(module: &IrModule, weights: &WeightMap) -> String {
             emit_group_node_kernels(group, module, weights, &mut out);
             let fused = crate::fused_kernels::emit_fused_kernel(group, &module.nodes, weights);
             out.push_str(&fused);
+            if let Some(fallbacks) =
+                crate::fused_kernels::emit_decode_qkv_rope_attention_fallbacks(group, &module.nodes)
+            {
+                out.push_str(&fallbacks);
+            }
             out.push('\n');
         }
     }
