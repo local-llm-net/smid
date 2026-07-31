@@ -2383,6 +2383,13 @@ fn l2_module_cases() -> Vec<smid_component_tests::ModuleCase> {
         // Gemma 3 global attention: asymmetric GQA Q/K branches each cross
         // weighted per-head RMSNorm into factor-8 linear RoPE.
         ModuleCase::gemma3_qk_norm_linear_rope_f32(4, 61),
+        // Real-family attention topologies. Non-zero positions make rotary
+        // schedules observable; each Attention runs with a request-local KV
+        // cache so strict L2 must launch CUDA rather than the cacheless CPU
+        // shortcut.
+        ModuleCase::llama_mistral_standard_rope_gqa_f32(17, 62),
+        ModuleCase::llama3_scaled_rope_gqa_f32(8192, 63),
+        ModuleCase::qwen2_biased_qkv_rope_gqa_f32(29, 64),
         // MatMul → Silu epilogue fusion path
         ModuleCase::matmul_silu_f32(8, 70),
     ]
@@ -4483,9 +4490,9 @@ mod onstart_tests {
     }
 
     #[test]
-    fn paid_l2_suite_contains_composed_gemma3_linear_rope_graph() {
+    fn paid_l2_suite_contains_real_family_attention_graphs() {
         let cases = l2_module_cases();
-        assert_eq!(cases.len(), 14);
+        assert_eq!(cases.len(), 17);
         let case = cases
             .iter()
             .find(|case| case.name.starts_with("gemma3-qk-norm-linear-rope-"))
@@ -4515,6 +4522,22 @@ mod onstart_tests {
                 .count(),
             2
         );
+        for prefix in [
+            "llama-mistral-standard-",
+            "llama3-scaled-",
+            "qwen2-biased-qkv-rope-gqa-",
+        ] {
+            let case = cases
+                .iter()
+                .find(|case| case.name.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix} graph must remain in the paid L2 matrix"));
+            assert!(case.position > 0);
+            assert!(case
+                .module
+                .nodes
+                .iter()
+                .any(|node| matches!(node.op, smid_ir::ops::Op::Attention(_))));
+        }
     }
 
     #[tokio::test]

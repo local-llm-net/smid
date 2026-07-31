@@ -16,12 +16,12 @@ use smid_eval::fingerprint::{ModuleFingerprint, NodeFingerprint};
 use smid_ir::{
     ir::{Node, NodeId},
     ops::{
-        DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce, ReduceOp,
-        RotaryPositionEmbedding, Softmax,
+        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, Llama3RopeScaling, MatMul,
+        Norm, Op, Reduce, ReduceOp, RopeScaling, RotaryPositionEmbedding, Softmax,
     },
     IrModule, TensorId,
 };
-use smid_runtime::engine::{Engine, ExecutionTarget};
+use smid_runtime::engine::{Engine, ExecutionTarget, RequestKvCache};
 
 /// Run the engine and produce a per-node fingerprint.
 ///
@@ -33,16 +33,39 @@ pub fn capture(
     inputs: &HashMap<TensorId, Vec<f32>>,
     module_hash: impl Into<String>,
 ) -> Result<ModuleFingerprint> {
+    capture_at_position(engine, inputs, module_hash, 0)
+}
+
+fn capture_at_position(
+    engine: &Engine,
+    inputs: &HashMap<TensorId, Vec<f32>>,
+    module_hash: impl Into<String>,
+    position: u32,
+) -> Result<ModuleFingerprint> {
     let dev = engine.cuda_dev();
-    capture_with(engine, inputs, module_hash, |out| {
+    capture_with_at_position(engine, inputs, module_hash, position, |out| {
         out.host_vec(dev.as_ref())
     })
 }
 
+#[cfg(test)]
 fn capture_with<F>(
     engine: &Engine,
     inputs: &HashMap<TensorId, Vec<f32>>,
     module_hash: impl Into<String>,
+    read_output: F,
+) -> Result<ModuleFingerprint>
+where
+    F: FnMut(&smid_runtime::engine::Activation) -> Result<Vec<f32>>,
+{
+    capture_with_at_position(engine, inputs, module_hash, 0, read_output)
+}
+
+fn capture_with_at_position<F>(
+    engine: &Engine,
+    inputs: &HashMap<TensorId, Vec<f32>>,
+    module_hash: impl Into<String>,
+    position: u32,
     mut read_output: F,
 ) -> Result<ModuleFingerprint>
 where
@@ -54,18 +77,26 @@ where
     // cheap clone with no device touch; on a GPU box with
     // `SMID_DEVICE_ACTIVATIONS=1` it dtohs once per node for hashing.
     let mut capture_error = None;
-    engine.run_module_with_observer(inputs, &engine.weights.clone(), |node_id, op_kind, out| {
-        if capture_error.is_some() {
-            return;
-        }
-        match read_output(out) {
-            Ok(bytes) => fp.push(NodeFingerprint::from_output(node_id.0, op_kind, &bytes)),
-            Err(error) => {
-                capture_error =
-                    Some(error.context(format!("capture output for {op_kind} node {}", node_id.0)));
+    let mut cache = RequestKvCache::new();
+    engine.run_module_with_observer_and_kv_cache(
+        inputs,
+        &engine.weights.clone(),
+        position,
+        &mut cache,
+        |node_id, op_kind, out| {
+            if capture_error.is_some() {
+                return;
             }
-        }
-    })?;
+            match read_output(out) {
+                Ok(bytes) => fp.push(NodeFingerprint::from_output(node_id.0, op_kind, &bytes)),
+                Err(error) => {
+                    capture_error = Some(
+                        error.context(format!("capture output for {op_kind} node {}", node_id.0)),
+                    );
+                }
+            }
+        },
+    )?;
     if let Some(error) = capture_error {
         return Err(error);
     }
@@ -93,6 +124,8 @@ pub struct ModuleCase {
     pub weights: HashMap<String, Vec<f32>>,
     /// Input tensors keyed by `TensorId`.
     pub inputs: HashMap<TensorId, Vec<f32>>,
+    /// Autoregressive position used by RoPE and attention for this case.
+    pub position: u32,
 }
 
 impl ModuleCase {
@@ -119,6 +152,7 @@ impl ModuleCase {
             module,
             weights: HashMap::new(),
             inputs,
+            position: 0,
         }
     }
 
@@ -151,6 +185,7 @@ impl ModuleCase {
             module,
             weights: HashMap::new(),
             inputs,
+            position: 0,
         }
     }
 
@@ -178,6 +213,7 @@ impl ModuleCase {
             module,
             weights: HashMap::new(),
             inputs,
+            position: 0,
         }
     }
 
@@ -206,6 +242,7 @@ impl ModuleCase {
             module,
             weights: HashMap::new(),
             inputs,
+            position: 0,
         }
     }
 
@@ -245,6 +282,7 @@ impl ModuleCase {
             module,
             weights: HashMap::new(),
             inputs,
+            position: 0,
         }
     }
 
@@ -280,6 +318,7 @@ impl ModuleCase {
             module,
             weights: HashMap::new(),
             inputs,
+            position: 0,
         }
     }
 
@@ -350,6 +389,233 @@ impl ModuleCase {
             module,
             weights,
             inputs,
+            position: 0,
+        }
+    }
+
+    fn compact_gqa_rope_attention_f32(
+        family: &str,
+        rope_theta: f32,
+        max_position_embeddings: u32,
+        scaling: RopeScaling,
+        window_size: u32,
+        position: u32,
+        seed: u64,
+    ) -> Self {
+        let num_heads = 4u32;
+        let num_kv_heads = 2u32;
+        let head_dim = 8u32;
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let q: Vec<f32> = (0..(num_heads * head_dim))
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect();
+        let k: Vec<f32> = (0..(num_kv_heads * head_dim))
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect();
+        let v: Vec<f32> = (0..(num_kv_heads * head_dim))
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect();
+        let rope = |id: u32, input: u32, output: u32, heads: u32| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim,
+                rope_theta,
+                max_position_embeddings,
+                scaling: scaling.clone(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            // Tensor 0 is a one-row sentinel: runtime batch inference uses the
+            // first module input's length, while Q/K/V carry flattened heads.
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2), TensorId(3)],
+            outputs: vec![TensorId(6)],
+            nodes: vec![
+                rope(0, 1, 4, num_heads),
+                rope(1, 2, 5, num_kv_heads),
+                Node {
+                    id: NodeId(2),
+                    op: Op::Attention(Attention {
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        cache_id: 0,
+                        window_size,
+                        score_scale: (head_dim as f32).sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
+                    outputs: vec![TensorId(6)],
+                },
+            ],
+        };
+        Self {
+            name: format!("{family}-gqa-rope-attention-pos{position}-seed{seed}"),
+            module,
+            weights: HashMap::new(),
+            inputs: HashMap::from([
+                (TensorId(0), vec![0.0]),
+                (TensorId(1), q),
+                (TensorId(2), k),
+                (TensorId(3), v),
+            ]),
+            position,
+        }
+    }
+
+    /// Llama/Mistral-compatible standard split-half RoPE feeding GQA.
+    ///
+    /// A non-zero Mistral window keeps the topology representative while the
+    /// one-step fingerprint remains deterministic.
+    pub fn llama_mistral_standard_rope_gqa_f32(position: u32, seed: u64) -> Self {
+        Self::compact_gqa_rope_attention_f32(
+            "llama-mistral-standard",
+            10_000.0,
+            32_768,
+            RopeScaling::None,
+            4096,
+            position,
+            seed,
+        )
+    }
+
+    /// Llama 3.1/3.3 scaled-RoPE GQA. The non-zero position makes the
+    /// per-frequency scaling observable, and the topology must retain the
+    /// explicit RoPE fallback rather than entering the standard-RoPE fusion.
+    pub fn llama3_scaled_rope_gqa_f32(position: u32, seed: u64) -> Self {
+        Self::compact_gqa_rope_attention_f32(
+            "llama3-scaled",
+            500_000.0,
+            131_072,
+            RopeScaling::Llama3(Llama3RopeScaling {
+                factors: vec![1.0, 1.5, 4.0, 8.0],
+            }),
+            0,
+            position,
+            seed,
+        )
+    }
+
+    /// Qwen2.5-style learned-bias Q/K/V projections feeding standard RoPE
+    /// and GQA attention. Compact dimensions preserve the real nine-node
+    /// topology while keeping paid L2 JIT and fingerprint cost small.
+    pub fn qwen2_biased_qkv_rope_gqa_f32(position: u32, seed: u64) -> Self {
+        let num_heads = 4u32;
+        let num_kv_heads = 2u32;
+        let head_dim = 8u32;
+        let hidden_size = 32u32;
+        let q_width = num_heads * head_dim;
+        let kv_width = num_kv_heads * head_dim;
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let hidden: Vec<f32> = (0..hidden_size).map(|_| (rng.f32() - 0.5) * 0.5).collect();
+        let random_weight = |rng: &mut fastrand::Rng, n: u32, k: u32| {
+            (0..n * k)
+                .map(|_| (rng.f32() - 0.5) * 0.125)
+                .collect::<Vec<_>>()
+        };
+        let random_bias = |rng: &mut fastrand::Rng, n: u32| {
+            (0..n)
+                .map(|_| (rng.f32() - 0.5) * 0.0625)
+                .collect::<Vec<_>>()
+        };
+        let projection = |id: u32, output: u32, width: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n: width,
+                k: hidden_size,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(7)],
+            outputs: vec![TensorId(output)],
+        };
+        let bias = |id: u32, input: u32, output: u32, width: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(BiasAdd {
+                dim: width,
+                bias_name: name.into(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let rope = |id: u32, input: u32, output: u32, heads: u32| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 32_768,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(7)],
+            outputs: vec![TensorId(10)],
+            nodes: vec![
+                projection(0, 1, q_width, "model.layers.0.self_attn.q_proj.weight"),
+                bias(1, 1, 4, q_width, "model.layers.0.self_attn.q_proj.bias"),
+                projection(2, 2, kv_width, "model.layers.0.self_attn.k_proj.weight"),
+                bias(3, 2, 5, kv_width, "model.layers.0.self_attn.k_proj.bias"),
+                projection(4, 3, kv_width, "model.layers.0.self_attn.v_proj.weight"),
+                bias(5, 3, 6, kv_width, "model.layers.0.self_attn.v_proj.bias"),
+                rope(6, 4, 8, num_heads),
+                rope(7, 5, 9, num_kv_heads),
+                Node {
+                    id: NodeId(8),
+                    op: Op::Attention(Attention {
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: (head_dim as f32).sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(8), TensorId(9), TensorId(6)],
+                    outputs: vec![TensorId(10)],
+                },
+            ],
+        };
+        let weights = HashMap::from([
+            (
+                "model.layers.0.self_attn.q_proj.weight".into(),
+                random_weight(&mut rng, q_width, hidden_size),
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight".into(),
+                random_weight(&mut rng, kv_width, hidden_size),
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight".into(),
+                random_weight(&mut rng, kv_width, hidden_size),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.bias".into(),
+                random_bias(&mut rng, q_width),
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.bias".into(),
+                random_bias(&mut rng, kv_width),
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.bias".into(),
+                random_bias(&mut rng, kv_width),
+            ),
+        ]);
+        Self {
+            name: format!("qwen2-biased-qkv-rope-gqa-pos{position}-seed{seed}"),
+            module,
+            weights,
+            inputs: HashMap::from([(TensorId(0), vec![0.0]), (TensorId(7), hidden)]),
+            position,
         }
     }
 
@@ -401,6 +667,7 @@ impl ModuleCase {
             module,
             weights,
             inputs,
+            position: 0,
         }
     }
 
@@ -441,6 +708,7 @@ impl ModuleCase {
             module,
             weights,
             inputs,
+            position: 0,
         }
     }
 }
@@ -529,7 +797,7 @@ fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFi
     let h = module_hash(&case.module);
     let mut ref_engine = Engine::compile_cpu_fallback(&case.module)?;
     ref_engine.weights = case.weights.clone();
-    let ref_fp = capture(&ref_engine, &case.inputs, h.clone())?;
+    let ref_fp = capture_at_position(&ref_engine, &case.inputs, h.clone(), case.position)?;
 
     let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
     let mut real_engine = match Engine::compile_cuda_with_weights(&case.module, &case.weights) {
@@ -600,7 +868,20 @@ fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFi
         );
     }
 
-    let real_fp = capture(&real_engine, &case.inputs, h)?;
+    let real_fp = capture_at_position(&real_engine, &case.inputs, h, case.position)?;
+    if strict
+        && case
+            .module
+            .nodes
+            .iter()
+            .any(|node| matches!(node.op, Op::Attention(_)))
+    {
+        anyhow::ensure!(
+            real_engine.attention_kv_append_launch_count() > 0,
+            "L2 strict mode: {} compiled Attention but did not launch the CUDA K/V-persisting path",
+            case.name
+        );
+    }
 
     tracing::info!(
         "L2 case {}: ref_nodes={} real_nodes={} real_target={:?} real_kernels={} expected_kernels={}",
@@ -758,5 +1039,98 @@ mod tests {
         assert_eq!(report.total, 1);
         assert_eq!(report.passed, 1);
         assert_eq!(report.failed, 0);
+    }
+
+    #[test]
+    fn real_family_attention_graphs_cover_standard_scaled_and_biased_topologies() {
+        let standard = ModuleCase::llama_mistral_standard_rope_gqa_f32(17, 62);
+        let scaled = ModuleCase::llama3_scaled_rope_gqa_f32(8192, 62);
+        let qwen = ModuleCase::qwen2_biased_qkv_rope_gqa_f32(29, 64);
+
+        for case in [&standard, &scaled, &qwen] {
+            case.module.validate_ssa().unwrap();
+            assert!(case.position > 0, "RoPE scaling must be observable");
+            assert!(case
+                .module
+                .nodes
+                .iter()
+                .any(|node| matches!(node.op, Op::Attention(_))));
+        }
+
+        let standard_plan = Engine::compile_cpu_fallback(&standard.module)
+            .unwrap()
+            .fusion_plan_stats();
+        assert_eq!(standard_plan.rope_attention_groups, 1);
+
+        let scaled_plan = Engine::compile_cpu_fallback(&scaled.module)
+            .unwrap()
+            .fusion_plan_stats();
+        assert_eq!(
+            scaled_plan.rope_attention_groups, 0,
+            "scaled RoPE must retain the explicit fallback"
+        );
+        assert_eq!(scaled_plan.decode_qkv_rope_attention_groups, 0);
+        let standard_fp = capture_at_position(
+            &Engine::compile_cpu_fallback(&standard.module).unwrap(),
+            &standard.inputs,
+            module_hash(&standard.module),
+            standard.position,
+        )
+        .unwrap();
+        let scaled_fp = capture_at_position(
+            &Engine::compile_cpu_fallback(&scaled.module).unwrap(),
+            &scaled.inputs,
+            module_hash(&scaled.module),
+            scaled.position,
+        )
+        .unwrap();
+        assert_ne!(
+            standard_fp.nodes[0].output_hash, scaled_fp.nodes[0].output_hash,
+            "the non-zero scaled-RoPE case must observe a different rotation"
+        );
+
+        assert_eq!(qwen.module.nodes.len(), 9);
+        assert_eq!(
+            qwen.module
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.op, Op::BiasAdd(_)))
+                .count(),
+            3
+        );
+        let qwen_plan = Engine::compile_cpu_fallback(&qwen.module)
+            .unwrap()
+            .fusion_plan_stats();
+        assert_eq!(qwen_plan.decode_qkv_rope_attention_groups, 1);
+
+        let report =
+            run_self_consistency_suite("real-family-local-l2", vec![standard, scaled, qwen])
+                .unwrap();
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 3);
+        assert_eq!(report.failed, 0);
+    }
+
+    #[test]
+    #[ignore = "diagnostic: emit real-family L2 CUDA sources into SMID_L2_CUDA_DIR"]
+    fn dump_real_family_l2_cuda_sources() {
+        let output_dir = std::env::var_os("SMID_L2_CUDA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("SMID_L2_CUDA_DIR must name an output directory");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        for case in [
+            ModuleCase::llama_mistral_standard_rope_gqa_f32(17, 62),
+            ModuleCase::llama3_scaled_rope_gqa_f32(8192, 63),
+            ModuleCase::qwen2_biased_qkv_rope_gqa_f32(29, 64),
+        ] {
+            let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+                &case.module,
+                &smid_codegen_cuda::emitter::WeightMap::new(),
+                "sm_90",
+            );
+            let path = output_dir.join(format!("{}.cu", case.name));
+            std::fs::write(&path, artifacts.cu_source).unwrap();
+            println!("{}", path.display());
+        }
     }
 }

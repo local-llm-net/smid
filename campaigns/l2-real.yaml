@@ -1,11 +1,14 @@
 name: l2-real
 # Paid L2 run: smid binary on a CUDA-capable spot box, runs
 # `smid component-tests fingerprint --upload-on-failure`. The verifier
-# builds a 14-case graph suite spanning MatMul, Softmax, weighted RMSNorm,
+# builds a 17-case graph suite spanning MatMul, Softmax, weighted RMSNorm,
 # elementwise, Reduce, Gather, RoPE, a composed Gemma 3 Q/K Norm→linear-RoPE
-# graph, and a fused epilogue. It captures exact-FP16 per-node fingerprints
-# under both the CPU reference engine and the real CUDA engine, then runs
-# `first_divergence`. Catches inter-op data flow issues that L1 doesn't see.
+# graph, Llama/Mistral standard-RoPE GQA, Llama 3 scaled-RoPE fallback, Qwen2
+# learned-bias QKV→RoPE→GQA, and a fused epilogue. Attention cases carry a
+# real request-local KV cache and strict launch assertion. It captures
+# exact-FP16 per-node fingerprints under both the CPU reference engine and the
+# real CUDA engine, then runs `first_divergence`. Catches inter-op data flow
+# issues that L1 doesn't see.
 #
 # The same fingerprint suite runs on Hopper (H100 SXM) and Ada (L4) from the
 # exact binary used by L1. Strict CUDA/device-residency flags prevent a remote

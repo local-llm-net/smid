@@ -9,15 +9,19 @@ strict telemetry are green.
 
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
-1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the complete kernel matrix,
-   currently 38 cases, with strict CUDA dispatch. The new discriminating cases
-   cover biased/unbiased QKV fusion, attention-owned K/V persistence, and
-   standard RoPE folded into attention over multiple cache steps. The newest
-   four-step case crosses the full BF16 QKV→RoPE→attention boundary with every
-   projection above the production promotion threshold.
-2. **Real-graph L2 fingerprints** for Qwen2.5, Llama/Mistral-compatible
-   standard RoPE, and a scaled-RoPE family that must retain the fallback path.
-   This separates fusion errors from ingestion or model-family errors.
+1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the
+   complete kernel matrix, currently 38 cases, with strict CUDA dispatch. The
+   new discriminating cases cover biased/unbiased QKV fusion, attention-owned
+   K/V persistence, and standard RoPE folded into attention over multiple
+   cache steps. The newest four-step case crosses the full BF16
+   QKV→RoPE→attention boundary with every projection above the production
+   promotion threshold.
+2. **Real-family L2 fingerprints.** The 17-case suite includes Qwen2.5
+   learned-bias QKV→RoPE→GQA, Llama/Mistral standard RoPE, Llama 3 scaled-RoPE
+   fallback, and Gemma 3 Q/K Norm→linear-RoPE. Every attention graph runs with
+   a request-local KV cache; strict mode requires a real CUDA attention+KV
+   persistence launch rather than accepting compiled-but-unused kernels. This
+   separates fusion errors from ingestion or model-family errors.
 3. **Paired A/B performance measurements** on the same hosts and inputs:
    exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled,
    then enabled. Record

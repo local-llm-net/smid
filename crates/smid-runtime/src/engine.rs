@@ -4639,6 +4639,37 @@ impl Engine {
         )
     }
 
+    /// Execute one autoregressive step with a request-local KV cache while
+    /// observing every materialized node boundary.
+    ///
+    /// L2 attention fingerprints use this entry point. Running the generic
+    /// observer without a cache intentionally takes the single-token CPU
+    /// reference path for `Attention`, even on a CUDA engine; threading an
+    /// actual cache here makes strict L2 exercise the device attention launch
+    /// and its fused K/V persistence.
+    pub fn run_module_with_observer_and_kv_cache<F>(
+        &self,
+        inputs: &HashMap<TensorId, Vec<f32>>,
+        weights: &HashMap<String, Vec<f32>>,
+        position: u32,
+        cache: &mut RequestKvCache,
+        observer: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(smid_ir::ir::NodeId, &'static str, &Activation),
+    {
+        self.run_module_inner(
+            inputs,
+            weights,
+            RowPositionSpec::Arithmetic {
+                base: position,
+                stride: 0,
+            },
+            Some(KvBatchRef::Single(cache)),
+            observer,
+        )
+    }
+
     /// Clone of the CUDA device handle (if any). Lets observer / capture
     /// closures dtoh a `&Activation` without reaching into private
     /// engine state. Cheap (`Arc` ref bump); `None` on the CPU-fallback
