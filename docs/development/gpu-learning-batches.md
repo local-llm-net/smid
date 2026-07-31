@@ -10,13 +10,14 @@ strict telemetry are green.
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
 1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the
-   complete kernel matrix, currently 39 cases, with strict CUDA dispatch. The
+   complete kernel matrix, currently 40 cases, with strict CUDA dispatch. The
    new discriminating cases cover biased/unbiased QKV fusion, attention-owned
    K/V persistence, deterministic cross-warp ArgMax ties/non-finite fallbacks,
    and standard RoPE folded into attention over multiple cache steps. The
-   newest four-step case crosses the full BF16
-   QKV→RoPE→attention boundary with every projection above the production
-   promotion threshold.
+   newest four-step Qwen 3 case uses 16 Q heads, 8 KV heads, head dimension
+   128, hidden size 1024, and learned per-head Q/K RMSNorm gamma vectors. It
+   crosses the full BF16 QKV→Q/K RMSNorm→RoPE→attention boundary with every
+   projection above the production promotion threshold.
 2. **Real-family L2 fingerprints.** The 17-case suite includes Qwen2.5
    learned-bias QKV→RoPE→GQA, Llama/Mistral standard RoPE, Llama 3 scaled-RoPE
    fallback, and Gemma 3 Q/K Norm→linear-RoPE. Every attention graph runs with
@@ -24,9 +25,10 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    persistence launch rather than accepting compiled-but-unused kernels. This
    separates fusion errors from ingestion or model-family errors.
 3. **Paired A/B performance measurements** on the same hosts and inputs:
-   exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled
-   then enabled; exact prefill with K=16 then K=32 tiles over attention and MLP
-   projection shapes; and full-logits then indexed greedy-prefill boundaries.
+   exact BF16 device residency on the Qwen 3 Q/K RMSNorm topology with
+   `SMID_FUSED_DECODE_MEGAKERNEL` disabled then enabled; exact prefill with
+   K=16 then K=32 tiles over attention and MLP projection shapes; and
+   full-logits then indexed greedy-prefill boundaries.
    Alternate arm order, exclude warmups, and record raw samples, kernel
    counters, numerical differences, transfer bytes, and GPU identity. A run is
    invalid if its required topology, launch counter, bit-exact prefill output,

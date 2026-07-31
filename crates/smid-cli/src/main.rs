@@ -407,7 +407,7 @@ enum ComponentTestsCmd {
     },
     /// Run the complete GPU confidence batch in one provisioned job: L1
     /// kernel correctness, L2 real-family fingerprints, then an alternating
-    /// two-launch versus one-launch decode megakernel benchmark.
+    /// split versus one-launch Qwen 3 decode megakernel benchmark.
     Confidence {
         /// Stable run id used in storage keys and the result document.
         #[arg(long, default_value = "local")]
@@ -758,6 +758,8 @@ struct ConfidenceSuiteSummary {
 #[derive(Debug, serde::Deserialize)]
 struct ConfidenceMegakernelDocument {
     schema: String,
+    #[serde(default)]
+    topology: Option<String>,
     gpu_sku: String,
     measured_pairs: u64,
     steps_per_trial: u64,
@@ -902,6 +904,14 @@ fn assess_confidence_document(
         || document.megakernel_ab.schema != "smid.megakernel-ab.v1"
     {
         return reject("unsupported schema".into());
+    }
+    if document
+        .megakernel_ab
+        .topology
+        .as_deref()
+        .is_some_and(|topology| topology != "qwen3-qkv-qk-rmsnorm-rope-attention")
+    {
+        return reject("unsupported megakernel topology".into());
     }
     if !confidence_correctness_gate(document) {
         return reject("L1/L2 correctness gate failed".into());
@@ -2806,6 +2816,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // attention, and rotated K/V persistence in one launch. Each
         // projection exceeds the production BF16 promotion threshold.
         KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 41),
+        // Qwen 3 decode boundary adds learned per-head Q/K RMSNorm between
+        // projection and RoPE without materializing either normalized tensor.
+        KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 42),
         // True multi-request decode — distinct rows and independent caches
         // exercise the packed metadata ABI and the batched GQA kernel's
         // attention-owned K/V persistence.
@@ -4942,6 +4955,7 @@ mod confidence_analysis_tests {
             },
             megakernel_ab: ConfidenceMegakernelDocument {
                 schema: "smid.megakernel-ab.v1".into(),
+                topology: Some("qwen3-qkv-qk-rmsnorm-rope-attention".into()),
                 gpu_sku: "h100-sxm-80gb".into(),
                 measured_pairs: pairs,
                 steps_per_trial,
@@ -5318,7 +5332,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 39);
+        assert_eq!(cases.len(), 40);
         assert_eq!(
             cases
                 .iter()
@@ -5397,6 +5411,9 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedDecodeQkvRopeAttention"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedDecodeQkvQkNormRopeAttention"));
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "RaggedPrefillAttention"));

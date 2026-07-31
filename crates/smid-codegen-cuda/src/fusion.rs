@@ -142,6 +142,8 @@ pub struct DecodeQkvRopeAttentionIds {
     pub projections: [NodeId; 3],
     /// Optional learned Q, K, and V biases (Qwen-family topology).
     pub biases: Option<[NodeId; 3]>,
+    /// Optional per-head Q and K RMSNorm nodes (Qwen 3 / Gemma 3 topology).
+    pub qk_norms: Option<[NodeId; 2]>,
     /// Q and K standard split-half RoPE nodes.
     pub ropes: [NodeId; 2],
     /// Attention node that consumes rotated Q/K and projected V.
@@ -163,9 +165,11 @@ pub fn decode_qkv_rope_attention_ids(
     if group.inputs.len() != 1 || group.outputs.len() != 1 {
         return None;
     }
-    let biased = match group.nodes.len() {
-        6 => false,
-        9 => true,
+    let (biased, qk_normalized) = match group.nodes.len() {
+        6 => (false, false),
+        8 => (false, true),
+        9 => (true, false),
+        11 => (true, true),
         _ => return None,
     };
     let projection_ids = if biased {
@@ -174,7 +178,12 @@ pub fn decode_qkv_rope_attention_ids(
         [group.nodes[0], group.nodes[1], group.nodes[2]]
     };
     let bias_ids = biased.then_some([group.nodes[1], group.nodes[3], group.nodes[5]]);
-    let rope_offset = if biased { 6 } else { 3 };
+    let projection_tail = if biased { 6 } else { 3 };
+    let qk_norm_ids = qk_normalized.then_some([
+        group.nodes[projection_tail],
+        group.nodes[projection_tail + 1],
+    ]);
+    let rope_offset = projection_tail + if qk_normalized { 2 } else { 0 };
     let rope_ids = [group.nodes[rope_offset], group.nodes[rope_offset + 1]];
     let attention_id = group.nodes[rope_offset + 2];
 
@@ -204,7 +213,7 @@ pub fn decode_qkv_rope_attention_ids(
         return None;
     }
 
-    let projected_outputs = if let Some(ids) = bias_ids {
+    let raw_projected_outputs = if let Some(ids) = bias_ids {
         let mut outputs = [TensorId(0); 3];
         for index in 0..3 {
             let bias_node = module.nodes.iter().find(|node| node.id == ids[index])?;
@@ -231,6 +240,36 @@ pub fn decode_qkv_rope_attention_ids(
         ]
     };
 
+    let mut projected_outputs = raw_projected_outputs;
+    let qk_norm_nodes = if let Some(ids) = qk_norm_ids {
+        Some(
+            ids.iter()
+                .map(|id| module.nodes.iter().find(|node| node.id == *id))
+                .collect::<Option<Vec<_>>>()?,
+        )
+    } else {
+        None
+    };
+    if let Some(nodes) = qk_norm_nodes.as_ref() {
+        for index in 0..2 {
+            let Op::Norm(norm) = &nodes[index].op else {
+                return None;
+            };
+            if !norm.has_gamma
+                || norm.has_beta
+                || norm.gamma_name.is_none()
+                || norm.gamma_offset != 0.0
+                || !norm.epsilon.is_finite()
+                || norm.epsilon < 0.0
+                || nodes[index].inputs.as_slice() != [raw_projected_outputs[index]]
+                || nodes[index].outputs.len() != 1
+            {
+                return None;
+            }
+            projected_outputs[index] = nodes[index].outputs[0];
+        }
+    }
+
     let q_rope_node = module.nodes.iter().find(|node| node.id == rope_ids[0])?;
     let k_rope_node = module.nodes.iter().find(|node| node.id == rope_ids[1])?;
     let attention_node = module.nodes.iter().find(|node| node.id == attention_id)?;
@@ -252,6 +291,19 @@ pub fn decode_qkv_rope_attention_ids(
         || attention.num_kv_heads == 0
         || attention.num_heads % attention.num_kv_heads != 0
         || attention.head_dim == 0
+        || (qk_normalized
+            && (attention.head_dim < 32
+                || attention.head_dim > 256
+                || attention.head_dim % 32 != 0
+                || qk_norm_nodes.as_ref().map_or(true, |nodes| {
+                    nodes.iter().any(|node| {
+                        !matches!(
+                            &node.op,
+                            Op::Norm(norm)
+                                if norm.normalized_shape.last() == Some(&attention.head_dim)
+                        )
+                    })
+                })))
         || attention.head_dim % 2 != 0
         || attention
             .head_dim
@@ -283,9 +335,15 @@ pub fn decode_qkv_rope_attention_ids(
             .map(|node| node.id)
             .eq(std::iter::once(expected))
     };
-    if !sole_consumer(projected_outputs[0], q_rope_node.id)
-        || !sole_consumer(projected_outputs[1], k_rope_node.id)
-        || !sole_consumer(projected_outputs[2], attention_node.id)
+    let q_projection_consumer = qk_norm_ids.map_or(q_rope_node.id, |ids| ids[0]);
+    let k_projection_consumer = qk_norm_ids.map_or(k_rope_node.id, |ids| ids[1]);
+    if !sole_consumer(raw_projected_outputs[0], q_projection_consumer)
+        || !sole_consumer(raw_projected_outputs[1], k_projection_consumer)
+        || !sole_consumer(raw_projected_outputs[2], attention_node.id)
+        || qk_norm_ids.is_some_and(|_| {
+            !sole_consumer(projected_outputs[0], q_rope_node.id)
+                || !sole_consumer(projected_outputs[1], k_rope_node.id)
+        })
         || !sole_consumer(q_rope_node.outputs[0], attention_node.id)
         || !sole_consumer(k_rope_node.outputs[0], attention_node.id)
     {
@@ -295,6 +353,7 @@ pub fn decode_qkv_rope_attention_ids(
     Some(DecodeQkvRopeAttentionIds {
         projections: projection_ids,
         biases: bias_ids,
+        qk_norms: qk_norm_ids,
         ropes: rope_ids,
         attention: attention_id,
     })
@@ -309,28 +368,34 @@ fn merge_decode_qkv_rope_attention_groups(
     let mut merged = Vec::with_capacity(groups.len());
     let mut index = 0;
     while index < groups.len() {
-        let Some(candidate) = groups.get(index..index + 4) else {
-            merged.push(groups[index].clone());
-            index += 1;
-            continue;
-        };
-        if candidate[1..].iter().all(|group| group.nodes.len() == 1)
-            && matches!(candidate[0].nodes.len(), 3 | 6)
-        {
+        let mut consumed = 0;
+        for group_count in [6, 4] {
+            let Some(candidate) = groups.get(index..index + group_count) else {
+                continue;
+            };
+            if !candidate[1..].iter().all(|group| group.nodes.len() == 1)
+                || !matches!(candidate[0].nodes.len(), 3 | 6)
+            {
+                continue;
+            }
             let prospective = FusionGroup {
                 nodes: candidate
                     .iter()
                     .flat_map(|group| group.nodes.iter().copied())
                     .collect(),
                 inputs: candidate[0].inputs.clone(),
-                outputs: candidate[3].outputs.clone(),
+                outputs: candidate[group_count - 1].outputs.clone(),
                 has_matmul: true,
             };
             if decode_qkv_rope_attention_ids(module, &prospective).is_some() {
                 merged.push(prospective);
-                index += 4;
-                continue;
+                consumed = group_count;
+                break;
             }
+        }
+        if consumed > 0 {
+            index += consumed;
+            continue;
         }
         merged.push(groups[index].clone());
         index += 1;
@@ -669,7 +734,7 @@ mod tests {
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
         ops::{
-            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Op, RopeScaling,
+            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, RopeScaling,
             RotaryPositionEmbedding,
         },
     };
@@ -841,6 +906,94 @@ mod tests {
             .iter()
             .all(|group| decode_qkv_rope_attention_ids(&module, group).is_none()));
         assert_eq!(groups[0].nodes, vec![NodeId(0), NodeId(1), NodeId(2)]);
+    }
+
+    #[test]
+    fn qwen3_qk_norm_decode_topology_fuses_end_to_end() {
+        let projection = |id: u32, output: u32, n: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n,
+                k: 64,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(name.into()),
+            }),
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(output)],
+        };
+        let norm = |id, input, output, name: &str| Node {
+            id: NodeId(id),
+            op: Op::Norm(Norm {
+                normalized_shape: vec![32],
+                has_gamma: true,
+                has_beta: false,
+                gamma_name: Some(name.into()),
+                epsilon: 1e-6,
+                gamma_offset: 0.0,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let rope = |id, input, output, heads| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads,
+                head_dim: 32,
+                rope_theta: 10_000.0,
+                max_position_embeddings: 4096,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let module = IrModule {
+            nodes: vec![
+                projection(0, 1, 128, "WQ"),
+                projection(1, 2, 64, "WK"),
+                projection(2, 3, 64, "WV"),
+                norm(3, 1, 4, "QNorm"),
+                norm(4, 2, 5, "KNorm"),
+                rope(5, 4, 6, 4),
+                rope(6, 5, 7, 2),
+                Node {
+                    id: NodeId(7),
+                    op: Op::Attention(Attention {
+                        num_heads: 4,
+                        num_kv_heads: 2,
+                        head_dim: 32,
+                        cache_id: 0,
+                        window_size: 0,
+                        score_scale: 32.0f32.sqrt().recip(),
+                        score_softcap: 0.0,
+                    }),
+                    inputs: vec![TensorId(6), TensorId(7), TensorId(3)],
+                    outputs: vec![TensorId(8)],
+                },
+            ],
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(8)],
+        };
+
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes, (0..8).map(NodeId).collect::<Vec<_>>());
+        let ids = decode_qkv_rope_attention_ids(&module, &groups[0]).unwrap();
+        assert_eq!(ids.qk_norms, Some([NodeId(3), NodeId(4)]));
+        assert_eq!(ids.ropes, [NodeId(5), NodeId(6)]);
+        assert_eq!(ids.attention, NodeId(7));
+
+        let mut invalid = module.clone();
+        let Op::Norm(q_norm) = &mut invalid.nodes[3].op else {
+            unreachable!()
+        };
+        q_norm.gamma_offset = 1.0;
+        assert!(fuse_module(&invalid)
+            .iter()
+            .all(|group| decode_qkv_rope_attention_ids(&invalid, group).is_none()));
     }
 
     fn bias_node(id: u32, input: u32, output: u32) -> Node {

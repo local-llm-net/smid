@@ -749,9 +749,28 @@ fn decode_qkv_rope_attention_fallback_groups(
         outputs: projection_outputs.clone(),
         has_matmul: true,
     };
+    let rope_inputs = if let Some(norm_ids) = ids.qk_norms {
+        let q_norm_output = module
+            .nodes
+            .iter()
+            .find(|node| node.id == norm_ids[0])?
+            .outputs
+            .first()
+            .copied()?;
+        let k_norm_output = module
+            .nodes
+            .iter()
+            .find(|node| node.id == norm_ids[1])?
+            .outputs
+            .first()
+            .copied()?;
+        vec![q_norm_output, k_norm_output, projection_outputs[2]]
+    } else {
+        projection_outputs
+    };
     let rope_attention = smid_codegen_cuda::fusion::FusionGroup {
         nodes: vec![ids.ropes[0], ids.ropes[1], ids.attention],
-        inputs: projection_outputs,
+        inputs: rope_inputs,
         outputs: group.outputs.clone(),
         has_matmul: false,
     };
@@ -2726,6 +2745,18 @@ impl Engine {
         } else {
             None
         };
+        let qk_norm_gammas = if let Some(norm_ids) = ids.qk_norms {
+            let values = norm_ids
+                .iter()
+                .map(|id| self.device_norm_gamma.get(id))
+                .collect::<Option<Vec<_>>>();
+            let Some(values) = values else {
+                return Ok(None);
+            };
+            Some(values)
+        } else {
+            None
+        };
 
         let capacity_rows = device_kv.capacity_rows;
         let past_len = device_kv
@@ -2770,7 +2801,7 @@ impl Engine {
         let v_cache =
             std::sync::Arc::get_mut(&mut layer.v).expect("decode V cache Arc must be unique");
         unsafe {
-            if let Some(biases) = biases {
+            if let (Some(biases), Some(gammas)) = (biases.as_ref(), qk_norm_gammas.as_ref()) {
                 func.launch(
                     config,
                     (
@@ -2781,6 +2812,45 @@ impl Engine {
                         biases[0],
                         biases[1],
                         biases[2],
+                        gammas[0],
+                        gammas[1],
+                        k_cache,
+                        v_cache,
+                        &mut output,
+                        hidden_size as u32,
+                        seq_len,
+                        past_len,
+                    ),
+                )?;
+            } else if let Some(biases) = biases.as_ref() {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        biases[0],
+                        biases[1],
+                        biases[2],
+                        k_cache,
+                        v_cache,
+                        &mut output,
+                        hidden_size as u32,
+                        seq_len,
+                        past_len,
+                    ),
+                )?;
+            } else if let Some(gammas) = qk_norm_gammas.as_ref() {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        gammas[0],
+                        gammas[1],
                         k_cache,
                         v_cache,
                         &mut output,
@@ -2837,6 +2907,11 @@ impl Engine {
         device_kv: &mut DeviceKvCache,
         context: FusedExecContext,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        let Some(ids) =
+            smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group)
+        else {
+            return Ok(None);
+        };
         let Some((projection_group, rope_attention_group)) =
             decode_qkv_rope_attention_fallback_groups(&self.module, group)
         else {
@@ -2897,6 +2972,28 @@ impl Engine {
         };
         let mut nested_tensors = tensors.clone();
         nested_tensors.extend(projections);
+        if let Some(norm_ids) = ids.qk_norms {
+            for norm_id in norm_ids {
+                let Some(norm_node) = self.module.nodes.iter().find(|node| node.id == norm_id)
+                else {
+                    return Ok(None);
+                };
+                let Op::Norm(norm) = &norm_node.op else {
+                    return Ok(None);
+                };
+                let Some(input) = nested_tensors.get(&norm_node.inputs[0]).cloned() else {
+                    return Ok(None);
+                };
+                let normalized = self.exec_norm_dev(
+                    norm_id,
+                    &input,
+                    norm.normalized_shape.last().copied().unwrap_or(1) as usize,
+                    norm.has_gamma,
+                    context.dev_act,
+                )?;
+                nested_tensors.insert(norm_node.outputs[0], normalized);
+            }
+        }
         self.exec_standard_rope_attention_dev(
             &rope_attention_group,
             &nested_tensors,

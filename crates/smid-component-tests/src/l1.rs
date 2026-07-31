@@ -32,6 +32,16 @@ use crate::reference;
 /// precision mode.
 static L1_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+const FUSED_DECODE_QKV_ROPE_ATTENTION: &str = "FusedDecodeQkvRopeAttention";
+const FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION: &str = "FusedDecodeQkvQkNormRopeAttention";
+
+fn is_fused_decode_case(op_kind: &str) -> bool {
+    matches!(
+        op_kind,
+        FUSED_DECODE_QKV_ROPE_ATTENTION | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
+    )
+}
+
 struct EnvOverride {
     key: &'static str,
     original: Option<OsString>,
@@ -1350,6 +1360,91 @@ impl KernelCase {
         }
     }
 
+    /// Qwen 3 single-token decode boundary: BF16 Q/K/V projection, per-head
+    /// Q/K RMSNorm, standard RoPE, KV persistence, and GQA attention.
+    pub fn fused_decode_qkv_qk_norm_rope_attention(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        hidden_size: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        assert!(
+            (32..=256).contains(&head_dim) && head_dim % 32 == 0,
+            "Q/K norm megakernel requires a warp-aligned head dimension up to 256"
+        );
+        let mut case = Self::fused_decode_qkv_rope_attention(
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            hidden_size,
+            num_steps,
+            seed,
+        );
+        let mut rng = fastrand::Rng::with_seed(seed ^ 0x514b_4e4f_524d);
+        let q_gamma = (0..head_dim)
+            .map(|_| 0.875 + rng.f32() * 0.25)
+            .collect::<Vec<_>>();
+        let k_gamma = (0..head_dim)
+            .map(|_| 0.875 + rng.f32() * 0.25)
+            .collect::<Vec<_>>();
+        case.weight_bytes.extend(f32_slice_to_bytes(&q_gamma));
+        case.weight_bytes.extend(f32_slice_to_bytes(&k_gamma));
+
+        let norm = |id: u32, input: u32, output: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::Norm(Norm {
+                normalized_shape: vec![head_dim as u32],
+                has_gamma: true,
+                has_beta: false,
+                gamma_name: Some(name.into()),
+                epsilon: 1e-6,
+                gamma_offset: 0.0,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        let rope = |id: u32, input: u32, output: u32, heads: usize| Node {
+            id: NodeId(id),
+            op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
+                num_heads: heads as u32,
+                head_dim: head_dim as u32,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 40_960,
+                scaling: RopeScaling::None,
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        case.module.nodes.truncate(3);
+        case.module.nodes.extend([
+            norm(3, 1, 8, "QNorm"),
+            norm(4, 2, 9, "KNorm"),
+            rope(5, 8, 4, num_heads),
+            rope(6, 9, 5, num_kv_heads),
+            Node {
+                id: NodeId(7),
+                op: Op::Attention(Attention {
+                    num_heads: num_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    cache_id: 0,
+                    window_size: 0,
+                    score_scale: (head_dim as f32).sqrt().recip(),
+                    score_softcap: 0.0,
+                }),
+                inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
+                outputs: vec![TensorId(6)],
+            },
+        ]);
+        case.name = format!(
+            "fused-decode-qkv-qk-norm-rope-attention-{num_heads}h{num_kv_heads}kvh{head_dim}d-hidden{hidden_size}-steps{num_steps}-seed{seed}"
+        );
+        case.op_kind = FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION.into();
+        case
+    }
+
     /// Batched GQA decode with one independent KV cache per request.
     ///
     /// Distinct Q/K/V rows make pointer aliasing, incorrect request strides,
@@ -1618,6 +1713,8 @@ pub struct MegakernelArmReport {
 pub struct MegakernelAbReport {
     /// Stable schema identifier for uploaded results.
     pub schema: &'static str,
+    /// Model-family graph exercised by both arms.
+    pub topology: &'static str,
     /// Marketplace SKU reported by the campaign environment.
     pub gpu_sku: String,
     /// CUDA architecture selected by the engine.
@@ -1628,7 +1725,7 @@ pub struct MegakernelAbReport {
     pub measured_pairs: u32,
     /// Decode steps in each timed trial.
     pub steps_per_trial: u32,
-    /// Two-launch QKV plus RoPE-attention baseline.
+    /// Split QKV, per-head Q/K norm, and RoPE-attention baseline.
     pub baseline: MegakernelArmReport,
     /// One-launch projection-to-attention megakernel.
     pub megakernel: MegakernelArmReport,
@@ -2067,7 +2164,7 @@ fn run_decode_megakernel_arm(
     Ok((output, elapsed_ns, launches))
 }
 
-/// Run an alternating, same-engine comparison of the two-launch decode path
+/// Run an alternating, same-engine comparison of the split Qwen 3 decode path
 /// and the full one-launch megakernel.
 ///
 /// Every trial starts with a fresh request cache and executes the same
@@ -2089,23 +2186,42 @@ pub fn run_decode_megakernel_ab(
     let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
     let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
 
-    let case =
-        KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, steps_per_trial, 0x5A17);
+    let case = KernelCase::fused_decode_qkv_qk_norm_rope_attention(
+        16,
+        8,
+        128,
+        1024,
+        steps_per_trial,
+        0x5A17,
+    );
     let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
     let hidden_size = case.shape[3] as usize;
     let q_values = case.shape[0] as usize * case.shape[2] as usize * hidden_size;
     let kv_values = case.shape[1] as usize * case.shape[2] as usize * hidden_size;
     anyhow::ensure!(
-        packed_weights.len() == q_values + 2 * kv_values,
+        packed_weights.len() == q_values + 2 * kv_values + 2 * case.shape[2] as usize,
         "decode benchmark packed-weight length mismatch"
     );
+    let projection_end = q_values + 2 * kv_values;
+    let head_dim = case.shape[2] as usize;
     let weights = HashMap::from([
         ("WQ".into(), packed_weights[..q_values].to_vec()),
         (
             "WK".into(),
             packed_weights[q_values..q_values + kv_values].to_vec(),
         ),
-        ("WV".into(), packed_weights[q_values + kv_values..].to_vec()),
+        (
+            "WV".into(),
+            packed_weights[q_values + kv_values..projection_end].to_vec(),
+        ),
+        (
+            "QNorm".into(),
+            packed_weights[projection_end..projection_end + head_dim].to_vec(),
+        ),
+        (
+            "KNorm".into(),
+            packed_weights[projection_end + head_dim..].to_vec(),
+        ),
     ]);
     let mut engine = Engine::compile_cuda_with_weights(&case.module, &weights)?;
     let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
@@ -2171,7 +2287,7 @@ pub fn run_decode_megakernel_ab(
             && baseline_launches.parallel_qkv == expected_steps
             && baseline_launches.rope_attention == expected_steps
             && baseline_launches.kv_append == expected_steps,
-        "invalid two-launch baseline telemetry: {baseline_launches:?}"
+        "invalid split Qwen 3 baseline telemetry: {baseline_launches:?}"
     );
     anyhow::ensure!(
         megakernel_launches.full_decode == expected_steps
@@ -2202,6 +2318,7 @@ pub fn run_decode_megakernel_ab(
     };
     Ok(MegakernelAbReport {
         schema: "smid.megakernel-ab.v1",
+        topology: "qwen3-qkv-qk-rmsnorm-rope-attention",
         gpu_sku: std::env::var("SMID_GPU_SKU")
             .or_else(|_| std::env::var("SMID_TARGET"))
             .unwrap_or_else(|_| "unknown".into()),
@@ -2335,7 +2452,8 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
             | "FusedRopeAttention"
-            | "FusedDecodeQkvRopeAttention"
+            | FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
     );
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
@@ -2352,7 +2470,8 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulBiasBf16W"
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
-            | "FusedDecodeQkvRopeAttention"
+            | FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
     );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
@@ -2370,7 +2489,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     } else {
         None
     };
-    let _decode_megakernel = (case.op_kind == "FusedDecodeQkvRopeAttention")
+    let _decode_megakernel = is_fused_decode_case(&case.op_kind)
         .then(|| EnvOverride::set("SMID_FUSED_DECODE_MEGAKERNEL", "1"));
     let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
     let (weights, bias_weights) = if matches!(
@@ -2444,7 +2563,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             );
         }
     }
-    if case.op_kind == "FusedDecodeQkvRopeAttention" {
+    if is_fused_decode_case(&case.op_kind) {
         let num_heads = case.shape[0] as usize;
         let num_kv_heads = case.shape[1] as usize;
         let head_dim = case.shape[2] as usize;
@@ -2452,19 +2571,38 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         let q_values = num_heads * head_dim * hidden_size;
         let kv_values = num_kv_heads * head_dim * hidden_size;
         anyhow::ensure!(
-            packed_weights.len() == q_values + 2 * kv_values,
-            "{} packed {} values, expected {} Q + 2*{} KV values",
+            packed_weights.len()
+                == q_values
+                    + 2 * kv_values
+                    + if case.op_kind == FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION {
+                        2 * head_dim
+                    } else {
+                        0
+                    },
+            "{} packed {} values have an invalid decode projection/norm layout",
             case.name,
             packed_weights.len(),
-            q_values,
-            kv_values
         );
         case_weights.insert("WQ".into(), packed_weights[..q_values].to_vec());
         case_weights.insert(
             "WK".into(),
             packed_weights[q_values..q_values + kv_values].to_vec(),
         );
-        case_weights.insert("WV".into(), packed_weights[q_values + kv_values..].to_vec());
+        let projection_end = q_values + 2 * kv_values;
+        case_weights.insert(
+            "WV".into(),
+            packed_weights[q_values + kv_values..projection_end].to_vec(),
+        );
+        if case.op_kind == FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION {
+            case_weights.insert(
+                "QNorm".into(),
+                packed_weights[projection_end..projection_end + head_dim].to_vec(),
+            );
+            case_weights.insert(
+                "KNorm".into(),
+                packed_weights[projection_end + head_dim..].to_vec(),
+            );
+        }
     }
     if let Some(bias) = &bias_weights {
         case_weights.insert("B".into(), bias.clone());
@@ -2544,7 +2682,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         if is_bf16_case {
             let bf16_node_ids = if matches!(
                 case.op_kind.as_str(),
-                "FusedQkvBf16W" | "FusedQkvBiasBf16W" | "FusedDecodeQkvRopeAttention"
+                "FusedQkvBf16W"
+                    | "FusedQkvBiasBf16W"
+                    | FUSED_DECODE_QKV_ROPE_ATTENTION
+                    | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             ) {
                 case.module
                     .nodes
@@ -2599,7 +2740,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     let mut batched_metadata_allocations = None;
     let smid_out = match case.op_kind.as_str() {
         "MatMulBf16W" | "MatMulBf16AB" => engine.run_module(&inputs)?,
-        "FusedDecodeQkvRopeAttention" => {
+        FUSED_DECODE_QKV_ROPE_ATTENTION | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION => {
             let steps = case.num_kv_steps.max(1);
             let mut cache = RequestKvCache::new();
             let mut last = Vec::new();
@@ -2736,7 +2877,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict
         && matches!(
             case.op_kind.as_str(),
-            "FusedQkvBf16W" | "FusedQkvBiasBf16W" | "FusedDecodeQkvRopeAttention"
+            "FusedQkvBf16W"
+                | "FusedQkvBiasBf16W"
+                | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         )
     {
         anyhow::ensure!(
@@ -2831,7 +2975,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict
         && matches!(
             case.op_kind.as_str(),
-            "Attention" | "FusedRopeAttention" | "FusedDecodeQkvRopeAttention"
+            "Attention"
+                | "FusedRopeAttention"
+                | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         )
     {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
@@ -2846,7 +2993,9 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict
         && matches!(
             case.op_kind.as_str(),
-            "FusedRopeAttention" | "FusedDecodeQkvRopeAttention"
+            "FusedRopeAttention"
+                | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         )
     {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
@@ -2858,7 +3007,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             expected_launches
         );
     }
-    if strict && case.op_kind == "FusedDecodeQkvRopeAttention" {
+    if strict && is_fused_decode_case(&case.op_kind) {
         let expected_launches = u64::from(case.num_kv_steps.max(1));
         anyhow::ensure!(
             engine.fused_decode_qkv_rope_attention_launch_count() == expected_launches,
@@ -3091,7 +3240,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             }
             output
         }
-        "FusedDecodeQkvRopeAttention" => {
+        FUSED_DECODE_QKV_ROPE_ATTENTION | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION => {
             let num_heads = case.shape[0] as usize;
             let num_kv_heads = case.shape[1] as usize;
             let head_dim = case.shape[2] as usize;
@@ -3101,17 +3250,33 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             let kv_width = num_kv_heads * head_dim;
             let q_values = q_width * hidden_size;
             let kv_values = kv_width * hidden_size;
+            let projection_end = q_values + 2 * kv_values;
             let q_weight = &packed_weights[..q_values];
             let k_weight = &packed_weights[q_values..q_values + kv_values];
-            let v_weight = &packed_weights[q_values + kv_values..];
+            let v_weight = &packed_weights[q_values + kv_values..projection_end];
+            let qk_gammas = (case.op_kind == FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION).then(|| {
+                (
+                    &packed_weights[projection_end..projection_end + head_dim],
+                    &packed_weights[projection_end + head_dim..],
+                )
+            });
+            let rope_theta = case
+                .module
+                .nodes
+                .iter()
+                .find_map(|node| match &node.op {
+                    Op::RotaryPositionEmbedding(rope) => Some(rope.rope_theta),
+                    _ => None,
+                })
+                .context("decode reference has no RoPE node")?;
             let base_input = bytes_to_f32_vec(&case.extra_input_bytes[0]);
             let mut layer = reference::RefKvLayer::default();
             let mut last = Vec::new();
             for step in 0..steps.max(1) {
                 let step_input = attention_history_row(&base_input, step as u32, 0.01);
-                let q =
+                let mut q =
                     reference::matmul_xwt_bf16w_f32(&step_input, q_weight, 1, q_width, hidden_size);
-                let k = reference::matmul_xwt_bf16w_f32(
+                let mut k = reference::matmul_xwt_bf16w_f32(
                     &step_input,
                     k_weight,
                     1,
@@ -3125,8 +3290,12 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     kv_width,
                     hidden_size,
                 );
-                let q = reference::rope_f32(&q, head_dim, step as u32, 10_000.0);
-                let k = reference::rope_f32(&k, head_dim, step as u32, 10_000.0);
+                if let Some((q_gamma, k_gamma)) = qk_gammas {
+                    q = reference::rms_norm_f32_with_epsilon(&q, head_dim, Some(q_gamma), 1e-6);
+                    k = reference::rms_norm_f32_with_epsilon(&k, head_dim, Some(k_gamma), 1e-6);
+                }
+                let q = reference::rope_f32(&q, head_dim, step as u32, rope_theta);
+                let k = reference::rope_f32(&k, head_dim, step as u32, rope_theta);
                 last = reference::attention_step(
                     num_heads,
                     num_kv_heads,
@@ -3294,6 +3463,17 @@ mod tests {
         let path = output_dir.join("decode-megakernel-ab.cu");
         std::fs::write(&path, artifacts.cu_source).unwrap();
         println!("{}", path.display());
+
+        let qwen3_case =
+            KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 0x5A18);
+        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+            &qwen3_case.module,
+            &smid_codegen_cuda::emitter::WeightMap::new(),
+            "sm_90",
+        );
+        let path = output_dir.join("decode-megakernel-qwen3-qk-norm.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
     }
 
     #[test]
@@ -3443,13 +3623,14 @@ mod tests {
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 7);
+        assert_eq!(report.total, 8);
         assert_eq!(
-            report.passed, 7,
+            report.passed, 8,
             "attention failures: {:?}",
             report.reproducers
         );
@@ -3529,6 +3710,7 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
             KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 74),
             KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 75),
@@ -3545,8 +3727,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 36);
-        assert_eq!(report.passed, 36);
+        assert_eq!(report.total, 37);
+        assert_eq!(report.passed, 37);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

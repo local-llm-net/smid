@@ -54,10 +54,20 @@ pub fn matmul_xwt_f32(a: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec
 /// then element-wise `* gamma` if provided. Beta unused (Llama has no
 /// beta; hook for future LayerNorm).
 pub fn rms_norm_f32(x: &[f32], norm_size: usize, gamma: Option<&[f32]>) -> Vec<f32> {
+    rms_norm_f32_with_epsilon(x, norm_size, gamma, 1e-5)
+}
+
+/// RMSNorm reference with an explicit model epsilon.
+pub fn rms_norm_f32_with_epsilon(
+    x: &[f32],
+    norm_size: usize,
+    gamma: Option<&[f32]>,
+    epsilon: f32,
+) -> Vec<f32> {
     let mut out = x.to_vec();
     for row in out.chunks_exact_mut(norm_size) {
         let sum_sq: f32 = row.iter().map(|v| v * v).sum();
-        let rms = (sum_sq / norm_size as f32 + 1e-5f32).sqrt();
+        let rms = (sum_sq / norm_size as f32 + epsilon).sqrt();
         let inv_rms = 1.0 / rms;
         for value in row.iter_mut() {
             *value *= inv_rms;

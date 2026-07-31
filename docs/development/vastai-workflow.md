@@ -239,7 +239,7 @@ The orchestrator on the host side handles cost accounting, heartbeat, and termin
 Each provision runs the complete L1 kernel suite, the L2 real-family graph
 suite, and three alternating same-engine comparisons:
 
-- two-launch decode versus the full attention megakernel;
+- split Qwen 3 QKV/QK-RMSNorm/RoPE decode versus the full attention megakernel;
 - exact BF16 prefill K=16 versus K=32 over attention and MLP shapes;
 - full-logits greedy prefill versus indexed terminal-row ArgMax.
 

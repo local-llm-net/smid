@@ -270,9 +270,26 @@ pub fn emit_decode_qkv_rope_attention_fallbacks(
         outputs: projection_outputs.clone(),
         has_matmul: true,
     };
+    let rope_inputs = if let Some(norm_ids) = ids.qk_norms {
+        let q_norm_output = nodes
+            .iter()
+            .find(|node| node.id == norm_ids[0])?
+            .outputs
+            .first()
+            .copied()?;
+        let k_norm_output = nodes
+            .iter()
+            .find(|node| node.id == norm_ids[1])?
+            .outputs
+            .first()
+            .copied()?;
+        vec![q_norm_output, k_norm_output, projection_outputs[2]]
+    } else {
+        projection_outputs
+    };
     let rope_attention_group = FusionGroup {
         nodes: vec![ids.ropes[0], ids.ropes[1], ids.attention],
-        inputs: projection_outputs,
+        inputs: rope_inputs,
         outputs: group.outputs.clone(),
         has_matmul: false,
     };
@@ -313,6 +330,16 @@ fn emit_decode_qkv_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option
     else {
         return None;
     };
+    let qk_norms = if let Some(norm_ids) = ids.qk_norms {
+        let q_node = nodes.iter().find(|node| node.id == norm_ids[0])?;
+        let k_node = nodes.iter().find(|node| node.id == norm_ids[1])?;
+        let (Op::Norm(q_norm), Op::Norm(k_norm)) = (&q_node.op, &k_node.op) else {
+            return None;
+        };
+        Some((q_norm, k_norm))
+    } else {
+        None
+    };
     Some(crate::kernels::emit_decode_qkv_rope_attention_kernel(
         q,
         k,
@@ -320,6 +347,7 @@ fn emit_decode_qkv_rope_attention(group: &FusionGroup, nodes: &[Node]) -> Option
         q_rope,
         attention,
         ids.biases.is_some(),
+        qk_norms,
         &format!("smid_fused_{}", ids.projections[0].0),
     ))
 }

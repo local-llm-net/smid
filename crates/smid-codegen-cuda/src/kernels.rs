@@ -1516,6 +1516,7 @@ pub fn emit_standard_rope_attention_kernel(
 /// are projected exactly once. Rotated K and V are persisted before the same
 /// block consumes the complete cache, avoiding Q/K/V output allocations and
 /// every launch between the input projection and attention output.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_decode_qkv_rope_attention_kernel(
     _q: &MatMul,
     _k: &MatMul,
@@ -1523,6 +1524,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     q_rope: &RotaryPositionEmbedding,
     a: &Attention,
     biased: bool,
+    qk_norms: Option<(&Norm, &Norm)>,
     name: &str,
 ) -> String {
     const K_TILE: u32 = 256;
@@ -1535,6 +1537,81 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     let q_bias = if biased { " + Q_bias[q_col]" } else { "" };
     let k_bias = if biased { " + K_bias[kv_col]" } else { "" };
     let v_bias = if biased { " + V_bias[kv_col]" } else { "" };
+    let norm_args = if qk_norms.is_some() {
+        ", const float* Q_norm_gamma, const float* K_norm_gamma"
+    } else {
+        ""
+    };
+    let norm_shared = if qk_norms.is_some() {
+        format!(
+            "    constexpr uint32_t NORM_WARPS = head_dim / 32u;
+    __shared__ float q_norm_sums[{q_per_kv}][NORM_WARPS];
+    __shared__ float k_norm_sums[NORM_WARPS];
+    __shared__ float q_inv_rms[{q_per_kv}];
+    __shared__ float k_inv_rms;
+",
+            q_per_kv = a.num_heads / a.num_kv_heads,
+        )
+    } else {
+        String::new()
+    };
+    let norm_body = if let Some((q_norm, k_norm)) = qk_norms {
+        format!(
+            "
+    // Per-head Q/K RMSNorm (Qwen 3 / Gemma 3). head_dim is a
+    // warp-aligned blockDim.x, so each q_local row uses the same reduction
+    // order as the standalone one-block-per-head Norm kernel.
+    uint32_t norm_lane = dim & 31u;
+    uint32_t norm_warp = dim >> 5;
+    float q_square = q_projected[q_local * head_dim + dim];
+    q_square *= q_square;
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        q_square += __shfl_down_sync(0xFFFFFFFFu, q_square, offset);
+    }}
+    if (norm_lane == 0u) q_norm_sums[q_local][norm_warp] = q_square;
+
+    if (q_local == 0u) {{
+        float k_square = k_projected[dim];
+        k_square *= k_square;
+        for (int offset = 16; offset > 0; offset >>= 1) {{
+            k_square += __shfl_down_sync(0xFFFFFFFFu, k_square, offset);
+        }}
+        if (norm_lane == 0u) k_norm_sums[norm_warp] = k_square;
+    }}
+    __syncthreads();
+
+    if (norm_warp == 0u) {{
+        float q_total = dim < NORM_WARPS ? q_norm_sums[q_local][dim] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {{
+            q_total += __shfl_down_sync(0xFFFFFFFFu, q_total, offset);
+        }}
+        if (norm_lane == 0u) {{
+            q_inv_rms[q_local] =
+                rsqrtf(q_total / (float)head_dim + {q_epsilon:e}f);
+        }}
+        if (q_local == 0u) {{
+            float k_total = dim < NORM_WARPS ? k_norm_sums[dim] : 0.0f;
+            for (int offset = 16; offset > 0; offset >>= 1) {{
+                k_total += __shfl_down_sync(0xFFFFFFFFu, k_total, offset);
+            }}
+            if (norm_lane == 0u) {{
+                k_inv_rms = rsqrtf(k_total / (float)head_dim + {k_epsilon:e}f);
+            }}
+        }}
+    }}
+    __syncthreads();
+    q_projected[q_local * head_dim + dim] *= q_inv_rms[q_local] * Q_norm_gamma[dim];
+    if (q_local == 0u) {{
+        k_projected[dim] *= k_inv_rms * K_norm_gamma[dim];
+    }}
+    __syncthreads();
+",
+            q_epsilon = q_norm.epsilon,
+            k_epsilon = k_norm.epsilon,
+        )
+    } else {
+        String::new()
+    };
     let softcap = if a.score_softcap > 0.0 {
         format!("score = {0:e}f * tanhf(score / {0:e}f);", a.score_softcap)
     } else {
@@ -1545,7 +1622,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     const float* input,
     const __nv_bfloat16* Q_weight,
     const __nv_bfloat16* K_weight,
-    const __nv_bfloat16* V_weight{bias_args},
+    const __nv_bfloat16* V_weight{bias_args}{norm_args},
     float* K_cache,
     float* V_cache,
     float* out,
@@ -1576,6 +1653,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     __shared__ float k_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float v_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float scores[{q_per_kv}];
+{norm_shared}
 
     float q_acc = 0.0f;
     float k_acc = 0.0f;
@@ -1615,6 +1693,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         v_projected[dim] = v_acc{v_bias};
     }}
     __syncthreads();
+{norm_body}
 
     uint32_t pair = dim < half ? dim : dim - half;
     float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
@@ -1687,6 +1766,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 ",
         name = name,
         bias_args = bias_args,
+        norm_args = norm_args,
         q_bias = q_bias,
         k_bias = k_bias,
         v_bias = v_bias,
@@ -1699,6 +1779,8 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         window_size = a.window_size,
         score_scale = a.score_scale,
         softcap = softcap,
+        norm_shared = norm_shared,
+        norm_body = norm_body,
         K_TILE = K_TILE,
         CACHE_TILE = CACHE_TILE,
     )
@@ -2423,6 +2505,61 @@ mod tests {
         assert!(kernel.contains("__global__ void smid_kernel_42_k32("));
         assert!(kernel.contains("__global__ void smid_kernel_42_gemv("));
         assert!(!kernel.contains("__global__ void smid_kernel_42_tc("));
+    }
+
+    #[test]
+    fn decode_megakernel_folds_per_head_qk_rmsnorm() {
+        let projection = MatMul {
+            m: 1,
+            n: 128,
+            k: 64,
+            a_dtype: DType::F32,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::F32,
+            b_is_weight: true,
+            weight_name: Some("W".into()),
+        };
+        let rope = RotaryPositionEmbedding {
+            num_heads: 4,
+            head_dim: 32,
+            rope_theta: 10_000.0,
+            max_position_embeddings: 4096,
+            scaling: RopeScaling::None,
+        };
+        let attention = Attention {
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            cache_id: 0,
+            window_size: 0,
+            score_scale: 32.0f32.sqrt().recip(),
+            score_softcap: 0.0,
+        };
+        let norm = Norm {
+            normalized_shape: vec![32],
+            has_gamma: true,
+            has_beta: false,
+            gamma_name: Some("QNorm".into()),
+            epsilon: 1e-6,
+            gamma_offset: 0.0,
+        };
+        let kernel = emit_decode_qkv_rope_attention_kernel(
+            &projection,
+            &projection,
+            &projection,
+            &rope,
+            &attention,
+            false,
+            Some((&norm, &norm)),
+            "smid_fused_qwen3",
+        );
+        assert!(kernel.contains("const float* Q_norm_gamma, const float* K_norm_gamma"));
+        assert!(kernel.contains("__shared__ float q_norm_sums[2][NORM_WARPS]"));
+        assert!(kernel.contains("__shared__ float k_norm_sums[NORM_WARPS]"));
+        assert!(kernel.contains("q_inv_rms[q_local]"));
+        assert!(kernel.contains("Q_norm_gamma[dim]"));
+        assert!(kernel.contains("K_norm_gamma[dim]"));
+        assert!(kernel.contains("rsqrtf(q_total / (float)head_dim + 1e-6f)"));
     }
 
     #[test]
