@@ -1,8 +1,8 @@
 name: megakernel-confidence
 # One provision per architecture runs the complete confidence batch:
-# 39 L1 kernel cases, 17 L2 real-family module fingerprints, and an
-# alternating same-engine comparison of the established two-launch
-# QKV + RoPE-attention path against the full one-launch decode megakernel,
+# 40 L1 kernel cases, 17 L2 real-family module fingerprints, and an
+# alternating same-engine comparison of split Qwen 3 QKV + per-head Q/K
+# RMSNorm + RoPE-attention against the full one-launch decode megakernel,
 # an exact BF16 prefill K=16/K=32 tiling comparison over attention and MLP
 # projection shapes, and the full-logits/indexed greedy-prefill boundary.
 #
@@ -22,8 +22,8 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/93/93dd9720a2d1af99ab78a11bc1b090c6ac920186b22b885839e0fa66e53a2d3d"
-smid_git_sha: "fdb2175949d0cac8890d796aec7e8247c9d11259"
+smid_binary_key: "artifacts/smid-binary/c1/c1fb1e4e7279f66868365ba438289c414cb63d3514186439068b343916929a7f"
+smid_git_sha: "57a537d5eae00ecc0d0f88dea19e0f478015bbde"
 runtime_env:
   - "SMID_REQUIRE_CUDA=1"
   - "SMID_DEVICE_ACTIVATIONS=1"
