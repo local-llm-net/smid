@@ -24,11 +24,13 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    persistence launch rather than accepting compiled-but-unused kernels. This
    separates fusion errors from ingestion or model-family errors.
 3. **Paired A/B performance measurements** on the same hosts and inputs:
-   exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled,
-   then enabled. Record
-   kernel counters, output-pool reuse, TTFT, decode tokens/s, batch throughput,
-   and GPU identity. A fused run is invalid if its required static topology or
-   launch counter is absent.
+   exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled
+   then enabled; exact prefill with K=16 then K=32 tiles over attention and MLP
+   projection shapes; and full-logits then indexed greedy-prefill boundaries.
+   Alternate arm order, exclude warmups, and record raw samples, kernel
+   counters, numerical differences, transfer bytes, and GPU identity. A run is
+   invalid if its required topology, launch counter, bit-exact prefill output,
+   or request-token parity is absent.
 4. **Headline L4 only after L1/L2 pass.** Reuse the warmed model/tool cache,
    compare against the pinned baseline, and retain both successes and misses as
    immutable run reports.
@@ -43,6 +45,10 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   The full decode megakernel removes the repeated current-K rotation and all
   Q/K/V intermediates, but one block per KV head may reduce occupancy; the A/B
   result decides whether it remains enabled per model/SKU.
+- Promote the wider exact prefill tile only when every measured projection
+  class clears the per-SKU threshold. Use the minimum per-shape paired median
+  and maximum per-shape relative MAD; do not hide one regression in a
+  cross-shape average.
 - If one case fails, upload its source, PTX, launch telemetry, reproducer, and
   first divergent boundary while the remaining matrix continues.
 - Package once per confidence batch, not once per micro-change.

@@ -347,8 +347,8 @@ enum TelemetryCmd {
         #[arg(long, default_value_t = false)]
         upload: bool,
     },
-    /// Read uploaded confidence batches, validate their launch contracts, and
-    /// recommend whether the decode megakernel should be enabled per GPU SKU.
+    /// Read uploaded confidence batches, validate their numerical/launch/data
+    /// movement contracts, and recommend each candidate path per GPU SKU.
     Confidence {
         /// Maximum number of recent valid confidence documents to assess.
         #[arg(long, default_value = "20")]
@@ -359,10 +359,10 @@ enum TelemetryCmd {
         /// SKU that must have a valid result. Repeat for a cross-SKU gate.
         #[arg(long = "require-sku")]
         required_skus: Vec<String>,
-        /// Minimum median paired speedup required to recommend enablement.
+        /// Minimum paired speedup required to recommend a candidate path.
         #[arg(long, default_value_t = 1.03)]
         min_speedup: f64,
-        /// Exit non-zero unless every required SKU recommends enablement.
+        /// Exit non-zero unless every required SKU recommends every candidate.
         #[arg(long, default_value_t = false)]
         enforce: bool,
     },
@@ -742,6 +742,10 @@ struct ConfidenceBatchDocument {
     l1: ConfidenceSuiteSummary,
     l2: ConfidenceSuiteSummary,
     megakernel_ab: ConfidenceMegakernelDocument,
+    #[serde(default)]
+    exact_prefill_tiling_ab: Option<ConfidenceExactPrefillDocument>,
+    #[serde(default)]
+    greedy_prefill_ab: Option<ConfidenceGreedyPrefillDocument>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -779,6 +783,38 @@ struct ConfidenceLaunchDocument {
     full_decode: u64,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceExactPrefillDocument {
+    schema: String,
+    gpu_sku: String,
+    measured_pairs: u64,
+    cases: Vec<ConfidenceExactPrefillCaseDocument>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceExactPrefillCaseDocument {
+    m: u64,
+    n: u64,
+    k: u64,
+    k16_elapsed_ns: Vec<u64>,
+    k32_elapsed_ns: Vec<u64>,
+    max_abs_error: f64,
+    max_rel_error: f64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceGreedyPrefillDocument {
+    schema: String,
+    measured_pairs: u64,
+    prompt_rows: u64,
+    selected_rows: u64,
+    vocab_size: u64,
+    logits_elapsed_ns: Vec<u64>,
+    indexed_elapsed_ns: Vec<u64>,
+    baseline_dtoh_bytes: u64,
+    indexed_dtoh_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfidenceDecision {
     Enable,
@@ -791,7 +827,7 @@ impl ConfidenceDecision {
     fn label(self) -> &'static str {
         match self {
             Self::Enable => "enable",
-            Self::KeepBaseline => "keep-two-launch",
+            Self::KeepBaseline => "keep-baseline",
             Self::CollectMore => "collect-more",
             Self::Reject => "reject",
         }
@@ -820,6 +856,38 @@ fn median_f64(values: &[f64]) -> Option<f64> {
     })
 }
 
+fn confidence_correctness_gate(document: &ConfidenceBatchDocument) -> bool {
+    document.schema == "smid.confidence-batch.v1"
+        && document.l1.total > 0
+        && document.l1.passed == document.l1.total
+        && document.l1.failed == 0
+        && document.l2.total > 0
+        && document.l2.passed == document.l2.total
+        && document.l2.failed == 0
+}
+
+fn paired_timing_metrics(
+    baseline_ns: &[u64],
+    candidate_ns: &[u64],
+    pairs: u64,
+) -> Option<(f64, f64)> {
+    if pairs == 0 || baseline_ns.len() != pairs as usize || candidate_ns.len() != pairs as usize {
+        return None;
+    }
+    let speedups = baseline_ns
+        .iter()
+        .zip(candidate_ns)
+        .map(|(&baseline, &candidate)| baseline as f64 / candidate.max(1) as f64)
+        .collect::<Vec<_>>();
+    let median = median_f64(&speedups)?;
+    let deviations = speedups
+        .iter()
+        .map(|speedup| (speedup - median).abs())
+        .collect::<Vec<_>>();
+    let relative_mad = median_f64(&deviations)? / median.max(1e-9);
+    Some((median, relative_mad))
+}
+
 fn assess_confidence_document(
     document: &ConfidenceBatchDocument,
     min_speedup: f64,
@@ -835,13 +903,7 @@ fn assess_confidence_document(
     {
         return reject("unsupported schema".into());
     }
-    if document.l1.total == 0
-        || document.l1.passed != document.l1.total
-        || document.l1.failed != 0
-        || document.l2.total == 0
-        || document.l2.passed != document.l2.total
-        || document.l2.failed != 0
-    {
+    if !confidence_correctness_gate(document) {
         return reject("L1/L2 correctness gate failed".into());
     }
     if !document.megakernel_ab.max_abs_error.is_finite()
@@ -878,27 +940,11 @@ fn assess_confidence_document(
     if !baseline_contract || !megakernel_contract {
         return reject("launch contract failed".into());
     }
-    if baseline.elapsed_ns.len() != pairs as usize
-        || megakernel.elapsed_ns.len() != pairs as usize
-        || pairs == 0
-    {
+    let Some((paired_median_speedup, relative_mad)) =
+        paired_timing_metrics(&baseline.elapsed_ns, &megakernel.elapsed_ns, pairs)
+    else {
         return reject("paired sample count mismatch".into());
-    }
-    let paired_speedups = baseline
-        .elapsed_ns
-        .iter()
-        .zip(&megakernel.elapsed_ns)
-        .map(|(&baseline_ns, &megakernel_ns)| baseline_ns as f64 / megakernel_ns.max(1) as f64)
-        .collect::<Vec<_>>();
-    let Some(paired_median_speedup) = median_f64(&paired_speedups) else {
-        return reject("non-finite paired samples".into());
     };
-    let absolute_deviations = paired_speedups
-        .iter()
-        .map(|speedup| (speedup - paired_median_speedup).abs())
-        .collect::<Vec<_>>();
-    let relative_mad =
-        median_f64(&absolute_deviations).unwrap_or(f64::INFINITY) / paired_median_speedup.max(1e-9);
     if pairs < 5 || relative_mad > 0.10 {
         return ConfidenceAssessment {
             decision: ConfidenceDecision::CollectMore,
@@ -922,6 +968,181 @@ fn assess_confidence_document(
             paired_median_speedup,
             relative_mad,
             reason: format!("median paired speedup is below {min_speedup:.3}x gate"),
+        }
+    }
+}
+
+fn assess_exact_prefill_document(
+    document: &ConfidenceBatchDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    let Some(experiment) = document.exact_prefill_tiling_ab.as_ref() else {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: 0.0,
+            relative_mad: f64::INFINITY,
+            reason: "exact-prefill telemetry missing".into(),
+        };
+    };
+    if !confidence_correctness_gate(document)
+        || experiment.schema != "smid.exact-prefill-tiling-ab.v1"
+    {
+        return reject("unsupported schema or L1/L2 correctness gate failed".into());
+    }
+    if experiment.gpu_sku != document.megakernel_ab.gpu_sku {
+        return reject("GPU SKU disagrees across confidence experiments".into());
+    }
+    if experiment.cases.is_empty() {
+        return reject("exact-prefill shape matrix is empty".into());
+    }
+    let mut minimum_speedup = f64::INFINITY;
+    let mut maximum_relative_mad = 0.0f64;
+    let mut slowest_shape = None;
+    for case in &experiment.cases {
+        if case.m == 0 || case.n == 0 || case.k == 0 {
+            return reject("exact-prefill shape contains a zero dimension".into());
+        }
+        if !case.max_abs_error.is_finite()
+            || !case.max_rel_error.is_finite()
+            || case.max_abs_error != 0.0
+            || case.max_rel_error != 0.0
+        {
+            return reject(format!(
+                "exact-prefill numerical gate failed for {}x{}x{} ({:.3e} abs, {:.3e} rel)",
+                case.m, case.n, case.k, case.max_abs_error, case.max_rel_error
+            ));
+        }
+        let Some((speedup, relative_mad)) = paired_timing_metrics(
+            &case.k16_elapsed_ns,
+            &case.k32_elapsed_ns,
+            experiment.measured_pairs,
+        ) else {
+            return reject(format!(
+                "exact-prefill paired sample mismatch for {}x{}x{}",
+                case.m, case.n, case.k
+            ));
+        };
+        if speedup < minimum_speedup {
+            minimum_speedup = speedup;
+            slowest_shape = Some((case.m, case.n, case.k));
+        }
+        maximum_relative_mad = maximum_relative_mad.max(relative_mad);
+    }
+    if experiment.measured_pairs < 5 || maximum_relative_mad > 0.10 {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "exact-prefill samples unstable/insufficient (n={}, max relative MAD={maximum_relative_mad:.3})",
+                experiment.measured_pairs
+            ),
+        };
+    }
+    let shape = slowest_shape.unwrap_or_default();
+    if minimum_speedup >= min_speedup {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::Enable,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "K=32 clears {min_speedup:.3}x on every shape (minimum {:.4}x at {}x{}x{})",
+                minimum_speedup, shape.0, shape.1, shape.2
+            ),
+        }
+    } else {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::KeepBaseline,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "K=32 misses {min_speedup:.3}x on {}x{}x{} ({minimum_speedup:.4}x)",
+                shape.0, shape.1, shape.2
+            ),
+        }
+    }
+}
+
+fn assess_greedy_prefill_document(
+    document: &ConfidenceBatchDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    let Some(experiment) = document.greedy_prefill_ab.as_ref() else {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: 0.0,
+            relative_mad: f64::INFINITY,
+            reason: "greedy-prefill telemetry missing".into(),
+        };
+    };
+    if !confidence_correctness_gate(document) || experiment.schema != "smid.greedy-prefill-ab.v1" {
+        return reject("unsupported schema or L1/L2 correctness gate failed".into());
+    }
+    if experiment.prompt_rows == 0
+        || experiment.selected_rows == 0
+        || experiment.selected_rows > experiment.prompt_rows
+        || experiment.vocab_size == 0
+    {
+        return reject("invalid greedy-prefill row/vocabulary contract".into());
+    }
+    let expected_baseline_bytes = experiment
+        .prompt_rows
+        .checked_mul(experiment.vocab_size)
+        .and_then(|values| values.checked_mul(std::mem::size_of::<f32>() as u64));
+    let expected_indexed_bytes = experiment
+        .selected_rows
+        .checked_mul(std::mem::size_of::<f32>() as u64);
+    if expected_baseline_bytes != Some(experiment.baseline_dtoh_bytes)
+        || expected_indexed_bytes != Some(experiment.indexed_dtoh_bytes)
+    {
+        return reject("greedy-prefill device-to-host byte contract failed".into());
+    }
+    let Some((speedup, relative_mad)) = paired_timing_metrics(
+        &experiment.logits_elapsed_ns,
+        &experiment.indexed_elapsed_ns,
+        experiment.measured_pairs,
+    ) else {
+        return reject("greedy-prefill paired sample count mismatch".into());
+    };
+    if experiment.measured_pairs < 5 || relative_mad > 0.10 {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: speedup,
+            relative_mad,
+            reason: format!(
+                "greedy-prefill samples unstable/insufficient (n={}, relative MAD={relative_mad:.3})",
+                experiment.measured_pairs
+            ),
+        };
+    }
+    if speedup >= min_speedup {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::Enable,
+            paired_median_speedup: speedup,
+            relative_mad,
+            reason: format!(
+                "indexed terminal-row ArgMax meets {min_speedup:.3}x gate and reduces D2H {}x",
+                experiment.baseline_dtoh_bytes as f64 / experiment.indexed_dtoh_bytes.max(1) as f64
+            ),
+        }
+    } else {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::KeepBaseline,
+            paired_median_speedup: speedup,
+            relative_mad,
+            reason: format!("indexed ArgMax speedup is below {min_speedup:.3}x gate"),
         }
     }
 }
@@ -965,26 +1186,50 @@ async fn cmd_telemetry_confidence(
         "no valid confidence results found for campaign '{campaign}'"
     );
 
-    println!("# Megakernel confidence — {campaign}\n");
-    println!("| captured_at | run_id | gpu | paired speedup | rel MAD | decision |");
-    println!("|---|---|---|---:|---:|---|");
-    let mut latest_by_sku = std::collections::BTreeMap::new();
+    println!("# GPU confidence — {campaign}\n");
+    println!("| captured_at | run_id | gpu | megakernel | exact K32 | indexed prefill |");
+    println!("|---|---|---|---|---|---|");
+    let mut latest_megakernel_by_sku = std::collections::BTreeMap::new();
+    let mut latest_exact_prefill_by_sku = std::collections::BTreeMap::new();
+    let mut latest_greedy_prefill_by_sku = std::collections::BTreeMap::new();
     let mut reasons = Vec::new();
     for document in &documents {
-        let assessment = assess_confidence_document(document, min_speedup);
+        let megakernel = assess_confidence_document(document, min_speedup);
+        let exact_prefill = assess_exact_prefill_document(document, min_speedup);
+        let greedy_prefill = assess_greedy_prefill_document(document, min_speedup);
         println!(
-            "| {} | {} | {} | {:.4}x | {:.3} | {} |",
+            "| {} | {} | {} | {:.4}x {} | {:.4}x {} | {:.4}x {} |",
             document.captured_at.to_rfc3339(),
             document.run_id,
             document.megakernel_ab.gpu_sku,
-            assessment.paired_median_speedup,
-            assessment.relative_mad,
-            assessment.decision.label(),
+            megakernel.paired_median_speedup,
+            megakernel.decision.label(),
+            exact_prefill.paired_median_speedup,
+            exact_prefill.decision.label(),
+            greedy_prefill.paired_median_speedup,
+            greedy_prefill.decision.label(),
         );
-        reasons.push(format!("{}: {}", document.run_id, assessment.reason));
-        latest_by_sku
+        reasons.push(format!(
+            "{} megakernel (rel MAD {:.3}): {}",
+            document.run_id, megakernel.relative_mad, megakernel.reason
+        ));
+        reasons.push(format!(
+            "{} exact-prefill (max rel MAD {:.3}): {}",
+            document.run_id, exact_prefill.relative_mad, exact_prefill.reason
+        ));
+        reasons.push(format!(
+            "{} greedy-prefill (rel MAD {:.3}): {}",
+            document.run_id, greedy_prefill.relative_mad, greedy_prefill.reason
+        ));
+        latest_megakernel_by_sku
             .entry(document.megakernel_ab.gpu_sku.clone())
-            .or_insert(assessment.decision);
+            .or_insert(megakernel.decision);
+        latest_exact_prefill_by_sku
+            .entry(document.megakernel_ab.gpu_sku.clone())
+            .or_insert(exact_prefill.decision);
+        latest_greedy_prefill_by_sku
+            .entry(document.megakernel_ab.gpu_sku.clone())
+            .or_insert(greedy_prefill.decision);
     }
     println!();
     for reason in reasons {
@@ -1001,22 +1246,33 @@ async fn cmd_telemetry_confidence(
     }
 
     let required_skus = if required_skus.is_empty() {
-        latest_by_sku.keys().cloned().collect::<Vec<_>>()
+        latest_megakernel_by_sku.keys().cloned().collect::<Vec<_>>()
     } else {
         required_skus
     };
     let missing = required_skus
         .iter()
-        .filter(|sku| !latest_by_sku.contains_key(*sku))
+        .filter(|sku| {
+            !latest_megakernel_by_sku.contains_key(*sku)
+                || !latest_exact_prefill_by_sku.contains_key(*sku)
+                || !latest_greedy_prefill_by_sku.contains_key(*sku)
+        })
         .cloned()
         .collect::<Vec<_>>();
     let non_enable = required_skus
         .iter()
-        .filter_map(|sku| {
-            latest_by_sku
-                .get(sku)
-                .filter(|decision| **decision != ConfidenceDecision::Enable)
-                .map(|decision| format!("{sku}={}", decision.label()))
+        .flat_map(|sku| {
+            [
+                ("megakernel", latest_megakernel_by_sku.get(sku)),
+                ("exact-k32", latest_exact_prefill_by_sku.get(sku)),
+                ("indexed-prefill", latest_greedy_prefill_by_sku.get(sku)),
+            ]
+            .into_iter()
+            .filter_map(move |(experiment, decision)| {
+                decision
+                    .filter(|decision| **decision != ConfidenceDecision::Enable)
+                    .map(|decision| format!("{sku}/{experiment}={}", decision.label()))
+            })
         })
         .collect::<Vec<_>>();
     let overall = if !missing.is_empty() {
@@ -1039,7 +1295,7 @@ async fn cmd_telemetry_confidence(
     if enforce {
         anyhow::ensure!(
             missing.is_empty() && non_enable.is_empty(),
-            "megakernel confidence gate failed: overall={overall}"
+            "GPU confidence gate failed: overall={overall}"
         );
     }
     Ok(())
@@ -4658,8 +4914,10 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
 #[cfg(test)]
 mod confidence_analysis_tests {
     use super::{
-        assess_confidence_document, ConfidenceArmDocument, ConfidenceBatchDocument,
-        ConfidenceDecision, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
+        assess_confidence_document, assess_exact_prefill_document, assess_greedy_prefill_document,
+        ConfidenceArmDocument, ConfidenceBatchDocument, ConfidenceDecision,
+        ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
+        ConfidenceGreedyPrefillDocument, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
         ConfidenceSuiteSummary,
     };
 
@@ -4712,6 +4970,8 @@ mod confidence_analysis_tests {
                 max_abs_error: 1e-4,
                 max_rel_error: 1e-3,
             },
+            exact_prefill_tiling_ab: None,
+            greedy_prefill_ab: None,
         }
     }
 
@@ -4756,6 +5016,94 @@ mod confidence_analysis_tests {
             1.03,
         );
         assert_eq!(noisy.decision, ConfidenceDecision::CollectMore);
+    }
+
+    #[test]
+    fn exact_prefill_policy_requires_every_shape_to_clear_the_gate() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        doc.exact_prefill_tiling_ab = Some(ConfidenceExactPrefillDocument {
+            schema: "smid.exact-prefill-tiling-ab.v1".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            measured_pairs: 7,
+            cases: vec![
+                ConfidenceExactPrefillCaseDocument {
+                    m: 257,
+                    n: 2048,
+                    k: 1024,
+                    k16_elapsed_ns: vec![110; 7],
+                    k32_elapsed_ns: vec![100; 7],
+                    max_abs_error: 0.0,
+                    max_rel_error: 0.0,
+                },
+                ConfidenceExactPrefillCaseDocument {
+                    m: 129,
+                    n: 4096,
+                    k: 1024,
+                    k16_elapsed_ns: vec![101; 7],
+                    k32_elapsed_ns: vec![100; 7],
+                    max_abs_error: 0.0,
+                    max_rel_error: 0.0,
+                },
+            ],
+        });
+        let result = assess_exact_prefill_document(&doc, 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::KeepBaseline);
+        assert!((result.paired_median_speedup - 1.01).abs() < 1e-12);
+
+        doc.exact_prefill_tiling_ab.as_mut().unwrap().cases[1].k16_elapsed_ns = vec![108; 7];
+        assert_eq!(
+            assess_exact_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::Enable
+        );
+
+        doc.exact_prefill_tiling_ab.as_mut().unwrap().cases[0].max_abs_error = 1e-7;
+        assert_eq!(
+            assess_exact_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+    }
+
+    #[test]
+    fn greedy_prefill_policy_validates_data_movement_contract() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        doc.greedy_prefill_ab = Some(ConfidenceGreedyPrefillDocument {
+            schema: "smid.greedy-prefill-ab.v1".into(),
+            measured_pairs: 7,
+            prompt_rows: 451,
+            selected_rows: 3,
+            vocab_size: 513,
+            logits_elapsed_ns: vec![120; 7],
+            indexed_elapsed_ns: vec![100; 7],
+            baseline_dtoh_bytes: 451 * 513 * 4,
+            indexed_dtoh_bytes: 3 * 4,
+        });
+        assert_eq!(
+            assess_greedy_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::Enable
+        );
+
+        doc.greedy_prefill_ab.as_mut().unwrap().indexed_dtoh_bytes += 4;
+        assert_eq!(
+            assess_greedy_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+    }
+
+    #[test]
+    fn legacy_confidence_documents_remain_megakernel_assessable() {
+        let doc = document(vec![110; 7], vec![100; 7]);
+        assert_eq!(
+            assess_confidence_document(&doc, 1.03).decision,
+            ConfidenceDecision::Enable
+        );
+        assert_eq!(
+            assess_exact_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::CollectMore
+        );
+        assert_eq!(
+            assess_greedy_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::CollectMore
+        );
     }
 }
 

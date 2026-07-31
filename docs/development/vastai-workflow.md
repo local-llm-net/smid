@@ -233,11 +233,15 @@ A few things deliberately *not* in the live script today:
 
 The orchestrator on the host side handles cost accounting, heartbeat, and termination; this script only handles "what to run on the box once it boots".
 
-## Paired megakernel confidence batch
+## Paired GPU confidence batch
 
 `campaigns/megakernel-confidence.yaml` expands to one H100 job and one L4 job.
 Each provision runs the complete L1 kernel suite, the L2 real-family graph
-suite, and an alternating same-engine decode comparison:
+suite, and three alternating same-engine comparisons:
+
+- two-launch decode versus the full attention megakernel;
+- exact BF16 prefill K=16 versus K=32 over attention and MLP shapes;
+- full-logits greedy prefill versus indexed terminal-row ArgMax.
 
 ```bash
 smid component-tests confidence \
@@ -246,11 +250,13 @@ smid component-tests confidence \
   --output /tmp/smid-confidence.json
 ```
 
-The uploaded `runs/<run_id>/confidence.json` records all timing samples,
-numerical A/B error, and launch-counter deltas. The control arm must execute
-exactly two fused launches per token (QKV followed by RoPE-attention); the
-experimental arm must execute exactly one full decode launch. Any deviation
-fails the confidence command.
+The uploaded `runs/<run_id>/confidence.json` records every timing sample,
+numerical A/B error, launch-counter delta, shape, and device-to-host byte
+contract. The control decode arm must execute exactly two fused launches per
+token (QKV followed by RoPE-attention); the experimental arm must execute
+exactly one full decode launch. K=16 and K=32 prefill outputs must be bit exact,
+and indexed prefill must return the same request tokens as full logits. Any
+deviation fails the confidence command.
 
 After the jobs finish, aggregate the newest evidence and fail closed unless
 both architectures meet the paired speedup gate:
@@ -264,10 +270,12 @@ smid telemetry confidence \
   --enforce
 ```
 
-The reader rejects failed L1/L2 suites, numerical mismatches, and invalid
-launch contracts. Fewer than five pairs or relative median absolute deviation
-above 10% yields `collect-more`; a stable result below the speedup threshold
-keeps the two-launch baseline.
+The reader rejects failed L1/L2 suites, numerical mismatches, invalid launch
+contracts, and inconsistent transfer-byte claims. Fewer than five pairs or
+relative median absolute deviation above 10% yields `collect-more`. K=32 is
+recommended only when every measured shape clears the speedup threshold; one
+shape regression retains K=16. `--enforce` requires all three candidates on
+every required SKU.
 
 ## Pricing and bid strategy
 
