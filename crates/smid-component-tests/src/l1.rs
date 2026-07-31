@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use smid_ir::{
     ir::{Node, NodeId},
     ops::{
-        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, Reduce,
+        Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, Gather, MatMul, Norm, Op, Reduce,
         ReduceOp, RopeScaling, RotaryPositionEmbedding, Softmax,
     },
     IrModule, TensorId,
@@ -1640,6 +1640,29 @@ pub struct MegakernelAbReport {
     pub max_rel_error: f64,
 }
 
+/// GPU A/B telemetry for the greedy ragged-prefill output boundary.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GreedyPrefillBoundaryReport {
+    /// Stable result schema.
+    pub schema: &'static str,
+    /// Packed prompt rows processed by the LM head.
+    pub prompt_rows: usize,
+    /// Terminal rows actually reduced by indexed ArgMax.
+    pub selected_rows: usize,
+    /// Vocabulary width.
+    pub vocab_size: usize,
+    /// Full-logits baseline timings.
+    pub logits_elapsed_ns: Vec<u64>,
+    /// Indexed-ArgMax timings.
+    pub indexed_elapsed_ns: Vec<u64>,
+    /// `logits median / indexed median`.
+    pub speedup: f64,
+    /// Device-to-host bytes materialized by the baseline.
+    pub baseline_dtoh_bytes: usize,
+    /// Device-to-host bytes materialized by indexed ArgMax.
+    pub indexed_dtoh_bytes: usize,
+}
+
 fn median_u64(values: &[u64]) -> u64 {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
@@ -1651,6 +1674,119 @@ fn median_u64(values: &[u64]) -> u64 {
     } else {
         sorted[middle]
     }
+}
+
+/// Compare the historical full-logits prefill boundary with terminal-row
+/// indexed ArgMax on the same engine and deterministic ragged batch.
+pub fn run_greedy_prefill_boundary_ab(measured_pairs: u32) -> Result<GreedyPrefillBoundaryReport> {
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
+
+    const INPUT_VOCAB: usize = 16;
+    const HIDDEN: usize = 320;
+    const VOCAB: usize = 513;
+    let module = IrModule {
+        inputs: vec![TensorId(0)],
+        outputs: vec![TensorId(3)],
+        nodes: vec![
+            Node {
+                id: NodeId(0),
+                op: Op::Gather(Gather {
+                    vocab_size: INPUT_VOCAB as u32,
+                    embedding_dim: HIDDEN as u32,
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            },
+            Node {
+                id: NodeId(1),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: VOCAB as u32,
+                    k: HIDDEN as u32,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("lm_head.weight".into()),
+                }),
+                inputs: vec![TensorId(1)],
+                outputs: vec![TensorId(2)],
+            },
+            Node {
+                id: NodeId(2),
+                op: Op::Reduce(Reduce {
+                    dim: 1,
+                    op: ReduceOp::Argmax,
+                }),
+                inputs: vec![TensorId(2)],
+                outputs: vec![TensorId(3)],
+            },
+        ],
+    };
+    let embedding = (0..INPUT_VOCAB * HIDDEN)
+        .map(|i| ((i * 17 % 101) as f32 - 50.0) / 64.0)
+        .collect();
+    let lm_head = (0..VOCAB * HIDDEN)
+        .map(|i| ((i * 29 % 127) as f32 - 63.0) / 128.0)
+        .collect();
+    let weights = HashMap::from([
+        ("model.embed_tokens.weight".into(), embedding),
+        ("lm_head.weight".into(), lm_head),
+    ]);
+    let engine = Engine::compile_cuda_with_weights(&module, &weights)?;
+    anyhow::ensure!(
+        engine.cuda_dev().is_some(),
+        "greedy prefill boundary A/B requires CUDA"
+    );
+    let prompts = [
+        (0..257)
+            .map(|i| (i % INPUT_VOCAB) as u32)
+            .collect::<Vec<_>>(),
+        (0..129).map(|i| ((i + 3) % INPUT_VOCAB) as u32).collect(),
+        (0..65).map(|i| ((i + 7) % INPUT_VOCAB) as u32).collect(),
+    ];
+    let refs = prompts.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let positions = [0, 11, 29];
+    let mut logits_ns = Vec::with_capacity(measured_pairs as usize);
+    let mut indexed_ns = Vec::with_capacity(measured_pairs as usize);
+    for _ in 0..measured_pairs {
+        let mut logits_caches = vec![RequestKvCache::new(); refs.len()];
+        let started = std::time::Instant::now();
+        let logits = engine.run_batched_prefill_logits(&refs, &positions, &mut logits_caches)?;
+        logits_ns.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let expected = logits
+            .iter()
+            .map(|row| smid_runtime::sampling::greedy_argmax(row))
+            .collect::<Vec<_>>();
+
+        let mut indexed_caches = vec![RequestKvCache::new(); refs.len()];
+        let started = std::time::Instant::now();
+        let actual = engine.run_batched_prefill_tokens(&refs, &positions, &mut indexed_caches)?;
+        indexed_ns.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        anyhow::ensure!(
+            actual == expected,
+            "indexed greedy prefill differs from full-logits baseline"
+        );
+    }
+    let prompt_rows = prompts.iter().map(Vec::len).sum::<usize>();
+    let logits_median = median_u64(&logits_ns);
+    let indexed_median = median_u64(&indexed_ns);
+    Ok(GreedyPrefillBoundaryReport {
+        schema: "smid.greedy-prefill-ab.v1",
+        prompt_rows,
+        selected_rows: refs.len(),
+        vocab_size: VOCAB,
+        logits_elapsed_ns: logits_ns,
+        indexed_elapsed_ns: indexed_ns,
+        speedup: logits_median as f64 / indexed_median.max(1) as f64,
+        baseline_dtoh_bytes: prompt_rows * VOCAB * std::mem::size_of::<f32>(),
+        indexed_dtoh_bytes: refs.len() * std::mem::size_of::<f32>(),
+    })
 }
 
 fn run_decode_megakernel_arm(
