@@ -1584,7 +1584,7 @@ mod tests {
         assert!(source.contains("stages coefficients for all value lanes"));
         assert!(source.contains("every value lane consumes the complete tile"));
         assert!(!source.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
-        assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
+        assert!(source.contains("K_cache[cache_index] = k_projected[dim]"));
         assert!(
             source.contains("out[q_col] = denominator > 0.0f ? accumulator / denominator : 0.0f")
         );

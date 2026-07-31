@@ -208,6 +208,9 @@ correctly, **verified against live code** (not just docs):
   pair once, stages it in shared memory, and lets both halves of
   every Q/K row reuse it. This removes `2 * q_per_kv` repeated transcendental
   evaluations per unique pair (14 redundant evaluations for Qwen 2's 7:1 GQA).
+  Each pair producer also writes both rotated halves back into the projected
+  Q/K buffers in place, removing `(q_per_kv + 1) * head_dim * 4` bytes of
+  duplicate shared state per block without another synchronization phase.
   Warp-aligned production heads
   also reduce every Q/K score cooperatively instead of serializing the full
   head-dimension dot product on one thread; unusual head geometries retain the

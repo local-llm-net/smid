@@ -1665,7 +1665,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             // head dimensions keep each warp within one q_local row.
             uint32_t score_lane = dim & 31u;
             uint32_t score_warp = dim >> 5;
-            float score_partial = q_rotated[q_base + dim] *
+            float score_partial = q_projected[q_base + dim] *
                 k_tile[tile_row * head_dim + dim];
             for (int offset = 16; offset > 0; offset >>= 1) {
                 score_partial += __shfl_down_sync(
@@ -1727,7 +1727,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
                 float score = 0.0f;
                 for (uint32_t d = 0; d < head_dim; ++d) {{
                     score = fmaf(
-                        q_rotated[q_base + d],
+                        q_projected[q_base + d],
                         k_tile[tile_row * head_dim + d],
                         score);
                 }}
@@ -1917,9 +1917,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 
     __shared__ float activation_tile[{K_TILE}];
     __shared__ float q_projected[{q_shared}];
-    __shared__ float q_rotated[{q_shared}];
     __shared__ float k_projected[{head_dim}];
-    __shared__ float k_rotated[{head_dim}];
     __shared__ float v_projected[{head_dim}];
     __shared__ float rope_cos[{half}];
     __shared__ float rope_sin[{half}];
@@ -1994,22 +1992,30 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     }}
     __syncthreads();
     uint32_t pair = dim < half ? dim : dim - half;
-    float cs = rope_cos[pair];
-    float sn = rope_sin[pair];
     uint32_t q_base = q_local * head_dim;
-    float q0 = q_projected[q_base + pair];
-    float q1 = q_projected[q_base + half + pair];
-    q_rotated[q_base + dim] = dim < half ? q0 * cs - q1 * sn : q1 * cs + q0 * sn;
-    if (q_local == 0u) {{
+    // One thread owns both halves of a pair, so projected Q/K can be rotated
+    // in place without a shared-memory read/write race.
+    if (dim < half) {{
+        float cs = rope_cos[dim];
+        float sn = rope_sin[dim];
+        float q0 = q_projected[q_base + dim];
+        float q1 = q_projected[q_base + half + dim];
+        q_projected[q_base + dim] = q0 * cs - q1 * sn;
+        q_projected[q_base + half + dim] = q1 * cs + q0 * sn;
+    }}
+    if (q_local == 0u && dim < half) {{
+        float cs = rope_cos[dim];
+        float sn = rope_sin[dim];
         float k0 = k_projected[pair];
         float k1 = k_projected[half + pair];
-        k_rotated[dim] = dim < half ? k0 * cs - k1 * sn : k1 * cs + k0 * sn;
+        k_projected[dim] = k0 * cs - k1 * sn;
+        k_projected[half + dim] = k1 * cs + k0 * sn;
     }}
     __syncthreads();
 
     if (q_local == 0u) {{
         uint32_t cache_index = past_len * kv_stride + kv_col;
-        K_cache[cache_index] = k_rotated[dim];
+        K_cache[cache_index] = k_projected[dim];
         V_cache[cache_index] = v_projected[dim];
     }}
     __syncthreads();
@@ -2868,6 +2874,10 @@ mod tests {
         assert!(kernel.contains("#if __CUDA_ARCH__ < 900"));
         assert!(kernel.contains("__shared__ float rope_cos[16]"));
         assert!(kernel.contains("q_local == 0u && dim < half"));
+        assert!(!kernel.contains("q_rotated"));
+        assert!(!kernel.contains("k_rotated"));
+        assert!(kernel.contains("q_projected[q_base + half + dim] = q1 * cs + q0 * sn"));
+        assert!(kernel.contains("k_projected[half + dim] = k1 * cs + k0 * sn"));
         assert_eq!(kernel.matches("cosf(angle)").count(), 1);
         assert_eq!(kernel.matches("sinf(angle)").count(), 1);
         assert!(kernel.contains("score_warp_sums[2][16][1]"));

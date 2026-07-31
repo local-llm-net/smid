@@ -53,7 +53,7 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   Q/K/V intermediates and uses architecture-tiered coalesced projection rows
   per warp (four on Ada, two on Hopper),
   plus one block-shared half-head RoPE table so every frequency and sine/cosine
-  pair is evaluated once across all Q heads,
+  pair is evaluated once across all Q heads and rotates Q/K in place,
   cooperative score reductions for warp-aligned heads, and one online-softmax
   scalar owner per Q head. It stages all 16 score reductions and the matching
   sequential softmax coefficients before value accumulation, reducing a full
