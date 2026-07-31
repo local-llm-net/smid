@@ -222,7 +222,9 @@ correctly, **verified against live code** (not just docs):
   and lets every value lane consume the coefficient tile afterward. This
   replaces 65 block barriers for a full cache tile (one load plus four per
   token) with four phase barriers while retaining bit-identical recurrence
-  order.
+  order. A sequential K/V shared-tile prototype reduced shared bytes further
+  but added a fifth barrier and raised key register tiers (including Gemma 3
+  `sm_90` from 32 to 40), reducing theoretical residency; it was rejected.
   It replaces the two established QKV and RoPE-attention launches with one and
   removes their intermediate Q/K/V traffic. `SMID_FUSED_DECODE_MEGAKERNEL=1`
   remains experimental because one block per KV head reduces available
