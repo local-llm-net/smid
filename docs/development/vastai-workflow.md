@@ -233,6 +233,42 @@ A few things deliberately *not* in the live script today:
 
 The orchestrator on the host side handles cost accounting, heartbeat, and termination; this script only handles "what to run on the box once it boots".
 
+## Paired megakernel confidence batch
+
+`campaigns/megakernel-confidence.yaml` expands to one H100 job and one L4 job.
+Each provision runs the complete L1 kernel suite, the L2 real-family graph
+suite, and an alternating same-engine decode comparison:
+
+```bash
+smid component-tests confidence \
+  --run-id "$SMID_RUN_ID" \
+  --upload \
+  --output /tmp/smid-confidence.json
+```
+
+The uploaded `runs/<run_id>/confidence.json` records all timing samples,
+numerical A/B error, and launch-counter deltas. The control arm must execute
+exactly two fused launches per token (QKV followed by RoPE-attention); the
+experimental arm must execute exactly one full decode launch. Any deviation
+fails the confidence command.
+
+After the jobs finish, aggregate the newest evidence and fail closed unless
+both architectures meet the paired speedup gate:
+
+```bash
+smid telemetry confidence \
+  --campaign megakernel-confidence \
+  --require-sku h100-sxm-80gb \
+  --require-sku l4-24gb \
+  --min-speedup 1.03 \
+  --enforce
+```
+
+The reader rejects failed L1/L2 suites, numerical mismatches, and invalid
+launch contracts. Fewer than five pairs or relative median absolute deviation
+above 10% yields `collect-more`; a stable result below the speedup threshold
+keeps the two-launch baseline.
+
 ## Pricing and bid strategy
 
 - **Spot:** clearing-price bid, typically 50–70% under on-demand. The campaign defaults to spot-only.

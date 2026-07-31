@@ -347,6 +347,25 @@ enum TelemetryCmd {
         #[arg(long, default_value_t = false)]
         upload: bool,
     },
+    /// Read uploaded confidence batches, validate their launch contracts, and
+    /// recommend whether the decode megakernel should be enabled per GPU SKU.
+    Confidence {
+        /// Maximum number of recent valid confidence documents to assess.
+        #[arg(long, default_value = "20")]
+        last: usize,
+        /// Restrict results to one campaign name.
+        #[arg(long, default_value = "megakernel-confidence")]
+        campaign: String,
+        /// SKU that must have a valid result. Repeat for a cross-SKU gate.
+        #[arg(long = "require-sku")]
+        required_skus: Vec<String>,
+        /// Minimum median paired speedup required to recommend enablement.
+        #[arg(long, default_value_t = 1.03)]
+        min_speedup: f64,
+        /// Exit non-zero unless every required SKU recommends enablement.
+        #[arg(long, default_value_t = false)]
+        enforce: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -616,6 +635,15 @@ async fn main() -> Result<()> {
         Commands::Telemetry { cmd } => match cmd {
             TelemetryCmd::Summary { last } => cmd_telemetry_summary(last).await,
             TelemetryCmd::Triage { last, upload } => cmd_telemetry_triage(last, upload).await,
+            TelemetryCmd::Confidence {
+                last,
+                campaign,
+                required_skus,
+                min_speedup,
+                enforce,
+            } => {
+                cmd_telemetry_confidence(last, campaign, required_skus, min_speedup, enforce).await
+            }
         },
         Commands::Replay {
             reproducer,
@@ -701,6 +729,318 @@ async fn cmd_telemetry_triage(last: usize, upload: bool) -> Result<()> {
         let key = smid_storage::paths::campaign_report_key(&date, "triage");
         s.put(&key, md.into_bytes()).await?;
         println!("\nuploaded to {key}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceBatchDocument {
+    schema: String,
+    run_id: String,
+    campaign: String,
+    captured_at: chrono::DateTime<chrono::Utc>,
+    l1: ConfidenceSuiteSummary,
+    l2: ConfidenceSuiteSummary,
+    megakernel_ab: ConfidenceMegakernelDocument,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceSuiteSummary {
+    total: u64,
+    passed: u64,
+    failed: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceMegakernelDocument {
+    schema: String,
+    gpu_sku: String,
+    measured_pairs: u64,
+    steps_per_trial: u64,
+    baseline: ConfidenceArmDocument,
+    megakernel: ConfidenceArmDocument,
+    max_abs_error: f64,
+    max_rel_error: f64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceArmDocument {
+    enabled: bool,
+    elapsed_ns: Vec<u64>,
+    launches: ConfidenceLaunchDocument,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidenceLaunchDocument {
+    fused: u64,
+    parallel_qkv: u64,
+    rope_attention: u64,
+    kv_append: u64,
+    full_decode: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfidenceDecision {
+    Enable,
+    KeepBaseline,
+    CollectMore,
+    Reject,
+}
+
+impl ConfidenceDecision {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Enable => "enable",
+            Self::KeepBaseline => "keep-two-launch",
+            Self::CollectMore => "collect-more",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ConfidenceAssessment {
+    decision: ConfidenceDecision,
+    paired_median_speedup: f64,
+    relative_mad: f64,
+    reason: String,
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    Some(if sorted.len() % 2 == 0 {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    })
+}
+
+fn assess_confidence_document(
+    document: &ConfidenceBatchDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    if document.schema != "smid.confidence-batch.v1"
+        || document.megakernel_ab.schema != "smid.megakernel-ab.v1"
+    {
+        return reject("unsupported schema".into());
+    }
+    if document.l1.total == 0
+        || document.l1.passed != document.l1.total
+        || document.l1.failed != 0
+        || document.l2.total == 0
+        || document.l2.passed != document.l2.total
+        || document.l2.failed != 0
+    {
+        return reject("L1/L2 correctness gate failed".into());
+    }
+    if !document.megakernel_ab.max_abs_error.is_finite()
+        || !document.megakernel_ab.max_rel_error.is_finite()
+        || document.megakernel_ab.max_abs_error > 2e-3
+        || document.megakernel_ab.max_rel_error > 2e-2
+    {
+        return reject(format!(
+            "A/B numerical gate failed ({:.3e} abs, {:.3e} rel)",
+            document.megakernel_ab.max_abs_error, document.megakernel_ab.max_rel_error
+        ));
+    }
+    let pairs = document.megakernel_ab.measured_pairs;
+    let Some(expected_steps) = pairs.checked_mul(document.megakernel_ab.steps_per_trial) else {
+        return reject("sample step count overflow".into());
+    };
+    let baseline = &document.megakernel_ab.baseline;
+    let megakernel = &document.megakernel_ab.megakernel;
+    let Some(expected_baseline_fused) = expected_steps.checked_mul(2) else {
+        return reject("baseline launch count overflow".into());
+    };
+    let baseline_contract = !baseline.enabled
+        && baseline.launches.full_decode == 0
+        && baseline.launches.fused == expected_baseline_fused
+        && baseline.launches.parallel_qkv == expected_steps
+        && baseline.launches.rope_attention == expected_steps
+        && baseline.launches.kv_append == expected_steps;
+    let megakernel_contract = megakernel.enabled
+        && megakernel.launches.full_decode == expected_steps
+        && megakernel.launches.fused == expected_steps
+        && megakernel.launches.parallel_qkv == expected_steps
+        && megakernel.launches.rope_attention == expected_steps
+        && megakernel.launches.kv_append == expected_steps;
+    if !baseline_contract || !megakernel_contract {
+        return reject("launch contract failed".into());
+    }
+    if baseline.elapsed_ns.len() != pairs as usize
+        || megakernel.elapsed_ns.len() != pairs as usize
+        || pairs == 0
+    {
+        return reject("paired sample count mismatch".into());
+    }
+    let paired_speedups = baseline
+        .elapsed_ns
+        .iter()
+        .zip(&megakernel.elapsed_ns)
+        .map(|(&baseline_ns, &megakernel_ns)| baseline_ns as f64 / megakernel_ns.max(1) as f64)
+        .collect::<Vec<_>>();
+    let Some(paired_median_speedup) = median_f64(&paired_speedups) else {
+        return reject("non-finite paired samples".into());
+    };
+    let absolute_deviations = paired_speedups
+        .iter()
+        .map(|speedup| (speedup - paired_median_speedup).abs())
+        .collect::<Vec<_>>();
+    let relative_mad =
+        median_f64(&absolute_deviations).unwrap_or(f64::INFINITY) / paired_median_speedup.max(1e-9);
+    if pairs < 5 || relative_mad > 0.10 {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup,
+            relative_mad,
+            reason: format!(
+                "unstable/insufficient samples (n={pairs}, relative MAD={relative_mad:.3})"
+            ),
+        };
+    }
+    if paired_median_speedup >= min_speedup {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::Enable,
+            paired_median_speedup,
+            relative_mad,
+            reason: format!("median paired speedup meets {min_speedup:.3}x gate"),
+        }
+    } else {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::KeepBaseline,
+            paired_median_speedup,
+            relative_mad,
+            reason: format!("median paired speedup is below {min_speedup:.3}x gate"),
+        }
+    }
+}
+
+async fn cmd_telemetry_confidence(
+    last: usize,
+    campaign: String,
+    required_skus: Vec<String>,
+    min_speedup: f64,
+    enforce: bool,
+) -> Result<()> {
+    anyhow::ensure!(last > 0, "--last must be positive");
+    anyhow::ensure!(
+        min_speedup.is_finite() && min_speedup > 0.0,
+        "--min-speedup must be finite and positive"
+    );
+    use smid_storage::backend::ObjectStore;
+    let storage = open_storage().await?;
+    let keys = storage
+        .list("runs/")
+        .await?
+        .into_iter()
+        .filter(|key| key.ends_with("/confidence.json"))
+        .collect::<Vec<_>>();
+    let mut documents = Vec::new();
+    let mut malformed = Vec::new();
+    for key in keys {
+        let Some(bytes) = storage.get(&key).await? else {
+            continue;
+        };
+        match serde_json::from_slice::<ConfidenceBatchDocument>(&bytes) {
+            Ok(document) if document.campaign == campaign => documents.push(document),
+            Ok(_) => {}
+            Err(error) => malformed.push(format!("{key}: {error}")),
+        }
+    }
+    documents.sort_by_key(|document| std::cmp::Reverse(document.captured_at));
+    documents.truncate(last);
+    anyhow::ensure!(
+        !documents.is_empty(),
+        "no valid confidence results found for campaign '{campaign}'"
+    );
+
+    println!("# Megakernel confidence — {campaign}\n");
+    println!("| captured_at | run_id | gpu | paired speedup | rel MAD | decision |");
+    println!("|---|---|---|---:|---:|---|");
+    let mut latest_by_sku = std::collections::BTreeMap::new();
+    let mut reasons = Vec::new();
+    for document in &documents {
+        let assessment = assess_confidence_document(document, min_speedup);
+        println!(
+            "| {} | {} | {} | {:.4}x | {:.3} | {} |",
+            document.captured_at.to_rfc3339(),
+            document.run_id,
+            document.megakernel_ab.gpu_sku,
+            assessment.paired_median_speedup,
+            assessment.relative_mad,
+            assessment.decision.label(),
+        );
+        reasons.push(format!("{}: {}", document.run_id, assessment.reason));
+        latest_by_sku
+            .entry(document.megakernel_ab.gpu_sku.clone())
+            .or_insert(assessment.decision);
+    }
+    println!();
+    for reason in reasons {
+        println!("- {reason}");
+    }
+    if !malformed.is_empty() {
+        eprintln!(
+            "warning: ignored {} malformed confidence document(s)",
+            malformed.len()
+        );
+        for error in malformed.iter().take(5) {
+            eprintln!("  {error}");
+        }
+    }
+
+    let required_skus = if required_skus.is_empty() {
+        latest_by_sku.keys().cloned().collect::<Vec<_>>()
+    } else {
+        required_skus
+    };
+    let missing = required_skus
+        .iter()
+        .filter(|sku| !latest_by_sku.contains_key(*sku))
+        .cloned()
+        .collect::<Vec<_>>();
+    let non_enable = required_skus
+        .iter()
+        .filter_map(|sku| {
+            latest_by_sku
+                .get(sku)
+                .filter(|decision| **decision != ConfidenceDecision::Enable)
+                .map(|decision| format!("{sku}={}", decision.label()))
+        })
+        .collect::<Vec<_>>();
+    let overall = if !missing.is_empty() {
+        "incomplete"
+    } else if non_enable.is_empty() {
+        "enable-on-required-skus"
+    } else {
+        "keep-default-off"
+    };
+    println!(
+        "\nOverall: {overall} (required SKUs: {})",
+        required_skus.join(", ")
+    );
+    if !missing.is_empty() {
+        println!("Missing: {}", missing.join(", "));
+    }
+    if !non_enable.is_empty() {
+        println!("Non-enable decisions: {}", non_enable.join(", "));
+    }
+    if enforce {
+        anyhow::ensure!(
+            missing.is_empty() && non_enable.is_empty(),
+            "megakernel confidence gate failed: overall={overall}"
+        );
     }
     Ok(())
 }
@@ -4300,6 +4640,110 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod confidence_analysis_tests {
+    use super::{
+        assess_confidence_document, ConfidenceArmDocument, ConfidenceBatchDocument,
+        ConfidenceDecision, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
+        ConfidenceSuiteSummary,
+    };
+
+    fn document(baseline_ns: Vec<u64>, megakernel_ns: Vec<u64>) -> ConfidenceBatchDocument {
+        let pairs = baseline_ns.len() as u64;
+        let steps_per_trial = 2;
+        let expected_steps = pairs * steps_per_trial;
+        ConfidenceBatchDocument {
+            schema: "smid.confidence-batch.v1".into(),
+            run_id: "run-1".into(),
+            campaign: "megakernel-confidence".into(),
+            captured_at: chrono::Utc::now(),
+            l1: ConfidenceSuiteSummary {
+                total: 38,
+                passed: 38,
+                failed: 0,
+            },
+            l2: ConfidenceSuiteSummary {
+                total: 17,
+                passed: 17,
+                failed: 0,
+            },
+            megakernel_ab: ConfidenceMegakernelDocument {
+                schema: "smid.megakernel-ab.v1".into(),
+                gpu_sku: "h100-sxm-80gb".into(),
+                measured_pairs: pairs,
+                steps_per_trial,
+                baseline: ConfidenceArmDocument {
+                    enabled: false,
+                    elapsed_ns: baseline_ns,
+                    launches: ConfidenceLaunchDocument {
+                        fused: 2 * expected_steps,
+                        parallel_qkv: expected_steps,
+                        rope_attention: expected_steps,
+                        kv_append: expected_steps,
+                        full_decode: 0,
+                    },
+                },
+                megakernel: ConfidenceArmDocument {
+                    enabled: true,
+                    elapsed_ns: megakernel_ns,
+                    launches: ConfidenceLaunchDocument {
+                        fused: expected_steps,
+                        parallel_qkv: expected_steps,
+                        rope_attention: expected_steps,
+                        kv_append: expected_steps,
+                        full_decode: expected_steps,
+                    },
+                },
+                max_abs_error: 1e-4,
+                max_rel_error: 1e-3,
+            },
+        }
+    }
+
+    #[test]
+    fn stable_paired_speedup_recommends_enablement() {
+        let result = assess_confidence_document(&document(vec![110; 7], vec![100; 7]), 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::Enable);
+        assert!((result.paired_median_speedup - 1.10).abs() < 1e-12);
+        assert_eq!(result.relative_mad, 0.0);
+    }
+
+    #[test]
+    fn neutral_result_keeps_two_launch_baseline() {
+        let result = assess_confidence_document(&document(vec![101; 7], vec![100; 7]), 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::KeepBaseline);
+    }
+
+    #[test]
+    fn launch_or_numerical_mismatch_is_rejected() {
+        let mut launch_mismatch = document(vec![110; 7], vec![100; 7]);
+        launch_mismatch.megakernel_ab.baseline.launches.fused -= 1;
+        assert_eq!(
+            assess_confidence_document(&launch_mismatch, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+
+        let mut numerical_mismatch = document(vec![110; 7], vec![100; 7]);
+        numerical_mismatch.megakernel_ab.max_abs_error = 0.1;
+        assert_eq!(
+            assess_confidence_document(&numerical_mismatch, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+    }
+
+    #[test]
+    fn noisy_or_short_result_requests_more_samples() {
+        let short = assess_confidence_document(&document(vec![110; 4], vec![100; 4]), 1.03);
+        assert_eq!(short.decision, ConfidenceDecision::CollectMore);
+
+        let noisy = assess_confidence_document(
+            &document(vec![50, 70, 90, 110, 130, 150, 170], vec![100; 7]),
+            1.03,
+        );
+        assert_eq!(noisy.decision, ConfidenceDecision::CollectMore);
+    }
 }
 
 #[cfg(test)]
