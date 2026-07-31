@@ -33,6 +33,7 @@ use crate::reference;
 static L1_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const FUSED_DECODE_QKV_ROPE_ATTENTION: &str = "FusedDecodeQkvRopeAttention";
+const FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION: &str = "FusedDecodeQkvLlama3RopeAttention";
 const FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION: &str = "FusedDecodeQkvQkNormRopeAttention";
 const FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION: &str =
     "FusedDecodeQkvQkNormLinearRopeAttention";
@@ -41,6 +42,7 @@ fn is_fused_decode_case(op_kind: &str) -> bool {
     matches!(
         op_kind,
         FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
     )
@@ -1371,6 +1373,64 @@ impl KernelCase {
         }
     }
 
+    /// Llama 3 single-token decode boundary with the canonical 8×
+    /// piecewise-wavelength RoPE schedule lowered to one static factor per
+    /// split-half pair.
+    pub fn fused_decode_qkv_llama3_rope_attention(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        hidden_size: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        assert!(
+            head_dim % 2 == 0,
+            "Llama 3 RoPE requires an even head dimension"
+        );
+        let mut case = Self::fused_decode_qkv_rope_attention(
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            hidden_size,
+            num_steps,
+            seed,
+        );
+        let rope_theta = 500_000.0f64;
+        let original_context = 8_192.0f64;
+        let low_freq_wavelength = original_context;
+        let high_freq_wavelength = original_context / 4.0;
+        let factors = (0..head_dim / 2)
+            .map(|pair| {
+                let base_frequency = 1.0 / rope_theta.powf(2.0 * pair as f64 / head_dim as f64);
+                let wavelength = std::f64::consts::TAU / base_frequency;
+                let divisor = if wavelength < high_freq_wavelength {
+                    1.0
+                } else if wavelength > low_freq_wavelength {
+                    8.0
+                } else {
+                    let smooth = (original_context / wavelength - 1.0) / 3.0;
+                    1.0 / ((1.0 - smooth) / 8.0 + smooth)
+                };
+                divisor as f32
+            })
+            .collect::<Vec<_>>();
+        for node in &mut case.module.nodes {
+            if let Op::RotaryPositionEmbedding(rope) = &mut node.op {
+                rope.rope_theta = rope_theta as f32;
+                rope.max_position_embeddings = 131_072;
+                rope.scaling = RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
+                    factors: factors.clone(),
+                });
+            }
+        }
+        case.name = format!(
+            "fused-decode-qkv-llama3-rope-attention-{num_heads}h{num_kv_heads}kvh{head_dim}d-hidden{hidden_size}-steps{num_steps}-seed{seed}"
+        );
+        case.op_kind = FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION.into();
+        case
+    }
+
     /// Qwen 3 single-token decode boundary: BF16 Q/K/V projection, per-head
     /// Q/K RMSNorm, standard RoPE, KV persistence, and GQA attention.
     pub fn fused_decode_qkv_qk_norm_rope_attention(
@@ -2501,6 +2561,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedQkvBiasBf16W"
             | "FusedRopeAttention"
             | FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
     );
@@ -2520,6 +2581,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
             | FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
     );
@@ -2735,6 +2797,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 "FusedQkvBf16W"
                     | "FusedQkvBiasBf16W"
                     | FUSED_DECODE_QKV_ROPE_ATTENTION
+                    | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                     | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                     | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
             ) {
@@ -2792,6 +2855,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     let smid_out = match case.op_kind.as_str() {
         "MatMulBf16W" | "MatMulBf16AB" => engine.run_module(&inputs)?,
         FUSED_DECODE_QKV_ROPE_ATTENTION
+        | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION => {
             let steps = case.num_kv_steps.max(1);
@@ -2933,6 +2997,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             "FusedQkvBf16W"
                 | "FusedQkvBiasBf16W"
                 | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
         )
@@ -3032,6 +3097,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             "Attention"
                 | "FusedRopeAttention"
                 | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
         )
@@ -3050,6 +3116,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.op_kind.as_str(),
             "FusedRopeAttention"
                 | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
         )
@@ -3297,6 +3364,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             output
         }
         FUSED_DECODE_QKV_ROPE_ATTENTION
+        | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION => {
             let num_heads = case.shape[0] as usize;
@@ -3318,15 +3386,16 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     &packed_weights[projection_end + head_dim..],
                 )
             });
-            let (rope_theta, rope_factor) = case
+            let (rope_theta, rope_scaling) = case
                 .module
                 .nodes
                 .iter()
                 .find_map(|node| match &node.op {
                     Op::RotaryPositionEmbedding(rope) => match &rope.scaling {
-                        RopeScaling::None => Some((rope.rope_theta, 1.0)),
-                        RopeScaling::Linear(scaling) => Some((rope.rope_theta, scaling.factor)),
-                        _ => None,
+                        RopeScaling::None | RopeScaling::Linear(_) | RopeScaling::Llama3(_) => {
+                            Some((rope.rope_theta, rope.scaling.clone()))
+                        }
+                        RopeScaling::LongRope(_) => None,
                     },
                     _ => None,
                 })
@@ -3356,10 +3425,28 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     q = reference::rms_norm_f32_with_epsilon(&q, head_dim, Some(q_gamma), 1e-6);
                     k = reference::rms_norm_f32_with_epsilon(&k, head_dim, Some(k_gamma), 1e-6);
                 }
-                let q =
-                    reference::rope_linear_f32(&q, head_dim, step as u32, rope_theta, rope_factor);
-                let k =
-                    reference::rope_linear_f32(&k, head_dim, step as u32, rope_theta, rope_factor);
+                let apply_rope = |values: &[f32]| match &rope_scaling {
+                    RopeScaling::None => {
+                        reference::rope_f32(values, head_dim, step as u32, rope_theta)
+                    }
+                    RopeScaling::Linear(scaling) => reference::rope_linear_f32(
+                        values,
+                        head_dim,
+                        step as u32,
+                        rope_theta,
+                        scaling.factor,
+                    ),
+                    RopeScaling::Llama3(scaling) => reference::rope_pair_factors_f32(
+                        values,
+                        head_dim,
+                        step as u32,
+                        rope_theta,
+                        &scaling.factors,
+                    ),
+                    RopeScaling::LongRope(_) => unreachable!("filtered above"),
+                };
+                let q = apply_rope(&q);
+                let k = apply_rope(&k);
                 last = reference::attention_step(
                     num_heads,
                     num_kv_heads,
@@ -3550,6 +3637,17 @@ mod tests {
         let path = output_dir.join("decode-megakernel-gemma3-linear-rope.cu");
         std::fs::write(&path, artifacts.cu_source).unwrap();
         println!("{}", path.display());
+
+        let llama3_case =
+            KernelCase::fused_decode_qkv_llama3_rope_attention(32, 8, 128, 1024, 4, 0x5A1A);
+        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+            &llama3_case.module,
+            &smid_codegen_cuda::emitter::WeightMap::new(),
+            "sm_90",
+        );
+        let path = output_dir.join("decode-megakernel-llama3-pair-rope.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
     }
 
     #[test]
@@ -3699,15 +3797,16 @@ mod tests {
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 69),
             KernelCase::attention_batched_gqa(3, 4, 2, 8, 3, 64),
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 9);
+        assert_eq!(report.total, 10);
         assert_eq!(
-            report.passed, 9,
+            report.passed, 10,
             "attention failures: {:?}",
             report.reproducers
         );
@@ -3787,6 +3886,7 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 69),
             KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
@@ -3805,8 +3905,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 38);
-        assert_eq!(report.passed, 38);
+        assert_eq!(report.total, 39);
+        assert_eq!(report.passed, 39);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

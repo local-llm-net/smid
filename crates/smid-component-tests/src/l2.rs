@@ -482,8 +482,7 @@ impl ModuleCase {
     }
 
     /// Llama 3.1/3.3 scaled-RoPE GQA. The non-zero position makes the
-    /// per-frequency scaling observable, and the topology must retain the
-    /// explicit RoPE fallback rather than entering the standard-RoPE fusion.
+    /// per-frequency scaling observable inside the fused RoPE-attention tail.
     pub fn llama3_scaled_rope_gqa_f32(position: u32, seed: u64) -> Self {
         Self::compact_gqa_rope_attention_f32(
             "llama3-scaled",
@@ -1066,8 +1065,8 @@ mod tests {
             .unwrap()
             .fusion_plan_stats();
         assert_eq!(
-            scaled_plan.rope_attention_groups, 0,
-            "scaled RoPE must retain the explicit fallback"
+            scaled_plan.rope_attention_groups, 1,
+            "matching static Llama 3 factors must fuse with attention"
         );
         assert_eq!(scaled_plan.decode_qkv_rope_attention_groups, 0);
         let standard_fp = capture_at_position(

@@ -10,7 +10,7 @@ strict telemetry are green.
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
 1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the
-   complete kernel matrix, currently 41 cases, with strict CUDA dispatch. The
+   complete kernel matrix, currently 42 cases, with strict CUDA dispatch. The
    new discriminating cases cover biased/unbiased QKV fusion, attention-owned
    K/V persistence, deterministic cross-warp ArgMax ties/non-finite fallbacks,
    and standard RoPE folded into attention over multiple cache steps. The
@@ -19,10 +19,12 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    crosses the full BF16 QKV→Q/K RMSNorm→RoPE→attention boundary with every
    projection above the production promotion threshold. A companion Gemma 3
    case uses four Q heads, one KV head, head dimension 256, factor-8 linear
-   RoPE, and the maximum supported 1024-thread GQA block.
+   RoPE, and the maximum supported 1024-thread GQA block. A Llama 3 case uses
+   its production 32-Q-head, 8-KV-head, 128-wide topology and canonical static
+   factor-8 piecewise-wavelength schedule.
 2. **Real-family L2 fingerprints.** The 17-case suite includes Qwen2.5
-   learned-bias QKV→RoPE→GQA, Llama/Mistral standard RoPE, Llama 3 scaled-RoPE
-   fallback, and Gemma 3 Q/K Norm→linear-RoPE. Every attention graph runs with
+   learned-bias QKV→RoPE→GQA, Llama/Mistral standard RoPE, Llama 3
+   piecewise-scaled RoPE, and Gemma 3 Q/K Norm→linear-RoPE. Every attention graph runs with
    a request-local KV cache; strict mode requires a real CUDA attention+KV
    persistence launch rather than accepting compiled-but-unused kernels. This
    separates fusion errors from ingestion or model-family errors.

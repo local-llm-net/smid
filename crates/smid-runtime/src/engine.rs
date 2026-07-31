@@ -600,11 +600,11 @@ pub struct FusionIndex {
 pub struct FusionPlanStats {
     /// All groups containing more than one IR node.
     pub multi_node_groups: usize,
-    /// Decode Q/K/V projection, standard RoPE, and attention megakernels.
+    /// Decode Q/K/V projection, compatible RoPE, and attention megakernels.
     pub decode_qkv_rope_attention_groups: usize,
     /// Three weighted MatMuls sharing one activation (Q/K/V).
     pub parallel_matmul_groups: usize,
-    /// Standard Q/K RoPE folded into attention.
+    /// Compatible Q/K RoPE folded into attention.
     pub rope_attention_groups: usize,
     /// Weighted MatMul followed by an elementwise epilogue.
     pub matmul_elementwise_groups: usize,
@@ -683,9 +683,11 @@ fn executable_standard_rope_attention_ids(
     else {
         return None;
     };
-    if smid_codegen_cuda::fusion::uniform_rope_scaling_factor(&q_rope.scaling, &k_rope.scaling)
-        .is_none()
-        || q_rope.head_dim != attention.head_dim
+    if !smid_codegen_cuda::fusion::compatible_attention_rope_scaling(
+        &q_rope.scaling,
+        &k_rope.scaling,
+        attention.head_dim,
+    ) || q_rope.head_dim != attention.head_dim
         || k_rope.head_dim != attention.head_dim
         || q_rope.num_heads != attention.num_heads
         || k_rope.num_heads != attention.num_kv_heads
@@ -2660,7 +2662,7 @@ impl Engine {
         Ok(Some(group.outputs.iter().copied().zip(outputs).collect()))
     }
 
-    /// Execute the single-token Q/K/V projection → standard RoPE → attention
+    /// Execute the single-token Q/K/V projection → compatible RoPE → attention
     /// megakernel. Multi-row prefill deliberately returns `None` so the
     /// existing tiled projection and attention kernels retain their superior
     /// row reuse.
@@ -3468,8 +3470,8 @@ impl Engine {
         self.finish_dev_matmul(dev, output, dev_act)
     }
 
-    /// Execute standard or uniformly linearly-scaled split-half Q/K RoPE and
-    /// attention in one launch.
+    /// Execute compatible standard, linear, or static per-pair Llama 3
+    /// split-half Q/K RoPE and attention in one launch.
     ///
     /// Current Q/K are rotated while entering the attention tiles; rotated K
     /// is persisted for future invocations by the same kernel.

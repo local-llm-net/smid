@@ -25,7 +25,7 @@ Ingestion turns a frozen checkpoint into Smid IR plus a content-addressed weight
 
 | Family | Arch hint | Executable status |
 |---|---|---|
-| Llama 1 / 2 / 3 | `llama` | Core dense path plus Llama 3.1/3.3 piecewise-frequency RoPE scaling execute on the Rust CPU runtime and emitted CPU/CUDA kernels; other scaled-RoPE variants fail closed |
+| Llama 1 / 2 / 3 | `llama` | Core dense path plus Llama 3.1/3.3 piecewise-frequency RoPE scaling execute on the Rust CPU runtime and emitted CPU/CUDA kernels; matching static Q/K schedules fold into the decode projection-to-attention megakernel, while other scaled-RoPE variants fail closed |
 | Mistral 7B | `mistral` | Dense path implemented; configured sliding-window attention is enforced by CPU execution and emitted CUDA |
 | Qwen 2 / 2.5 | `qwen` | Dense full-attention path including Q/K/V projection biases implemented in IR, CPU execution, emitted CUDA, and binary packaging. Disabled legacy sliding-window hints normalize to full attention; enabled/per-layer sliding policies fail closed; checkpoint/silicon validation remains |
 | Qwen 3 dense | `qwen3` | Dense gated-MLP path with mandatory per-head Q/K RMSNorm before RoPE implemented in IR and shared CPU/CUDA execution. Single-token BF16 Q/K/V projection, both head norms, standard RoPE, KV append, and GQA fold into one generated decode kernel; unsupported head geometry retains the split fallback. Sliding-attention, projection-bias, non-default `rope_parameters`, and MoE variants fail closed; real-checkpoint/silicon validation remains |

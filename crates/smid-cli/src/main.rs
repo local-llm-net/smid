@@ -2822,6 +2822,10 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Gemma 3 global-attention boundary adds factor-8 linear RoPE at its
         // production 256-wide head and maximum 1024-thread GQA block.
         KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 43),
+        // Llama 3 decode boundary folds the canonical static per-pair
+        // factor-8 wavelength schedule into the same projection/attention
+        // launch at its production 32Q/8KV/128-wide head topology.
+        KernelCase::fused_decode_qkv_llama3_rope_attention(32, 8, 128, 1024, 4, 44),
         // True multi-request decode — distinct rows and independent caches
         // exercise the packed metadata ABI and the batched GQA kernel's
         // attention-owned K/V persistence.
@@ -5335,7 +5339,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 41);
+        assert_eq!(cases.len(), 42);
         assert_eq!(
             cases
                 .iter()
@@ -5420,6 +5424,9 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedDecodeQkvQkNormLinearRopeAttention"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedDecodeQkvLlama3RopeAttention"));
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "RaggedPrefillAttention"));

@@ -1355,8 +1355,33 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t use
     )
 }
 
-/// Emit standard or uniformly linearly-scaled split-half RoPE folded into
-/// device attention.
+fn emit_fused_rope_frequency_scaling(scaling: &RopeScaling, kernel_name: &str) -> (String, String) {
+    match scaling {
+        RopeScaling::None => (String::new(), String::new()),
+        RopeScaling::Linear(scaling) => (String::new(), format!(" / {:.9e}f", scaling.factor)),
+        RopeScaling::Llama3(scaling) => {
+            let factors = scaling
+                .factors
+                .iter()
+                .map(|factor| format!("{factor:.9e}f"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "__device__ const float {kernel_name}_llama3_factors[{count}] = {{{factors}}};\n\n",
+                    count = scaling.factors.len(),
+                ),
+                format!(" / {kernel_name}_llama3_factors[pair]"),
+            )
+        }
+        RopeScaling::LongRope(_) => {
+            panic!("fused RoPE-attention does not support dynamic LongRoPE schedules")
+        }
+    }
+}
+
+/// Emit standard, linear, or static per-pair Llama 3 split-half RoPE folded
+/// into device attention.
 ///
 /// Q is rotated into shared memory, current K is rotated both when read for
 /// this invocation and when persisted to cache, and historical K is already
@@ -1373,13 +1398,10 @@ pub fn emit_standard_rope_attention_kernel(
     } else {
         String::new()
     };
-    let rope_frequency_divisor = match &q_rope.scaling {
-        RopeScaling::None => String::new(),
-        RopeScaling::Linear(scaling) => format!(" / {:.9e}f", scaling.factor),
-        _ => panic!("fused RoPE-attention requires standard or linear RoPE"),
-    };
+    let (rope_factor_tables, rope_frequency_divisor) =
+        emit_fused_rope_frequency_scaling(&q_rope.scaling, name);
     format!(
-        "__global__ void {name}(const float* Q_raw, const float* K_raw, const float* V_now,
+        "{rope_factor_tables}__global__ void {name}(const float* Q_raw, const float* K_raw, const float* V_now,
                   float* K_cache, float* V_cache, float* out,
                   uint32_t num_rows, uint32_t seq_len, uint32_t past_len) {{
     uint32_t q_row = blockIdx.y;
@@ -1507,6 +1529,7 @@ pub fn emit_standard_rope_attention_kernel(
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
         rope_theta = q_rope.rope_theta,
+        rope_factor_tables = rope_factor_tables,
         rope_frequency_divisor = rope_frequency_divisor,
         window_size = a.window_size,
         score_scale = a.score_scale,
@@ -1515,8 +1538,8 @@ pub fn emit_standard_rope_attention_kernel(
     )
 }
 
-/// Emit a single-token BF16 Q/K/V projection → standard/linear RoPE →
-/// attention megakernel.
+/// Emit a single-token BF16 Q/K/V projection → standard, linear, or Llama 3
+/// static per-pair RoPE → attention megakernel.
 ///
 /// One block owns one KV head and all Q heads that share it. The input
 /// activation tile is therefore reused across those Q projections while K/V
@@ -1544,11 +1567,8 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     let q_bias = if biased { " + Q_bias[q_col]" } else { "" };
     let k_bias = if biased { " + K_bias[kv_col]" } else { "" };
     let v_bias = if biased { " + V_bias[kv_col]" } else { "" };
-    let rope_frequency_divisor = match &q_rope.scaling {
-        RopeScaling::None => String::new(),
-        RopeScaling::Linear(scaling) => format!(" / {:.9e}f", scaling.factor),
-        _ => panic!("decode megakernel requires standard or linear RoPE"),
-    };
+    let (rope_factor_tables, rope_frequency_divisor) =
+        emit_fused_rope_frequency_scaling(&q_rope.scaling, name);
     let norm_args = if qk_norms.is_some() {
         ", const float* Q_norm_gamma, const float* K_norm_gamma"
     } else {
@@ -1630,7 +1650,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         String::new()
     };
     format!(
-        "__global__ void {name}(
+        "{rope_factor_tables}__global__ void {name}(
     const float* input,
     const __nv_bfloat16* Q_weight,
     const __nv_bfloat16* K_weight,
@@ -1788,6 +1808,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         q_per_kv = a.num_heads / a.num_kv_heads,
         q_shared = a.num_heads / a.num_kv_heads * a.head_dim,
         rope_theta = q_rope.rope_theta,
+        rope_factor_tables = rope_factor_tables,
         rope_frequency_divisor = rope_frequency_divisor,
         window_size = a.window_size,
         score_scale = a.score_scale,
@@ -2589,6 +2610,23 @@ mod tests {
         assert!(
             kernel.contains("powf(1e4f, -2.0f * (float)pair / (float)head_dim) / 8.000000000e0f")
         );
+
+        let mut llama3_rope = rope;
+        llama3_rope.scaling = RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
+            factors: (0..16).map(|pair| 1.0 + pair as f32 * 0.25).collect(),
+        });
+        let kernel = emit_decode_qkv_rope_attention_kernel(
+            &projection,
+            &projection,
+            &projection,
+            &llama3_rope,
+            &attention,
+            false,
+            None,
+            "smid_fused_llama3",
+        );
+        assert!(kernel.contains("__device__ const float smid_fused_llama3_llama3_factors[16]"));
+        assert!(kernel.contains("/ smid_fused_llama3_llama3_factors[pair]"));
     }
 
     #[test]

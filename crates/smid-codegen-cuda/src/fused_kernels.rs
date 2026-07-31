@@ -15,7 +15,7 @@ use smid_ir::{
 
 use crate::{
     emitter::WeightMap,
-    fusion::{decode_qkv_rope_attention_ids, uniform_rope_scaling_factor, FusionGroup},
+    fusion::{compatible_attention_rope_scaling, decode_qkv_rope_attention_ids, FusionGroup},
     kernels::{
         BF16_GEMM_K_TILE, BF16_GEMM_OUTPUT_TILE, BF16_GEMM_THREADS_AXIS, BF16_GEMV_K_TILE,
         BF16_GEMV_WARPS_PER_BLOCK,
@@ -376,7 +376,7 @@ fn emit_standard_rope_attention_named(
     else {
         return None;
     };
-    if uniform_rope_scaling_factor(&q_rope.scaling, &k_rope.scaling).is_none()
+    if !compatible_attention_rope_scaling(&q_rope.scaling, &k_rope.scaling, attention.head_dim)
         || q_rope.head_dim != attention.head_dim
         || k_rope.head_dim != attention.head_dim
         || q_rope.num_heads != attention.num_heads
@@ -1593,6 +1593,24 @@ mod tests {
         assert!(
             fallback.contains("powf(1e4f, -2.0f * (float)pair / (float)head_dim) / 8.000000000e0f")
         );
+
+        let mut llama3 = module;
+        for node in &mut llama3.nodes {
+            if let Op::RotaryPositionEmbedding(rope) = &mut node.op {
+                rope.scaling = RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
+                    factors: vec![1.0, 1.5, 4.0, 8.0],
+                });
+            }
+        }
+        let groups = fuse_module(&llama3);
+        assert_eq!(groups.len(), 1);
+        let source = emit_fused_kernel(&groups[0], &llama3.nodes, &WeightMap::new());
+        assert!(source.contains("__device__ const float smid_fused_0_llama3_factors[4]"));
+        assert!(source.contains("/ smid_fused_0_llama3_factors[pair]"));
+        let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &llama3.nodes).unwrap();
+        assert!(fallback
+            .contains("__device__ const float smid_fused_0_rope_attention_llama3_factors[4]"));
+        assert!(fallback.contains("/ smid_fused_0_rope_attention_llama3_factors[pair]"));
     }
 
     fn add_node(id: u32, lhs: u32, rhs: u32, output: u32) -> Node {

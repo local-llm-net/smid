@@ -118,6 +118,35 @@ pub fn rope_linear_f32(
     out
 }
 
+/// Split-half RoPE with one static inverse-frequency divisor per pair.
+pub fn rope_pair_factors_f32(
+    x: &[f32],
+    head_dim: usize,
+    pos: u32,
+    rope_theta: f32,
+    factors: &[f32],
+) -> Vec<f32> {
+    assert_eq!(factors.len(), head_dim / 2);
+    let mut out = x.to_vec();
+    let half = head_dim / 2;
+    let n = out.len();
+    for head_start in (0..n).step_by(head_dim) {
+        if head_start + head_dim > n {
+            break;
+        }
+        for (j, factor) in factors.iter().copied().enumerate() {
+            let freq = 1.0 / (factor * rope_theta.powf((2 * j) as f32 / head_dim as f32));
+            let cos = (pos as f32 * freq).cos();
+            let sin = (pos as f32 * freq).sin();
+            let x0 = out[head_start + j];
+            let x1 = out[head_start + half + j];
+            out[head_start + j] = x0 * cos - x1 * sin;
+            out[head_start + half + j] = x1 * cos + x0 * sin;
+        }
+    }
+    out
+}
+
 /// Unary elementwise reference. Mirrors `Engine::run_elementwise_unary_cpu`
 /// (engine.rs:1748). SiLU = `x / (1 + e^-x)`; GELU = tanh-approx; ReLU;
 /// Rsqrt = `1 / sqrt(x)`.
