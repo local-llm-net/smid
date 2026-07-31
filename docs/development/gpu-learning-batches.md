@@ -10,10 +10,11 @@ strict telemetry are green.
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
 1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the
-   complete kernel matrix, currently 38 cases, with strict CUDA dispatch. The
+   complete kernel matrix, currently 39 cases, with strict CUDA dispatch. The
    new discriminating cases cover biased/unbiased QKV fusion, attention-owned
-   K/V persistence, and standard RoPE folded into attention over multiple
-   cache steps. The newest four-step case crosses the full BF16
+   K/V persistence, deterministic cross-warp ArgMax ties/non-finite fallbacks,
+   and standard RoPE folded into attention over multiple cache steps. The
+   newest four-step case crosses the full BF16
    QKV→RoPE→attention boundary with every projection above the production
    promotion threshold.
 2. **Real-family L2 fingerprints.** The 17-case suite includes Qwen2.5

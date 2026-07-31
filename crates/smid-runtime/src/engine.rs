@@ -2995,13 +2995,14 @@ impl Engine {
         );
 
         let input_dev = input.device_arc(dev)?;
-        // SAFETY: thread zero in each row block writes its output index.
+        // SAFETY: lane zero of the first warp in each row block writes its
+        // output index after a warp-first reduction.
         let mut output = unsafe { self.alloc_kernel_output(dev, rows)? };
         let block = 256u32;
         let cfg = cudarc::driver::LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (block, 1, 1),
-            shared_mem_bytes: block * 8,
+            shared_mem_bytes: 0,
         };
         unsafe {
             func.clone().launch(

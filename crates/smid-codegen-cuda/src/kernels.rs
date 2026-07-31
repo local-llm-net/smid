@@ -688,6 +688,8 @@ fn emit_reduce_kernel(r: &Reduce, name: &str) -> String {
     if (out_row >= rows) return;
     uint32_t row = row_start + out_row;
     uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
     float best = -INFINITY;
     uint32_t best_idx = 0;
     for (uint32_t i = tid; i < row_size; i += blockDim.x) {{
@@ -695,26 +697,48 @@ fn emit_reduce_kernel(r: &Reduce, name: &str) -> String {
         if (v > best) {{ best = v; best_idx = i; }}
     }}
 
-    extern __shared__ unsigned char smem[];
-    float* values = reinterpret_cast<float*>(smem);
-    uint32_t* indices = reinterpret_cast<uint32_t*>(values + blockDim.x);
-    values[tid] = best;
-    indices[tid] = best_idx;
+    // Reduce inside each warp without block-wide barriers. The explicit
+    // lower-index tie break preserves the CPU reference's first-maximum
+    // behavior even when equal candidates originate in different warps.
+    for (uint32_t offset = 16; offset > 0; offset >>= 1) {{
+        float candidate = __shfl_down_sync(0xffffffffu, best, offset);
+        uint32_t candidate_idx =
+            __shfl_down_sync(0xffffffffu, best_idx, offset);
+        if (candidate > best ||
+            (candidate == best && candidate_idx < best_idx)) {{
+            best = candidate;
+            best_idx = candidate_idx;
+        }}
+    }}
+
+    // The runtime launches exactly 256 threads (eight warps) per row.
+    __shared__ float warp_values[8];
+    __shared__ uint32_t warp_indices[8];
+    if (lane == 0) {{
+        warp_values[warp] = best;
+        warp_indices[warp] = best_idx;
+    }}
     __syncthreads();
 
-    for (uint32_t offset = blockDim.x / 2; offset > 0; offset >>= 1) {{
-        if (tid < offset) {{
-            float candidate = values[tid + offset];
-            uint32_t candidate_idx = indices[tid + offset];
-            if (candidate > values[tid] ||
-                (candidate == values[tid] && candidate_idx < indices[tid])) {{
-                values[tid] = candidate;
-                indices[tid] = candidate_idx;
+    // The first warp reduces the at-most-32 warp winners. Inactive lanes use
+    // the serial implementation's (-inf, 0) identity, which also preserves
+    // its all-NaN/all--inf fallback to token zero.
+    if (warp == 0) {{
+        uint32_t num_warps = (blockDim.x + 31u) >> 5;
+        best = lane < num_warps ? warp_values[lane] : -INFINITY;
+        best_idx = lane < num_warps ? warp_indices[lane] : 0u;
+        for (uint32_t offset = 16; offset > 0; offset >>= 1) {{
+            float candidate = __shfl_down_sync(0xffffffffu, best, offset);
+            uint32_t candidate_idx =
+                __shfl_down_sync(0xffffffffu, best_idx, offset);
+            if (candidate > best ||
+                (candidate == best && candidate_idx < best_idx)) {{
+                best = candidate;
+                best_idx = candidate_idx;
             }}
         }}
-        __syncthreads();
+        if (lane == 0) out[out_row] = static_cast<float>(best_idx);
     }}
-    if (tid == 0) out[out_row] = static_cast<float>(indices[0]);
 }}\n",
             name = name
         ),

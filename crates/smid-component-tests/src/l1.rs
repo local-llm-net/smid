@@ -1041,6 +1041,35 @@ impl KernelCase {
         }
     }
 
+    /// Adversarial row-wise ArgMax parity case. Equal maxima cross warp and
+    /// block-stride boundaries, while non-finite-only rows pin the established
+    /// CPU fallback semantics to token zero.
+    pub fn argmax_adversarial() -> Self {
+        let rows = 4;
+        let dim = 513;
+        let mut case = Self::argmax(rows, dim, 55);
+        let mut logits = vec![f32::NEG_INFINITY; rows * dim];
+
+        // Equal finite maxima in different warps/strides: first index wins.
+        logits[3] = 42.0;
+        logits[259] = 42.0;
+        logits[511] = f32::NAN;
+
+        // All NaN and all -inf match the serial reference's index-zero
+        // fallback because neither value is strictly greater than -inf.
+        logits[dim..2 * dim].fill(f32::NAN);
+
+        // Mix ignored NaNs with equal negative maxima at distant indices.
+        let row = 3 * dim;
+        logits[row + 7] = f32::NAN;
+        logits[row + 31] = -2.0;
+        logits[row + 512] = -2.0;
+
+        case.name = "argmax-adversarial-4x513".into();
+        case.extra_input_bytes = vec![f32_slice_to_bytes(&logits)];
+        case
+    }
+
     // -------------------------------------------------------------------
     // Attention (MHA + GQA, with KV cache, causal via the cache's
     // append-then-attend semantics). Standalone `Op::Attention` module
@@ -2886,6 +2915,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "diagnostic: emit ArgMax CUDA source into SMID_ARGMAX_CUDA_DIR"]
+    fn dump_argmax_cuda_source() {
+        let output_dir = std::env::var_os("SMID_ARGMAX_CUDA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("SMID_ARGMAX_CUDA_DIR must name an output directory");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let case = KernelCase::argmax_adversarial();
+        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+            &case.module,
+            &smid_codegen_cuda::emitter::WeightMap::new(),
+            "sm_90",
+        );
+        let path = output_dir.join("argmax-warp-reduce.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
+    }
+
+    #[test]
     fn matmul_case_runs_and_passes_on_cpu_path() {
         let case = KernelCase::matmul_f32(2, 4, 3, 7);
         let report = run_kernel_verifier("rtest", vec![case]).unwrap();
@@ -2993,10 +3040,11 @@ mod tests {
         let cases = vec![
             KernelCase::argmax(1, 257, 53),
             KernelCase::argmax(4, 257, 54),
+            KernelCase::argmax_adversarial(),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 2);
-        assert_eq!(report.passed, 2);
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 3);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
@@ -3091,6 +3139,7 @@ mod tests {
             KernelCase::softmax(2, 32, 51),
             KernelCase::softmax_all_negative(33, 16, 52),
             KernelCase::argmax(4, 257, 53),
+            KernelCase::argmax_adversarial(),
             KernelCase::attention_mha(4, 32, 3, 61),
             KernelCase::attention_gqa(8, 2, 32, 4, 62),
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
@@ -3114,8 +3163,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 35);
-        assert_eq!(report.passed, 35);
+        assert_eq!(report.total, 36);
+        assert_eq!(report.passed, 36);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

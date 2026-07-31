@@ -2534,6 +2534,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // vocabulary width; four rows exercise batched decode.
         KernelCase::argmax(1, 257, 17),
         KernelCase::argmax(4, 257, 18),
+        // Cross-warp ties plus all-NaN/all--inf rows lock deterministic
+        // first-index and non-finite fallback behavior across GPU families.
+        KernelCase::argmax_adversarial(),
         // Attention — the flash-attention device path + device K/V cache.
         KernelCase::attention_mha(2, 8, 4, 15),
         // Attention growth — crosses the lazy 16-row device allocation.
@@ -4957,7 +4960,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 38);
+        assert_eq!(cases.len(), 39);
         assert_eq!(
             cases
                 .iter()
