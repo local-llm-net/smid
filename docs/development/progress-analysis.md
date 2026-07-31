@@ -200,7 +200,10 @@ correctly, **verified against live code** (not just docs):
   persists K/V, and computes attention without allocating projection outputs.
   Two output rows per projection warp make weight reads contiguous along K
   while amortizing cooperative activation-tile loads; K/V rows are still
-  projected exactly once per owning GQA block.
+  projected exactly once per owning GQA block. Warp-aligned production heads
+  also reduce every Q/K score cooperatively instead of serializing the full
+  head-dimension dot product on one thread; unusual head geometries retain the
+  scalar reducer.
   It replaces the two established QKV and RoPE-attention launches with one and
   removes their intermediate Q/K/V traffic. `SMID_FUSED_DECODE_MEGAKERNEL=1`
   remains experimental because one block per KV head reduces available

@@ -1530,7 +1530,7 @@ mod tests {
             id: NodeId(id),
             op: Op::RotaryPositionEmbedding(RotaryPositionEmbedding {
                 num_heads: heads,
-                head_dim: 8,
+                head_dim: 32,
                 rope_theta: 10_000.0,
                 max_position_embeddings: 4096,
                 scaling: RopeScaling::None,
@@ -1540,9 +1540,9 @@ mod tests {
         };
         let module = IrModule {
             nodes: vec![
-                bf16_matmul_node(0, 0, 1, 32, 16),
-                bf16_matmul_node(1, 0, 2, 16, 16),
-                bf16_matmul_node(2, 0, 3, 16, 16),
+                bf16_matmul_node(0, 0, 1, 128, 16),
+                bf16_matmul_node(1, 0, 2, 64, 16),
+                bf16_matmul_node(2, 0, 3, 64, 16),
                 rope(3, 1, 4, 4),
                 rope(4, 2, 5, 2),
                 Node {
@@ -1550,10 +1550,10 @@ mod tests {
                     op: Op::Attention(Attention {
                         num_heads: 4,
                         num_kv_heads: 2,
-                        head_dim: 8,
+                        head_dim: 32,
                         cache_id: 0,
                         window_size: 0,
-                        score_scale: 8.0f32.sqrt().recip(),
+                        score_scale: 32.0f32.sqrt().recip(),
                         score_softcap: 0.0,
                     }),
                     inputs: vec![TensorId(4), TensorId(5), TensorId(3)],
@@ -1574,6 +1574,9 @@ mod tests {
         assert!(source.contains("local_k = projection_lane"));
         assert!(source.contains("projection_acc_1"));
         assert!(source.contains("__shfl_down_sync"));
+        assert!(source.contains("score_warp_sums"));
+        assert!(source.contains("score_warp == 0u"));
+        assert!(!source.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
         assert!(source.contains("out[q_col] = running_sum > 0.0f"));
         assert!(!source.contains("float* output_0"));
@@ -1602,18 +1605,18 @@ mod tests {
         for node in &mut llama3.nodes {
             if let Op::RotaryPositionEmbedding(rope) = &mut node.op {
                 rope.scaling = RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
-                    factors: vec![1.0, 1.5, 4.0, 8.0],
+                    factors: vec![1.0; 16],
                 });
             }
         }
         let groups = fuse_module(&llama3);
         assert_eq!(groups.len(), 1);
         let source = emit_fused_kernel(&groups[0], &llama3.nodes, &WeightMap::new());
-        assert!(source.contains("__device__ const float smid_fused_0_llama3_factors[4]"));
+        assert!(source.contains("__device__ const float smid_fused_0_llama3_factors[16]"));
         assert!(source.contains("/ smid_fused_0_llama3_factors[pair]"));
         let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &llama3.nodes).unwrap();
         assert!(fallback
-            .contains("__device__ const float smid_fused_0_rope_attention_llama3_factors[4]"));
+            .contains("__device__ const float smid_fused_0_rope_attention_llama3_factors[16]"));
         assert!(fallback.contains("/ smid_fused_0_rope_attention_llama3_factors[pair]"));
     }
 

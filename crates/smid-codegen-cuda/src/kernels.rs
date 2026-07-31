@@ -1647,6 +1647,80 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     } else {
         String::new()
     };
+    let cooperative_softcap = if a.score_softcap > 0.0 {
+        format!(
+            "score_partial = {0:e}f * tanhf(score_partial / {0:e}f);",
+            a.score_softcap
+        )
+    } else {
+        String::new()
+    };
+    let (score_shared, score_body) = if a.head_dim >= 32 && a.head_dim % 32 == 0 {
+        (
+            format!(
+                "    __shared__ float score_warp_sums[{}][{}];\n",
+                a.num_heads / a.num_kv_heads,
+                a.head_dim / 32,
+            ),
+            format!(
+                "            // Every head row reduces its score cooperatively. Warp-aligned
+            // head dimensions keep each warp within one q_local row.
+            uint32_t score_lane = dim & 31u;
+            uint32_t score_warp = dim >> 5;
+            float score_partial = q_rotated[q_base + dim] *
+                k_tile[tile_row * head_dim + dim];
+            for (int offset = 16; offset > 0; offset >>= 1) {{
+                score_partial += __shfl_down_sync(
+                    0xFFFFFFFFu, score_partial, offset);
+            }}
+            if (score_lane == 0u) {{
+                score_warp_sums[q_local][score_warp] = score_partial;
+            }}
+            __syncthreads();
+            if (score_warp == 0u) {{
+                score_partial = dim < {score_warps}u
+                    ? score_warp_sums[q_local][dim]
+                    : 0.0f;
+                for (int offset = 16; offset > 0; offset >>= 1) {{
+                    score_partial += __shfl_down_sync(
+                        0xFFFFFFFFu, score_partial, offset);
+                }}
+            }}
+            if (dim == 0u) {{
+                score_partial *= {score_scale:e}f;
+                {softcap}
+                scores[q_local] = score_partial;
+            }}
+",
+                score_warps = a.head_dim / 32,
+                score_scale = a.score_scale,
+                softcap = cooperative_softcap,
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            format!(
+                "            // Unusual sub-warp or non-warp-aligned heads retain the
+            // scalar score path rather than mixing dimensions across heads.
+            if (dim == 0u) {{
+                float score = 0.0f;
+                for (uint32_t d = 0; d < head_dim; ++d) {{
+                    score = fmaf(
+                        q_rotated[q_base + d],
+                        k_tile[tile_row * head_dim + d],
+                        score);
+                }}
+                score *= {score_scale:e}f;
+                {softcap}
+                scores[q_local] = score;
+            }}
+",
+                score_scale = a.score_scale,
+                softcap = softcap,
+            ),
+        )
+    };
     let projection_init = (0..PROJECTION_OUTPUTS_PER_WARP)
         .map(|slot| {
             format!(
@@ -1788,6 +1862,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     __shared__ float k_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float v_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float scores[{q_per_kv}];
+{score_shared}\
 {norm_shared}
 
     // Two output rows per warp keep BF16 weight loads coalesced across K
@@ -1878,18 +1953,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         __syncthreads();
 
         for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {{
-            if (dim == 0u) {{
-                float score = 0.0f;
-                for (uint32_t d = 0; d < head_dim; ++d) {{
-                    score = fmaf(
-                        q_rotated[q_base + d],
-                        k_tile[tile_row * head_dim + d],
-                        score);
-                }}
-                score *= {score_scale:e}f;
-                {softcap}
-                scores[q_local] = score;
-            }}
+{score_body}
             __syncthreads();
             float score = scores[q_local];
             float next_max = fmaxf(running_max, score);
@@ -1917,8 +1981,8 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         rope_factor_tables = rope_factor_tables,
         rope_frequency_divisor = rope_frequency_divisor,
         window_size = a.window_size,
-        score_scale = a.score_scale,
-        softcap = softcap,
+        score_shared = score_shared,
+        score_body = score_body,
         norm_shared = norm_shared,
         norm_body = norm_body,
         projection_init = projection_init,
@@ -2709,7 +2773,25 @@ mod tests {
         assert!(kernel.contains("Two output rows per warp"));
         assert!(kernel.contains("local_k = projection_lane"));
         assert!(kernel.contains("projection_acc_1"));
+        assert!(kernel.contains("score_warp_sums[2][1]"));
+        assert!(kernel.contains("score_warp_sums[q_local][score_warp]"));
+        assert!(kernel.contains("score_warp == 0u"));
+        assert!(!kernel.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(!kernel.contains("float q_acc"));
+
+        let mut softcap_attention = attention.clone();
+        softcap_attention.score_softcap = 30.0;
+        let softcap_kernel = emit_decode_qkv_rope_attention_kernel(
+            &projection,
+            &projection,
+            &projection,
+            &rope,
+            &softcap_attention,
+            false,
+            Some((&norm, &norm)),
+            "smid_fused_softcap",
+        );
+        assert!(softcap_kernel.contains("score_partial = 3e1f * tanhf(score_partial / 3e1f);"));
 
         let mut linear_rope = rope.clone();
         linear_rope.scaling = RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor: 8.0 });
