@@ -2816,6 +2816,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // attention, and rotated K/V persistence in one launch. Each
         // projection exceeds the production BF16 promotion threshold.
         KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 41),
+        // Qwen 2/2.5 learned Q/K/V projection biases folded into the same
+        // exact projection-to-attention launch.
+        KernelCase::fused_decode_qkv_bias_rope_attention(28, 4, 128, 1024, 4, 46),
         // Gemma 2 keeps standard RoPE but applies a checkpoint-defined tanh
         // cap to scaled attention scores. The stress-scaled Q/K weights make
         // that nonlinear path numerically observable in four decode steps.
@@ -5343,7 +5346,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 43);
+        assert_eq!(cases.len(), 44);
         assert_eq!(
             cases
                 .iter()
@@ -5425,6 +5428,9 @@ mod onstart_tests {
         assert!(cases.iter().any(|case| case
             .name
             .starts_with("fused-decode-qkv-gemma2-softcap-attention-")));
+        assert!(cases.iter().any(|case| case
+            .name
+            .starts_with("fused-decode-qkv-bias-rope-attention-")));
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedDecodeQkvQkNormRopeAttention"));

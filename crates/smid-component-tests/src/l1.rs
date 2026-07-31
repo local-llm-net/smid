@@ -33,6 +33,7 @@ use crate::reference;
 static L1_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const FUSED_DECODE_QKV_ROPE_ATTENTION: &str = "FusedDecodeQkvRopeAttention";
+const FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION: &str = "FusedDecodeQkvBiasRopeAttention";
 const FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION: &str = "FusedDecodeQkvLlama3RopeAttention";
 const FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION: &str = "FusedDecodeQkvQkNormRopeAttention";
 const FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION: &str =
@@ -42,10 +43,15 @@ fn is_fused_decode_case(op_kind: &str) -> bool {
     matches!(
         op_kind,
         FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
             | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
     )
+}
+
+fn is_bias_decode_case(op_kind: &str) -> bool {
+    op_kind == FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
 }
 
 fn is_qk_norm_decode_case(op_kind: &str) -> bool {
@@ -1373,6 +1379,96 @@ impl KernelCase {
         }
     }
 
+    /// Qwen 2/2.5 decode boundary with learned Q/K/V projection biases.
+    pub fn fused_decode_qkv_bias_rope_attention(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        hidden_size: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        let mut case = Self::fused_decode_qkv_rope_attention(
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            hidden_size,
+            num_steps,
+            seed,
+        );
+        let mut rng = fastrand::Rng::with_seed(seed ^ 0x5157_454e_4249_4153);
+        let q_width = num_heads * head_dim;
+        let kv_width = num_kv_heads * head_dim;
+        let q_bias = (0..q_width)
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect::<Vec<_>>();
+        let k_bias = (0..kv_width)
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect::<Vec<_>>();
+        let v_bias = (0..kv_width)
+            .map(|_| (rng.f32() - 0.5) * 0.5)
+            .collect::<Vec<_>>();
+        case.weight_bytes.extend(f32_slice_to_bytes(&q_bias));
+        case.weight_bytes.extend(f32_slice_to_bytes(&k_bias));
+        case.weight_bytes.extend(f32_slice_to_bytes(&v_bias));
+
+        let projection_ops = case.module.nodes[..3]
+            .iter()
+            .map(|node| node.op.clone())
+            .collect::<Vec<_>>();
+        let rope_ops = case.module.nodes[3..5]
+            .iter()
+            .map(|node| node.op.clone())
+            .collect::<Vec<_>>();
+        let attention_op = case.module.nodes[5].op.clone();
+        let projection = |id, output, op| Node {
+            id: NodeId(id),
+            op,
+            inputs: vec![TensorId(7)],
+            outputs: vec![TensorId(output)],
+        };
+        let bias = |id, input, output, dim, name: &str| Node {
+            id: NodeId(id),
+            op: Op::BiasAdd(BiasAdd {
+                dim: dim as u32,
+                bias_name: name.into(),
+            }),
+            inputs: vec![TensorId(input)],
+            outputs: vec![TensorId(output)],
+        };
+        case.module.nodes = vec![
+            projection(0, 1, projection_ops[0].clone()),
+            bias(1, 1, 8, q_width, "BQ"),
+            projection(2, 2, projection_ops[1].clone()),
+            bias(3, 2, 9, kv_width, "BK"),
+            projection(4, 3, projection_ops[2].clone()),
+            bias(5, 3, 10, kv_width, "BV"),
+            Node {
+                id: NodeId(6),
+                op: rope_ops[0].clone(),
+                inputs: vec![TensorId(8)],
+                outputs: vec![TensorId(4)],
+            },
+            Node {
+                id: NodeId(7),
+                op: rope_ops[1].clone(),
+                inputs: vec![TensorId(9)],
+                outputs: vec![TensorId(5)],
+            },
+            Node {
+                id: NodeId(8),
+                op: attention_op,
+                inputs: vec![TensorId(4), TensorId(5), TensorId(10)],
+                outputs: vec![TensorId(6)],
+            },
+        ];
+        case.name = format!(
+            "fused-decode-qkv-bias-rope-attention-{num_heads}h{num_kv_heads}kvh{head_dim}d-hidden{hidden_size}-steps{num_steps}-seed{seed}"
+        );
+        case.op_kind = FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION.into();
+        case
+    }
+
     /// Gemma 2-style decode boundary with production-width 256-element heads
     /// and the checkpoint's attention-logit tanh softcap. Q/K projections are
     /// deliberately amplified so the cap is numerically discriminating in a
@@ -2601,6 +2697,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedQkvBiasBf16W"
             | "FusedRopeAttention"
             | FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
             | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
@@ -2621,6 +2718,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
             | FUSED_DECODE_QKV_ROPE_ATTENTION
+            | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
             | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
@@ -2722,10 +2820,18 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         let hidden_size = case.shape[3] as usize;
         let q_values = num_heads * head_dim * hidden_size;
         let kv_values = num_kv_heads * head_dim * hidden_size;
+        let q_width = num_heads * head_dim;
+        let kv_width = num_kv_heads * head_dim;
+        let bias_values = if is_bias_decode_case(&case.op_kind) {
+            q_width + 2 * kv_width
+        } else {
+            0
+        };
         anyhow::ensure!(
             packed_weights.len()
                 == q_values
                     + 2 * kv_values
+                    + bias_values
                     + if is_qk_norm_decode_case(&case.op_kind) {
                         2 * head_dim
                     } else {
@@ -2745,6 +2851,21 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             "WV".into(),
             packed_weights[q_values + kv_values..projection_end].to_vec(),
         );
+        if is_bias_decode_case(&case.op_kind) {
+            case_weights.insert(
+                "BQ".into(),
+                packed_weights[projection_end..projection_end + q_width].to_vec(),
+            );
+            case_weights.insert(
+                "BK".into(),
+                packed_weights[projection_end + q_width..projection_end + q_width + kv_width]
+                    .to_vec(),
+            );
+            case_weights.insert(
+                "BV".into(),
+                packed_weights[projection_end + q_width + kv_width..].to_vec(),
+            );
+        }
         if is_qk_norm_decode_case(&case.op_kind) {
             case_weights.insert(
                 "QNorm".into(),
@@ -2837,6 +2958,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 "FusedQkvBf16W"
                     | "FusedQkvBiasBf16W"
                     | FUSED_DECODE_QKV_ROPE_ATTENTION
+                    | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
                     | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                     | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                     | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
@@ -2895,6 +3017,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     let smid_out = match case.op_kind.as_str() {
         "MatMulBf16W" | "MatMulBf16AB" => engine.run_module(&inputs)?,
         FUSED_DECODE_QKV_ROPE_ATTENTION
+        | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
         | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION => {
@@ -3037,6 +3160,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             "FusedQkvBf16W"
                 | "FusedQkvBiasBf16W"
                 | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
@@ -3051,7 +3175,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     if strict
         && matches!(
             case.op_kind.as_str(),
-            "FusedMatmulBiasBf16AB" | "FusedMatmulBiasBf16W" | "FusedQkvBiasBf16W"
+            "FusedMatmulBiasBf16AB"
+                | "FusedMatmulBiasBf16W"
+                | "FusedQkvBiasBf16W"
+                | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
         )
     {
         anyhow::ensure!(
@@ -3137,6 +3264,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             "Attention"
                 | "FusedRopeAttention"
                 | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
@@ -3156,6 +3284,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.op_kind.as_str(),
             "FusedRopeAttention"
                 | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
                 | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
@@ -3404,6 +3533,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             output
         }
         FUSED_DECODE_QKV_ROPE_ATTENTION
+        | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
         | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
         | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION => {
@@ -3420,6 +3550,13 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             let q_weight = &packed_weights[..q_values];
             let k_weight = &packed_weights[q_values..q_values + kv_values];
             let v_weight = &packed_weights[q_values + kv_values..projection_end];
+            let projection_biases = is_bias_decode_case(&case.op_kind).then(|| {
+                (
+                    &packed_weights[projection_end..projection_end + q_width],
+                    &packed_weights[projection_end + q_width..projection_end + q_width + kv_width],
+                    &packed_weights[projection_end + q_width + kv_width..],
+                )
+            });
             let qk_gammas = is_qk_norm_decode_case(&case.op_kind).then(|| {
                 (
                     &packed_weights[projection_end..projection_end + head_dim],
@@ -3465,13 +3602,24 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     kv_width,
                     hidden_size,
                 );
-                let v = reference::matmul_xwt_bf16w_f32(
+                let mut v = reference::matmul_xwt_bf16w_f32(
                     &step_input,
                     v_weight,
                     1,
                     kv_width,
                     hidden_size,
                 );
+                if let Some((q_bias, k_bias, v_bias)) = projection_biases {
+                    for (value, bias) in q.iter_mut().zip(q_bias) {
+                        *value += bias;
+                    }
+                    for (value, bias) in k.iter_mut().zip(k_bias) {
+                        *value += bias;
+                    }
+                    for (value, bias) in v.iter_mut().zip(v_bias) {
+                        *value += bias;
+                    }
+                }
                 if let Some((q_gamma, k_gamma)) = qk_gammas {
                     q = reference::rms_norm_f32_with_epsilon(&q, head_dim, Some(q_gamma), 1e-6);
                     k = reference::rms_norm_f32_with_epsilon(&k, head_dim, Some(k_gamma), 1e-6);
@@ -3670,6 +3818,17 @@ mod tests {
         std::fs::write(&path, artifacts.cu_source).unwrap();
         println!("{}", path.display());
 
+        let qwen2_case =
+            KernelCase::fused_decode_qkv_bias_rope_attention(28, 4, 128, 1024, 4, 0x5A1C);
+        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+            &qwen2_case.module,
+            &smid_codegen_cuda::emitter::WeightMap::new(),
+            "sm_90",
+        );
+        let path = output_dir.join("decode-megakernel-qwen2-bias.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
+
         let gemma2_case =
             KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 0x5A1B);
         let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
@@ -3863,6 +4022,7 @@ mod tests {
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_bias_rope_attention(8, 2, 128, 1024, 4, 72),
             KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 71),
             KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
@@ -3871,9 +4031,9 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 11);
+        assert_eq!(report.total, 12);
         assert_eq!(
-            report.passed, 11,
+            report.passed, 12,
             "attention failures: {:?}",
             report.reproducers
         );
@@ -3903,6 +4063,31 @@ mod tests {
         assert!(
             max_delta > 1e-3,
             "softcap stress case must change output, max delta was {max_delta}"
+        );
+    }
+
+    #[test]
+    fn qwen2_bias_decode_case_is_numerically_discriminating() {
+        let biased = KernelCase::fused_decode_qkv_bias_rope_attention(8, 2, 128, 1024, 4, 72);
+        let (biased_output, _, biased_compare) = run_one_case(&biased).unwrap();
+        assert!(biased_compare.passed);
+
+        let mut unbiased = biased.clone();
+        let q_values = 8 * 128 * 1024;
+        let kv_values = 2 * 128 * 1024;
+        let mut packed = bytes_to_f32_vec(&unbiased.weight_bytes);
+        packed[q_values + 2 * kv_values..].fill(0.0);
+        unbiased.weight_bytes = f32_slice_to_bytes(&packed);
+        let (unbiased_output, _, unbiased_compare) = run_one_case(&unbiased).unwrap();
+        assert!(unbiased_compare.passed);
+        let max_delta = biased_output
+            .iter()
+            .zip(&unbiased_output)
+            .map(|(biased, unbiased)| (biased - unbiased).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1e-3,
+            "Qwen projection biases must change output, max delta was {max_delta}"
         );
     }
 
@@ -3978,6 +4163,7 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_bias_rope_attention(8, 2, 128, 1024, 4, 72),
             KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 71),
             KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
@@ -3998,8 +4184,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 40);
-        assert_eq!(report.passed, 40);
+        assert_eq!(report.total, 41);
+        assert_eq!(report.passed, 41);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }
