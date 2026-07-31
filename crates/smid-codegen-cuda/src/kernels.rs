@@ -1808,6 +1808,57 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             )
         })
         .collect::<String>();
+    let projection_accumulate_pair = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
+        .map(|slot| {
+            projection_slot(
+                slot,
+                format!(
+                    "                if (projection_col_{slot} < projection_cols) {{
+                    const __nv_bfloat162 packed_weight_{slot} =
+                        *reinterpret_cast<const __nv_bfloat162*>(
+                            &projection_weight_{slot}[
+                                projection_weight_col_{slot} * hidden_size + weight_k]);
+                    projection_acc_{slot} = fmaf(
+                        activation_0,
+                        __bfloat162float(packed_weight_{slot}.x),
+                        projection_acc_{slot});
+                    projection_acc_{slot} = fmaf(
+                        activation_1,
+                        __bfloat162float(packed_weight_{slot}.y),
+                        projection_acc_{slot});
+                }}
+"
+                ),
+            )
+        })
+        .collect::<String>();
+    let projection_k_loop = if _q.k % 2 == 0 {
+        format!(
+            "            // Major decoder widths are pair-aligned. Each lane loads one
+            // packed BF16 pair per output row, halving weight-load and loop
+            // instructions while retaining F32 activation/accumulation.
+            for (uint32_t local_pair = projection_lane;
+                 local_pair < tile_n / 2u;
+                 local_pair += projection_warp_width) {{
+                uint32_t local_k = local_pair * 2u;
+                uint32_t weight_k = tile_k + local_k;
+                float activation_0 = activation_tile[local_k];
+                float activation_1 = activation_tile[local_k + 1u];
+{projection_accumulate_pair}\
+            }}
+"
+        )
+    } else {
+        format!(
+            "            for (uint32_t local_k = projection_lane; local_k < tile_n;
+                 local_k += projection_warp_width) {{
+                uint32_t weight_k = tile_k + local_k;
+                float activation = activation_tile[local_k];
+{projection_accumulate}\
+            }}
+"
+        )
+    };
     let projection_shuffle = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
         .map(|slot| {
             projection_slot(
@@ -1959,12 +2010,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             __syncthreads();
             uint32_t tile_n = hidden_size - tile_k;
             if (tile_n > {K_TILE}u) tile_n = {K_TILE}u;
-            for (uint32_t local_k = projection_lane; local_k < tile_n;
-                 local_k += projection_warp_width) {{
-                uint32_t weight_k = tile_k + local_k;
-                float activation = activation_tile[local_k];
-{projection_accumulate}
-            }}
+{projection_k_loop}\
             __syncthreads();
         }}
 
@@ -2081,7 +2127,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         norm_shared = norm_shared,
         norm_body = norm_body,
         projection_init = projection_init,
-        projection_accumulate = projection_accumulate,
+        projection_k_loop = projection_k_loop,
         projection_shuffle = projection_shuffle,
         projection_reduce = projection_reduce,
         projection_store = projection_store,
@@ -2865,7 +2911,10 @@ mod tests {
         assert!(kernel.contains("K_norm_gamma[dim]"));
         assert!(kernel.contains("rsqrtf(q_total / (float)head_dim + 1e-6f)"));
         assert!(kernel.contains("Ada uses four output rows per warp"));
-        assert!(kernel.contains("local_k = projection_lane"));
+        assert!(kernel.contains("local_pair = projection_lane"));
+        assert!(kernel.contains("const __nv_bfloat162 packed_weight_0"));
+        assert!(kernel.contains("__bfloat162float(packed_weight_0.x)"));
+        assert!(kernel.contains("__bfloat162float(packed_weight_0.y)"));
         assert!(kernel.contains("projection_acc_1"));
         assert!(kernel.contains("projection_acc_3"));
         assert!(kernel.contains("#if __CUDA_ARCH__ >= 900"));
@@ -2905,6 +2954,21 @@ mod tests {
         assert_eq!(kernel.matches("expf(").count(), 2);
         assert!(!kernel.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(!kernel.contains("float q_acc"));
+
+        let mut odd_projection = projection.clone();
+        odd_projection.k = 63;
+        let odd_kernel = emit_decode_qkv_rope_attention_kernel(
+            &odd_projection,
+            &odd_projection,
+            &odd_projection,
+            &rope,
+            &attention,
+            false,
+            None,
+            "smid_fused_odd_hidden",
+        );
+        assert!(odd_kernel.contains("local_k = projection_lane"));
+        assert!(!odd_kernel.contains("__nv_bfloat162 packed_weight_0"));
 
         let mut softcap_attention = attention.clone();
         softcap_attention.score_softcap = 30.0;

@@ -51,7 +51,8 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
 - Promote a fusion by measured end-to-end improvement, not launch count alone.
   The full decode megakernel removes the repeated current-K rotation and all
   Q/K/V intermediates and uses architecture-tiered coalesced projection rows
-  per warp (four on Ada, two on Hopper),
+  per warp (four on Ada, two on Hopper) with packed BF16 pair loads on aligned
+  decoder widths,
   plus one block-shared half-head RoPE table so every frequency and sine/cosine
   pair is evaluated once across all Q heads and rotates Q/K in place,
   cooperative score reductions for warp-aligned heads, and one online-softmax

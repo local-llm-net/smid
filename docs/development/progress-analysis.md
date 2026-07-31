@@ -202,7 +202,9 @@ correctly, **verified against live code** (not just docs):
   Ada uses four rows per projection warp to halve projection rounds while its
   occupancy remains shared-memory limited, whereas Hopper retains two rows to
   preserve its lower register tier. K/V rows are still projected exactly once
-  per owning GQA block.
+  per owning GQA block. Pair-aligned decoder widths use one packed BF16 weight
+  load for each two adjacent K values while keeping activations and
+  accumulation in F32; odd widths retain the scalar load loop.
   RoPE frequencies and sine/cosine pairs are likewise invariant across the Q
   heads in a KV-owned block: one half-head on `q_local == 0` now computes each
   pair once, stages it in shared memory, and lets both halves of

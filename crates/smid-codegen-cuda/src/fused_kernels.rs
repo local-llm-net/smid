@@ -1571,7 +1571,8 @@ mod tests {
         assert!(source.contains("if (q_local == 0u)"));
         assert!(source.contains("projection_weight_0 = K_weight"));
         assert!(source.contains("projection_weight_0 = V_weight"));
-        assert!(source.contains("local_k = projection_lane"));
+        assert!(source.contains("local_pair = projection_lane"));
+        assert!(source.contains("const __nv_bfloat162 packed_weight_0"));
         assert!(source.contains("projection_acc_1"));
         assert!(source.contains("projection_acc_3"));
         assert!(source.contains("__shfl_down_sync"));
