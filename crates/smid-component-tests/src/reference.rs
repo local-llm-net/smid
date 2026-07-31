@@ -243,6 +243,15 @@ pub struct RefKvLayer {
     pub step_count: u32,
 }
 
+/// Score policy for the attention reference.
+#[derive(Debug, Clone, Copy)]
+pub struct RefAttentionPolicy {
+    /// Multiplicative scale applied to each Q/K dot product.
+    pub score_scale: f32,
+    /// Symmetric tanh cap applied after score scaling; zero disables it.
+    pub score_softcap: f32,
+}
+
 /// Single-step attention with KV cache. Mirrors
 /// `Engine::run_attention_with_cache` (engine.rs:1896): append `k_now`
 /// / `v_now` to the layer, then for each Q head compute
@@ -258,12 +267,38 @@ pub fn attention_step(
     v_now: &[f32],
     layer: &mut RefKvLayer,
 ) -> Vec<f32> {
+    attention_step_with_policy(
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        q_now,
+        k_now,
+        v_now,
+        layer,
+        RefAttentionPolicy {
+            score_scale: 1.0 / (head_dim as f32).sqrt(),
+            score_softcap: 0.0,
+        },
+    )
+}
+
+/// Single-step attention with an explicit checkpoint-defined score policy.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_step_with_policy(
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    q_now: &[f32],
+    k_now: &[f32],
+    v_now: &[f32],
+    layer: &mut RefKvLayer,
+    policy: RefAttentionPolicy,
+) -> Vec<f32> {
     layer.k.extend_from_slice(k_now);
     layer.v.extend_from_slice(v_now);
     layer.step_count += 1;
     let seq_len = layer.step_count as usize;
     let kv_per_step = num_kv_heads * head_dim;
-    let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
     let group = num_heads / num_kv_heads.max(1);
     let mut out = vec![0.0f32; num_heads * head_dim];
     for h in 0..num_heads {
@@ -276,7 +311,11 @@ pub fn attention_step(
             for d in 0..head_dim {
                 dot += q_now[q_off + d] * layer.k[k_off + d];
             }
-            scores.push(dot * inv_sqrt_d);
+            let mut score = dot * policy.score_scale;
+            if policy.score_softcap > 0.0 {
+                score = policy.score_softcap * (score / policy.score_softcap).tanh();
+            }
+            scores.push(score);
         }
         let mut max_s = f32::NEG_INFINITY;
         for &s in &scores {

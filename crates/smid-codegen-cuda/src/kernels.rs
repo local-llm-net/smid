@@ -1648,49 +1648,64 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         String::new()
     };
     let cooperative_softcap = if a.score_softcap > 0.0 {
-        format!(
-            "score_partial = {0:e}f * tanhf(score_partial / {0:e}f);",
-            a.score_softcap
-        )
+        format!("score = {0:e}f * tanhf(score / {0:e}f);", a.score_softcap)
     } else {
         String::new()
     };
-    let (score_shared, score_body) = if a.head_dim >= 32 && a.head_dim % 32 == 0 {
+    let (score_shared, score_body, score_finalize) = if a.head_dim >= 32 && a.head_dim % 32 == 0 {
         (
             format!(
-                "    __shared__ float score_warp_sums[{}][{}];\n",
+                "    __shared__ float score_warp_sums[{}][{}][{}];\n",
                 a.num_heads / a.num_kv_heads,
+                CACHE_TILE,
                 a.head_dim / 32,
             ),
-            format!(
-                "            // Every head row reduces its score cooperatively. Warp-aligned
+            "            // Every head row reduces its score cooperatively. Warp-aligned
             // head dimensions keep each warp within one q_local row.
             uint32_t score_lane = dim & 31u;
             uint32_t score_warp = dim >> 5;
             float score_partial = q_rotated[q_base + dim] *
                 k_tile[tile_row * head_dim + dim];
-            for (int offset = 16; offset > 0; offset >>= 1) {{
+            for (int offset = 16; offset > 0; offset >>= 1) {
                 score_partial += __shfl_down_sync(
                     0xFFFFFFFFu, score_partial, offset);
-            }}
-            if (score_lane == 0u) {{
-                score_warp_sums[q_local][score_warp] = score_partial;
-            }}
-            __syncthreads();
-            if (score_warp == 0u) {{
-                score_partial = dim < {score_warps}u
-                    ? score_warp_sums[q_local][dim]
+            }
+            if (score_lane == 0u) {
+                score_warp_sums[q_local][tile_row][score_warp] = score_partial;
+            }
+"
+            .to_owned(),
+            format!(
+                "        // One warp per Q head finishes every score in the cache tile,
+        // then its first lane advances the exact sequential online-softmax
+        // state and stages coefficients for all value lanes.
+        uint32_t score_lane = dim & 31u;
+        uint32_t score_warp = dim >> 5;
+        if (score_warp == 0u) {{
+            for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {{
+                float score = score_lane < {score_warps}u
+                    ? score_warp_sums[q_local][tile_row][score_lane]
                     : 0.0f;
                 for (int offset = 16; offset > 0; offset >>= 1) {{
-                    score_partial += __shfl_down_sync(
-                        0xFFFFFFFFu, score_partial, offset);
+                    score += __shfl_down_sync(0xFFFFFFFFu, score, offset);
+                }}
+                if (score_lane == 0u) {{
+                    score *= {score_scale:e}f;
+                {softcap}
+                    float next_max = fmaxf(
+                        softmax_running_max[q_local], score);
+                    softmax_alpha[q_local][tile_row] = expf(
+                        softmax_running_max[q_local] - next_max);
+                    softmax_probability[q_local][tile_row] = expf(
+                        score - next_max);
+                    softmax_running_max[q_local] = next_max;
+                    softmax_denominator[q_local] =
+                        softmax_denominator[q_local] *
+                            softmax_alpha[q_local][tile_row] +
+                        softmax_probability[q_local][tile_row];
                 }}
             }}
-            if (dim == 0u) {{
-                score_partial *= {score_scale:e}f;
-                {softcap}
-                scores[q_local] = score_partial;
-            }}
+        }}
 ",
                 score_warps = a.head_dim / 32,
                 score_scale = a.score_scale,
@@ -1699,7 +1714,11 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         )
     } else {
         (
-            String::new(),
+            format!(
+                "    __shared__ float score_tile[{}][{}];\n",
+                a.num_heads / a.num_kv_heads,
+                CACHE_TILE,
+            ),
             format!(
                 "            // Unusual sub-warp or non-warp-aligned heads retain the
             // scalar score path rather than mixing dimensions across heads.
@@ -1713,12 +1732,30 @@ pub fn emit_decode_qkv_rope_attention_kernel(
                 }}
                 score *= {score_scale:e}f;
                 {softcap}
-                scores[q_local] = score;
+                score_tile[q_local][tile_row] = score;
             }}
 ",
                 score_scale = a.score_scale,
                 softcap = softcap,
             ),
+            "        if (dim == 0u) {
+            for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {
+                float score = score_tile[q_local][tile_row];
+                float next_max = fmaxf(
+                    softmax_running_max[q_local], score);
+                softmax_alpha[q_local][tile_row] = expf(
+                    softmax_running_max[q_local] - next_max);
+                softmax_probability[q_local][tile_row] = expf(
+                    score - next_max);
+                softmax_running_max[q_local] = next_max;
+                softmax_denominator[q_local] =
+                    softmax_denominator[q_local] *
+                        softmax_alpha[q_local][tile_row] +
+                    softmax_probability[q_local][tile_row];
+            }
+        }
+"
+            .to_owned(),
         )
     };
     let projection_init = (0..PROJECTION_OUTPUTS_PER_WARP)
@@ -1861,10 +1898,9 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     __shared__ float v_projected[{head_dim}];
     __shared__ float k_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float v_tile[{CACHE_TILE} * {head_dim}];
-    __shared__ float scores[{q_per_kv}];
     __shared__ float softmax_running_max[{q_per_kv}];
-    __shared__ float softmax_alpha[{q_per_kv}];
-    __shared__ float softmax_probability[{q_per_kv}];
+    __shared__ float softmax_alpha[{q_per_kv}][{CACHE_TILE}];
+    __shared__ float softmax_probability[{q_per_kv}][{CACHE_TILE}];
     __shared__ float softmax_denominator[{q_per_kv}];
 {score_shared}\
 {norm_shared}
@@ -1961,28 +1997,20 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 
         for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {{
 {score_body}
-            __syncthreads();
-            // Online-softmax state is scalar per Q head. One lane evaluates
-            // the exponentials and broadcasts the rescaling coefficients;
-            // every dimension lane retains only its independent V accumulator.
-            if (dim == 0u) {{
-                float next_max = fmaxf(
-                    softmax_running_max[q_local], scores[q_local]);
-                softmax_alpha[q_local] = expf(
-                    softmax_running_max[q_local] - next_max);
-                softmax_probability[q_local] = expf(
-                    scores[q_local] - next_max);
-                softmax_running_max[q_local] = next_max;
-                softmax_denominator[q_local] =
-                    softmax_denominator[q_local] * softmax_alpha[q_local] +
-                    softmax_probability[q_local];
-            }}
-            __syncthreads();
-            accumulator =
-                accumulator * softmax_alpha[q_local] +
-                softmax_probability[q_local] * v_tile[tile_row * head_dim + dim];
-            __syncthreads();
         }}
+        __syncthreads();
+{score_finalize}
+        __syncthreads();
+        // Coefficients retain the token order of the scalar online-softmax
+        // recurrence, while every value lane consumes the complete tile.
+        for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {{
+            accumulator =
+                accumulator * softmax_alpha[q_local][tile_row] +
+                softmax_probability[q_local][tile_row] *
+                    v_tile[tile_row * head_dim + dim];
+        }}
+        // Protect the shared K/V tile until every value lane has consumed it.
+        __syncthreads();
     }}
     float denominator = softmax_denominator[q_local];
     out[q_col] = denominator > 0.0f ? accumulator / denominator : 0.0f;
@@ -2002,6 +2030,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         window_size = a.window_size,
         score_shared = score_shared,
         score_body = score_body,
+        score_finalize = score_finalize,
         norm_shared = norm_shared,
         norm_body = norm_body,
         projection_init = projection_init,
@@ -2792,13 +2821,27 @@ mod tests {
         assert!(kernel.contains("Two output rows per warp"));
         assert!(kernel.contains("local_k = projection_lane"));
         assert!(kernel.contains("projection_acc_1"));
-        assert!(kernel.contains("score_warp_sums[2][1]"));
-        assert!(kernel.contains("score_warp_sums[q_local][score_warp]"));
+        assert!(kernel.contains("score_warp_sums[2][16][1]"));
+        assert!(kernel.contains("score_warp_sums[q_local][tile_row][score_warp]"));
         assert!(kernel.contains("score_warp == 0u"));
-        assert!(kernel.contains("softmax_alpha[q_local] = expf("));
-        assert!(kernel.contains("softmax_probability[q_local] = expf("));
-        assert!(kernel.contains("softmax_denominator[q_local] * softmax_alpha[q_local]"));
+        assert!(kernel.contains("softmax_alpha[q_local][tile_row] = expf("));
+        assert!(kernel.contains("softmax_probability[q_local][tile_row] = expf("));
+        assert!(kernel.contains("softmax_alpha[q_local][tile_row] +"));
         assert!(kernel.contains("softmax_running_max[q_local] = next_max"));
+        assert!(kernel.contains("stages coefficients for all value lanes"));
+        assert!(kernel.contains("every value lane consumes the complete tile"));
+        let cache_loop = kernel
+            .split("for (uint32_t tile_start = first;")
+            .nth(1)
+            .unwrap()
+            .split("float denominator =")
+            .next()
+            .unwrap();
+        assert_eq!(
+            cache_loop.matches("__syncthreads()").count(),
+            4,
+            "one cache tile needs only load, score, coefficient, and reuse barriers"
+        );
         assert!(!kernel.contains("float running_max = -INFINITY"));
         assert_eq!(kernel.matches("expf(").count(), 2);
         assert!(!kernel.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
@@ -2816,7 +2859,7 @@ mod tests {
             Some((&norm, &norm)),
             "smid_fused_softcap",
         );
-        assert!(softcap_kernel.contains("score_partial = 3e1f * tanhf(score_partial / 3e1f);"));
+        assert!(softcap_kernel.contains("score = 3e1f * tanhf(score / 3e1f);"));
 
         let mut linear_rope = rope.clone();
         linear_rope.scaling = RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor: 8.0 });
@@ -2865,6 +2908,91 @@ mod tests {
         assert!(kernel.contains("K_bias[projection_kv_col_0]"));
         assert!(kernel.contains("V_bias[projection_kv_col_0]"));
         assert!(kernel.contains("projection_warp_width"));
+
+        let mut unusual_rope = llama3_rope;
+        unusual_rope.head_dim = 20;
+        unusual_rope.scaling = RopeScaling::None;
+        let mut unusual_attention = attention;
+        unusual_attention.head_dim = 20;
+        unusual_attention.score_scale = 20.0f32.sqrt().recip();
+        let scalar_kernel = emit_decode_qkv_rope_attention_kernel(
+            &projection,
+            &projection,
+            &projection,
+            &unusual_rope,
+            &unusual_attention,
+            false,
+            None,
+            "smid_fused_unusual_head",
+        );
+        assert!(scalar_kernel.contains("score_tile[2][16]"));
+        assert!(!scalar_kernel.contains("score_warp_sums"));
+        assert!(scalar_kernel.contains("score_tile[q_local][tile_row] = score"));
+    }
+
+    #[test]
+    fn tiled_online_softmax_coefficients_preserve_scalar_recurrence_bits() {
+        let scores = [
+            -2.0f32, 0.25, -0.5, 3.0, 2.75, -8.0, 1.0, 1.0, -1.5, 4.0, 0.0, 0.75, -3.5, 2.0, 5.0,
+            -0.25, 4.5, -6.0, 1.25, 3.25, 0.5, -2.25, 2.5, 1.75, -4.0, 3.5, -1.0, 0.125, 2.125,
+            -7.0, 4.25,
+        ];
+        let values = scores
+            .iter()
+            .enumerate()
+            .map(|(index, score)| {
+                [
+                    *score * 0.5 + index as f32 * 0.01,
+                    -*score * 0.25 + index as f32 * 0.02,
+                    (index as f32 - 7.0) * 0.125,
+                ]
+            })
+            .collect::<Vec<_>>();
+
+        let mut scalar_max = f32::NEG_INFINITY;
+        let mut scalar_denominator = 0.0f32;
+        let mut scalar_accumulator = [0.0f32; 3];
+        for (&score, value) in scores.iter().zip(&values) {
+            let next_max = scalar_max.max(score);
+            let alpha = (scalar_max - next_max).exp();
+            let probability = (score - next_max).exp();
+            scalar_max = next_max;
+            scalar_denominator = scalar_denominator * alpha + probability;
+            for dim in 0..3 {
+                scalar_accumulator[dim] =
+                    scalar_accumulator[dim] * alpha + probability * value[dim];
+            }
+        }
+
+        let mut tiled_max = f32::NEG_INFINITY;
+        let mut tiled_denominator = 0.0f32;
+        let mut tiled_accumulator = [0.0f32; 3];
+        for (score_tile, value_tile) in scores.chunks(16).zip(values.chunks(16)) {
+            let mut alphas = Vec::with_capacity(score_tile.len());
+            let mut probabilities = Vec::with_capacity(score_tile.len());
+            for &score in score_tile {
+                let next_max = tiled_max.max(score);
+                let alpha = (tiled_max - next_max).exp();
+                let probability = (score - next_max).exp();
+                tiled_max = next_max;
+                tiled_denominator = tiled_denominator * alpha + probability;
+                alphas.push(alpha);
+                probabilities.push(probability);
+            }
+            for ((&alpha, &probability), value) in alphas.iter().zip(&probabilities).zip(value_tile)
+            {
+                for dim in 0..3 {
+                    tiled_accumulator[dim] =
+                        tiled_accumulator[dim] * alpha + probability * value[dim];
+                }
+            }
+        }
+
+        assert_eq!(tiled_max.to_bits(), scalar_max.to_bits());
+        assert_eq!(tiled_denominator.to_bits(), scalar_denominator.to_bits());
+        for (tiled, scalar) in tiled_accumulator.iter().zip(scalar_accumulator) {
+            assert_eq!(tiled.to_bits(), scalar.to_bits());
+        }
     }
 
     #[test]

@@ -1373,6 +1373,46 @@ impl KernelCase {
         }
     }
 
+    /// Gemma 2-style decode boundary with production-width 256-element heads
+    /// and the checkpoint's attention-logit tanh softcap. Q/K projections are
+    /// deliberately amplified so the cap is numerically discriminating in a
+    /// short L1 history instead of being an effectively identity transform.
+    pub fn fused_decode_qkv_gemma2_softcap_attention(
+        num_heads: usize,
+        num_kv_heads: usize,
+        hidden_size: usize,
+        num_steps: u32,
+        seed: u64,
+    ) -> Self {
+        const HEAD_DIM: usize = 256;
+        const QK_STRESS_SCALE: f32 = 64.0;
+        const SCORE_SOFTCAP: f32 = 50.0;
+
+        let mut case = Self::fused_decode_qkv_rope_attention(
+            num_heads,
+            num_kv_heads,
+            HEAD_DIM,
+            hidden_size,
+            num_steps,
+            seed,
+        );
+        let qk_values = (num_heads + num_kv_heads) * HEAD_DIM * hidden_size;
+        let mut weights = bytes_to_f32_vec(&case.weight_bytes);
+        for weight in &mut weights[..qk_values] {
+            *weight *= QK_STRESS_SCALE;
+        }
+        case.weight_bytes = f32_slice_to_bytes(&weights);
+        for node in &mut case.module.nodes {
+            if let Op::Attention(attention) = &mut node.op {
+                attention.score_softcap = SCORE_SOFTCAP;
+            }
+        }
+        case.name = format!(
+            "fused-decode-qkv-gemma2-softcap-attention-{num_heads}h{num_kv_heads}kvh{HEAD_DIM}d-hidden{hidden_size}-cap{SCORE_SOFTCAP}-steps{num_steps}-seed{seed}"
+        );
+        case
+    }
+
     /// Llama 3 single-token decode boundary with the canonical 8×
     /// piecewise-wavelength RoPE schedule lowered to one static factor per
     /// split-half pair.
@@ -3386,6 +3426,17 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     &packed_weights[projection_end + head_dim..],
                 )
             });
+            let (score_scale, score_softcap) = case
+                .module
+                .nodes
+                .iter()
+                .find_map(|node| match &node.op {
+                    Op::Attention(attention) => {
+                        Some((attention.score_scale, attention.score_softcap))
+                    }
+                    _ => None,
+                })
+                .context("decode reference has no attention node")?;
             let (rope_theta, rope_scaling) = case
                 .module
                 .nodes
@@ -3447,7 +3498,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 };
                 let q = apply_rope(&q);
                 let k = apply_rope(&k);
-                last = reference::attention_step(
+                last = reference::attention_step_with_policy(
                     num_heads,
                     num_kv_heads,
                     head_dim,
@@ -3455,6 +3506,10 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                     &k,
                     &v,
                     &mut layer,
+                    reference::RefAttentionPolicy {
+                        score_scale,
+                        score_softcap,
+                    },
                 );
             }
             last
@@ -3612,6 +3667,17 @@ mod tests {
             "sm_90",
         );
         let path = output_dir.join("decode-megakernel-ab.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
+
+        let gemma2_case =
+            KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 0x5A1B);
+        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+            &gemma2_case.module,
+            &smid_codegen_cuda::emitter::WeightMap::new(),
+            "sm_90",
+        );
+        let path = output_dir.join("decode-megakernel-gemma2-softcap.cu");
         std::fs::write(&path, artifacts.cu_source).unwrap();
         println!("{}", path.display());
 
@@ -3797,6 +3863,7 @@ mod tests {
             KernelCase::attention_gqa(4, 2, 8, 20, 63),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 71),
             KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 69),
@@ -3804,14 +3871,39 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 10);
+        assert_eq!(report.total, 11);
         assert_eq!(
-            report.passed, 10,
+            report.passed, 11,
             "attention failures: {:?}",
             report.reproducers
         );
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
+    }
+
+    #[test]
+    fn gemma2_softcap_case_is_numerically_discriminating() {
+        let capped = KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 71);
+        let (capped_output, _, capped_compare) = run_one_case(&capped).unwrap();
+        assert!(capped_compare.passed);
+
+        let mut uncapped = capped.clone();
+        for node in &mut uncapped.module.nodes {
+            if let Op::Attention(attention) = &mut node.op {
+                attention.score_softcap = 0.0;
+            }
+        }
+        let (uncapped_output, _, uncapped_compare) = run_one_case(&uncapped).unwrap();
+        assert!(uncapped_compare.passed);
+        let max_delta = capped_output
+            .iter()
+            .zip(&uncapped_output)
+            .map(|(capped, uncapped)| (capped - uncapped).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1e-3,
+            "softcap stress case must change output, max delta was {max_delta}"
+        );
     }
 
     #[test]
@@ -3886,6 +3978,7 @@ mod tests {
             KernelCase::attention_ragged_prefill_gqa(&[2, 4, 3], 4, 2, 8, 65),
             KernelCase::fused_rope_attention_gqa(4, 2, 8, 4, 66),
             KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 67),
+            KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 71),
             KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 69),
@@ -3905,8 +3998,8 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 39);
-        assert_eq!(report.passed, 39);
+        assert_eq!(report.total, 40);
+        assert_eq!(report.passed, 40);
         assert_eq!(report.failed, 0);
         assert!(report.diff_report.mismatches.is_empty());
     }

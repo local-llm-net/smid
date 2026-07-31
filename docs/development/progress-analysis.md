@@ -206,7 +206,12 @@ correctly, **verified against live code** (not just docs):
   scalar reducer. One lane per Q head owns the online-softmax max, denominator,
   and exponential evaluations, then broadcasts its alpha/probability pair to
   the independent value-accumulation lanes instead of repeating identical SFU
-  work across the head dimension.
+  work across the head dimension. The cache loop now stages all 16 independent
+  score reductions, advances the same token-ordered softmax recurrence once,
+  and lets every value lane consume the coefficient tile afterward. This
+  replaces 65 block barriers for a full cache tile (one load plus four per
+  token) with four phase barriers while retaining bit-identical recurrence
+  order.
   It replaces the two established QKV and RoPE-attention launches with one and
   removes their intermediate Q/K/V traffic. `SMID_FUSED_DECODE_MEGAKERNEL=1`
   remains experimental because one block per KV head reduces available

@@ -10,10 +10,11 @@ strict telemetry are green.
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
 1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the
-   complete kernel matrix, currently 42 cases, with strict CUDA dispatch. The
+   complete kernel matrix, currently 43 cases, with strict CUDA dispatch. The
    new discriminating cases cover biased/unbiased QKV fusion, attention-owned
    K/V persistence, deterministic cross-warp ArgMax ties/non-finite fallbacks,
-   and standard RoPE folded into attention over multiple cache steps. The
+   Gemma 2 score soft-capping, and standard RoPE folded into attention over
+   multiple cache steps. The
    newest four-step Qwen 3 case uses 16 Q heads, 8 KV heads, head dimension
    128, hidden size 1024, and learned per-head Q/K RMSNorm gamma vectors. It
    crosses the full BF16 QKV→Q/K RMSNorm→RoPE→attention boundary with every
@@ -51,9 +52,12 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   The full decode megakernel removes the repeated current-K rotation and all
   Q/K/V intermediates and uses two coalesced output rows per projection warp,
   cooperative score reductions for warp-aligned heads, and one online-softmax
-  scalar owner per Q head. One block per KV head and architecture-specific
-  register tiers may still reduce occupancy; the A/B result decides whether it
-  remains enabled per model/SKU.
+  scalar owner per Q head. It stages all 16 score reductions and the matching
+  sequential softmax coefficients before value accumulation, reducing a full
+  cache tile from 65 block barriers to four. One block per KV head,
+  architecture-specific register tiers, and the added shared-memory staging
+  may still reduce occupancy; the A/B result decides whether it remains
+  enabled per model/SKU.
 - Promote the wider exact prefill tile only when every measured projection
   class clears the per-SKU threshold. Use the minimum per-shape paired median
   and maximum per-shape relative MAD; do not hide one regression in a

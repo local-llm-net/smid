@@ -1576,10 +1576,12 @@ mod tests {
         assert!(source.contains("__shfl_down_sync"));
         assert!(source.contains("score_warp_sums"));
         assert!(source.contains("score_warp == 0u"));
-        assert!(source.contains("softmax_alpha[q_local] = expf("));
-        assert!(source.contains("softmax_probability[q_local] = expf("));
-        assert!(source.contains("softmax_denominator[q_local] * softmax_alpha[q_local]"));
+        assert!(source.contains("softmax_alpha[q_local][tile_row] = expf("));
+        assert!(source.contains("softmax_probability[q_local][tile_row] = expf("));
+        assert!(source.contains("softmax_alpha[q_local][tile_row] +"));
         assert!(source.contains("softmax_running_max[q_local] = next_max"));
+        assert!(source.contains("stages coefficients for all value lanes"));
+        assert!(source.contains("every value lane consumes the complete tile"));
         assert!(!source.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
         assert!(
