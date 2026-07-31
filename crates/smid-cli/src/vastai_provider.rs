@@ -315,6 +315,16 @@ pub fn sku_to_vastai(sku: &str) -> SkuMapping {
             min_cuda: cuda_min,
             min_inet_down: inet_min,
         },
+        // Ada Lovelace inference SKU. Keep this explicit rather than relying
+        // on the raw-name fallback: the fallback derives its market-rate cap
+        // from the per-job spend guard, which has different units and made
+        // cheap L1/L2 campaigns filter every currently available L4 offer.
+        "l4-24gb" => SkuMapping {
+            gpu_name: Some("L4"),
+            bid_ceiling_dph: Some(0.75),
+            min_cuda: cuda_min,
+            min_inet_down: inet_min,
+        },
         // Unknown SKU: pass through as a raw vast.ai gpu_name filter.
         other => {
             let leaked: &'static str = Box::leak(other.to_string().into_boxed_str());
@@ -555,6 +565,18 @@ mod sku_tests {
         let sxm80 = sku_to_vastai("a100-sxm-80gb").bid_ceiling_dph.unwrap();
         let sxm40 = sku_to_vastai("a100-sxm-40gb").bid_ceiling_dph.unwrap();
         assert!(sxm80 > sxm40, "80GB should cost more than 40GB");
+    }
+
+    #[test]
+    fn l4_maps_to_marketplace_name_and_its_own_rate_ceiling() {
+        let mapping = sku_to_vastai("l4-24gb");
+        assert_eq!(mapping.gpu_name, Some("L4"));
+        assert_eq!(mapping.bid_ceiling_dph, Some(0.75));
+        assert_eq!(
+            effective_market_ceiling(mapping, 0.20, 0.30, false),
+            0.75,
+            "a dollar-per-job guard must not become a dollar-per-hour filter"
+        );
     }
 
     #[test]

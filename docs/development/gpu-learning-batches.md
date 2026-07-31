@@ -9,7 +9,7 @@ strict telemetry are green.
 
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
-1. **Cross-SKU L1 correctness** on H100 and L4. Run the complete kernel matrix,
+1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the complete kernel matrix,
    currently 38 cases, with strict CUDA dispatch. The new discriminating cases
    cover biased/unbiased QKV fusion, attention-owned K/V persistence, and
    standard RoPE folded into attention over multiple cache steps. The newest
