@@ -27,9 +27,9 @@ Layers run cheapest first; failure short-circuits the more expensive layers abov
 | Layer | Question it answers | Budget (USD) | Wall (s) | Runs when |
 |---|---|---|---|---|
 | **L0 smoke** | Connect, compile a 2-layer module, run one forward, exit 0. | 0.02 | 60 | every push |
-| **L1 per-kernel** | Each emitted kernel matches CPU reference across random shapes/dtypes. | 0.20 | 600 | every change touching codegen |
-| **L2 fingerprint** | Node-by-node logits match a reference run on a real model. | 0.75 | 1200 | nightly + kernel/engine changes |
-| **L3 end-to-end** | Full model produces the right tokens; MMLU drop stays under 0.1%. | 1.50 | 1800 | nightly + selection / runtime changes |
+| **L1 per-kernel** | Each emitted kernel matches CPU reference across random shapes/dtypes. | 0.75 | 600 | every change touching codegen |
+| **L2 fingerprint** | Node-by-node logits match a reference run on a real model. | 1.50 | 1200 | nightly + kernel/engine changes |
+| **L3 end-to-end** | Full model produces the right tokens; MMLU drop stays under 0.1%. | 3.00 | 1800 | nightly + selection / runtime changes |
 | **L4 benchmark** | Beats vLLM / TRT-LLM / SGLang at claimed quality on the workload matrix. | 10.0 | 7200 | release gates only |
 
 L0–L2 are the bulk of "is it broken?" iteration. L4 is the Phase 1 exit-criteria run; you should never start it without explicit operator approval.

@@ -1854,6 +1854,9 @@ async fn preflight_vast_campaign(
         };
         let query =
             vastai_provider::market_search_query(&request, market_ceiling_dph, volume_machine);
+        let effective_ceiling_dph = query
+            .max_dph
+            .expect("market search always carries a price ceiling");
         let response = client.search_offers(&query).await?;
         let offer = response
             .offers
@@ -1861,7 +1864,7 @@ async fn preflight_vast_campaign(
             .min_by(|left, right| left.dph_total.total_cmp(&right.dph_total))
             .with_context(|| {
                 format!(
-                    "no compatible {} offer for {gpu_sku} below ${market_ceiling_dph:.2}/hr",
+                    "no compatible {} offer for {gpu_sku} below ${effective_ceiling_dph:.2}/hr",
                     if on_demand { "on-demand" } else { "bid/spot" }
                 )
             })?;

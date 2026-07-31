@@ -31,9 +31,9 @@ impl TestLayer {
     pub fn budget_usd(self) -> f64 {
         match self {
             TestLayer::L0 => 0.02,
-            TestLayer::L1 => 0.20,
-            TestLayer::L2 => 0.75,
-            TestLayer::L3 => 1.50,
+            TestLayer::L1 => 0.75,
+            TestLayer::L2 => 1.50,
+            TestLayer::L3 => 3.00,
             TestLayer::L4 => 10.0,
         }
     }

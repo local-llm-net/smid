@@ -277,11 +277,11 @@ pub fn sku_to_vastai(sku: &str) -> SkuMapping {
             min_cuda: cuda_min,
             min_inet_down: inet_min,
         },
-        // Phase 1 headliner SKUs. Ceilings are 1.3× the typical spot
-        // floor as of 2026-06; revisit if the marketplace shifts.
+        // Phase 1 headliner SKUs. The ceiling must cover current verified
+        // hosts; the independent per-job/session guards cap actual spend.
         "h100-sxm-80gb" => SkuMapping {
             gpu_name: Some("H100 SXM"),
-            bid_ceiling_dph: Some(2.50),
+            bid_ceiling_dph: Some(4.00),
             min_cuda: cuda_min,
             min_inet_down: inet_min,
         },
@@ -589,9 +589,9 @@ mod sku_tests {
     #[test]
     fn raised_on_demand_guard_is_not_clamped_by_spot_recommendation() {
         let mapping = sku_to_vastai("h100-sxm-80gb");
-        assert_eq!(mapping.bid_ceiling_dph, Some(2.50));
+        assert_eq!(mapping.bid_ceiling_dph, Some(4.00));
         assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, true), 10.0);
-        assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, false), 2.50);
+        assert_eq!(effective_market_ceiling(mapping, 10.0, 4.0, false), 4.00);
     }
 
     #[test]
