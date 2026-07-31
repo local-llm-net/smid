@@ -1862,6 +1862,10 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     __shared__ float k_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float v_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float scores[{q_per_kv}];
+    __shared__ float softmax_running_max[{q_per_kv}];
+    __shared__ float softmax_alpha[{q_per_kv}];
+    __shared__ float softmax_probability[{q_per_kv}];
+    __shared__ float softmax_denominator[{q_per_kv}];
 {score_shared}\
 {norm_shared}
 
@@ -1936,8 +1940,11 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 
     uint32_t first = 0u;
     if ({window_size}u > 0u && seq_len > {window_size}u) first = seq_len - {window_size}u;
-    float running_max = -INFINITY;
-    float running_sum = 0.0f;
+    if (dim == 0u) {{
+        softmax_running_max[q_local] = -INFINITY;
+        softmax_denominator[q_local] = 0.0f;
+    }}
+    __syncthreads();
     float accumulator = 0.0f;
     for (uint32_t tile_start = first; tile_start < seq_len; tile_start += {CACHE_TILE}u) {{
         uint32_t tile_n = seq_len - tile_start;
@@ -1955,18 +1962,30 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         for (uint32_t tile_row = 0; tile_row < tile_n; ++tile_row) {{
 {score_body}
             __syncthreads();
-            float score = scores[q_local];
-            float next_max = fmaxf(running_max, score);
-            float alpha = expf(running_max - next_max);
-            float probability = expf(score - next_max);
-            running_sum = running_sum * alpha + probability;
+            // Online-softmax state is scalar per Q head. One lane evaluates
+            // the exponentials and broadcasts the rescaling coefficients;
+            // every dimension lane retains only its independent V accumulator.
+            if (dim == 0u) {{
+                float next_max = fmaxf(
+                    softmax_running_max[q_local], scores[q_local]);
+                softmax_alpha[q_local] = expf(
+                    softmax_running_max[q_local] - next_max);
+                softmax_probability[q_local] = expf(
+                    scores[q_local] - next_max);
+                softmax_running_max[q_local] = next_max;
+                softmax_denominator[q_local] =
+                    softmax_denominator[q_local] * softmax_alpha[q_local] +
+                    softmax_probability[q_local];
+            }}
+            __syncthreads();
             accumulator =
-                accumulator * alpha + probability * v_tile[tile_row * head_dim + dim];
-            running_max = next_max;
+                accumulator * softmax_alpha[q_local] +
+                softmax_probability[q_local] * v_tile[tile_row * head_dim + dim];
             __syncthreads();
         }}
     }}
-    out[q_col] = running_sum > 0.0f ? accumulator / running_sum : 0.0f;
+    float denominator = softmax_denominator[q_local];
+    out[q_col] = denominator > 0.0f ? accumulator / denominator : 0.0f;
 }}
 ",
         name = name,
@@ -2776,6 +2795,12 @@ mod tests {
         assert!(kernel.contains("score_warp_sums[2][1]"));
         assert!(kernel.contains("score_warp_sums[q_local][score_warp]"));
         assert!(kernel.contains("score_warp == 0u"));
+        assert!(kernel.contains("softmax_alpha[q_local] = expf("));
+        assert!(kernel.contains("softmax_probability[q_local] = expf("));
+        assert!(kernel.contains("softmax_denominator[q_local] * softmax_alpha[q_local]"));
+        assert!(kernel.contains("softmax_running_max[q_local] = next_max"));
+        assert!(!kernel.contains("float running_max = -INFINITY"));
+        assert_eq!(kernel.matches("expf(").count(), 2);
         assert!(!kernel.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(!kernel.contains("float q_acc"));
 

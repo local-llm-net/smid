@@ -1576,9 +1576,15 @@ mod tests {
         assert!(source.contains("__shfl_down_sync"));
         assert!(source.contains("score_warp_sums"));
         assert!(source.contains("score_warp == 0u"));
+        assert!(source.contains("softmax_alpha[q_local] = expf("));
+        assert!(source.contains("softmax_probability[q_local] = expf("));
+        assert!(source.contains("softmax_denominator[q_local] * softmax_alpha[q_local]"));
+        assert!(source.contains("softmax_running_max[q_local] = next_max"));
         assert!(!source.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
-        assert!(source.contains("out[q_col] = running_sum > 0.0f"));
+        assert!(
+            source.contains("out[q_col] = denominator > 0.0f ? accumulator / denominator : 0.0f")
+        );
         assert!(!source.contains("float* output_0"));
 
         let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &module.nodes).unwrap();

@@ -203,7 +203,10 @@ correctly, **verified against live code** (not just docs):
   projected exactly once per owning GQA block. Warp-aligned production heads
   also reduce every Q/K score cooperatively instead of serializing the full
   head-dimension dot product on one thread; unusual head geometries retain the
-  scalar reducer.
+  scalar reducer. One lane per Q head owns the online-softmax max, denominator,
+  and exponential evaluations, then broadcasts its alpha/probability pair to
+  the independent value-accumulation lanes instead of repeating identical SFU
+  work across the head dimension.
   It replaces the two established QKV and RoPE-attention launches with one and
   removes their intermediate Q/K/V traffic. `SMID_FUSED_DECODE_MEGAKERNEL=1`
   remains experimental because one block per KV head reduces available

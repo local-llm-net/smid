@@ -50,9 +50,10 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
 - Promote a fusion by measured end-to-end improvement, not launch count alone.
   The full decode megakernel removes the repeated current-K rotation and all
   Q/K/V intermediates and uses two coalesced output rows per projection warp,
-  plus cooperative score reductions for warp-aligned heads. One block per KV
-  head may still reduce occupancy; the A/B result decides whether it remains
-  enabled per model/SKU.
+  cooperative score reductions for warp-aligned heads, and one online-softmax
+  scalar owner per Q head. One block per KV head and architecture-specific
+  register tiers may still reduce occupancy; the A/B result decides whether it
+  remains enabled per model/SKU.
 - Promote the wider exact prefill tile only when every measured projection
   class clears the per-SKU threshold. Use the minimum per-shape paired median
   and maximum per-shape relative MAD; do not hide one regression in a
