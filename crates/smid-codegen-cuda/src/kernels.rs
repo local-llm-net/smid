@@ -1559,7 +1559,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 ) -> String {
     const K_TILE: u32 = 256;
     const CACHE_TILE: u32 = 16;
-    const PROJECTION_OUTPUTS_PER_WARP: u32 = 2;
+    const MAX_PROJECTION_OUTPUTS_PER_WARP: u32 = 4;
     let bias_args = if biased {
         ", const float* Q_bias, const float* K_bias, const float* V_bias"
     } else {
@@ -1758,11 +1758,20 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             .to_owned(),
         )
     };
-    let projection_init = (0..PROJECTION_OUTPUTS_PER_WARP)
+    let projection_slot = |slot: u32, body: String| {
+        if slot < 2 {
+            body
+        } else {
+            format!("#if __CUDA_ARCH__ < 900\n{body}#endif\n")
+        }
+    };
+    let projection_init = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
         .map(|slot| {
-            format!(
-                "        uint32_t projection_col_{slot} =
-            round_base + projection_warp * {PROJECTION_OUTPUTS_PER_WARP}u + {slot}u;
+            projection_slot(
+                slot,
+                format!(
+                    "        uint32_t projection_col_{slot} =
+            round_base + projection_warp * PROJECTION_OUTPUTS_PER_WARP + {slot}u;
         const __nv_bfloat16* projection_weight_{slot} = Q_weight;
         uint32_t projection_weight_col_{slot} =
             kv_head * q_group_width + projection_col_{slot};
@@ -1777,13 +1786,16 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         }}
         float projection_acc_{slot} = 0.0f;
 "
+                ),
             )
         })
         .collect::<String>();
-    let projection_accumulate = (0..PROJECTION_OUTPUTS_PER_WARP)
+    let projection_accumulate = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
         .map(|slot| {
-            format!(
-                "                if (projection_col_{slot} < projection_cols) {{
+            projection_slot(
+                slot,
+                format!(
+                    "                if (projection_col_{slot} < projection_cols) {{
                     projection_acc_{slot} = fmaf(
                         activation,
                         __bfloat162float(projection_weight_{slot}[
@@ -1791,22 +1803,31 @@ pub fn emit_decode_qkv_rope_attention_kernel(
                         projection_acc_{slot});
                 }}
 "
+                ),
             )
         })
         .collect::<String>();
-    let projection_shuffle = (0..PROJECTION_OUTPUTS_PER_WARP)
+    let projection_shuffle = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
         .map(|slot| {
-            format!(
-                "            float projection_other_{slot} = __shfl_down_sync(
+            projection_slot(
+                slot,
+                format!(
+                    "            float projection_other_{slot} = __shfl_down_sync(
                 projection_mask, projection_acc_{slot}, offset);
 "
+                ),
             )
         })
         .collect::<String>();
-    let projection_reduce = (0..PROJECTION_OUTPUTS_PER_WARP)
-        .map(|slot| format!("                projection_acc_{slot} += projection_other_{slot};\n"))
+    let projection_reduce = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
+        .map(|slot| {
+            projection_slot(
+                slot,
+                format!("                projection_acc_{slot} += projection_other_{slot};\n"),
+            )
+        })
         .collect::<String>();
-    let projection_store = (0..PROJECTION_OUTPUTS_PER_WARP)
+    let projection_store = (0..MAX_PROJECTION_OUTPUTS_PER_WARP)
         .map(|slot| {
             let (q_index, q_bias) = if biased {
                 (
@@ -1844,8 +1865,10 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             } else {
                 (String::new(), String::new())
             };
-            format!(
-                "            if (projection_col_{slot} < q_group_width) {{
+            projection_slot(
+                slot,
+                format!(
+                    "            if (projection_col_{slot} < q_group_width) {{
 {q_index}\
                 q_projected[projection_col_{slot}] = projection_acc_{slot}{q_bias};
             }} else if (projection_col_{slot} < q_group_width + head_dim) {{
@@ -1858,6 +1881,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
                     projection_acc_{slot}{v_bias};
             }}
 "
+                ),
             )
         })
         .collect::<String>();
@@ -1905,9 +1929,14 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 {score_shared}\
 {norm_shared}
 
-    // Two output rows per warp keep BF16 weight loads coalesced across K
-    // while amortizing each cooperative activation-tile load. K/V columns
-    // occur only once in this KV-head-owned projection domain.
+    // Ada uses four output rows per warp to amortize each activation-tile
+    // load without changing shared-memory-limited occupancy. Hopper keeps two
+    // rows because its lower register tier admits more resident blocks.
+#if __CUDA_ARCH__ >= 900
+    constexpr uint32_t PROJECTION_OUTPUTS_PER_WARP = 2u;
+#else
+    constexpr uint32_t PROJECTION_OUTPUTS_PER_WARP = 4u;
+#endif
     const uint32_t projection_warp = linear_tid >> 5;
     const uint32_t projection_lane = linear_tid & 31u;
     const uint32_t projection_warps = (block_threads + 31u) / 32u;
@@ -1917,7 +1946,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             : 32u;
     const uint32_t projection_mask = __activemask();
     const uint32_t projection_round_width =
-        projection_warps * {PROJECTION_OUTPUTS_PER_WARP}u;
+        projection_warps * PROJECTION_OUTPUTS_PER_WARP;
     for (uint32_t round_base = 0; round_base < projection_cols;
          round_base += projection_round_width) {{
 {projection_init}
@@ -2038,7 +2067,6 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         projection_shuffle = projection_shuffle,
         projection_reduce = projection_reduce,
         projection_store = projection_store,
-        PROJECTION_OUTPUTS_PER_WARP = PROJECTION_OUTPUTS_PER_WARP,
         K_TILE = K_TILE,
         CACHE_TILE = CACHE_TILE,
     )
@@ -2818,9 +2846,14 @@ mod tests {
         assert!(kernel.contains("Q_norm_gamma[dim]"));
         assert!(kernel.contains("K_norm_gamma[dim]"));
         assert!(kernel.contains("rsqrtf(q_total / (float)head_dim + 1e-6f)"));
-        assert!(kernel.contains("Two output rows per warp"));
+        assert!(kernel.contains("Ada uses four output rows per warp"));
         assert!(kernel.contains("local_k = projection_lane"));
         assert!(kernel.contains("projection_acc_1"));
+        assert!(kernel.contains("projection_acc_3"));
+        assert!(kernel.contains("#if __CUDA_ARCH__ >= 900"));
+        assert!(kernel.contains("PROJECTION_OUTPUTS_PER_WARP = 2u"));
+        assert!(kernel.contains("PROJECTION_OUTPUTS_PER_WARP = 4u"));
+        assert!(kernel.contains("#if __CUDA_ARCH__ < 900"));
         assert!(kernel.contains("score_warp_sums[2][16][1]"));
         assert!(kernel.contains("score_warp_sums[q_local][tile_row][score_warp]"));
         assert!(kernel.contains("score_warp == 0u"));

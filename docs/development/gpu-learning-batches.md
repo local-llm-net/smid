@@ -50,7 +50,8 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   regressions into one number.
 - Promote a fusion by measured end-to-end improvement, not launch count alone.
   The full decode megakernel removes the repeated current-K rotation and all
-  Q/K/V intermediates and uses two coalesced output rows per projection warp,
+  Q/K/V intermediates and uses architecture-tiered coalesced projection rows
+  per warp (four on Ada, two on Hopper),
   cooperative score reductions for warp-aligned heads, and one online-softmax
   scalar owner per Q head. It stages all 16 score reductions and the matching
   sequential softmax coefficients before value accumulation, reducing a full

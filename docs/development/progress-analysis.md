@@ -198,9 +198,12 @@ correctly, **verified against live code** (not just docs):
   attention boundary: one block owns a KV head and all Q heads that share it,
   reuses the input tile across exact BF16 Q/K/V projections, rotates Q/K,
   persists K/V, and computes attention without allocating projection outputs.
-  Two output rows per projection warp make weight reads contiguous along K
-  while amortizing cooperative activation-tile loads; K/V rows are still
-  projected exactly once per owning GQA block. Warp-aligned production heads
+  Architecture-tiered output microtiles make weight reads contiguous along K:
+  Ada uses four rows per projection warp to halve projection rounds while its
+  occupancy remains shared-memory limited, whereas Hopper retains two rows to
+  preserve its lower register tier. K/V rows are still projected exactly once
+  per owning GQA block.
+  Warp-aligned production heads
   also reduce every Q/K score cooperatively instead of serializing the full
   head-dimension dot product on one thread; unusual head geometries retain the
   scalar reducer. One lane per Q head owns the online-softmax max, denominator,

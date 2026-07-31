@@ -1573,6 +1573,7 @@ mod tests {
         assert!(source.contains("projection_weight_0 = V_weight"));
         assert!(source.contains("local_k = projection_lane"));
         assert!(source.contains("projection_acc_1"));
+        assert!(source.contains("projection_acc_3"));
         assert!(source.contains("__shfl_down_sync"));
         assert!(source.contains("score_warp_sums"));
         assert!(source.contains("score_warp == 0u"));
