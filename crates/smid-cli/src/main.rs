@@ -2819,6 +2819,9 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Qwen 3 decode boundary adds learned per-head Q/K RMSNorm between
         // projection and RoPE without materializing either normalized tensor.
         KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 42),
+        // Gemma 3 global-attention boundary adds factor-8 linear RoPE at its
+        // production 256-wide head and maximum 1024-thread GQA block.
+        KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 43),
         // True multi-request decode — distinct rows and independent caches
         // exercise the packed metadata ABI and the batched GQA kernel's
         // attention-owned K/V persistence.
@@ -5332,7 +5335,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 40);
+        assert_eq!(cases.len(), 41);
         assert_eq!(
             cases
                 .iter()
@@ -5414,6 +5417,9 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedDecodeQkvQkNormRopeAttention"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedDecodeQkvQkNormLinearRopeAttention"));
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "RaggedPrefillAttention"));

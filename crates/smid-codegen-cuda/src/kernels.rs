@@ -1355,7 +1355,8 @@ __global__ void {name}(const float* x, float* out, {position_args}, uint32_t use
     )
 }
 
-/// Emit standard split-half RoPE folded into device attention.
+/// Emit standard or uniformly linearly-scaled split-half RoPE folded into
+/// device attention.
 ///
 /// Q is rotated into shared memory, current K is rotated both when read for
 /// this invocation and when persisted to cache, and historical K is already
@@ -1371,6 +1372,11 @@ pub fn emit_standard_rope_attention_kernel(
         format!("s = {0:e}f * tanhf(s / {0:e}f);", a.score_softcap)
     } else {
         String::new()
+    };
+    let rope_frequency_divisor = match &q_rope.scaling {
+        RopeScaling::None => String::new(),
+        RopeScaling::Linear(scaling) => format!(" / {:.9e}f", scaling.factor),
+        _ => panic!("fused RoPE-attention requires standard or linear RoPE"),
     };
     format!(
         "__global__ void {name}(const float* Q_raw, const float* K_raw, const float* V_now,
@@ -1396,7 +1402,7 @@ pub fn emit_standard_rope_attention_kernel(
         uint32_t raw_base = (q_row * num_kv_heads + kv_h) * head_dim;
         float k0 = K_raw[raw_base + pair];
         float k1 = K_raw[raw_base + half + pair];
-        float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+        float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim){rope_frequency_divisor};
         float angle = (float)position * freq;
         float cs = cosf(angle);
         float sn = sinf(angle);
@@ -1424,7 +1430,7 @@ pub fn emit_standard_rope_attention_kernel(
         uint32_t raw_base = (q_row * num_heads + q_head) * head_dim;
         float q0 = Q_raw[raw_base + pair];
         float q1 = Q_raw[raw_base + half + pair];
-        float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+        float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim){rope_frequency_divisor};
         float angle = (float)position * freq;
         float cs = cosf(angle);
         float sn = sinf(angle);
@@ -1455,7 +1461,7 @@ pub fn emit_standard_rope_attention_kernel(
                 float k0 = K_raw[raw_base + pair];
                 float k1 = K_raw[raw_base + half + pair];
                 float freq =
-                    powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+                    powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim){rope_frequency_divisor};
                 float angle = (float)(past_len + current_row) * freq;
                 float cs = cosf(angle);
                 float sn = sinf(angle);
@@ -1501,6 +1507,7 @@ pub fn emit_standard_rope_attention_kernel(
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
         rope_theta = q_rope.rope_theta,
+        rope_frequency_divisor = rope_frequency_divisor,
         window_size = a.window_size,
         score_scale = a.score_scale,
         softcap = softcap,
@@ -1508,8 +1515,8 @@ pub fn emit_standard_rope_attention_kernel(
     )
 }
 
-/// Emit a single-token BF16 Q/K/V projection → standard RoPE → attention
-/// megakernel.
+/// Emit a single-token BF16 Q/K/V projection → standard/linear RoPE →
+/// attention megakernel.
 ///
 /// One block owns one KV head and all Q heads that share it. The input
 /// activation tile is therefore reused across those Q projections while K/V
@@ -1537,6 +1544,11 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     let q_bias = if biased { " + Q_bias[q_col]" } else { "" };
     let k_bias = if biased { " + K_bias[kv_col]" } else { "" };
     let v_bias = if biased { " + V_bias[kv_col]" } else { "" };
+    let rope_frequency_divisor = match &q_rope.scaling {
+        RopeScaling::None => String::new(),
+        RopeScaling::Linear(scaling) => format!(" / {:.9e}f", scaling.factor),
+        _ => panic!("decode megakernel requires standard or linear RoPE"),
+    };
     let norm_args = if qk_norms.is_some() {
         ", const float* Q_norm_gamma, const float* K_norm_gamma"
     } else {
@@ -1696,7 +1708,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
 {norm_body}
 
     uint32_t pair = dim < half ? dim : dim - half;
-    float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim);
+    float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim){rope_frequency_divisor};
     float angle = (float)past_len * freq;
     float cs = cosf(angle);
     float sn = sinf(angle);
@@ -1776,6 +1788,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         q_per_kv = a.num_heads / a.num_kv_heads,
         q_shared = a.num_heads / a.num_kv_heads * a.head_dim,
         rope_theta = q_rope.rope_theta,
+        rope_frequency_divisor = rope_frequency_divisor,
         window_size = a.window_size,
         score_scale = a.score_scale,
         softcap = softcap,
@@ -2560,6 +2573,22 @@ mod tests {
         assert!(kernel.contains("Q_norm_gamma[dim]"));
         assert!(kernel.contains("K_norm_gamma[dim]"));
         assert!(kernel.contains("rsqrtf(q_total / (float)head_dim + 1e-6f)"));
+
+        let mut linear_rope = rope.clone();
+        linear_rope.scaling = RopeScaling::Linear(smid_ir::ops::LinearRopeScaling { factor: 8.0 });
+        let kernel = emit_decode_qkv_rope_attention_kernel(
+            &projection,
+            &projection,
+            &projection,
+            &linear_rope,
+            &attention,
+            false,
+            Some((&norm, &norm)),
+            "smid_fused_gemma3",
+        );
+        assert!(
+            kernel.contains("powf(1e4f, -2.0f * (float)pair / (float)head_dim) / 8.000000000e0f")
+        );
     }
 
     #[test]

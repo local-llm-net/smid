@@ -683,8 +683,8 @@ fn executable_standard_rope_attention_ids(
     else {
         return None;
     };
-    if !matches!(q_rope.scaling, RopeScaling::None)
-        || !matches!(k_rope.scaling, RopeScaling::None)
+    if smid_codegen_cuda::fusion::uniform_rope_scaling_factor(&q_rope.scaling, &k_rope.scaling)
+        .is_none()
         || q_rope.head_dim != attention.head_dim
         || k_rope.head_dim != attention.head_dim
         || q_rope.num_heads != attention.num_heads
@@ -3468,7 +3468,8 @@ impl Engine {
         self.finish_dev_matmul(dev, output, dev_act)
     }
 
-    /// Execute standard split-half Q/K RoPE and attention in one launch.
+    /// Execute standard or uniformly linearly-scaled split-half Q/K RoPE and
+    /// attention in one launch.
     ///
     /// Current Q/K are rotated while entering the attention tiles; rotated K
     /// is persisted for future invocations by the same kernel.

@@ -144,10 +144,26 @@ pub struct DecodeQkvRopeAttentionIds {
     pub biases: Option<[NodeId; 3]>,
     /// Optional per-head Q and K RMSNorm nodes (Qwen 3 / Gemma 3 topology).
     pub qk_norms: Option<[NodeId; 2]>,
-    /// Q and K standard split-half RoPE nodes.
+    /// Q and K standard or uniformly linearly-scaled split-half RoPE nodes.
     pub ropes: [NodeId; 2],
     /// Attention node that consumes rotated Q/K and projected V.
     pub attention: NodeId,
+}
+
+/// Return the shared scalar frequency divisor for RoPE variants executable
+/// inside attention fusion. `1.0` denotes standard RoPE.
+pub fn uniform_rope_scaling_factor(q: &RopeScaling, k: &RopeScaling) -> Option<f32> {
+    match (q, k) {
+        (RopeScaling::None, RopeScaling::None) => Some(1.0),
+        (RopeScaling::Linear(q_scaling), RopeScaling::Linear(k_scaling))
+            if q_scaling.factor.is_finite()
+                && q_scaling.factor >= 1.0
+                && q_scaling.factor == k_scaling.factor =>
+        {
+            Some(q_scaling.factor)
+        }
+        _ => None,
+    }
 }
 
 /// Recognize the production BF16 decode topology implemented by the
@@ -281,8 +297,7 @@ pub fn decode_qkv_rope_attention_ids(
     else {
         return None;
     };
-    if !matches!(q_rope.scaling, RopeScaling::None)
-        || !matches!(k_rope.scaling, RopeScaling::None)
+    if uniform_rope_scaling_factor(&q_rope.scaling, &k_rope.scaling).is_none()
         || q_rope.rope_theta != k_rope.rope_theta
         || q_rope.head_dim != attention.head_dim
         || k_rope.head_dim != attention.head_dim
@@ -403,13 +418,15 @@ fn merge_decode_qkv_rope_attention_groups(
     merged
 }
 
-/// Fuse the canonical `Q RoPE, K RoPE, Attention` tail for standard RoPE.
+/// Fuse the canonical `Q RoPE, K RoPE, Attention` tail for standard or
+/// uniformly linearly-scaled RoPE.
 ///
 /// Attention can rotate Q/K while loading them, persist the rotated current K
 /// row, and read historical rotated K from cache. Keeping this as a post-pass
 /// preserves the greedy planner's simple producer/consumer rules while
-/// exposing one exact three-node launch boundary. Scaled RoPE variants retain
-/// their standalone kernels until the fused kernel carries their factor tables.
+/// exposing one exact three-node launch boundary. Per-pair scaled variants
+/// retain their standalone kernels until the fused kernel carries their factor
+/// tables.
 fn merge_standard_rope_attention_groups(
     groups: Vec<FusionGroup>,
     module: &IrModule,
@@ -442,8 +459,7 @@ fn merge_standard_rope_attention_groups(
             else {
                 return None;
             };
-            if !matches!(q_rope.scaling, smid_ir::ops::RopeScaling::None)
-                || !matches!(k_rope.scaling, smid_ir::ops::RopeScaling::None)
+            if uniform_rope_scaling_factor(&q_rope.scaling, &k_rope.scaling).is_none()
                 || q_rope.head_dim != attention.head_dim
                 || k_rope.head_dim != attention.head_dim
                 || q_rope.num_heads != attention.num_heads
@@ -734,8 +750,8 @@ mod tests {
     use smid_ir::{
         ir::{IrModule, Node, NodeId, TensorId},
         ops::{
-            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, MatMul, Norm, Op, RopeScaling,
-            RotaryPositionEmbedding,
+            Attention, BiasAdd, DType, Elementwise, ElementwiseExpr, LinearRopeScaling, MatMul,
+            Norm, Op, RopeScaling, RotaryPositionEmbedding,
         },
     };
 
@@ -897,9 +913,16 @@ mod tests {
     }
 
     #[test]
-    fn scaled_rope_keeps_decode_projection_and_attention_fallbacks() {
+    fn linear_rope_decode_fuses_but_per_pair_scaling_keeps_fallbacks() {
         let module = decode_qkv_rope_module(RopeScaling::Linear(smid_ir::ops::LinearRopeScaling {
             factor: 2.0,
+        }));
+        let groups = fuse_module(&module);
+        assert_eq!(groups.len(), 1);
+        assert!(decode_qkv_rope_attention_ids(&module, &groups[0]).is_some());
+
+        let module = decode_qkv_rope_module(RopeScaling::Llama3(smid_ir::ops::Llama3RopeScaling {
+            factors: vec![1.0; 16],
         }));
         let groups = fuse_module(&module);
         assert!(groups
@@ -985,6 +1008,33 @@ mod tests {
         assert_eq!(ids.qk_norms, Some([NodeId(3), NodeId(4)]));
         assert_eq!(ids.ropes, [NodeId(5), NodeId(6)]);
         assert_eq!(ids.attention, NodeId(7));
+
+        let mut gemma3_full_attention = module.clone();
+        for rope_id in [NodeId(5), NodeId(6)] {
+            let Op::RotaryPositionEmbedding(rope) = &mut gemma3_full_attention
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == rope_id)
+                .unwrap()
+                .op
+            else {
+                unreachable!()
+            };
+            rope.scaling = RopeScaling::Linear(LinearRopeScaling { factor: 8.0 });
+        }
+        let groups = fuse_module(&gemma3_full_attention);
+        assert_eq!(groups.len(), 1);
+        assert!(
+            decode_qkv_rope_attention_ids(&gemma3_full_attention, &groups[0]).is_some(),
+            "matching Gemma 3 linear RoPE must retain the full decode boundary"
+        );
+        let Op::RotaryPositionEmbedding(k_rope) = &mut gemma3_full_attention.nodes[6].op else {
+            unreachable!()
+        };
+        k_rope.scaling = RopeScaling::Linear(LinearRopeScaling { factor: 4.0 });
+        assert!(fuse_module(&gemma3_full_attention)
+            .iter()
+            .all(|group| decode_qkv_rope_attention_ids(&gemma3_full_attention, group).is_none()));
 
         let mut invalid = module.clone();
         let Op::Norm(q_norm) = &mut invalid.nodes[3].op else {

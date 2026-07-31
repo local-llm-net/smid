@@ -10,14 +10,16 @@ strict telemetry are green.
 Pin one pushed source SHA and one content-addressed portable binary, then run:
 
 1. **Cross-SKU L1 correctness** on `h100-sxm-80gb` and `l4-24gb`. Run the
-   complete kernel matrix, currently 40 cases, with strict CUDA dispatch. The
+   complete kernel matrix, currently 41 cases, with strict CUDA dispatch. The
    new discriminating cases cover biased/unbiased QKV fusion, attention-owned
    K/V persistence, deterministic cross-warp ArgMax ties/non-finite fallbacks,
    and standard RoPE folded into attention over multiple cache steps. The
    newest four-step Qwen 3 case uses 16 Q heads, 8 KV heads, head dimension
    128, hidden size 1024, and learned per-head Q/K RMSNorm gamma vectors. It
    crosses the full BF16 QKV→Q/K RMSNorm→RoPE→attention boundary with every
-   projection above the production promotion threshold.
+   projection above the production promotion threshold. A companion Gemma 3
+   case uses four Q heads, one KV head, head dimension 256, factor-8 linear
+   RoPE, and the maximum supported 1024-thread GQA block.
 2. **Real-family L2 fingerprints.** The 17-case suite includes Qwen2.5
    learned-bias QKV→RoPE→GQA, Llama/Mistral standard RoPE, Llama 3 scaled-RoPE
    fallback, and Gemma 3 Q/K Norm→linear-RoPE. Every attention graph runs with
