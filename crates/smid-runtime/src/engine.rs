@@ -504,6 +504,10 @@ fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
     )
 }
 
+fn use_bf16_gemm_k32() -> bool {
+    std::env::var("SMID_BF16_GEMM_K_TILE").as_deref() == Ok("32")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bf16FusedKernel {
     Gemv,
@@ -940,6 +944,10 @@ pub struct Engine {
     /// Warp-cooperative BF16-weight GEMV companion for latency-sensitive
     /// single-row decode. Each warp reads one HF weight row contiguously.
     gemv_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
+    /// Exact-quality BF16-weight prefill companion with a 32-value K tile.
+    /// The default kernel retains K=16; confidence telemetry selects this
+    /// companion explicitly to measure barrier amortization per GPU SKU.
+    exact_k32_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry>,
     /// Per-Norm-node device-resident gamma (RMSNorm scale), uploaded once at
     /// compile time so the device Norm kernel never re-copies it per step.
     /// Empty unless a CUDA device is present. Tiny (hidden_dim floats).
@@ -1584,8 +1592,8 @@ impl Engine {
 
         use cudarc::nvrtc::Ptx;
         let ptx = Ptx::from_file(&ptx_path);
-        // Register one `smid_kernel_N` per node, a `smid_kernel_N_gemv`
-        // decode companion for every BF16-promoted matmul, and an optional
+        // Register one `smid_kernel_N` per node, exact K=32 and decode GEMV
+        // companions for every BF16-promoted matmul, and an optional
         // `smid_kernel_N_tc` companion when n/k are 16-aligned.
         let mut kernel_names: Vec<&str> = module
             .nodes
@@ -1610,6 +1618,8 @@ impl Engine {
         for nid in &bf16_node_ids {
             if let Some(node) = module.nodes.iter().find(|n| n.id == *nid) {
                 if let Op::MatMul(m) = &node.op {
+                    let s = format!("smid_kernel_{}_k32", nid.0);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                     let s = format!("smid_kernel_{}_gemv", nid.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                     if m.n % 16 == 0 && m.k % 16 == 0 {
@@ -1691,6 +1701,7 @@ impl Engine {
             HashMap::new();
         let mut tc_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
         let mut gemv_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
+        let mut exact_k32_kernels: HashMap<smid_ir::ir::NodeId, KernelEntry> = HashMap::new();
         // Workstream B — device-resident activations. Register every op
         // the engine can GPU-dispatch (not just weighted MatMul) and
         // upload the Norm gamma once, so the runtime
@@ -1727,6 +1738,17 @@ impl Engine {
                         let w_dev = dev.htod_copy(packed)?;
                         kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
                         device_weights_bf16.insert(node.id, w_dev);
+                        let exact_k32_sym = format!("smid_kernel_{}_k32", node.id.0);
+                        if let Some(exact_k32_func) = dev.get_func("smid_module", &exact_k32_sym) {
+                            exact_k32_kernels.insert(
+                                node.id,
+                                KernelEntry::Cuda {
+                                    func: exact_k32_func,
+                                    grid,
+                                    block,
+                                },
+                            );
+                        }
                         let gemv_sym = format!("smid_kernel_{}_gemv", node.id.0);
                         if let Some(gemv_func) = dev.get_func("smid_module", &gemv_sym) {
                             gemv_kernels.insert(
@@ -1825,6 +1847,7 @@ impl Engine {
             device_weights_bf16,
             tc_kernels,
             gemv_kernels,
+            exact_k32_kernels,
             device_norm_gamma,
             device_bias,
             device_kv_capacity_rows,
@@ -1984,8 +2007,19 @@ impl Engine {
                 block_dim,
                 shared_mem_bytes: 0,
             };
+            let exact_func = if use_bf16_gemm_k32() {
+                self.exact_k32_kernels
+                    .get(&node_id)
+                    .and_then(|entry| match entry {
+                        KernelEntry::Cuda { func, .. } => Some(func),
+                        _ => None,
+                    })
+                    .unwrap_or(func)
+            } else {
+                func
+            };
             unsafe {
-                func.clone().launch(
+                exact_func.clone().launch(
                     cfg,
                     (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                 )?;
@@ -3606,6 +3640,7 @@ impl Engine {
                 device_weights_bf16: HashMap::new(),
                 tc_kernels: HashMap::new(),
                 gemv_kernels: HashMap::new(),
+                exact_k32_kernels: HashMap::new(),
                 device_norm_gamma: HashMap::new(),
                 device_bias: HashMap::new(),
                 device_kv_capacity_rows: None,
@@ -3663,6 +3698,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     gemv_kernels: HashMap::new(),
+                    exact_k32_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -3698,6 +3734,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     gemv_kernels: HashMap::new(),
+                    exact_k32_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -3761,6 +3798,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     gemv_kernels: HashMap::new(),
+                    exact_k32_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -3806,6 +3844,7 @@ impl Engine {
                     device_weights_bf16: HashMap::new(),
                     tc_kernels: HashMap::new(),
                     gemv_kernels: HashMap::new(),
+                    exact_k32_kernels: HashMap::new(),
                     device_norm_gamma: HashMap::new(),
                     device_bias: HashMap::new(),
                     device_kv_capacity_rows: None,
@@ -3953,6 +3992,7 @@ impl Engine {
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
             gemv_kernels: HashMap::new(),
+            exact_k32_kernels: HashMap::new(),
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
@@ -4144,6 +4184,7 @@ impl Engine {
             device_weights_bf16: HashMap::new(),
             tc_kernels: HashMap::new(),
             gemv_kernels: HashMap::new(),
+            exact_k32_kernels: HashMap::new(),
             device_norm_gamma: HashMap::new(),
             device_bias: HashMap::new(),
             device_kv_capacity_rows: None,
@@ -6304,6 +6345,11 @@ impl Engine {
     /// Whether a BF16-weight MatMul has its single-row warp-GEMV companion.
     pub fn has_gemv_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
         self.gemv_kernels.contains_key(&node_id)
+    }
+
+    /// Whether a BF16-weight MatMul has its exact K=32 prefill companion.
+    pub fn has_exact_k32_kernel(&self, node_id: smid_ir::ir::NodeId) -> bool {
+        self.exact_k32_kernels.contains_key(&node_id)
     }
 
     /// Number of successful WMMA launches made by this engine.

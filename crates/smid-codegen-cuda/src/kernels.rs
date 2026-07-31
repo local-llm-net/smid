@@ -102,6 +102,9 @@ pub const BF16_GEMM_OUTPUT_TILE: u32 = 32;
 pub const BF16_GEMM_THREADS_AXIS: u32 = 16;
 /// K values staged per exact-quality BF16 prefill iteration.
 pub const BF16_GEMM_K_TILE: u32 = BF16_GEMM_THREADS_AXIS;
+/// Experimental exact-quality prefill tile that amortizes each pair of block
+/// barriers across twice as much K work.
+pub const BF16_GEMM_K_TILE_WIDE: u32 = 32;
 
 /// Check whether a matmul should use the WMMA tensor-core path.
 fn use_tensor_cores(m: u32, n: u32, k: u32, dtype: DType) -> bool {
@@ -138,6 +141,12 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
         && matches!(m.c_dtype, DType::F32)
     {
         let mut out = emit_matmul_bf16weight_kernel(m, name);
+        let wide_name = format!("{name}_k32");
+        out.push_str(&emit_matmul_bf16weight_kernel_with_k_tile(
+            m,
+            &wide_name,
+            BF16_GEMM_K_TILE_WIDE,
+        ));
         let gemv_name = format!("{name}_gemv");
         out.push_str(&emit_matmul_bf16weight_gemv_kernel(&gemv_name));
         if m.n % 16 == 0 && m.k % 16 == 0 {
@@ -222,6 +231,20 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
 /// visits K in increasing order with one FMA per element, preserving the
 /// exact-quality weight-only policy.
 pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
+    emit_matmul_bf16weight_kernel_with_k_tile(m, name, BF16_GEMM_K_TILE)
+}
+
+/// Emit the exact BF16-weight SIMT kernel with a chosen K tile.
+///
+/// `k_tile` must be a multiple of the 16-thread block axis. Wider tiles load
+/// multiple contiguous chunks per thread before each barrier, while the inner
+/// loop retains ascending-K FMA order and therefore the weight-only precision
+/// contract.
+pub fn emit_matmul_bf16weight_kernel_with_k_tile(m: &MatMul, name: &str, k_tile: u32) -> String {
+    assert!(
+        k_tile >= BF16_GEMM_THREADS_AXIS && k_tile % BF16_GEMM_THREADS_AXIS == 0,
+        "BF16 GEMM K tile must be a positive multiple of the thread axis"
+    );
     let n = m.n;
     let k = m.k;
     // Decode-sized M uses the separate warp-GEMV companion before this
@@ -253,22 +276,24 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
     float acc11 = 0.0f;
 
     for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
-        uint32_t operand_k = tile_k + tx;
-        a_tile[ty][tx] = row0 < m && operand_k < k
-            ? a[row0 * k + operand_k]
-            : 0.0f;
-        a_tile[ty + THREADS][tx] = row1 < m && operand_k < k
-            ? a[row1 * k + operand_k]
-            : 0.0f;
-
         uint32_t weight_col0 = blockIdx.x * OUT_TILE + ty;
         uint32_t weight_col1 = weight_col0 + THREADS;
-        w_tile[ty][tx] = weight_col0 < n && operand_k < k
-            ? w[weight_col0 * k + operand_k]
-            : __float2bfloat16(0.0f);
-        w_tile[ty + THREADS][tx] = weight_col1 < n && operand_k < k
-            ? w[weight_col1 * k + operand_k]
-            : __float2bfloat16(0.0f);
+        #pragma unroll
+        for (uint32_t load_k = tx; load_k < K_TILE; load_k += THREADS) {{
+            uint32_t operand_k = tile_k + load_k;
+            a_tile[ty][load_k] = row0 < m && operand_k < k
+                ? a[row0 * k + operand_k]
+                : 0.0f;
+            a_tile[ty + THREADS][load_k] = row1 < m && operand_k < k
+                ? a[row1 * k + operand_k]
+                : 0.0f;
+            w_tile[ty][load_k] = weight_col0 < n && operand_k < k
+                ? w[weight_col0 * k + operand_k]
+                : __float2bfloat16(0.0f);
+            w_tile[ty + THREADS][load_k] = weight_col1 < n && operand_k < k
+                ? w[weight_col1 * k + operand_k]
+                : __float2bfloat16(0.0f);
+        }}
         __syncthreads();
 
         #pragma unroll
@@ -300,7 +325,7 @@ pub fn emit_matmul_bf16weight_kernel(m: &MatMul, name: &str) -> String {
         name = name,
         out_tile = BF16_GEMM_OUTPUT_TILE,
         threads = BF16_GEMM_THREADS_AXIS,
-        k_tile = BF16_GEMM_K_TILE,
+        k_tile = k_tile,
     )
 }
 
@@ -2306,6 +2331,7 @@ mod tests {
         assert!(kernel.contains("a[row1 * k + operand_k]"));
         assert!(kernel.contains("w[weight_col0 * k + operand_k]"));
         assert!(kernel.contains("w[weight_col1 * k + operand_k]"));
+        assert!(kernel.contains("for (uint32_t load_k = tx; load_k < K_TILE; load_k += THREADS)"));
         assert!(kernel.contains("__bfloat162float(w_tile[tx][local_k])"));
         assert!(kernel.contains("__bfloat162float(w_tile[tx + THREADS][local_k])"));
         assert!(kernel.contains("acc11 = fmaf(a1, w1, acc11)"));
@@ -2314,6 +2340,26 @@ mod tests {
         assert!(kernel.contains("__bfloat162float"));
         assert!(kernel.contains("#pragma unroll"));
         assert_eq!(kernel.matches(" < m && col").count(), 4);
+    }
+
+    #[test]
+    fn bf16_weight_matmul_wide_k_tile_preserves_ordered_inner_loop() {
+        let mm = MatMul {
+            m: 1,
+            n: 576,
+            k: 576,
+            a_dtype: DType::F32,
+            b_dtype: DType::Bf16,
+            c_dtype: DType::F32,
+            b_is_weight: true,
+            weight_name: Some("layer_0.q_proj.weight".to_string()),
+        };
+        let kernel = emit_matmul_bf16weight_kernel_with_k_tile(&mm, "smid_kernel_bf16_k32", 32);
+        assert!(kernel.contains("__global__ void smid_kernel_bf16_k32"));
+        assert!(kernel.contains("constexpr uint32_t K_TILE = 32u"));
+        assert!(kernel.contains("load_k += THREADS"));
+        assert!(kernel.contains("for (uint32_t local_k = 0; local_k < K_TILE; ++local_k)"));
+        assert_eq!(kernel.matches("__syncthreads()").count(), 2);
     }
 
     #[test]
@@ -2351,6 +2397,7 @@ mod tests {
         };
         let kernel = emit_matmul_kernel(&mm, "smid_kernel_7");
         assert!(kernel.contains("__global__ void smid_kernel_7("));
+        assert!(kernel.contains("__global__ void smid_kernel_7_k32("));
         assert!(kernel.contains("__global__ void smid_kernel_7_gemv("));
         assert!(kernel.contains("__global__ void smid_kernel_7_tc("));
     }
@@ -2373,6 +2420,7 @@ mod tests {
         };
         let kernel = emit_matmul_kernel(&mm, "smid_kernel_42");
         assert!(kernel.contains("__global__ void smid_kernel_42("));
+        assert!(kernel.contains("__global__ void smid_kernel_42_k32("));
         assert!(kernel.contains("__global__ void smid_kernel_42_gemv("));
         assert!(!kernel.contains("__global__ void smid_kernel_42_tc("));
     }

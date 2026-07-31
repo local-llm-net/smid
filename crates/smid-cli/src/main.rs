@@ -2887,7 +2887,10 @@ async fn cmd_component_tests_confidence(
         warmup_pairs,
         steps_per_trial,
     )?;
-    let greedy_prefill = smid_component_tests::run_greedy_prefill_boundary_ab(measured_pairs)?;
+    let exact_prefill =
+        smid_component_tests::run_exact_prefill_tiling_ab(measured_pairs, warmup_pairs)?;
+    let greedy_prefill =
+        smid_component_tests::run_greedy_prefill_boundary_ab(measured_pairs, warmup_pairs)?;
     let report = serde_json::json!({
         "schema": "smid.confidence-batch.v1",
         "run_id": run_id,
@@ -2905,6 +2908,7 @@ async fn cmd_component_tests_confidence(
             "failed": 0,
         },
         "megakernel_ab": megakernel,
+        "exact_prefill_tiling_ab": exact_prefill,
         "greedy_prefill_ab": greedy_prefill,
     });
     if let Some(parent) = output.parent() {
@@ -2917,13 +2921,16 @@ async fn cmd_component_tests_confidence(
 
     let speedup = report["megakernel_ab"]["speedup"].as_f64().unwrap_or(0.0);
     println!(
-        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
+        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_speedup={:.4} exact_prefill_k32_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
         report["run_id"].as_str().unwrap_or("unknown"),
         l1_total,
         l1_total,
         l2_total,
         l2_total,
         speedup,
+        report["exact_prefill_tiling_ab"]["geometric_mean_speedup"]
+            .as_f64()
+            .unwrap_or(0.0),
         report["greedy_prefill_ab"]["speedup"].as_f64().unwrap_or(0.0),
         output.display(),
     );

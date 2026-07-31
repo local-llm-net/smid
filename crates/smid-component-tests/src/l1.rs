@@ -1645,6 +1645,10 @@ pub struct MegakernelAbReport {
 pub struct GreedyPrefillBoundaryReport {
     /// Stable result schema.
     pub schema: &'static str,
+    /// Alternating warmup pairs excluded from telemetry.
+    pub warmup_pairs: u32,
+    /// Alternating measured pairs.
+    pub measured_pairs: u32,
     /// Packed prompt rows processed by the LM head.
     pub prompt_rows: usize,
     /// Terminal rows actually reduced by indexed ArgMax.
@@ -1655,12 +1659,60 @@ pub struct GreedyPrefillBoundaryReport {
     pub logits_elapsed_ns: Vec<u64>,
     /// Indexed-ArgMax timings.
     pub indexed_elapsed_ns: Vec<u64>,
+    /// Median full-logits timing.
+    pub logits_median_ns: u64,
+    /// Median indexed-ArgMax timing.
+    pub indexed_median_ns: u64,
     /// `logits median / indexed median`.
     pub speedup: f64,
     /// Device-to-host bytes materialized by the baseline.
     pub baseline_dtoh_bytes: usize,
     /// Device-to-host bytes materialized by indexed ArgMax.
     pub indexed_dtoh_bytes: usize,
+}
+
+/// One representative exact-quality prefill MatMul shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExactPrefillTilingCaseReport {
+    /// Runtime row count.
+    pub m: usize,
+    /// Output width.
+    pub n: usize,
+    /// Reduction width.
+    pub k: usize,
+    /// Timings for the established K=16 tile.
+    pub k16_elapsed_ns: Vec<u64>,
+    /// Timings for the wider K=32 tile.
+    pub k32_elapsed_ns: Vec<u64>,
+    /// Median K=16 timing.
+    pub k16_median_ns: u64,
+    /// Median K=32 timing.
+    pub k32_median_ns: u64,
+    /// `k16 median / k32 median`.
+    pub speedup: f64,
+    /// Maximum absolute output difference across the last paired run.
+    pub max_abs_error: f64,
+    /// Maximum relative output difference across the last paired run.
+    pub max_rel_error: f64,
+}
+
+/// Cross-shape A/B telemetry for the exact BF16-weight prefill fallback.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExactPrefillTilingReport {
+    /// Stable result schema.
+    pub schema: &'static str,
+    /// Marketplace SKU reported by the campaign environment.
+    pub gpu_sku: String,
+    /// CUDA architecture selected by the engine.
+    pub cuda_arch: String,
+    /// Alternating warmup pairs excluded from telemetry.
+    pub warmup_pairs: u32,
+    /// Alternating measured pairs per shape.
+    pub measured_pairs: u32,
+    /// Square attention-style and expansion MLP-style shapes.
+    pub cases: Vec<ExactPrefillTilingCaseReport>,
+    /// Geometric mean of the per-shape median speedups.
+    pub geometric_mean_speedup: f64,
 }
 
 fn median_u64(values: &[u64]) -> u64 {
@@ -1676,14 +1728,178 @@ fn median_u64(values: &[u64]) -> u64 {
     }
 }
 
-/// Compare the historical full-logits prefill boundary with terminal-row
-/// indexed ArgMax on the same engine and deterministic ragged batch.
-pub fn run_greedy_prefill_boundary_ab(measured_pairs: u32) -> Result<GreedyPrefillBoundaryReport> {
+fn run_exact_prefill_tiling_arm(
+    engine: &Engine,
+    inputs: &HashMap<TensorId, Vec<f32>>,
+    k_tile: u32,
+) -> Result<(Vec<f32>, u64)> {
+    let tile = k_tile.to_string();
+    let _tile = EnvOverride::set("SMID_BF16_GEMM_K_TILE", &tile);
+    let started = std::time::Instant::now();
+    let output = engine.run_module(inputs)?;
+    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    Ok((output, elapsed_ns))
+}
+
+/// Compare two exact SIMT prefill tiles on representative attention and MLP
+/// projection shapes. Both arms reuse one compiled engine per shape and run in
+/// alternating order to reduce clock and thermal drift.
+pub fn run_exact_prefill_tiling_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+) -> Result<ExactPrefillTilingReport> {
     anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
     let _env_lock = L1_ENV_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
     let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
+    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
+    let _fused = EnvOverride::unset("SMID_FUSED_MATMUL");
+
+    const SHAPES: [(usize, usize, usize); 2] = [(257, 2_048, 1_024), (129, 4_096, 1_024)];
+    let mut reports = Vec::with_capacity(SHAPES.len());
+    let mut cuda_arch = None;
+    for (case_index, (m, n, k)) in SHAPES.into_iter().enumerate() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: n as u32,
+                    k: k as u32,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("projection.weight".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let weight = (0..n * k)
+            .map(|i| {
+                let mixed = i.wrapping_mul(1_103_515_245).wrapping_add(case_index * 97);
+                ((mixed % 257) as f32 - 128.0) / 512.0
+            })
+            .collect::<Vec<_>>();
+        let input = (0..m * k)
+            .map(|i| {
+                let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
+                ((mixed % 193) as f32 - 96.0) / 256.0
+            })
+            .collect::<Vec<_>>();
+        let weights = HashMap::from([("projection.weight".into(), weight)]);
+        let engine = Engine::compile_cuda_with_weights(&module, &weights)?;
+        anyhow::ensure!(
+            engine.cuda_dev().is_some(),
+            "exact prefill tiling A/B requires CUDA"
+        );
+        anyhow::ensure!(
+            engine.has_bf16_device_weight(NodeId(0)) && engine.has_exact_k32_kernel(NodeId(0)),
+            "exact prefill tiling A/B did not register both BF16 variants"
+        );
+        cuda_arch.get_or_insert_with(|| engine.cuda_arch().unwrap_or("unknown").to_owned());
+        let inputs = HashMap::from([(TensorId(0), input)]);
+
+        for pair in 0..warmup_pairs {
+            let order = if pair % 2 == 0 { [16, 32] } else { [32, 16] };
+            for k_tile in order {
+                let _ = run_exact_prefill_tiling_arm(&engine, &inputs, k_tile)?;
+            }
+        }
+
+        let mut k16_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+        let mut k32_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+        let mut k16_output = Vec::new();
+        let mut k32_output = Vec::new();
+        for pair in 0..measured_pairs {
+            let order = if pair % 2 == 0 { [16, 32] } else { [32, 16] };
+            for k_tile in order {
+                let (output, elapsed_ns) = run_exact_prefill_tiling_arm(&engine, &inputs, k_tile)?;
+                if k_tile == 32 {
+                    k32_elapsed_ns.push(elapsed_ns);
+                    k32_output = output;
+                } else {
+                    k16_elapsed_ns.push(elapsed_ns);
+                    k16_output = output;
+                }
+            }
+        }
+        let compare = reference::compare(&k32_output, &k16_output, 0.0, 0.0);
+        anyhow::ensure!(
+            compare.passed,
+            "exact prefill K=32 output mismatch for m={m} n={n} k={k}: max_abs={:.3e} max_rel={:.3e}",
+            compare.max_abs_error,
+            compare.max_rel_error
+        );
+        let k16_median_ns = median_u64(&k16_elapsed_ns);
+        let k32_median_ns = median_u64(&k32_elapsed_ns);
+        reports.push(ExactPrefillTilingCaseReport {
+            m,
+            n,
+            k,
+            k16_elapsed_ns,
+            k32_elapsed_ns,
+            k16_median_ns,
+            k32_median_ns,
+            speedup: k16_median_ns as f64 / k32_median_ns.max(1) as f64,
+            max_abs_error: compare.max_abs_error,
+            max_rel_error: compare.max_rel_error,
+        });
+    }
+    let log_mean = reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64;
+    Ok(ExactPrefillTilingReport {
+        schema: "smid.exact-prefill-tiling-ab.v1",
+        gpu_sku: std::env::var("SMID_GPU_SKU")
+            .or_else(|_| std::env::var("SMID_TARGET"))
+            .unwrap_or_else(|_| "unknown".into()),
+        cuda_arch: cuda_arch.unwrap_or_else(|| "unknown".into()),
+        warmup_pairs,
+        measured_pairs,
+        cases: reports,
+        geometric_mean_speedup: log_mean.exp(),
+    })
+}
+
+fn run_greedy_prefill_boundary_arm(
+    engine: &Engine,
+    refs: &[&[u32]],
+    positions: &[u32],
+    indexed: bool,
+) -> Result<(Vec<u32>, u64)> {
+    let mut caches = vec![RequestKvCache::new(); refs.len()];
+    let started = std::time::Instant::now();
+    if indexed {
+        let tokens = engine.run_batched_prefill_tokens(refs, positions, &mut caches)?;
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Ok((tokens, elapsed_ns))
+    } else {
+        let logits = engine.run_batched_prefill_logits(refs, positions, &mut caches)?;
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let tokens = logits
+            .iter()
+            .map(|row| smid_runtime::sampling::greedy_argmax(row))
+            .collect();
+        Ok((tokens, elapsed_ns))
+    }
+}
+
+/// Compare the historical full-logits prefill boundary with terminal-row
+/// indexed ArgMax on the same engine and deterministic ragged batch.
+pub fn run_greedy_prefill_boundary_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+) -> Result<GreedyPrefillBoundaryReport> {
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
     let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
 
     const INPUT_VOCAB: usize = 16;
@@ -1752,24 +1968,50 @@ pub fn run_greedy_prefill_boundary_ab(measured_pairs: u32) -> Result<GreedyPrefi
     ];
     let refs = prompts.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let positions = [0, 11, 29];
+    for pair in 0..warmup_pairs {
+        let order = if pair % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        let mut baseline = Vec::new();
+        let mut indexed = Vec::new();
+        for enabled in order {
+            let (tokens, _) = run_greedy_prefill_boundary_arm(&engine, &refs, &positions, enabled)?;
+            if enabled {
+                indexed = tokens;
+            } else {
+                baseline = tokens;
+            }
+        }
+        anyhow::ensure!(
+            indexed == baseline,
+            "indexed greedy prefill differs from full-logits baseline during warmup"
+        );
+    }
     let mut logits_ns = Vec::with_capacity(measured_pairs as usize);
     let mut indexed_ns = Vec::with_capacity(measured_pairs as usize);
-    for _ in 0..measured_pairs {
-        let mut logits_caches = vec![RequestKvCache::new(); refs.len()];
-        let started = std::time::Instant::now();
-        let logits = engine.run_batched_prefill_logits(&refs, &positions, &mut logits_caches)?;
-        logits_ns.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        let expected = logits
-            .iter()
-            .map(|row| smid_runtime::sampling::greedy_argmax(row))
-            .collect::<Vec<_>>();
-
-        let mut indexed_caches = vec![RequestKvCache::new(); refs.len()];
-        let started = std::time::Instant::now();
-        let actual = engine.run_batched_prefill_tokens(&refs, &positions, &mut indexed_caches)?;
-        indexed_ns.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    for pair in 0..measured_pairs {
+        let order = if pair % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        let mut baseline = Vec::new();
+        let mut indexed = Vec::new();
+        for enabled in order {
+            let (tokens, elapsed_ns) =
+                run_greedy_prefill_boundary_arm(&engine, &refs, &positions, enabled)?;
+            if enabled {
+                indexed_ns.push(elapsed_ns);
+                indexed = tokens;
+            } else {
+                logits_ns.push(elapsed_ns);
+                baseline = tokens;
+            }
+        }
         anyhow::ensure!(
-            actual == expected,
+            indexed == baseline,
             "indexed greedy prefill differs from full-logits baseline"
         );
     }
@@ -1778,11 +2020,15 @@ pub fn run_greedy_prefill_boundary_ab(measured_pairs: u32) -> Result<GreedyPrefi
     let indexed_median = median_u64(&indexed_ns);
     Ok(GreedyPrefillBoundaryReport {
         schema: "smid.greedy-prefill-ab.v1",
+        warmup_pairs,
+        measured_pairs,
         prompt_rows,
         selected_rows: refs.len(),
         vocab_size: VOCAB,
         logits_elapsed_ns: logits_ns,
         indexed_elapsed_ns: indexed_ns,
+        logits_median_ns: logits_median,
+        indexed_median_ns: indexed_median,
         speedup: logits_median as f64 / indexed_median.max(1) as f64,
         baseline_dtoh_bytes: prompt_rows * VOCAB * std::mem::size_of::<f32>(),
         indexed_dtoh_bytes: refs.len() * std::mem::size_of::<f32>(),
