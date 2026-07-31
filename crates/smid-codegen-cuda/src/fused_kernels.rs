@@ -1569,7 +1569,11 @@ mod tests {
         assert!(source.contains("__global__ void smid_fused_0("));
         assert!(source.contains("const uint32_t q_per_kv = num_heads / num_kv_heads"));
         assert!(source.contains("if (q_local == 0u)"));
-        assert!(source.contains("__bfloat162float(K_weight["));
+        assert!(source.contains("projection_weight_0 = K_weight"));
+        assert!(source.contains("projection_weight_0 = V_weight"));
+        assert!(source.contains("local_k = projection_lane"));
+        assert!(source.contains("projection_acc_1"));
+        assert!(source.contains("__shfl_down_sync"));
         assert!(source.contains("K_cache[cache_index] = k_rotated[dim]"));
         assert!(source.contains("out[q_col] = running_sum > 0.0f"));
         assert!(!source.contains("float* output_0"));
