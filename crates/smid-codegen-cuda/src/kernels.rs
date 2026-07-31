@@ -1567,6 +1567,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     };
     let (rope_factor_tables, rope_frequency_divisor) =
         emit_fused_rope_frequency_scaling(&q_rope.scaling, name);
+    let rope_frequency_divisor = rope_frequency_divisor.replace("[pair]", "[dim]");
     let norm_args = if qk_norms.is_some() {
         ", const float* Q_norm_gamma, const float* K_norm_gamma"
     } else {
@@ -1920,6 +1921,8 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     __shared__ float k_projected[{head_dim}];
     __shared__ float k_rotated[{head_dim}];
     __shared__ float v_projected[{head_dim}];
+    __shared__ float rope_cos[{half}];
+    __shared__ float rope_sin[{half}];
     __shared__ float k_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float v_tile[{CACHE_TILE} * {head_dim}];
     __shared__ float softmax_running_max[{q_per_kv}];
@@ -1980,11 +1983,19 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     __syncthreads();
 {norm_body}
 
+    // RoPE angles depend only on the pair and position, not the Q head.
+    // Compute each pair once instead of repeating both halves for every Q
+    // head in this KV-owned block.
+    if (q_local == 0u && dim < half) {{
+        float freq = powf({rope_theta:e}f, -2.0f * (float)dim / (float)head_dim){rope_frequency_divisor};
+        float angle = (float)past_len * freq;
+        rope_cos[dim] = cosf(angle);
+        rope_sin[dim] = sinf(angle);
+    }}
+    __syncthreads();
     uint32_t pair = dim < half ? dim : dim - half;
-    float freq = powf({rope_theta:e}f, -2.0f * (float)pair / (float)head_dim){rope_frequency_divisor};
-    float angle = (float)past_len * freq;
-    float cs = cosf(angle);
-    float sn = sinf(angle);
+    float cs = rope_cos[pair];
+    float sn = rope_sin[pair];
     uint32_t q_base = q_local * head_dim;
     float q0 = q_projected[q_base + pair];
     float q1 = q_projected[q_base + half + pair];
@@ -2049,6 +2060,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         bias_args = bias_args,
         norm_args = norm_args,
         head_dim = a.head_dim,
+        half = a.head_dim / 2,
         num_heads = a.num_heads,
         num_kv_heads = a.num_kv_heads,
         q_per_kv = a.num_heads / a.num_kv_heads,
@@ -2854,6 +2866,10 @@ mod tests {
         assert!(kernel.contains("PROJECTION_OUTPUTS_PER_WARP = 2u"));
         assert!(kernel.contains("PROJECTION_OUTPUTS_PER_WARP = 4u"));
         assert!(kernel.contains("#if __CUDA_ARCH__ < 900"));
+        assert!(kernel.contains("__shared__ float rope_cos[16]"));
+        assert!(kernel.contains("q_local == 0u && dim < half"));
+        assert_eq!(kernel.matches("cosf(angle)").count(), 1);
+        assert_eq!(kernel.matches("sinf(angle)").count(), 1);
         assert!(kernel.contains("score_warp_sums[2][16][1]"));
         assert!(kernel.contains("score_warp_sums[q_local][tile_row][score_warp]"));
         assert!(kernel.contains("score_warp == 0u"));
@@ -2907,7 +2923,7 @@ mod tests {
             "smid_fused_gemma3",
         );
         assert!(
-            kernel.contains("powf(1e4f, -2.0f * (float)pair / (float)head_dim) / 8.000000000e0f")
+            kernel.contains("powf(1e4f, -2.0f * (float)dim / (float)head_dim) / 8.000000000e0f")
         );
 
         let mut llama3_rope = rope;
@@ -2925,7 +2941,7 @@ mod tests {
             "smid_fused_llama3",
         );
         assert!(kernel.contains("__device__ const float smid_fused_llama3_llama3_factors[16]"));
-        assert!(kernel.contains("/ smid_fused_llama3_llama3_factors[pair]"));
+        assert!(kernel.contains("/ smid_fused_llama3_llama3_factors[dim]"));
 
         let kernel = emit_decode_qkv_rope_attention_kernel(
             &projection,

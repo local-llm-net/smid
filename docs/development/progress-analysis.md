@@ -203,6 +203,11 @@ correctly, **verified against live code** (not just docs):
   occupancy remains shared-memory limited, whereas Hopper retains two rows to
   preserve its lower register tier. K/V rows are still projected exactly once
   per owning GQA block.
+  RoPE frequencies and sine/cosine pairs are likewise invariant across the Q
+  heads in a KV-owned block: one half-head on `q_local == 0` now computes each
+  pair once, stages it in shared memory, and lets both halves of
+  every Q/K row reuse it. This removes `2 * q_per_kv` repeated transcendental
+  evaluations per unique pair (14 redundant evaluations for Qwen 2's 7:1 GQA).
   Warp-aligned production heads
   also reduce every Q/K score cooperatively instead of serializing the full
   head-dimension dot product on one thread; unusual head geometries retain the

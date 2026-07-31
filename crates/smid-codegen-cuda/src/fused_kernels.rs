@@ -1622,7 +1622,7 @@ mod tests {
         assert_eq!(groups.len(), 1);
         let source = emit_fused_kernel(&groups[0], &llama3.nodes, &WeightMap::new());
         assert!(source.contains("__device__ const float smid_fused_0_llama3_factors[16]"));
-        assert!(source.contains("/ smid_fused_0_llama3_factors[pair]"));
+        assert!(source.contains("/ smid_fused_0_llama3_factors[dim]"));
         let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &llama3.nodes).unwrap();
         assert!(fallback
             .contains("__device__ const float smid_fused_0_rope_attention_llama3_factors[16]"));
