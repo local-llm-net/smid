@@ -1595,6 +1595,18 @@ impl Engine {
                 Box::leak(s.into_boxed_str()) as &str
             })
             .collect();
+        for node in &module.nodes {
+            if matches!(
+                &node.op,
+                Op::Reduce(smid_ir::ops::Reduce {
+                    op: smid_ir::ops::ReduceOp::Argmax,
+                    ..
+                })
+            ) {
+                let s = format!("smid_kernel_{}_indexed", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            }
+        }
         for nid in &bf16_node_ids {
             if let Some(node) = module.nodes.iter().find(|n| n.id == *nid) {
                 if let Op::MatMul(m) = &node.op {
@@ -3021,6 +3033,61 @@ impl Engine {
         Ok(Activation::Host(host))
     }
 
+    /// Device ArgMax for non-contiguous rows, used by ragged prefill to
+    /// reduce only each request's terminal prompt row.
+    fn exec_argmax_indexed_dev(
+        &self,
+        node_id: NodeId,
+        input: &Activation,
+        row_size: usize,
+        row_indices: &[u32],
+    ) -> Result<Activation> {
+        use cudarc::driver::LaunchAsync;
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            anyhow::bail!("exec_argmax_indexed_dev: no CUDA device for node {node_id:?}");
+        };
+        anyhow::ensure!(
+            row_size > 0 && !row_indices.is_empty(),
+            "exec_argmax_indexed_dev: row size and selected rows must be positive"
+        );
+        let available_rows = input.len() / row_size;
+        anyhow::ensure!(
+            row_indices
+                .iter()
+                .all(|&row| (row as usize) < available_rows),
+            "exec_argmax_indexed_dev: selected row exceeds {available_rows} available rows"
+        );
+        let symbol = format!("smid_kernel_{}_indexed", node_id.0);
+        let func = dev
+            .get_func("smid_module", &symbol)
+            .with_context(|| format!("missing indexed ArgMax CUDA symbol {symbol}"))?;
+        let input_dev = input.device_arc(dev)?;
+        let selected_rows = dev.htod_copy(row_indices.to_vec())?;
+        // SAFETY: one selected row maps to one output block and lane zero
+        // writes exactly one token index.
+        let mut output = unsafe { self.alloc_kernel_output(dev, row_indices.len())? };
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (u32::try_from(row_indices.len())?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.launch(
+                cfg,
+                (
+                    input_dev.as_ref(),
+                    &mut output,
+                    u32::try_from(row_size)?,
+                    &selected_rows,
+                    u32::try_from(row_indices.len())?,
+                ),
+            )?;
+        }
+        let host = dev.dtoh_sync_copy(&output)?;
+        self.cache_device_output(output);
+        Ok(Activation::Host(host))
+    }
+
     /// Device Elementwise (unary or binary). Kernel signatures:
     /// unary  `(const float* a, float* out, uint32_t n)`,
     /// binary `(const float* a, const float* b, float* out, uint32_t n)`.
@@ -3769,6 +3836,18 @@ impl Engine {
                 Box::leak(s.into_boxed_str()) as &str
             })
             .collect();
+        for node in &module.nodes {
+            if matches!(
+                &node.op,
+                Op::Reduce(smid_ir::ops::Reduce {
+                    op: smid_ir::ops::ReduceOp::Argmax,
+                    ..
+                })
+            ) {
+                let s = format!("smid_kernel_{}_indexed", node.id.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+            }
+        }
         // Workstream B follow-up: the auto-detect path must also resolve
         // any `smid_fused_<head>` symbols, so an engine built via
         // `Engine::compile` (not `compile_cuda_with_weights`) can run the
@@ -4621,6 +4700,15 @@ impl Engine {
                 |_, _, _| {},
             )?
         };
+        if !return_logits {
+            anyhow::ensure!(
+                full.len() == row_counts.len(),
+                "greedy ragged prefill returned {} tokens for {} requests",
+                full.len(),
+                row_counts.len()
+            );
+            return Ok(full.into_iter().map(|token| vec![token]).collect());
+        }
         anyhow::ensure!(
             !full.is_empty() && full.len() % total_rows == 0,
             "batched prefill output length {} is not divisible by total rows {}",
@@ -4628,12 +4716,6 @@ impl Engine {
             total_rows
         );
         let row_width = full.len() / total_rows;
-        if !return_logits {
-            anyhow::ensure!(
-                row_width == 1,
-                "greedy prefill expected one token per row, got {row_width}"
-            );
-        }
         let mut row_start = 0usize;
         let mut last_outputs = Vec::with_capacity(row_counts.len());
         for row_count in row_counts {
@@ -5424,18 +5506,45 @@ impl Engine {
                     //
                     match r.op {
                         smid_ir::ops::ReduceOp::Argmax => {
-                            let is_prefill =
-                                matches!(kv_batch.as_ref(), Some(KvBatchRef::Single(_)));
-                            let (row_size, row_start, rows) =
-                                argmax_row_spec(in0.len(), actual_m, is_prefill)?;
-                            if dev_act && has_cuda_kernel(node.id) {
-                                self.exec_argmax_dev(node.id, in0, row_size, row_start, rows)?
+                            if let Some(KvBatchRef::Prefill { row_counts, .. }) = kv_batch.as_ref()
+                            {
+                                let (row_size, _, _) = argmax_row_spec(in0.len(), actual_m, false)?;
+                                let terminal_rows = ragged_terminal_rows(row_counts)?;
+                                anyhow::ensure!(
+                                    terminal_rows
+                                        .last()
+                                        .is_some_and(|&row| row as usize + 1 == actual_m),
+                                    "ragged ArgMax row counts do not cover {actual_m} input rows"
+                                );
+                                if dev_act && has_cuda_kernel(node.id) {
+                                    self.exec_argmax_indexed_dev(
+                                        node.id,
+                                        in0,
+                                        row_size,
+                                        &terminal_rows,
+                                    )?
+                                } else {
+                                    let h = in0.host_view(dev)?;
+                                    Activation::Host(run_argmax_rows_cpu(
+                                        &h,
+                                        row_size,
+                                        &terminal_rows,
+                                    ))
+                                }
                             } else {
-                                let h = in0.host_view(dev)?;
-                                let s: &[f32] = &h;
-                                let start = row_start * row_size;
-                                let end = start + rows * row_size;
-                                Activation::Host(run_argmax_cpu(&s[start..end], row_size))
+                                let is_prefill =
+                                    matches!(kv_batch.as_ref(), Some(KvBatchRef::Single(_)));
+                                let (row_size, row_start, rows) =
+                                    argmax_row_spec(in0.len(), actual_m, is_prefill)?;
+                                if dev_act && has_cuda_kernel(node.id) {
+                                    self.exec_argmax_dev(node.id, in0, row_size, row_start, rows)?
+                                } else {
+                                    let h = in0.host_view(dev)?;
+                                    let s: &[f32] = &h;
+                                    let start = row_start * row_size;
+                                    let end = start + rows * row_size;
+                                    Activation::Host(run_argmax_cpu(&s[start..end], row_size))
+                                }
                             }
                         }
                         smid_ir::ops::ReduceOp::Sum => {
@@ -6526,6 +6635,32 @@ fn run_argmax_cpu(x: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
+fn run_argmax_rows_cpu(x: &[f32], dim: usize, row_indices: &[u32]) -> Vec<f32> {
+    row_indices
+        .iter()
+        .map(|&row| {
+            let start = row as usize * dim;
+            run_argmax_cpu(&x[start..start + dim], dim)[0]
+        })
+        .collect()
+}
+
+/// Return the packed input row holding each ragged request's final token.
+fn ragged_terminal_rows(row_counts: &[usize]) -> Result<Vec<u32>> {
+    let mut row_end = 0usize;
+    row_counts
+        .iter()
+        .enumerate()
+        .map(|(request, &rows)| {
+            anyhow::ensure!(rows > 0, "ragged request {request} has no rows");
+            row_end = row_end
+                .checked_add(rows)
+                .context("ragged terminal row overflow")?;
+            u32::try_from(row_end - 1).context("ragged terminal row exceeds u32")
+        })
+        .collect()
+}
+
 /// Resolve the row geometry for the trailing model argmax.
 ///
 /// Batched decode returns one token per row. Multi-token prefill executes all
@@ -7274,6 +7409,13 @@ mod tests {
         );
         assert!(argmax_row_spec(10, 0, false).is_err());
         assert!(argmax_row_spec(10, 3, false).is_err());
+    }
+
+    #[test]
+    fn ragged_argmax_selects_only_terminal_rows() {
+        assert_eq!(ragged_terminal_rows(&[2, 4, 3]).unwrap(), vec![1, 5, 8]);
+        assert!(ragged_terminal_rows(&[2, 0, 3]).is_err());
+        assert!(ragged_terminal_rows(&[usize::MAX, 2]).is_err());
     }
 
     #[test]

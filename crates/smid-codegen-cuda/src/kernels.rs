@@ -739,6 +739,61 @@ fn emit_reduce_kernel(r: &Reduce, name: &str) -> String {
         }}
         if (lane == 0) out[out_row] = static_cast<float>(best_idx);
     }}
+}}
+
+// Ragged-prefill companion: one output block per request-selected terminal
+// row. This avoids scanning the vocabulary for every prompt row merely to
+// discard all non-terminal ArgMax results on the host.
+__global__ void {name}_indexed(const float* in, float* out, uint32_t row_size,
+                               const uint32_t* row_indices, uint32_t rows) {{
+    uint32_t out_row = blockIdx.x;
+    if (out_row >= rows) return;
+    uint32_t row = row_indices[out_row];
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+    float best = -INFINITY;
+    uint32_t best_idx = 0;
+    for (uint32_t i = tid; i < row_size; i += blockDim.x) {{
+        float v = in[row * row_size + i];
+        if (v > best) {{ best = v; best_idx = i; }}
+    }}
+
+    for (uint32_t offset = 16; offset > 0; offset >>= 1) {{
+        float candidate = __shfl_down_sync(0xffffffffu, best, offset);
+        uint32_t candidate_idx =
+            __shfl_down_sync(0xffffffffu, best_idx, offset);
+        if (candidate > best ||
+            (candidate == best && candidate_idx < best_idx)) {{
+            best = candidate;
+            best_idx = candidate_idx;
+        }}
+    }}
+
+    __shared__ float warp_values[8];
+    __shared__ uint32_t warp_indices[8];
+    if (lane == 0) {{
+        warp_values[warp] = best;
+        warp_indices[warp] = best_idx;
+    }}
+    __syncthreads();
+
+    if (warp == 0) {{
+        uint32_t num_warps = (blockDim.x + 31u) >> 5;
+        best = lane < num_warps ? warp_values[lane] : -INFINITY;
+        best_idx = lane < num_warps ? warp_indices[lane] : 0u;
+        for (uint32_t offset = 16; offset > 0; offset >>= 1) {{
+            float candidate = __shfl_down_sync(0xffffffffu, best, offset);
+            uint32_t candidate_idx =
+                __shfl_down_sync(0xffffffffu, best_idx, offset);
+            if (candidate > best ||
+                (candidate == best && candidate_idx < best_idx)) {{
+                best = candidate;
+                best_idx = candidate_idx;
+            }}
+        }}
+        if (lane == 0) out[out_row] = static_cast<float>(best_idx);
+    }}
 }}\n",
             name = name
         ),

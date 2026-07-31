@@ -615,6 +615,8 @@ mod tests {
         assert!(content.contains("candidate_idx < best_idx")); // stable first tie
         assert!(content.contains("__shared__ float warp_values[8]"));
         assert!(content.contains("out[out_row] = static_cast<float>")); // runtime f32 ABI
+        assert!(content.contains("smid_kernel_4_indexed")); // ragged terminal-row ArgMax
+        assert!(content.contains("row = row_indices[out_row]"));
     }
 
     #[test]
