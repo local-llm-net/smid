@@ -149,6 +149,12 @@ fn emit_matmul_kernel(m: &MatMul, name: &str) -> String {
         ));
         let gemv_name = format!("{name}_gemv");
         out.push_str(&emit_matmul_bf16weight_gemv_kernel(&gemv_name));
+        if m.k % 2 == 0 {
+            let packed_gemv_name = format!("{name}_gemv_packed");
+            out.push_str(&emit_matmul_bf16weight_gemv_packed_kernel(
+                &packed_gemv_name,
+            ));
+        }
         if m.n % 16 == 0 && m.k % 16 == 0 {
             let tc_name = format!("{name}_tc");
             out.push_str(&emit_matmul_bf16ab_tensorcore_kernel(
@@ -341,6 +347,51 @@ pub fn emit_matmul_bf16weight_kernel_with_k_tile(m: &MatMul, name: &str, k_tile:
 /// Signature matches the ordinary BF16-weight MatMul kernel. Runtime launch:
 /// `grid=(ceil(n/8),m,1)`, `block=(256,1,1)`.
 pub fn emit_matmul_bf16weight_gemv_kernel(name: &str) -> String {
+    emit_matmul_bf16weight_gemv_kernel_impl(name, false)
+}
+
+/// Emit the opt-in packed-load companion for pair-aligned decode widths.
+///
+/// This retains F32 activations and accumulation but assigns two adjacent K
+/// values to each lane, halving dynamic BF16 weight-load and loop-control
+/// instructions. The different lane assignment changes floating-point
+/// reduction order, so runtime dispatch keeps it independently gated until
+/// cross-SKU numerical and performance confidence passes.
+pub fn emit_matmul_bf16weight_gemv_packed_kernel(name: &str) -> String {
+    emit_matmul_bf16weight_gemv_kernel_impl(name, true)
+}
+
+fn emit_matmul_bf16weight_gemv_kernel_impl(name: &str, packed: bool) -> String {
+    let dot_loop = if packed {
+        "            for (uint32_t local_pair = lane; local_pair < K_TILE / 2u;
+                 local_pair += 32u) {
+                uint32_t local_k = local_pair * 2u;
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k + 1u < k) {
+                    const __nv_bfloat162 packed_weight =
+                        *reinterpret_cast<const __nv_bfloat162*>(
+                            &w[col * k + weight_k]);
+                    acc = fmaf(
+                        a_tile[local_k],
+                        __bfloat162float(packed_weight.x),
+                        acc);
+                    acc = fmaf(
+                        a_tile[local_k + 1u],
+                        __bfloat162float(packed_weight.y),
+                        acc);
+                }
+            }
+"
+    } else {
+        "            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k < k) {
+                    float wv = __bfloat162float(w[col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], wv, acc);
+                }
+            }
+"
+    };
     format!(
         "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t m, uint32_t n, uint32_t k) {{
     constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
@@ -362,13 +413,7 @@ pub fn emit_matmul_bf16weight_gemv_kernel(name: &str) -> String {
         __syncthreads();
 
         if (active) {{
-            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {{
-                uint32_t weight_k = tile_k + local_k;
-                if (weight_k < k) {{
-                    float wv = __bfloat162float(w[col * k + weight_k]);
-                    acc = fmaf(a_tile[local_k], wv, acc);
-                }}
-            }}
+{dot_loop}\
         }}
         __syncthreads();
     }}
@@ -382,6 +427,7 @@ pub fn emit_matmul_bf16weight_gemv_kernel(name: &str) -> String {
         name = name,
         warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
         k_tile = BF16_GEMV_K_TILE,
+        dot_loop = dot_loop,
     )
 }
 
@@ -2811,6 +2857,14 @@ mod tests {
         assert_eq!(kernel.matches("__syncthreads()").count(), 2);
         assert!(kernel.contains("__shfl_down_sync(0xFFFFFFFFu, acc, offset)"));
         assert!(kernel.contains("if (active && lane == 0)"));
+
+        let packed = emit_matmul_bf16weight_gemv_packed_kernel("smid_kernel_bf16_gemv_packed");
+        assert!(packed.contains("__global__ void smid_kernel_bf16_gemv_packed"));
+        assert!(packed.contains("local_pair = lane"));
+        assert!(packed.contains("const __nv_bfloat162 packed_weight"));
+        assert!(packed.contains("__bfloat162float(packed_weight.x)"));
+        assert!(packed.contains("__bfloat162float(packed_weight.y)"));
+        assert!(!packed.contains("float wv ="));
     }
 
     #[test]
@@ -2831,6 +2885,7 @@ mod tests {
         assert!(kernel.contains("__global__ void smid_kernel_7("));
         assert!(kernel.contains("__global__ void smid_kernel_7_k32("));
         assert!(kernel.contains("__global__ void smid_kernel_7_gemv("));
+        assert!(kernel.contains("__global__ void smid_kernel_7_gemv_packed("));
         assert!(kernel.contains("__global__ void smid_kernel_7_tc("));
     }
 
@@ -2854,6 +2909,7 @@ mod tests {
         assert!(kernel.contains("__global__ void smid_kernel_42("));
         assert!(kernel.contains("__global__ void smid_kernel_42_k32("));
         assert!(kernel.contains("__global__ void smid_kernel_42_gemv("));
+        assert!(!kernel.contains("__global__ void smid_kernel_42_gemv_packed("));
         assert!(!kernel.contains("__global__ void smid_kernel_42_tc("));
     }
 

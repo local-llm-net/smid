@@ -479,6 +479,13 @@ fn use_bf16_gemv(m: usize, activation_wmma_enabled: bool) -> bool {
     m > 0 && m <= 8 && (!activation_wmma_enabled || m == 1)
 }
 
+/// Packed BF16 GEMV is valid only when every weight-row base and K pair is
+/// naturally 32-bit aligned. Keep it independently gated until the changed
+/// lane/reduction order clears cross-SKU numerical and performance confidence.
+fn use_packed_bf16_gemv(k: usize, enabled: bool) -> bool {
+    enabled && k > 0 && k % 2 == 0
+}
+
 fn bf16_gemv_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
     let outputs_per_block = smid_codegen_cuda::kernels::BF16_GEMV_WARPS_PER_BLOCK;
     (
@@ -1547,6 +1554,9 @@ impl Engine {
         let bf16_enabled = std::env::var("SMID_BF16_MATMUL")
             .map(|v| v == "1")
             .unwrap_or(false);
+        let packed_bf16_gemv_enabled = std::env::var("SMID_PACKED_BF16_GEMV")
+            .map(|value| value == "1")
+            .unwrap_or(false);
         validate_bf16_cuda_arch(bf16_enabled, &arch)?;
         let mut bf16_node_ids: std::collections::HashSet<smid_ir::ir::NodeId> =
             std::collections::HashSet::new();
@@ -1643,6 +1653,10 @@ impl Engine {
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                     let s = format!("smid_kernel_{}_gemv", nid.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                    if m.k % 2 == 0 {
+                        let s = format!("smid_kernel_{}_gemv_packed", nid.0);
+                        kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                    }
                     if m.n % 16 == 0 && m.k % 16 == 0 {
                         let s = format!("smid_kernel_{}_tc", nid.0);
                         kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -1770,7 +1784,13 @@ impl Engine {
                                 },
                             );
                         }
-                        let gemv_sym = format!("smid_kernel_{}_gemv", node.id.0);
+                        let gemv_suffix =
+                            if use_packed_bf16_gemv(m.k as usize, packed_bf16_gemv_enabled) {
+                                "gemv_packed"
+                            } else {
+                                "gemv"
+                            };
+                        let gemv_sym = format!("smid_kernel_{}_{gemv_suffix}", node.id.0);
                         if let Some(gemv_func) = dev.get_func("smid_module", &gemv_sym) {
                             gemv_kernels.insert(
                                 node.id,
@@ -7477,6 +7497,9 @@ mod tests {
         assert!(use_bf16_gemv(1, true));
         assert!(!use_bf16_gemv(2, true));
         assert!(!use_bf16_gemv(8, true));
+        assert!(use_packed_bf16_gemv(4_096, true));
+        assert!(!use_packed_bf16_gemv(4_095, true));
+        assert!(!use_packed_bf16_gemv(4_096, false));
     }
 
     #[test]

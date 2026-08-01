@@ -32,7 +32,8 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
 3. **Paired A/B performance measurements** on the same hosts and inputs:
    exact BF16 device residency on the Qwen 3 Q/K RMSNorm topology with
    `SMID_FUSED_DECODE_MEGAKERNEL` disabled then enabled; exact prefill with
-   K=16 then K=32 tiles over attention and MLP projection shapes; and
+   K=16 then K=32 tiles over attention and MLP projection shapes; scalar then
+   pair-loaded BF16 decode GEMV over attention and MLP projection shapes; and
    full-logits then indexed greedy-prefill boundaries.
    Alternate arm order, exclude warmups, and record raw samples, kernel
    counters, numerical differences, transfer bytes, and GPU identity. A run is
@@ -68,6 +69,9 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   class clears the per-SKU threshold. Use the minimum per-shape paired median
   and maximum per-shape relative MAD; do not hide one regression in a
   cross-shape average.
+- Promote pair-loaded BF16 GEMV under the same every-shape, per-SKU rule, with
+  a strict numerical gate because its pair-per-lane mapping changes F32
+  reduction order. Odd K widths always retain the scalar kernel.
 - If one case fails, upload its source, PTX, launch telemetry, reproducer, and
   first divergent boundary while the remaining matrix continues.
 - Package once per confidence batch, not once per micro-change.

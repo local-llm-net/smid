@@ -900,6 +900,7 @@ mod tests {
         assert_eq!(paths.len(), 2, "nvcc must produce a BF16 GEMV cubin");
         let source = std::fs::read_to_string(&paths[0]).unwrap();
         assert!(source.contains("smid_kernel_0_gemv"));
+        assert!(source.contains("smid_kernel_0_gemv_packed"));
         assert!(source.contains("smid_kernel_0_tc"));
         assert!(source.contains("smid_fused_0_gemv"));
         assert!(source.contains("smid_fused_0_exact"));
@@ -913,6 +914,38 @@ mod tests {
         assert!(source.contains("smid_fused_9_exact"));
         assert!(source.contains("bias_ptr = bias_14"));
         assert!(source.contains("input_1[row * n + col]"));
+    }
+
+    #[test]
+    #[ignore = "diagnostic: emit BF16 GEMV CUDA source into SMID_BF16_GEMV_CUDA_DIR"]
+    fn dump_bf16_gemv_cuda_source() {
+        let output_dir = std::env::var_os("SMID_BF16_GEMV_CUDA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("SMID_BF16_GEMV_CUDA_DIR must name an output directory");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: 4_096,
+                    k: 4_096,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("diagnostic.projection.weight".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let artifacts = emit_artifacts(&module, &WeightMap::new(), "sm_90");
+        let path = output_dir.join("bf16-gemv.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
     }
 
     /// End-to-end integration test: IR → codegen → PTX → cudarc → execute.

@@ -2056,6 +2056,48 @@ pub struct ExactPrefillTilingReport {
     pub geometric_mean_speedup: f64,
 }
 
+/// One representative single-row BF16 projection shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PackedBf16GemvCaseReport {
+    /// Output width.
+    pub n: usize,
+    /// Reduction width.
+    pub k: usize,
+    /// Timings for the established scalar BF16-load kernel.
+    pub scalar_elapsed_ns: Vec<u64>,
+    /// Timings for the pair-loaded BF16 companion.
+    pub packed_elapsed_ns: Vec<u64>,
+    /// Median scalar-kernel timing.
+    pub scalar_median_ns: u64,
+    /// Median packed-kernel timing.
+    pub packed_median_ns: u64,
+    /// `scalar median / packed median`.
+    pub speedup: f64,
+    /// Maximum absolute difference across the last paired outputs.
+    pub max_abs_error: f64,
+    /// Maximum relative difference across the last paired outputs.
+    pub max_rel_error: f64,
+}
+
+/// Cross-shape A/B telemetry for pair-loaded BF16 decode GEMV.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PackedBf16GemvReport {
+    /// Stable result schema.
+    pub schema: &'static str,
+    /// Marketplace SKU reported by the campaign environment.
+    pub gpu_sku: String,
+    /// CUDA architecture selected by the engine.
+    pub cuda_arch: String,
+    /// Alternating warmup pairs excluded from telemetry.
+    pub warmup_pairs: u32,
+    /// Alternating measured pairs per shape.
+    pub measured_pairs: u32,
+    /// Attention-width and MLP-expansion projection shapes.
+    pub cases: Vec<PackedBf16GemvCaseReport>,
+    /// Geometric mean of the per-shape median speedups.
+    pub geometric_mean_speedup: f64,
+}
+
 fn median_u64(values: &[u64]) -> u64 {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
@@ -2067,6 +2109,157 @@ fn median_u64(values: &[u64]) -> u64 {
     } else {
         sorted[middle]
     }
+}
+
+fn run_packed_bf16_gemv_arm(
+    engine: &Engine,
+    inputs: &HashMap<TensorId, Vec<f32>>,
+) -> Result<(Vec<f32>, u64)> {
+    let started = std::time::Instant::now();
+    let output = engine.run_module(inputs)?;
+    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    Ok((output, elapsed_ns))
+}
+
+/// Compare scalar and pair-loaded BF16 decode GEMV on attention and MLP
+/// projection shapes. Each arm owns an independently compiled engine so the
+/// compile-time symbol selection cannot change during the alternating trials.
+pub fn run_packed_bf16_gemv_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+) -> Result<PackedBf16GemvReport> {
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
+    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
+    let _fused = EnvOverride::unset("SMID_FUSED_MATMUL");
+
+    const SHAPES: [(usize, usize); 2] = [(4_096, 4_096), (11_008, 4_096)];
+    let mut reports = Vec::with_capacity(SHAPES.len());
+    let mut cuda_arch = None;
+    for (case_index, (n, k)) in SHAPES.into_iter().enumerate() {
+        let module = IrModule {
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(1)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: n as u32,
+                    k: k as u32,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some("projection.weight".into()),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(1)],
+            }],
+        };
+        let weight = (0..n * k)
+            .map(|i| {
+                let mixed = i.wrapping_mul(1_103_515_245).wrapping_add(case_index * 97);
+                ((mixed % 257) as f32 - 128.0) / 512.0
+            })
+            .collect::<Vec<_>>();
+        let input = (0..k)
+            .map(|i| {
+                let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
+                ((mixed % 193) as f32 - 96.0) / 256.0
+            })
+            .collect::<Vec<_>>();
+        let weights = HashMap::from([("projection.weight".into(), weight)]);
+        let scalar_engine = {
+            let _packed = EnvOverride::unset("SMID_PACKED_BF16_GEMV");
+            Engine::compile_cuda_with_weights(&module, &weights)?
+        };
+        let packed_engine = {
+            let _packed = EnvOverride::set("SMID_PACKED_BF16_GEMV", "1");
+            Engine::compile_cuda_with_weights(&module, &weights)?
+        };
+        anyhow::ensure!(
+            scalar_engine.cuda_dev().is_some() && packed_engine.cuda_dev().is_some(),
+            "packed BF16 GEMV A/B requires CUDA"
+        );
+        anyhow::ensure!(
+            scalar_engine.has_bf16_device_weight(NodeId(0))
+                && scalar_engine.has_gemv_kernel(NodeId(0))
+                && packed_engine.has_bf16_device_weight(NodeId(0))
+                && packed_engine.has_gemv_kernel(NodeId(0)),
+            "packed BF16 GEMV A/B did not register both BF16 decode engines"
+        );
+        cuda_arch.get_or_insert_with(|| packed_engine.cuda_arch().unwrap_or("unknown").to_owned());
+        let inputs = HashMap::from([(TensorId(0), input)]);
+
+        for pair in 0..warmup_pairs {
+            let order = if pair % 2 == 0 {
+                [&scalar_engine, &packed_engine]
+            } else {
+                [&packed_engine, &scalar_engine]
+            };
+            for engine in order {
+                let _ = run_packed_bf16_gemv_arm(engine, &inputs)?;
+            }
+        }
+
+        let mut scalar_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+        let mut packed_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+        let mut scalar_output = Vec::new();
+        let mut packed_output = Vec::new();
+        for pair in 0..measured_pairs {
+            let order = if pair % 2 == 0 {
+                [(false, &scalar_engine), (true, &packed_engine)]
+            } else {
+                [(true, &packed_engine), (false, &scalar_engine)]
+            };
+            for (packed, engine) in order {
+                let (output, elapsed_ns) = run_packed_bf16_gemv_arm(engine, &inputs)?;
+                if packed {
+                    packed_elapsed_ns.push(elapsed_ns);
+                    packed_output = output;
+                } else {
+                    scalar_elapsed_ns.push(elapsed_ns);
+                    scalar_output = output;
+                }
+            }
+        }
+        let compare = reference::compare(&packed_output, &scalar_output, 2e-5, 2e-4);
+        anyhow::ensure!(
+            compare.mismatched_samples.is_empty(),
+            "packed BF16 GEMV output mismatch for n={n} k={k}: max_abs={:.3e} max_rel={:.3e}",
+            compare.max_abs_error,
+            compare.max_rel_error
+        );
+        let scalar_median_ns = median_u64(&scalar_elapsed_ns);
+        let packed_median_ns = median_u64(&packed_elapsed_ns);
+        reports.push(PackedBf16GemvCaseReport {
+            n,
+            k,
+            scalar_elapsed_ns,
+            packed_elapsed_ns,
+            scalar_median_ns,
+            packed_median_ns,
+            speedup: scalar_median_ns as f64 / packed_median_ns.max(1) as f64,
+            max_abs_error: compare.max_abs_error,
+            max_rel_error: compare.max_rel_error,
+        });
+    }
+    let log_mean = reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64;
+    Ok(PackedBf16GemvReport {
+        schema: "smid.packed-bf16-gemv-ab.v1",
+        gpu_sku: std::env::var("SMID_GPU_SKU")
+            .or_else(|_| std::env::var("SMID_TARGET"))
+            .unwrap_or_else(|_| "unknown".into()),
+        cuda_arch: cuda_arch.unwrap_or_else(|| "unknown".into()),
+        warmup_pairs,
+        measured_pairs,
+        cases: reports,
+        geometric_mean_speedup: log_mean.exp(),
+    })
 }
 
 fn run_exact_prefill_tiling_arm(

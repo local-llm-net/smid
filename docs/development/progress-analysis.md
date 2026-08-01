@@ -156,7 +156,13 @@ correctly, **verified against live code** (not just docs):
 - The **real** matmul path is emitted by the runtime JIT when
   `SMID_BF16_MATMUL=1`: single-row decode uses a warp-cooperative
   `smid_kernel_<id>_gemv`; eight output warps share each 256-value F32
-  activation tile while reading their BF16 weight rows contiguously. The
+  activation tile while reading their BF16 weight rows contiguously. For
+  pair-aligned hidden widths, `SMID_PACKED_BF16_GEMV=1` selects a separately
+  emitted companion that loads adjacent BF16 weights as `__nv_bfloat162` while
+  retaining F32 activations and accumulation. It remains opt-in because the
+  pair-per-lane assignment changes reduction order and therefore requires
+  numerical and performance confidence on both Ada and Hopper before becoming
+  the default. The
   exact-quality M>8 fallback uses a 16×16-thread shared-memory SIMT GEMM that
   computes a 32×32 output tile with F32 activations and BF16 weights; the
   same exact GEMV/tiled paths now have fused MatMul→SiLU and MatMul→Bias

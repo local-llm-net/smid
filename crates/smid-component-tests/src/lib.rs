@@ -19,9 +19,9 @@ pub mod reference;
 pub use l0::run_smoke;
 pub use l1::{
     run_decode_megakernel_ab, run_exact_prefill_tiling_ab, run_greedy_prefill_boundary_ab,
-    run_kernel_verifier, ExactPrefillTilingCaseReport, ExactPrefillTilingReport,
-    GreedyPrefillBoundaryReport, KernelCase, MegakernelAbReport, MegakernelArmReport,
-    MegakernelLaunchCounts,
+    run_kernel_verifier, run_packed_bf16_gemv_ab, ExactPrefillTilingCaseReport,
+    ExactPrefillTilingReport, GreedyPrefillBoundaryReport, KernelCase, MegakernelAbReport,
+    MegakernelArmReport, MegakernelLaunchCounts, PackedBf16GemvCaseReport, PackedBf16GemvReport,
 };
 pub use l2::{
     capture as capture_module_fingerprint, module_hash, run_self_consistency_suite, ModuleCase,

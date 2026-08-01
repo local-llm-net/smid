@@ -406,8 +406,8 @@ enum ComponentTestsCmd {
         run_id: String,
     },
     /// Run the complete GPU confidence batch in one provisioned job: L1
-    /// kernel correctness, L2 real-family fingerprints, then an alternating
-    /// split versus one-launch Qwen 3 decode megakernel benchmark.
+    /// kernel correctness, L2 real-family fingerprints, then alternating
+    /// decode-megakernel, prefill-tile, packed-GEMV, and indexed-output A/Bs.
     Confidence {
         /// Stable run id used in storage keys and the result document.
         #[arg(long, default_value = "local")]
@@ -745,6 +745,8 @@ struct ConfidenceBatchDocument {
     #[serde(default)]
     exact_prefill_tiling_ab: Option<ConfidenceExactPrefillDocument>,
     #[serde(default)]
+    packed_bf16_gemv_ab: Option<ConfidencePackedBf16GemvDocument>,
+    #[serde(default)]
     greedy_prefill_ab: Option<ConfidenceGreedyPrefillDocument>,
 }
 
@@ -800,6 +802,24 @@ struct ConfidenceExactPrefillCaseDocument {
     k: u64,
     k16_elapsed_ns: Vec<u64>,
     k32_elapsed_ns: Vec<u64>,
+    max_abs_error: f64,
+    max_rel_error: f64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidencePackedBf16GemvDocument {
+    schema: String,
+    gpu_sku: String,
+    measured_pairs: u64,
+    cases: Vec<ConfidencePackedBf16GemvCaseDocument>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConfidencePackedBf16GemvCaseDocument {
+    n: u64,
+    k: u64,
+    scalar_elapsed_ns: Vec<u64>,
+    packed_elapsed_ns: Vec<u64>,
     max_abs_error: f64,
     max_rel_error: f64,
 }
@@ -1079,6 +1099,101 @@ fn assess_exact_prefill_document(
     }
 }
 
+fn assess_packed_bf16_gemv_document(
+    document: &ConfidenceBatchDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    let Some(experiment) = document.packed_bf16_gemv_ab.as_ref() else {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: 0.0,
+            relative_mad: f64::INFINITY,
+            reason: "packed BF16 GEMV telemetry missing".into(),
+        };
+    };
+    if !confidence_correctness_gate(document) || experiment.schema != "smid.packed-bf16-gemv-ab.v1"
+    {
+        return reject("unsupported schema or L1/L2 correctness gate failed".into());
+    }
+    if experiment.gpu_sku != document.megakernel_ab.gpu_sku {
+        return reject("GPU SKU disagrees across confidence experiments".into());
+    }
+    if experiment.cases.is_empty() {
+        return reject("packed BF16 GEMV shape matrix is empty".into());
+    }
+    let mut minimum_speedup = f64::INFINITY;
+    let mut maximum_relative_mad = 0.0f64;
+    let mut slowest_shape = None;
+    for case in &experiment.cases {
+        if case.n == 0 || case.k == 0 || case.k % 2 != 0 {
+            return reject("packed BF16 GEMV shape is zero or pair-unaligned".into());
+        }
+        if !case.max_abs_error.is_finite()
+            || !case.max_rel_error.is_finite()
+            || case.max_abs_error > 2e-4
+        {
+            return reject(format!(
+                "packed BF16 GEMV numerical gate failed for 1x{}x{} ({:.3e} abs, {:.3e} rel)",
+                case.n, case.k, case.max_abs_error, case.max_rel_error
+            ));
+        }
+        let Some((speedup, relative_mad)) = paired_timing_metrics(
+            &case.scalar_elapsed_ns,
+            &case.packed_elapsed_ns,
+            experiment.measured_pairs,
+        ) else {
+            return reject(format!(
+                "packed BF16 GEMV paired sample mismatch for 1x{}x{}",
+                case.n, case.k
+            ));
+        };
+        if speedup < minimum_speedup {
+            minimum_speedup = speedup;
+            slowest_shape = Some((case.n, case.k));
+        }
+        maximum_relative_mad = maximum_relative_mad.max(relative_mad);
+    }
+    if experiment.measured_pairs < 5 || maximum_relative_mad > 0.10 {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "packed BF16 GEMV samples unstable/insufficient (n={}, max relative MAD={maximum_relative_mad:.3})",
+                experiment.measured_pairs
+            ),
+        };
+    }
+    let shape = slowest_shape.unwrap_or_default();
+    if minimum_speedup >= min_speedup {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::Enable,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "packed BF16 GEMV clears {min_speedup:.3}x on every shape (minimum {:.4}x at 1x{}x{})",
+                minimum_speedup, shape.0, shape.1
+            ),
+        }
+    } else {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::KeepBaseline,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "packed BF16 GEMV misses {min_speedup:.3}x on 1x{}x{} ({minimum_speedup:.4}x)",
+                shape.0, shape.1
+            ),
+        }
+    }
+}
+
 fn assess_greedy_prefill_document(
     document: &ConfidenceBatchDocument,
     min_speedup: f64,
@@ -1197,18 +1312,22 @@ async fn cmd_telemetry_confidence(
     );
 
     println!("# GPU confidence — {campaign}\n");
-    println!("| captured_at | run_id | gpu | megakernel | exact K32 | indexed prefill |");
-    println!("|---|---|---|---|---|---|");
+    println!(
+        "| captured_at | run_id | gpu | megakernel | exact K32 | packed BF16 GEMV | indexed prefill |"
+    );
+    println!("|---|---|---|---|---|---|---|");
     let mut latest_megakernel_by_sku = std::collections::BTreeMap::new();
     let mut latest_exact_prefill_by_sku = std::collections::BTreeMap::new();
+    let mut latest_packed_bf16_gemv_by_sku = std::collections::BTreeMap::new();
     let mut latest_greedy_prefill_by_sku = std::collections::BTreeMap::new();
     let mut reasons = Vec::new();
     for document in &documents {
         let megakernel = assess_confidence_document(document, min_speedup);
         let exact_prefill = assess_exact_prefill_document(document, min_speedup);
+        let packed_bf16_gemv = assess_packed_bf16_gemv_document(document, min_speedup);
         let greedy_prefill = assess_greedy_prefill_document(document, min_speedup);
         println!(
-            "| {} | {} | {} | {:.4}x {} | {:.4}x {} | {:.4}x {} |",
+            "| {} | {} | {} | {:.4}x {} | {:.4}x {} | {:.4}x {} | {:.4}x {} |",
             document.captured_at.to_rfc3339(),
             document.run_id,
             document.megakernel_ab.gpu_sku,
@@ -1216,6 +1335,8 @@ async fn cmd_telemetry_confidence(
             megakernel.decision.label(),
             exact_prefill.paired_median_speedup,
             exact_prefill.decision.label(),
+            packed_bf16_gemv.paired_median_speedup,
+            packed_bf16_gemv.decision.label(),
             greedy_prefill.paired_median_speedup,
             greedy_prefill.decision.label(),
         );
@@ -1228,6 +1349,10 @@ async fn cmd_telemetry_confidence(
             document.run_id, exact_prefill.relative_mad, exact_prefill.reason
         ));
         reasons.push(format!(
+            "{} packed-bf16-gemv (max rel MAD {:.3}): {}",
+            document.run_id, packed_bf16_gemv.relative_mad, packed_bf16_gemv.reason
+        ));
+        reasons.push(format!(
             "{} greedy-prefill (rel MAD {:.3}): {}",
             document.run_id, greedy_prefill.relative_mad, greedy_prefill.reason
         ));
@@ -1237,6 +1362,9 @@ async fn cmd_telemetry_confidence(
         latest_exact_prefill_by_sku
             .entry(document.megakernel_ab.gpu_sku.clone())
             .or_insert(exact_prefill.decision);
+        latest_packed_bf16_gemv_by_sku
+            .entry(document.megakernel_ab.gpu_sku.clone())
+            .or_insert(packed_bf16_gemv.decision);
         latest_greedy_prefill_by_sku
             .entry(document.megakernel_ab.gpu_sku.clone())
             .or_insert(greedy_prefill.decision);
@@ -1265,6 +1393,7 @@ async fn cmd_telemetry_confidence(
         .filter(|sku| {
             !latest_megakernel_by_sku.contains_key(*sku)
                 || !latest_exact_prefill_by_sku.contains_key(*sku)
+                || !latest_packed_bf16_gemv_by_sku.contains_key(*sku)
                 || !latest_greedy_prefill_by_sku.contains_key(*sku)
         })
         .cloned()
@@ -1275,6 +1404,7 @@ async fn cmd_telemetry_confidence(
             [
                 ("megakernel", latest_megakernel_by_sku.get(sku)),
                 ("exact-k32", latest_exact_prefill_by_sku.get(sku)),
+                ("packed-bf16-gemv", latest_packed_bf16_gemv_by_sku.get(sku)),
                 ("indexed-prefill", latest_greedy_prefill_by_sku.get(sku)),
             ]
             .into_iter()
@@ -3172,6 +3302,8 @@ async fn cmd_component_tests_confidence(
     )?;
     let exact_prefill =
         smid_component_tests::run_exact_prefill_tiling_ab(measured_pairs, warmup_pairs)?;
+    let packed_bf16_gemv =
+        smid_component_tests::run_packed_bf16_gemv_ab(measured_pairs, warmup_pairs)?;
     let greedy_prefill =
         smid_component_tests::run_greedy_prefill_boundary_ab(measured_pairs, warmup_pairs)?;
     let report = serde_json::json!({
@@ -3192,6 +3324,7 @@ async fn cmd_component_tests_confidence(
         },
         "megakernel_ab": megakernel,
         "exact_prefill_tiling_ab": exact_prefill,
+        "packed_bf16_gemv_ab": packed_bf16_gemv,
         "greedy_prefill_ab": greedy_prefill,
     });
     if let Some(parent) = output.parent() {
@@ -3204,7 +3337,7 @@ async fn cmd_component_tests_confidence(
 
     let speedup = report["megakernel_ab"]["speedup"].as_f64().unwrap_or(0.0);
     println!(
-        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_speedup={:.4} exact_prefill_k32_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
+        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_speedup={:.4} exact_prefill_k32_speedup={:.4} packed_bf16_gemv_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
         report["run_id"].as_str().unwrap_or("unknown"),
         l1_total,
         l1_total,
@@ -3212,6 +3345,9 @@ async fn cmd_component_tests_confidence(
         l2_total,
         speedup,
         report["exact_prefill_tiling_ab"]["geometric_mean_speedup"]
+            .as_f64()
+            .unwrap_or(0.0),
+        report["packed_bf16_gemv_ab"]["geometric_mean_speedup"]
             .as_f64()
             .unwrap_or(0.0),
         report["greedy_prefill_ab"]["speedup"].as_f64().unwrap_or(0.0),
@@ -4942,9 +5078,10 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
 mod confidence_analysis_tests {
     use super::{
         assess_confidence_document, assess_exact_prefill_document, assess_greedy_prefill_document,
-        ConfidenceArmDocument, ConfidenceBatchDocument, ConfidenceDecision,
-        ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
+        assess_packed_bf16_gemv_document, ConfidenceArmDocument, ConfidenceBatchDocument,
+        ConfidenceDecision, ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
         ConfidenceGreedyPrefillDocument, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
+        ConfidencePackedBf16GemvCaseDocument, ConfidencePackedBf16GemvDocument,
         ConfidenceSuiteSummary,
     };
 
@@ -4999,6 +5136,7 @@ mod confidence_analysis_tests {
                 max_rel_error: 1e-3,
             },
             exact_prefill_tiling_ab: None,
+            packed_bf16_gemv_ab: None,
             greedy_prefill_ab: None,
         }
     }
@@ -5092,6 +5230,49 @@ mod confidence_analysis_tests {
     }
 
     #[test]
+    fn packed_bf16_gemv_policy_requires_every_shape_and_numerical_gate() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        doc.packed_bf16_gemv_ab = Some(ConfidencePackedBf16GemvDocument {
+            schema: "smid.packed-bf16-gemv-ab.v1".into(),
+            gpu_sku: "h100-sxm-80gb".into(),
+            measured_pairs: 7,
+            cases: vec![
+                ConfidencePackedBf16GemvCaseDocument {
+                    n: 4096,
+                    k: 4096,
+                    scalar_elapsed_ns: vec![110; 7],
+                    packed_elapsed_ns: vec![100; 7],
+                    max_abs_error: 1e-5,
+                    max_rel_error: 1e-4,
+                },
+                ConfidencePackedBf16GemvCaseDocument {
+                    n: 11008,
+                    k: 4096,
+                    scalar_elapsed_ns: vec![101; 7],
+                    packed_elapsed_ns: vec![100; 7],
+                    max_abs_error: 1e-5,
+                    max_rel_error: 1e-4,
+                },
+            ],
+        });
+        let result = assess_packed_bf16_gemv_document(&doc, 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::KeepBaseline);
+        assert!((result.paired_median_speedup - 1.01).abs() < 1e-12);
+
+        doc.packed_bf16_gemv_ab.as_mut().unwrap().cases[1].scalar_elapsed_ns = vec![108; 7];
+        assert_eq!(
+            assess_packed_bf16_gemv_document(&doc, 1.03).decision,
+            ConfidenceDecision::Enable
+        );
+
+        doc.packed_bf16_gemv_ab.as_mut().unwrap().cases[0].max_abs_error = 1e-2;
+        assert_eq!(
+            assess_packed_bf16_gemv_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+    }
+
+    #[test]
     fn greedy_prefill_policy_validates_data_movement_contract() {
         let mut doc = document(vec![110; 7], vec![100; 7]);
         doc.greedy_prefill_ab = Some(ConfidenceGreedyPrefillDocument {
@@ -5126,6 +5307,10 @@ mod confidence_analysis_tests {
         );
         assert_eq!(
             assess_exact_prefill_document(&doc, 1.03).decision,
+            ConfidenceDecision::CollectMore
+        );
+        assert_eq!(
+            assess_packed_bf16_gemv_document(&doc, 1.03).decision,
             ConfidenceDecision::CollectMore
         );
         assert_eq!(
