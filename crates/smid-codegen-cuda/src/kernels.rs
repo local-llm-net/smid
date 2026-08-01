@@ -1594,6 +1594,34 @@ pub fn emit_standard_rope_attention_kernel(
 /// every launch between the input projection and attention output.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_decode_qkv_rope_attention_kernel(
+    q: &MatMul,
+    k: &MatMul,
+    v: &MatMul,
+    q_rope: &RotaryPositionEmbedding,
+    a: &Attention,
+    biased: bool,
+    qk_norms: Option<(&Norm, &Norm)>,
+    name: &str,
+) -> String {
+    let mut source = emit_decode_qkv_rope_attention_kernel_variant(
+        q, k, v, q_rope, a, biased, qk_norms, name, false,
+    );
+    source.push_str(&emit_decode_qkv_rope_attention_kernel_variant(
+        q,
+        k,
+        v,
+        q_rope,
+        a,
+        biased,
+        qk_norms,
+        &format!("{name}_batched"),
+        true,
+    ));
+    source
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_decode_qkv_rope_attention_kernel_variant(
     _q: &MatMul,
     _k: &MatMul,
     _v: &MatMul,
@@ -1602,6 +1630,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     biased: bool,
     qk_norms: Option<(&Norm, &Norm)>,
     name: &str,
+    batched: bool,
 ) -> String {
     const K_TILE: u32 = 256;
     const CACHE_TILE: u32 = 16;
@@ -1983,18 +2012,39 @@ pub fn emit_decode_qkv_rope_attention_kernel(
             )
         })
         .collect::<String>();
+    let (cache_args, runtime_args, request_setup) = if batched {
+        (
+            "    const uint64_t* request_meta",
+            ",\n    uint32_t num_requests",
+            "    const uint32_t request = blockIdx.y;
+    if (request >= num_requests) return;
+    const uint32_t meta_base = request * 4u;
+    float* K_cache = reinterpret_cast<float*>((uintptr_t)request_meta[meta_base]);
+    float* V_cache = reinterpret_cast<float*>((uintptr_t)request_meta[meta_base + 1u]);
+    const uint32_t seq_len = (uint32_t)request_meta[meta_base + 2u];
+    const uint32_t past_len = (uint32_t)request_meta[meta_base + 3u];
+    const float* request_input = input + request * hidden_size;
+    float* request_out = out + request * num_heads * head_dim;
+",
+        )
+    } else {
+        (
+            "    float* K_cache,\n    float* V_cache",
+            ",\n    uint32_t seq_len,\n    uint32_t past_len",
+            "    const float* request_input = input;
+    float* request_out = out;
+",
+        )
+    };
     format!(
         "{rope_factor_tables}__global__ void {name}(
     const float* input,
     const __nv_bfloat16* Q_weight,
     const __nv_bfloat16* K_weight,
     const __nv_bfloat16* V_weight{bias_args}{norm_args},
-    float* K_cache,
-    float* V_cache,
+{cache_args},
     float* out,
-    uint32_t hidden_size,
-    uint32_t seq_len,
-    uint32_t past_len) {{
+    uint32_t hidden_size{runtime_args}) {{
     const uint32_t head_dim = {head_dim}u;
     const uint32_t half = head_dim / 2u;
     const uint32_t num_heads = {num_heads}u;
@@ -2011,6 +2061,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
     const uint32_t kv_stride = num_kv_heads * head_dim;
     const uint32_t q_col = q_head * head_dim + dim;
     const uint32_t kv_col = kv_head * head_dim + dim;
+{request_setup}
 
     __shared__ float activation_tile[{K_TILE}];
     __shared__ float q_projected[{q_shared}];
@@ -2051,7 +2102,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         for (uint32_t tile_k = 0; tile_k < hidden_size; tile_k += {K_TILE}u) {{
             for (uint32_t load = linear_tid; load < {K_TILE}u; load += block_threads) {{
                 uint32_t source_k = tile_k + load;
-                activation_tile[load] = source_k < hidden_size ? input[source_k] : 0.0f;
+                activation_tile[load] = source_k < hidden_size ? request_input[source_k] : 0.0f;
             }}
             __syncthreads();
             uint32_t tile_n = hidden_size - tile_k;
@@ -2151,7 +2202,7 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         __syncthreads();
     }}
     float denominator = softmax_denominator[q_local];
-    out[q_col] = denominator > 0.0f ? accumulator / denominator : 0.0f;
+    request_out[q_col] = denominator > 0.0f ? accumulator / denominator : 0.0f;
 }}
 ",
         name = name,
@@ -2177,6 +2228,9 @@ pub fn emit_decode_qkv_rope_attention_kernel(
         projection_shuffle = projection_shuffle,
         projection_reduce = projection_reduce,
         projection_store = projection_store,
+        cache_args = cache_args,
+        runtime_args = runtime_args,
+        request_setup = request_setup,
         K_TILE = K_TILE,
         CACHE_TILE = CACHE_TILE,
     )
@@ -2959,6 +3013,16 @@ mod tests {
             Some((&norm, &norm)),
             "smid_fused_qwen3",
         );
+        let single = kernel
+            .split("__global__ void smid_fused_qwen3_batched")
+            .next()
+            .expect("single-request megakernel source");
+        assert!(kernel.contains("__global__ void smid_fused_qwen3_batched("));
+        assert!(kernel.contains("const uint64_t* request_meta"));
+        assert!(kernel.contains("const uint32_t request = blockIdx.y"));
+        assert!(kernel.contains("request_meta[meta_base + 3u]"));
+        assert!(kernel.contains("input + request * hidden_size"));
+        assert!(kernel.contains("out + request * num_heads * head_dim"));
         assert!(kernel.contains("const float* Q_norm_gamma, const float* K_norm_gamma"));
         assert!(kernel.contains("__shared__ float q_norm_sums[2][NORM_WARPS]"));
         assert!(kernel.contains("__shared__ float k_norm_sums[NORM_WARPS]"));
@@ -2983,8 +3047,8 @@ mod tests {
         assert!(!kernel.contains("k_rotated"));
         assert!(kernel.contains("q_projected[q_base + half + dim] = q1 * cs + q0 * sn"));
         assert!(kernel.contains("k_projected[half + dim] = k1 * cs + k0 * sn"));
-        assert_eq!(kernel.matches("cosf(angle)").count(), 1);
-        assert_eq!(kernel.matches("sinf(angle)").count(), 1);
+        assert_eq!(single.matches("cosf(angle)").count(), 1);
+        assert_eq!(single.matches("sinf(angle)").count(), 1);
         assert!(kernel.contains("score_warp_sums[2][16][1]"));
         assert!(kernel.contains("score_warp_sums[q_local][tile_row][score_warp]"));
         assert!(kernel.contains("score_warp == 0u"));
@@ -2994,7 +3058,7 @@ mod tests {
         assert!(kernel.contains("softmax_running_max[q_local] = next_max"));
         assert!(kernel.contains("stages coefficients for all value lanes"));
         assert!(kernel.contains("every value lane consumes the complete tile"));
-        let cache_loop = kernel
+        let cache_loop = single
             .split("for (uint32_t tile_start = first;")
             .nth(1)
             .unwrap()
@@ -3007,7 +3071,7 @@ mod tests {
             "one cache tile needs only load, score, coefficient, and reuse barriers"
         );
         assert!(!kernel.contains("float running_max = -INFINITY"));
-        assert_eq!(kernel.matches("expf(").count(), 2);
+        assert_eq!(single.matches("expf(").count(), 2);
         assert!(!kernel.contains("for (uint32_t d = 0; d < head_dim; ++d)"));
         assert!(!kernel.contains("float q_acc"));
 

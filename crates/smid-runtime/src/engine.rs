@@ -622,12 +622,22 @@ pub struct FusionPlanStats {
 /// Per-invocation state needed by fused kernels whose behavior depends on
 /// sequence layout rather than only on their static fusion group.
 #[derive(Debug, Clone, Copy)]
-struct FusedExecContext {
+struct FusedExecContext<'a> {
     dev_act: bool,
     num_rows: usize,
     position: u32,
     position_stride: u32,
-    has_explicit_positions: bool,
+    explicit_positions: Option<&'a [u32]>,
+}
+
+fn fused_exec_row_position(context: FusedExecContext<'_>, row: usize) -> Option<u32> {
+    if let Some(positions) = context.explicit_positions {
+        return positions.get(row).copied();
+    }
+    u32::try_from(row)
+        .ok()
+        .and_then(|row| row.checked_mul(context.position_stride))
+        .and_then(|offset| context.position.checked_add(offset))
 }
 
 fn executable_parallel_projection_ids(
@@ -1713,6 +1723,8 @@ impl Engine {
                         .all(|node_id| bf16_node_ids.contains(node_id))
                 },
             ) {
+                let s = format!("smid_fused_{}_batched", head.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 for suffix in ["qkv", "qkv_gemv", "qkv_exact", "rope_attention"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -2145,11 +2157,22 @@ impl Engine {
         group: &smid_codegen_cuda::fusion::FusionGroup,
         tensors: &HashMap<TensorId, Activation>,
         kv_batch: &mut Option<KvBatchRef<'_>>,
-        context: FusedExecContext,
+        context: FusedExecContext<'_>,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use smid_ir::ops::Op;
         if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group).is_some() {
-            let Some(KvBatchRef::Single(cache)) = kv_batch.as_mut() else {
+            let Some(cache_batch) = kv_batch.as_mut() else {
+                return Ok(None);
+            };
+            if let KvBatchRef::Batch(caches) = cache_batch {
+                if fused_decode_qkv_rope_attention() {
+                    return self.exec_batched_decode_qkv_rope_attention_dev(
+                        group, tensors, caches, context,
+                    );
+                }
+                return Ok(None);
+            }
+            let KvBatchRef::Single(cache) = cache_batch else {
                 return Ok(None);
             };
             if cache.device.is_none() {
@@ -2716,7 +2739,7 @@ impl Engine {
         group: &smid_codegen_cuda::fusion::FusionGroup,
         tensors: &HashMap<TensorId, Activation>,
         device_kv: &mut DeviceKvCache,
-        context: FusedExecContext,
+        context: FusedExecContext<'_>,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use cudarc::driver::LaunchAsync;
         let Some(ids) =
@@ -2724,7 +2747,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if context.num_rows != 1 || context.has_explicit_positions {
+        if context.num_rows != 1 || context.explicit_positions.is_some() {
             return Ok(None);
         }
         let projection_nodes = ids
@@ -2943,6 +2966,300 @@ impl Engine {
         Ok(Some(HashMap::from([(group.outputs[0], activation)])))
     }
 
+    /// Execute one full projection-to-attention launch for N independently
+    /// aged decode requests. The generated kernel adds a request grid axis
+    /// and resolves each request's K/V pointers and sequence lengths from the
+    /// same packed metadata ABI as batched attention.
+    fn exec_batched_decode_qkv_rope_attention_dev(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        tensors: &HashMap<TensorId, Activation>,
+        caches: &mut [RequestKvCache],
+        context: FusedExecContext<'_>,
+    ) -> Result<Option<HashMap<TensorId, Activation>>> {
+        use cudarc::driver::{DevicePtr, LaunchAsync};
+        let Some(ids) =
+            smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group)
+        else {
+            return Ok(None);
+        };
+        if caches.len() <= 1 || context.num_rows != caches.len() {
+            return Ok(None);
+        }
+        if context
+            .explicit_positions
+            .is_some_and(|positions| positions.len() != caches.len())
+        {
+            return Ok(None);
+        }
+        let projection_nodes = ids
+            .projections
+            .iter()
+            .map(|id| self.module.nodes.iter().find(|node| node.id == *id))
+            .collect::<Option<Vec<_>>>();
+        let Some(projection_nodes) = projection_nodes else {
+            return Ok(None);
+        };
+        let projections = projection_nodes
+            .iter()
+            .map(|node| match &node.op {
+                Op::MatMul(matmul) => Some(matmul),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(projections) = projections else {
+            return Ok(None);
+        };
+        let Some(attention_node) = self
+            .module
+            .nodes
+            .iter()
+            .find(|node| node.id == ids.attention)
+        else {
+            return Ok(None);
+        };
+        let Op::Attention(attention) = &attention_node.op else {
+            return Ok(None);
+        };
+        let Some(dev) = self._cuda_dev.as_ref() else {
+            return Ok(None);
+        };
+        let Some(func) = dev.get_func(
+            "smid_module",
+            &format!("smid_fused_{}_batched", ids.projections[0].0),
+        ) else {
+            return Ok(None);
+        };
+        let Some(input) = tensors.get(&group.inputs[0]) else {
+            return Ok(None);
+        };
+        let hidden_size = projections[0].k as usize;
+        if hidden_size == 0 || input.len() != caches.len() * hidden_size {
+            return Ok(None);
+        }
+        let weights = ids
+            .projections
+            .iter()
+            .map(|id| self.device_weights_bf16.get(id))
+            .collect::<Option<Vec<_>>>();
+        let Some(weights) = weights else {
+            return Ok(None);
+        };
+        let biases = if let Some(bias_ids) = ids.biases {
+            let values = bias_ids
+                .iter()
+                .map(|id| self.device_bias.get(id))
+                .collect::<Option<Vec<_>>>();
+            let Some(values) = values else {
+                return Ok(None);
+            };
+            Some(values)
+        } else {
+            None
+        };
+        let qk_norm_gammas = if let Some(norm_ids) = ids.qk_norms {
+            let values = norm_ids
+                .iter()
+                .map(|id| self.device_norm_gamma.get(id))
+                .collect::<Option<Vec<_>>>();
+            let Some(values) = values else {
+                return Ok(None);
+            };
+            Some(values)
+        } else {
+            None
+        };
+
+        // Fail back before mutating cache allocation state if the scheduler's
+        // absolute positions disagree with any request-local device history.
+        for (request, cache) in caches.iter().enumerate() {
+            let past = cache
+                .device
+                .as_ref()
+                .and_then(|device| device.layers.get(&attention.cache_id))
+                .map(|layer| layer.step_count)
+                .unwrap_or(0);
+            if fused_exec_row_position(context, request) != Some(past) {
+                return Ok(None);
+            }
+        }
+
+        let capacity_rows = self
+            .device_kv_capacity_rows
+            .context("batched decode megakernel requires configured device KV-cache capacity")?;
+        let kv_row = attention.num_kv_heads as usize * attention.head_dim as usize;
+        let mut metadata = Vec::with_capacity(caches.len() * BATCHED_ATTN_META_WORDS);
+        for (request, cache) in caches.iter_mut().enumerate() {
+            if cache.device.is_none() {
+                cache.device = Some(DeviceKvCache {
+                    capacity_rows,
+                    ..DeviceKvCache::default()
+                });
+            }
+            let device_cache = cache.device.as_mut().expect("initialized batch cache");
+            let past = fused_exec_row_position(context, request).expect("positions validated");
+            let seq_len = past
+                .checked_add(1)
+                .context("batched decode megakernel sequence length overflow")?;
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                device_cache.layers.entry(attention.cache_id)
+            {
+                entry.insert(allocate_device_layer_cache(
+                    dev,
+                    seq_len,
+                    device_cache.capacity_rows,
+                    kv_row,
+                )?);
+            }
+            let layer = device_cache
+                .layers
+                .get_mut(&attention.cache_id)
+                .expect("batched decode layer initialized");
+            grow_device_layer_cache(dev, layer, seq_len, device_cache.capacity_rows, kv_row)
+                .with_context(|| {
+                    format!(
+                        "grow batched megakernel KV cache for request {request} layer {}",
+                        attention.cache_id
+                    )
+                })?;
+            push_batched_attention_meta(
+                &mut metadata,
+                *layer.k.device_ptr(),
+                *layer.v.device_ptr(),
+                seq_len,
+                past,
+            );
+        }
+        let metadata_dev = upload_batched_attention_meta(
+            dev,
+            caches[0]
+                .device
+                .as_mut()
+                .expect("batched decode device cache initialized"),
+            ids.attention,
+            metadata,
+        )?;
+        let num_requests = u32::try_from(caches.len())
+            .context("batched decode request count exceeds CUDA u32 indexing")?;
+        let input_dev = input.device_arc(dev)?;
+        let output_row = attention.num_heads as usize * attention.head_dim as usize;
+        let mut output = unsafe {
+            self.alloc_kernel_output(
+                dev,
+                caches
+                    .len()
+                    .checked_mul(output_row)
+                    .context("batched megakernel output size overflow")?,
+            )?
+        };
+        let q_per_kv = attention.num_heads / attention.num_kv_heads;
+        let config = cudarc::driver::LaunchConfig {
+            grid_dim: (attention.num_kv_heads, num_requests, 1),
+            block_dim: (attention.head_dim, q_per_kv, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            if let (Some(biases), Some(gammas)) = (biases.as_ref(), qk_norm_gammas.as_ref()) {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        biases[0],
+                        biases[1],
+                        biases[2],
+                        gammas[0],
+                        gammas[1],
+                        metadata_dev.as_ref(),
+                        &mut output,
+                        hidden_size as u32,
+                        num_requests,
+                    ),
+                )?;
+            } else if let Some(biases) = biases.as_ref() {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        biases[0],
+                        biases[1],
+                        biases[2],
+                        metadata_dev.as_ref(),
+                        &mut output,
+                        hidden_size as u32,
+                        num_requests,
+                    ),
+                )?;
+            } else if let Some(gammas) = qk_norm_gammas.as_ref() {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        gammas[0],
+                        gammas[1],
+                        metadata_dev.as_ref(),
+                        &mut output,
+                        hidden_size as u32,
+                        num_requests,
+                    ),
+                )?;
+            } else {
+                func.launch(
+                    config,
+                    (
+                        input_dev.as_ref(),
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        metadata_dev.as_ref(),
+                        &mut output,
+                        hidden_size as u32,
+                        num_requests,
+                    ),
+                )?;
+            }
+        }
+        for cache in caches.iter_mut() {
+            let layer = cache
+                .device
+                .as_mut()
+                .expect("batched decode cache initialized")
+                .layers
+                .get_mut(&attention.cache_id)
+                .expect("batched decode layer initialized");
+            layer.step_count = layer
+                .step_count
+                .checked_add(1)
+                .context("batched decode device KV step count overflow")?;
+        }
+        self.fused_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_parallel_matmul_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if ids.biases.is_some() {
+            self.fused_bias_launches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.batched_attention_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.attention_kv_append_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_rope_attention_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fused_decode_qkv_rope_attention_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let activation = self.finish_dev_matmul(dev, output, context.dev_act)?;
+        Ok(Some(HashMap::from([(group.outputs[0], activation)])))
+    }
+
     /// Execute a full decode fusion group through its two nested production
     /// boundaries: fused Q/K/V projection followed by fused standard
     /// RoPE-attention. This is both the default path for the statically merged
@@ -2952,7 +3269,7 @@ impl Engine {
         group: &smid_codegen_cuda::fusion::FusionGroup,
         tensors: &HashMap<TensorId, Activation>,
         device_kv: &mut DeviceKvCache,
-        context: FusedExecContext,
+        context: FusedExecContext<'_>,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         let Some(ids) =
             smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(&self.module, group)
@@ -2983,7 +3300,7 @@ impl Engine {
             .get(&attention.cache_id)
             .map(|layer| layer.step_count)
             .unwrap_or(0);
-        if context.has_explicit_positions
+        if context.explicit_positions.is_some()
             || context.position != past_len
             || (context.num_rows > 1 && context.position_stride != 1)
         {
@@ -3541,7 +3858,7 @@ impl Engine {
         group: &smid_codegen_cuda::fusion::FusionGroup,
         tensors: &HashMap<TensorId, Activation>,
         device_kv: &mut DeviceKvCache,
-        context: FusedExecContext,
+        context: FusedExecContext<'_>,
         symbol_override: Option<&str>,
     ) -> Result<Option<HashMap<TensorId, Activation>>> {
         use cudarc::driver::LaunchAsync;
@@ -3594,7 +3911,7 @@ impl Engine {
             .get(&attention.cache_id)
             .map(|layer| layer.step_count)
             .unwrap_or(0);
-        if context.has_explicit_positions
+        if context.explicit_positions.is_some()
             || context.position != past_len
             || (context.num_rows > 1 && context.position_stride != 1)
         {
@@ -4116,6 +4433,8 @@ impl Engine {
                     })
                 },
             ) {
+                let s = format!("smid_fused_{}_batched", head.0);
+                kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 for suffix in ["qkv", "qkv_gemv", "qkv_exact", "rope_attention"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -5389,7 +5708,7 @@ impl Engine {
                         num_rows: actual_m,
                         position,
                         position_stride,
-                        has_explicit_positions: row_positions.is_some(),
+                        explicit_positions: row_positions,
                     },
                 )? {
                     // Materialise the group's external outputs.
@@ -7888,6 +8207,29 @@ mod tests {
         assert_eq!(arithmetic_position_spec(&[7, 9, 11]), Some((7, 2)));
         assert_eq!(arithmetic_position_spec(&[7, 9, 10]), None);
         assert_eq!(arithmetic_position_spec(&[9, 8]), None);
+    }
+
+    #[test]
+    fn fused_batch_positions_preserve_irregular_request_ages() {
+        let arithmetic = FusedExecContext {
+            dev_act: true,
+            num_rows: 3,
+            position: 7,
+            position_stride: 2,
+            explicit_positions: None,
+        };
+        assert_eq!(fused_exec_row_position(arithmetic, 0), Some(7));
+        assert_eq!(fused_exec_row_position(arithmetic, 2), Some(11));
+
+        let positions = [13, 5, 21];
+        let explicit = FusedExecContext {
+            explicit_positions: Some(&positions),
+            ..arithmetic
+        };
+        assert_eq!(fused_exec_row_position(explicit, 0), Some(13));
+        assert_eq!(fused_exec_row_position(explicit, 1), Some(5));
+        assert_eq!(fused_exec_row_position(explicit, 2), Some(21));
+        assert_eq!(fused_exec_row_position(explicit, 3), None);
     }
 
     #[test]

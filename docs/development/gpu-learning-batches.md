@@ -67,8 +67,11 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   sequential softmax coefficients before value accumulation, reducing a full
   cache tile from 65 block barriers to four. A sequentially reused K/V tile is
   intentionally excluded after it raised register tiers and added a barrier.
-  One block per KV head,
-  architecture-specific register tiers, and the added shared-memory staging
+  One block per KV head remains the ownership boundary. Continuous decode
+  adds only a request grid axis plus the established
+  packed per-request K/V pointer/length metadata; each request still owns an
+  isolated cache and can carry an unrelated absolute age without splitting
+  the model pass. Architecture-specific register tiers and the added shared-memory staging
   may still reduce occupancy; the A/B result decides whether it remains
   enabled per model/SKU.
 - Promote the wider exact prefill tile only when every measured projection
