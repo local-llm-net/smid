@@ -1691,11 +1691,18 @@ impl Engine {
                                 .any(|node| node.id == *node_id && matches!(node.op, Op::MatMul(_)))
                     })
                 });
+            let pair_aligned_k = module.nodes.iter().any(|node| {
+                node.id == head && matches!(&node.op, Op::MatMul(matmul) if matmul.k % 2 == 0)
+            });
             if bf16_node_ids.contains(&head)
                 && (has_pointwise_tail || has_parallel_bf16_projections)
             {
                 for suffix in ["gemv", "exact"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+                if pair_aligned_k {
+                    let s = format!("smid_fused_{}_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }
@@ -1708,6 +1715,10 @@ impl Engine {
             ) {
                 for suffix in ["qkv", "qkv_gemv", "qkv_exact", "rope_attention"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+                if pair_aligned_k {
+                    let s = format!("smid_fused_{}_qkv_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }
@@ -2300,11 +2311,19 @@ impl Engine {
         let fused_variant = w_bf16
             .is_some()
             .then(|| select_bf16_fused_kernel(m, bf16_aligned, tensorcore_enabled));
-        // Aligned BF16 groups expose three symbols: the historical unsuffixed
-        // WMMA kernel, an exact-quality small-M warp-GEMV, and an exact-quality
+        // BF16 groups expose the historical unsuffixed WMMA kernel, scalar and
+        // pair-loaded exact-quality small-M warp-GEMVs, and an exact-quality
         // tiled prefill kernel. This keeps fusion available in weight-only
         // production mode instead of silently falling back to two launches.
         let sym = match fused_variant {
+            Some(Bf16FusedKernel::Gemv)
+                if use_packed_bf16_gemv(
+                    k,
+                    std::env::var("SMID_PACKED_BF16_GEMV").as_deref() == Ok("1"),
+                ) =>
+            {
+                format!("smid_fused_{}_gemv_packed", head_node.id.0)
+            }
             Some(Bf16FusedKernel::Gemv) => format!("smid_fused_{}_gemv", head_node.id.0),
             Some(Bf16FusedKernel::ExactTiled) => {
                 format!("smid_fused_{}_exact", head_node.id.0)
@@ -2591,7 +2610,13 @@ impl Engine {
         let symbol_prefix = symbol_prefix
             .map(str::to_owned)
             .unwrap_or_else(|| format!("smid_fused_{}", projections[0].0.id.0));
-        let symbol = if gemv {
+        let symbol = if gemv
+            && use_packed_bf16_gemv(
+                k,
+                std::env::var("SMID_PACKED_BF16_GEMV").as_deref() == Ok("1"),
+            ) {
+            format!("{symbol_prefix}_gemv_packed")
+        } else if gemv {
             format!("{symbol_prefix}_gemv")
         } else {
             format!("{symbol_prefix}_exact")
@@ -2969,7 +2994,23 @@ impl Engine {
         };
         let head = group.nodes[0].0;
         let qkv_prefix = format!("smid_fused_{head}_qkv");
-        let qkv_symbol = if use_bf16_gemv(context.num_rows, false) {
+        let qkv_k = self
+            .module
+            .nodes
+            .iter()
+            .find(|node| node.id == ids.projections[0])
+            .and_then(|node| match &node.op {
+                Op::MatMul(matmul) => Some(matmul.k as usize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let qkv_symbol = if use_bf16_gemv(context.num_rows, false)
+            && use_packed_bf16_gemv(
+                qkv_k,
+                std::env::var("SMID_PACKED_BF16_GEMV").as_deref() == Ok("1"),
+            ) {
+            format!("{qkv_prefix}_gemv_packed")
+        } else if use_bf16_gemv(context.num_rows, false) {
             format!("{qkv_prefix}_gemv")
         } else {
             format!("{qkv_prefix}_exact")
@@ -4047,9 +4088,16 @@ impl Engine {
                         })
                     })
                 });
+            let pair_aligned_k = module.nodes.iter().any(|node| {
+                node.id == head && matches!(&node.op, Op::MatMul(matmul) if matmul.k % 2 == 0)
+            });
             if bf16_pointwise || bf16_parallel {
                 for suffix in ["gemv", "exact"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+                if pair_aligned_k {
+                    let s = format!("smid_fused_{}_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }
@@ -4070,6 +4118,10 @@ impl Engine {
             ) {
                 for suffix in ["qkv", "qkv_gemv", "qkv_exact", "rope_attention"] {
                     let s = format!("smid_fused_{}_{}", head.0, suffix);
+                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+                if pair_aligned_k {
+                    let s = format!("smid_fused_{}_qkv_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }

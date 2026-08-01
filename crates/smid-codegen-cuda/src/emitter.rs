@@ -903,12 +903,14 @@ mod tests {
         assert!(source.contains("smid_kernel_0_gemv_packed"));
         assert!(source.contains("smid_kernel_0_tc"));
         assert!(source.contains("smid_fused_0_gemv"));
+        assert!(source.contains("smid_fused_0_gemv_packed"));
         assert!(source.contains("smid_fused_0_exact"));
         assert!(source.contains("smid_fused_2_gemv"));
         assert!(source.contains("smid_fused_2_exact"));
         assert!(source.contains("smid_fused_4_gemv"));
         assert!(source.contains("smid_fused_4_exact"));
         assert!(source.contains("smid_fused_6_gemv"));
+        assert!(source.contains("smid_fused_6_gemv_packed"));
         assert!(source.contains("smid_fused_6_exact"));
         assert!(source.contains("smid_fused_9_gemv"));
         assert!(source.contains("smid_fused_9_exact"));
@@ -923,24 +925,38 @@ mod tests {
             .map(std::path::PathBuf::from)
             .expect("SMID_BF16_GEMV_CUDA_DIR must name an output directory");
         std::fs::create_dir_all(&output_dir).unwrap();
+        let projection = |id: u32, output: u32, n: u32, name: &str| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n,
+                k: 4_096,
+                a_dtype: DType::F32,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(format!("diagnostic.{name}.weight")),
+            }),
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(output)],
+        };
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(1)],
-            nodes: vec![Node {
-                id: NodeId(0),
-                op: Op::MatMul(MatMul {
-                    m: 1,
-                    n: 4_096,
-                    k: 4_096,
-                    a_dtype: DType::F32,
-                    b_dtype: DType::Bf16,
-                    c_dtype: DType::F32,
-                    b_is_weight: true,
-                    weight_name: Some("diagnostic.projection.weight".into()),
-                }),
-                inputs: vec![TensorId(0)],
-                outputs: vec![TensorId(1)],
-            }],
+            outputs: vec![TensorId(2), TensorId(3), TensorId(4), TensorId(5)],
+            nodes: vec![
+                projection(0, 1, 11_008, "gate"),
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Silu,
+                    }),
+                    inputs: vec![TensorId(1)],
+                    outputs: vec![TensorId(2)],
+                },
+                projection(2, 3, 4_096, "q"),
+                projection(3, 4, 1_024, "k"),
+                projection(4, 5, 1_024, "v"),
+            ],
         };
         let artifacts = emit_artifacts(&module, &WeightMap::new(), "sm_90");
         let path = output_dir.join("bf16-gemv.cu");

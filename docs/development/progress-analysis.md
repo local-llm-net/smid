@@ -159,7 +159,11 @@ correctly, **verified against live code** (not just docs):
   activation tile while reading their BF16 weight rows contiguously. For
   pair-aligned hidden widths, `SMID_PACKED_BF16_GEMV=1` selects a separately
   emitted companion that loads adjacent BF16 weights as `__nv_bfloat162` while
-  retaining F32 activations and accumulation. It remains opt-in because the
+  retaining F32 activations and accumulation. The same gated companion now
+  covers fused MatMul→pointwise epilogues, shared-input Q/K/V projections, and
+  the nested QKV fallback used beside RoPE-attention, so validated promotion
+  reaches the real Llama/Mistral/Qwen/Gemma decode graphs rather than only
+  standalone projections. It remains opt-in because the
   pair-per-lane assignment changes reduction order and therefore requires
   numerical and performance confidence on both Ada and Hopper before becoming
   the default. The

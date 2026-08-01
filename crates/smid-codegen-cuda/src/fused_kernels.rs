@@ -545,8 +545,9 @@ fn emit_bf16_parallel_matmuls_named(
         "acc"
     };
     let gemv_select = select_projection("", "combined_col");
-    let gemv = format!(
-        "__global__ void {kernel_name}_gemv({signature}) {{
+    let emit_gemv = |symbol_name: &str, dot_loop: &str| {
+        format!(
+            "__global__ void {symbol_name}({signature}) {{
     constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
     constexpr uint32_t K_TILE = {gemv_k_tile}u;
     __shared__ float a_tile[K_TILE];
@@ -568,13 +569,7 @@ fn emit_bf16_parallel_matmuls_named(
             : 0.0f;
         __syncthreads();
         if (active) {{
-            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {{
-                uint32_t weight_k = tile_k + local_k;
-                if (weight_k < k) {{
-                    float wv = __bfloat162float(weight_ptr[local_col * k + weight_k]);
-                    acc = fmaf(a_tile[local_k], wv, acc);
-                }}
-            }}
+{dot_loop}
         }}
         __syncthreads();
     }}
@@ -585,9 +580,37 @@ fn emit_bf16_parallel_matmuls_named(
         output_ptr[row * local_n + local_col] = {gemv_value};
     }}
 }}\n",
-        warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
-        gemv_k_tile = BF16_GEMV_K_TILE,
-    );
+            warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
+            gemv_k_tile = BF16_GEMV_K_TILE,
+        )
+    };
+    let scalar_dot_loop =
+        "            for (uint32_t local_k = lane; local_k < K_TILE; local_k += 32u) {
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k < k) {
+                    float wv = __bfloat162float(weight_ptr[local_col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], wv, acc);
+                }
+            }";
+    let gemv = emit_gemv(&format!("{kernel_name}_gemv"), scalar_dot_loop);
+    let packed_gemv = if k % 2 == 0 {
+        let packed_dot_loop =
+            "            for (uint32_t local_pair = lane; local_pair < K_TILE / 2u;
+                 local_pair += 32u) {
+                uint32_t local_k = local_pair * 2u;
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k + 1u < k) {
+                    const __nv_bfloat162 packed_weight =
+                        *reinterpret_cast<const __nv_bfloat162*>(
+                            &weight_ptr[local_col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], __bfloat162float(packed_weight.x), acc);
+                    acc = fmaf(a_tile[local_k + 1u], __bfloat162float(packed_weight.y), acc);
+                }
+            }";
+        emit_gemv(&format!("{kernel_name}_gemv_packed"), packed_dot_loop)
+    } else {
+        String::new()
+    };
 
     let emit_tiled = |name: &str| {
         let select0 = select_projection("0", "combined_col0");
@@ -687,7 +710,7 @@ fn emit_bf16_parallel_matmuls_named(
 
     let unsuffixed = emit_tiled(kernel_name);
     let exact = emit_tiled(&format!("{kernel_name}_exact"));
-    Some(format!("{unsuffixed}{gemv}{exact}"))
+    Some(format!("{unsuffixed}{gemv}{packed_gemv}{exact}"))
 }
 
 fn emit_parallel_weight_selection(projections: &[(&Node, &MatMul)], n_names: &[String]) -> String {
@@ -713,15 +736,17 @@ fn emit_parallel_weight_selection(projections: &[(&Node, &MatMul)], n_names: &[S
 /// Emit exact-quality BF16-weight companions for a fused pointwise epilogue.
 ///
 /// The `_gemv` symbol serves decode-sized M with the same eight-warp,
-/// shared-activation dot product as the standalone MatMul. The `_exact` symbol
-/// serves prefill with the same four-output 32×32 SIMT tile. Both keep F32
-/// activations and increasing-K F32 accumulation; only the final register value
-/// is transformed before its sole global store.
+/// shared-activation dot product as the standalone MatMul. Pair-aligned widths
+/// also emit the independently gated `_gemv_packed` companion. The `_exact`
+/// symbol serves prefill with the same four-output 32×32 SIMT tile. All keep
+/// F32 activations and accumulation; only the final register value is
+/// transformed before its sole global store.
 fn emit_exact_bf16_fused_companions(
     kernel_name: &str,
     weight_name: &str,
     bias_name: Option<&str>,
     extra_input: bool,
+    static_k: u32,
     transform: &dyn Fn(&str, &str, &str) -> String,
 ) -> String {
     let extra_input_arg = if extra_input {
@@ -737,8 +762,59 @@ fn emit_exact_bf16_fused_companions(
     let store01 = transform("acc01", "row0", "col1");
     let store10 = transform("acc10", "row1", "col0");
     let store11 = transform("acc11", "row1", "col1");
+    let packed_gemv = if static_k % 2 == 0 {
+        format!(
+            "__global__ void {kernel_name}_gemv_packed(const float* input_0{extra_input_arg}, float* output_0, const __nv_bfloat16* {weight_name}{bias_arg}, uint32_t m, uint32_t k, uint32_t n) {{
+    constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
+    constexpr uint32_t K_TILE = {gemv_k_tile}u;
+    __shared__ float a_tile[K_TILE];
 
-    format!(
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t col = blockIdx.x * WARPS_PER_BLOCK + warp;
+    uint32_t row = blockIdx.y;
+    if (row >= m) return;
+    bool active = col < n;
+
+    float acc = 0.0f;
+    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
+        uint32_t activation_k = tile_k + tid;
+        a_tile[tid] = activation_k < k
+            ? input_0[row * k + activation_k]
+            : 0.0f;
+        __syncthreads();
+        if (active) {{
+            for (uint32_t local_pair = lane; local_pair < K_TILE / 2u;
+                 local_pair += 32u) {{
+                uint32_t local_k = local_pair * 2u;
+                uint32_t weight_k = tile_k + local_k;
+                if (weight_k + 1u < k) {{
+                    const __nv_bfloat162 packed_weight =
+                        *reinterpret_cast<const __nv_bfloat162*>(
+                            &{weight_name}[col * k + weight_k]);
+                    acc = fmaf(a_tile[local_k], __bfloat162float(packed_weight.x), acc);
+                    acc = fmaf(a_tile[local_k + 1u], __bfloat162float(packed_weight.y), acc);
+                }}
+            }}
+        }}
+        __syncthreads();
+    }}
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }}
+    if (active && lane == 0) {{
+        output_0[row * n + col] = {gemv_store};
+    }}
+}}\n",
+            warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
+            gemv_k_tile = BF16_GEMV_K_TILE,
+        )
+    } else {
+        String::new()
+    };
+
+    let source = format!(
         "__global__ void {kernel_name}_gemv(const float* input_0{extra_input_arg}, float* output_0, const __nv_bfloat16* {weight_name}{bias_arg}, uint32_t m, uint32_t k, uint32_t n) {{
     constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
     constexpr uint32_t K_TILE = {gemv_k_tile}u;
@@ -836,7 +912,8 @@ __global__ void {kernel_name}_exact(const float* input_0{extra_input_arg}, float
         out_tile = BF16_GEMM_OUTPUT_TILE,
         threads = BF16_GEMM_THREADS_AXIS,
         gemm_k_tile = BF16_GEMM_K_TILE,
-    )
+    );
+    format!("{source}{packed_gemv}")
 }
 
 /// Specialized `(f32 activation × bf16 weight) -> learned bias` fusion.
@@ -872,6 +949,7 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
         &weight_name,
         Some(&bias_name),
         false,
+        matmul.k,
         &|value, _, col| format!("{value} + {bias_name}[{col}]"),
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
@@ -995,8 +1073,14 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
     }
     };
 
-    let exact =
-        emit_exact_bf16_fused_companions(&kernel_name, &weight_name, None, is_binary, &epilogue);
+    let exact = emit_exact_bf16_fused_companions(
+        &kernel_name,
+        &weight_name,
+        None,
+        is_binary,
+        matmul.k,
+        &epilogue,
+    );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
         let accumulator_epilogue = if is_binary {
             String::new()
@@ -1593,6 +1677,7 @@ mod tests {
 
         let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &module.nodes).unwrap();
         assert!(fallback.contains("__global__ void smid_fused_0_qkv_gemv("));
+        assert!(fallback.contains("__global__ void smid_fused_0_qkv_gemv_packed("));
         assert!(fallback.contains("__global__ void smid_fused_0_qkv_exact("));
         assert!(fallback.contains("__global__ void smid_fused_0_rope_attention("));
         assert!(fallback.contains("float* output_0"));
@@ -1758,11 +1843,13 @@ mod tests {
         assert!(!kernel.contains("store_matrix_sync(output_0"));
         assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
         assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
+        assert!(kernel.contains("__global__ void smid_fused_0_gemv_packed"));
+        assert!(kernel.contains("const __nv_bfloat162 packed_weight"));
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));
         assert!(kernel.contains("constexpr uint32_t OUT_TILE = 32u"));
         assert!(kernel.contains("output_0[row * n + col] = acc / (1.0f + expf(-acc))"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 / (1.0f + expf(-acc11))"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
@@ -1786,7 +1873,7 @@ mod tests {
         ));
         assert!(kernel.contains("output_0[row * n + col] = acc * input_1[row * n + col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 * input_1[row1 * n + col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
@@ -1807,7 +1894,7 @@ mod tests {
         assert!(kernel.contains("output_tile[idx] + input_1[output_row * n + output_col]"));
         assert!(kernel.contains("output_0[row * n + col] = acc + input_1[row * n + col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + input_1[row1 * n + col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
@@ -1829,7 +1916,7 @@ mod tests {
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));
         assert!(kernel.contains("output_0[row * n + col] = acc + bias_1[col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + bias_1[col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
@@ -1860,6 +1947,7 @@ mod tests {
         assert!(kernel.contains("__bfloat162float(weight_0[col * k + kk])"));
         assert!(kernel.contains("output_0[row * n + col] = acc /"));
         assert!(!kernel.contains("mma_sync"));
+        assert!(!kernel.contains("_gemv_packed"));
     }
 
     #[test]
@@ -1905,13 +1993,14 @@ mod tests {
         assert_eq!(groups.len(), 1);
         let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
         assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
+        assert!(kernel.contains("__global__ void smid_fused_0_gemv_packed"));
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));
         assert!(kernel.contains("uint32_t total_n = n_0 + n_1 + n_2"));
         assert!(kernel.contains("combined_col >= n_0 + n_1"));
         assert!(kernel.contains("weight_ptr = weight_2"));
         assert!(kernel.contains("output_ptr = output_2"));
         assert!(kernel.contains("output_ptr0[row0 * local_n0 + local_col0] = acc00"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
@@ -1944,7 +2033,7 @@ mod tests {
         );
         assert!(kernel
             .contains("output_ptr1[row1 * local_n1 + local_col1] = acc11 + bias_ptr1[local_col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 3);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
