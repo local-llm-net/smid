@@ -1,8 +1,9 @@
 name: megakernel-confidence
 # One provision per architecture runs the complete confidence batch:
 # 44 L1 kernel cases, 17 L2 real-family module fingerprints, and an
-# alternating same-engine comparison of split Qwen 3 QKV + per-head Q/K
-# RMSNorm + RoPE-attention against the full one-launch decode megakernel,
+# alternating same-engine comparisons of split and one-launch decode paths
+# across Qwen 2/3, standard Llama/Mistral, scaled Llama 3, Gemma 2, and
+# Gemma 3 production topologies,
 # an exact BF16 prefill K=16/K=32 tiling comparison over attention and MLP
 # projection shapes, scalar/pair-loaded BF16 decode GEMV over standalone
 # attention/MLP, fused SiLU-MLP, and fused GQA-QKV topologies, and the

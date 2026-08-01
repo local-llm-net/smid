@@ -30,8 +30,10 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    persistence launch rather than accepting compiled-but-unused kernels. This
    separates fusion errors from ingestion or model-family errors.
 3. **Paired A/B performance measurements** on the same hosts and inputs:
-   exact BF16 device residency on the Qwen 3 Q/K RMSNorm topology with
-   `SMID_FUSED_DECODE_MEGAKERNEL` disabled then enabled; exact prefill with
+   exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled
+   then enabled across production-shaped standard Llama/Mistral, Qwen 2 bias,
+   Llama 3 scaled-RoPE, Qwen 3 Q/K RMSNorm, Gemma 2 score-softcap, and Gemma 3
+   Q/K RMSNorm + linear-RoPE topologies; exact prefill with
    K=16 then K=32 tiles over attention and MLP projection shapes; scalar then
    pair-loaded BF16 decode GEMV over standalone attention/MLP, fused-SiLU MLP,
    and fused-GQA QKV topologies; and
@@ -51,6 +53,9 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
 - Keep H100 and L4 results separate; never average architecture-specific
   regressions into one number.
 - Promote a fusion by measured end-to-end improvement, not launch count alone.
+  The megakernel must clear the threshold independently on every required
+  model-family topology; use the minimum paired median and maximum relative
+  MAD, never a cross-family average.
   The full decode megakernel removes the repeated current-K rotation and all
   Q/K/V intermediates and uses architecture-tiered coalesced projection rows
   per warp (four on Ada, two on Hopper) with packed BF16 pair loads on aligned

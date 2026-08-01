@@ -1981,6 +1981,28 @@ pub struct MegakernelAbReport {
     pub max_rel_error: f64,
 }
 
+/// Cross-family paired evidence for the full decode megakernel.
+///
+/// A global enablement decision must not be inferred from one graph: projection
+/// bias, Q/K normalization, score soft-capping, and the supported RoPE schedules
+/// all alter the generated launch.  The confidence batch therefore records one
+/// complete A/B report per production-family topology.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MegakernelMatrixReport {
+    /// Stable schema identifier for the matrix wrapper.
+    pub schema: &'static str,
+    /// Marketplace SKU shared by every case.
+    pub gpu_sku: String,
+    /// Number of warmup pairs per topology.
+    pub warmup_pairs: u32,
+    /// Number of measured pairs per topology.
+    pub measured_pairs: u32,
+    /// Decode steps in every timed trial.
+    pub steps_per_trial: u32,
+    /// Independently compiled and alternated topology reports.
+    pub cases: Vec<MegakernelAbReport>,
+}
+
 /// GPU A/B telemetry for the greedy ragged-prefill output boundary.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GreedyPrefillBoundaryReport {
@@ -2677,65 +2699,85 @@ fn run_decode_megakernel_arm(
     Ok((output, elapsed_ns, launches))
 }
 
-/// Run an alternating, same-engine comparison of the split Qwen 3 decode path
-/// and the full one-launch megakernel.
+fn decode_megakernel_weights(case: &KernelCase) -> Result<HashMap<String, Vec<f32>>> {
+    anyhow::ensure!(
+        is_fused_decode_case(&case.op_kind) && case.shape.len() >= 4,
+        "{} is not a supported decode megakernel case",
+        case.name
+    );
+    let packed = bytes_to_f32_vec(&case.weight_bytes);
+    let num_heads = case.shape[0] as usize;
+    let num_kv_heads = case.shape[1] as usize;
+    let head_dim = case.shape[2] as usize;
+    let hidden_size = case.shape[3] as usize;
+    let q_width = num_heads * head_dim;
+    let kv_width = num_kv_heads * head_dim;
+    let q_values = q_width * hidden_size;
+    let kv_values = kv_width * hidden_size;
+    let projection_end = q_values + 2 * kv_values;
+    let trailing_values = if is_bias_decode_case(&case.op_kind) {
+        q_width + 2 * kv_width
+    } else if is_qk_norm_decode_case(&case.op_kind) {
+        2 * head_dim
+    } else {
+        0
+    };
+    anyhow::ensure!(
+        packed.len() == projection_end + trailing_values,
+        "{} packed {} values, expected {} projection + {} auxiliary values",
+        case.name,
+        packed.len(),
+        projection_end,
+        trailing_values
+    );
+    let mut weights = HashMap::from([
+        ("WQ".into(), packed[..q_values].to_vec()),
+        ("WK".into(), packed[q_values..q_values + kv_values].to_vec()),
+        (
+            "WV".into(),
+            packed[q_values + kv_values..projection_end].to_vec(),
+        ),
+    ]);
+    if is_bias_decode_case(&case.op_kind) {
+        weights.insert(
+            "BQ".into(),
+            packed[projection_end..projection_end + q_width].to_vec(),
+        );
+        weights.insert(
+            "BK".into(),
+            packed[projection_end + q_width..projection_end + q_width + kv_width].to_vec(),
+        );
+        weights.insert(
+            "BV".into(),
+            packed[projection_end + q_width + kv_width..].to_vec(),
+        );
+    } else if is_qk_norm_decode_case(&case.op_kind) {
+        weights.insert(
+            "QNorm".into(),
+            packed[projection_end..projection_end + head_dim].to_vec(),
+        );
+        weights.insert("KNorm".into(), packed[projection_end + head_dim..].to_vec());
+    }
+    Ok(weights)
+}
+
+/// Run one alternating, same-engine comparison of a split decode path and the
+/// full one-launch megakernel.
 ///
 /// Every trial starts with a fresh request cache and executes the same
 /// deterministic token sequence. Alternating arm order limits thermal and
 /// clock drift, while compiling only once holds code generation, weights, and
 /// device selection constant.
-pub fn run_decode_megakernel_ab(
+fn run_decode_megakernel_case_ab(
+    topology: &'static str,
+    case: KernelCase,
     measured_pairs: u32,
     warmup_pairs: u32,
     steps_per_trial: u32,
 ) -> Result<MegakernelAbReport> {
     anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
     anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
-    let _env_lock = L1_ENV_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
-    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
-    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
-    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
-    let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
-
-    let case = KernelCase::fused_decode_qkv_qk_norm_rope_attention(
-        16,
-        8,
-        128,
-        1024,
-        steps_per_trial,
-        0x5A17,
-    );
-    let packed_weights = bytes_to_f32_vec(&case.weight_bytes);
-    let hidden_size = case.shape[3] as usize;
-    let q_values = case.shape[0] as usize * case.shape[2] as usize * hidden_size;
-    let kv_values = case.shape[1] as usize * case.shape[2] as usize * hidden_size;
-    anyhow::ensure!(
-        packed_weights.len() == q_values + 2 * kv_values + 2 * case.shape[2] as usize,
-        "decode benchmark packed-weight length mismatch"
-    );
-    let projection_end = q_values + 2 * kv_values;
-    let head_dim = case.shape[2] as usize;
-    let weights = HashMap::from([
-        ("WQ".into(), packed_weights[..q_values].to_vec()),
-        (
-            "WK".into(),
-            packed_weights[q_values..q_values + kv_values].to_vec(),
-        ),
-        (
-            "WV".into(),
-            packed_weights[q_values + kv_values..projection_end].to_vec(),
-        ),
-        (
-            "QNorm".into(),
-            packed_weights[projection_end..projection_end + head_dim].to_vec(),
-        ),
-        (
-            "KNorm".into(),
-            packed_weights[projection_end + head_dim..].to_vec(),
-        ),
-    ]);
+    let weights = decode_megakernel_weights(&case)?;
     let mut engine = Engine::compile_cuda_with_weights(&case.module, &weights)?;
     let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
     anyhow::ensure!(
@@ -2800,7 +2842,7 @@ pub fn run_decode_megakernel_ab(
             && baseline_launches.parallel_qkv == expected_steps
             && baseline_launches.rope_attention == expected_steps
             && baseline_launches.kv_append == expected_steps,
-        "invalid split Qwen 3 baseline telemetry: {baseline_launches:?}"
+        "invalid split {topology} baseline telemetry: {baseline_launches:?}"
     );
     anyhow::ensure!(
         megakernel_launches.full_decode == expected_steps
@@ -2831,7 +2873,7 @@ pub fn run_decode_megakernel_ab(
     };
     Ok(MegakernelAbReport {
         schema: "smid.megakernel-ab.v1",
-        topology: "qwen3-qkv-qk-rmsnorm-rope-attention",
+        topology,
         gpu_sku: std::env::var("SMID_GPU_SKU")
             .or_else(|_| std::env::var("SMID_TARGET"))
             .unwrap_or_else(|_| "unknown".into()),
@@ -2844,6 +2886,122 @@ pub fn run_decode_megakernel_ab(
         megakernel,
         max_abs_error: compare.max_abs_error,
         max_rel_error: compare.max_rel_error,
+    })
+}
+
+const MEGAKERNEL_MATRIX_TOPOLOGIES: [&str; 6] = [
+    "llama-mistral-standard-rope-attention",
+    "qwen2-qkv-bias-rope-attention",
+    "llama3-qkv-scaled-rope-attention",
+    "qwen3-qkv-qk-rmsnorm-rope-attention",
+    "gemma2-qkv-softcap-rope-attention",
+    "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
+];
+
+fn production_megakernel_case(topology: &str, steps: u32) -> KernelCase {
+    match topology {
+        "llama-mistral-standard-rope-attention" => {
+            KernelCase::fused_decode_qkv_rope_attention(32, 8, 128, 4096, steps, 0x5A20)
+        }
+        "qwen2-qkv-bias-rope-attention" => {
+            KernelCase::fused_decode_qkv_bias_rope_attention(28, 4, 128, 3584, steps, 0x5A21)
+        }
+        "llama3-qkv-scaled-rope-attention" => {
+            KernelCase::fused_decode_qkv_llama3_rope_attention(32, 8, 128, 4096, steps, 0x5A22)
+        }
+        "qwen3-qkv-qk-rmsnorm-rope-attention" => {
+            KernelCase::fused_decode_qkv_qk_norm_rope_attention(32, 8, 128, 4096, steps, 0x5A23)
+        }
+        "gemma2-qkv-softcap-rope-attention" => {
+            KernelCase::fused_decode_qkv_gemma2_softcap_attention(16, 8, 3584, steps, 0x5A24)
+        }
+        "gemma3-qkv-qk-rmsnorm-linear-rope-attention" => {
+            KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(
+                8, 4, 256, 2560, steps, 8.0, 0x5A25,
+            )
+        }
+        _ => unreachable!("unknown built-in megakernel topology {topology}"),
+    }
+}
+
+/// Run the legacy Qwen 3-only paired comparison.
+///
+/// New confidence batches should use [`run_decode_megakernel_matrix_ab`]; this
+/// entry point remains stable for focused diagnostics and older callers.
+pub fn run_decode_megakernel_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+) -> Result<MegakernelAbReport> {
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
+    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
+    let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
+    let topology = "qwen3-qkv-qk-rmsnorm-rope-attention";
+    run_decode_megakernel_case_ab(
+        topology,
+        KernelCase::fused_decode_qkv_qk_norm_rope_attention(
+            16,
+            8,
+            128,
+            1024,
+            steps_per_trial,
+            0x5A17,
+        ),
+        measured_pairs,
+        warmup_pairs,
+        steps_per_trial,
+    )
+}
+
+/// Run one paired decode-megakernel experiment for every supported major
+/// model-family graph.
+///
+/// Cases are constructed, compiled, measured, and dropped sequentially to
+/// keep host and device weight residency bounded by the largest single model
+/// projection rather than the whole matrix.
+pub fn run_decode_megakernel_matrix_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+) -> Result<MegakernelMatrixReport> {
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
+    let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
+    let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
+    let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
+    let mut cases = Vec::with_capacity(MEGAKERNEL_MATRIX_TOPOLOGIES.len());
+    for topology in MEGAKERNEL_MATRIX_TOPOLOGIES {
+        cases.push(run_decode_megakernel_case_ab(
+            topology,
+            production_megakernel_case(topology, steps_per_trial),
+            measured_pairs,
+            warmup_pairs,
+            steps_per_trial,
+        )?);
+    }
+    let gpu_sku = cases
+        .first()
+        .map(|case| case.gpu_sku.clone())
+        .unwrap_or_else(|| "unknown".into());
+    anyhow::ensure!(
+        cases.iter().all(|case| case.gpu_sku == gpu_sku),
+        "GPU SKU changed while collecting the megakernel matrix"
+    );
+    Ok(MegakernelMatrixReport {
+        schema: "smid.megakernel-matrix-ab.v1",
+        gpu_sku,
+        warmup_pairs,
+        measured_pairs,
+        steps_per_trial,
+        cases,
     })
 }
 
@@ -4077,71 +4235,17 @@ mod tests {
             .map(std::path::PathBuf::from)
             .expect("SMID_MEGAKERNEL_CUDA_DIR must name an output directory");
         std::fs::create_dir_all(&output_dir).unwrap();
-        let case = KernelCase::fused_decode_qkv_rope_attention(20, 10, 32, 320, 4, 0x5A17);
-        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
-            &case.module,
-            &smid_codegen_cuda::emitter::WeightMap::new(),
-            "sm_90",
-        );
-        let path = output_dir.join("decode-megakernel-ab.cu");
-        std::fs::write(&path, artifacts.cu_source).unwrap();
-        println!("{}", path.display());
-
-        let qwen2_case =
-            KernelCase::fused_decode_qkv_bias_rope_attention(28, 4, 128, 1024, 4, 0x5A1C);
-        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
-            &qwen2_case.module,
-            &smid_codegen_cuda::emitter::WeightMap::new(),
-            "sm_90",
-        );
-        let path = output_dir.join("decode-megakernel-qwen2-bias.cu");
-        std::fs::write(&path, artifacts.cu_source).unwrap();
-        println!("{}", path.display());
-
-        let gemma2_case =
-            KernelCase::fused_decode_qkv_gemma2_softcap_attention(4, 2, 1024, 4, 0x5A1B);
-        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
-            &gemma2_case.module,
-            &smid_codegen_cuda::emitter::WeightMap::new(),
-            "sm_90",
-        );
-        let path = output_dir.join("decode-megakernel-gemma2-softcap.cu");
-        std::fs::write(&path, artifacts.cu_source).unwrap();
-        println!("{}", path.display());
-
-        let qwen3_case =
-            KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 0x5A18);
-        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
-            &qwen3_case.module,
-            &smid_codegen_cuda::emitter::WeightMap::new(),
-            "sm_90",
-        );
-        let path = output_dir.join("decode-megakernel-qwen3-qk-norm.cu");
-        std::fs::write(&path, artifacts.cu_source).unwrap();
-        println!("{}", path.display());
-
-        let gemma3_case = KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(
-            4, 1, 256, 1152, 4, 8.0, 0x5A19,
-        );
-        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
-            &gemma3_case.module,
-            &smid_codegen_cuda::emitter::WeightMap::new(),
-            "sm_90",
-        );
-        let path = output_dir.join("decode-megakernel-gemma3-linear-rope.cu");
-        std::fs::write(&path, artifacts.cu_source).unwrap();
-        println!("{}", path.display());
-
-        let llama3_case =
-            KernelCase::fused_decode_qkv_llama3_rope_attention(32, 8, 128, 1024, 4, 0x5A1A);
-        let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
-            &llama3_case.module,
-            &smid_codegen_cuda::emitter::WeightMap::new(),
-            "sm_90",
-        );
-        let path = output_dir.join("decode-megakernel-llama3-pair-rope.cu");
-        std::fs::write(&path, artifacts.cu_source).unwrap();
-        println!("{}", path.display());
+        for topology in MEGAKERNEL_MATRIX_TOPOLOGIES {
+            let case = production_megakernel_case(topology, 4);
+            let artifacts = smid_codegen_cuda::emitter::emit_artifacts(
+                &case.module,
+                &smid_codegen_cuda::emitter::WeightMap::new(),
+                "sm_90",
+            );
+            let path = output_dir.join(format!("decode-megakernel-{topology}.cu"));
+            std::fs::write(&path, artifacts.cu_source).unwrap();
+            println!("{}", path.display());
+        }
     }
 
     #[test]

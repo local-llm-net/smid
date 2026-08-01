@@ -743,6 +743,8 @@ struct ConfidenceBatchDocument {
     l2: ConfidenceSuiteSummary,
     megakernel_ab: ConfidenceMegakernelDocument,
     #[serde(default)]
+    megakernel_matrix_ab: Option<ConfidenceMegakernelMatrixDocument>,
+    #[serde(default)]
     exact_prefill_tiling_ab: Option<ConfidenceExactPrefillDocument>,
     #[serde(default)]
     packed_bf16_gemv_ab: Option<ConfidencePackedBf16GemvDocument>,
@@ -757,7 +759,7 @@ struct ConfidenceSuiteSummary {
     failed: u64,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct ConfidenceMegakernelDocument {
     schema: String,
     #[serde(default)]
@@ -771,14 +773,23 @@ struct ConfidenceMegakernelDocument {
     max_rel_error: f64,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ConfidenceMegakernelMatrixDocument {
+    schema: String,
+    gpu_sku: String,
+    measured_pairs: u64,
+    steps_per_trial: u64,
+    cases: Vec<ConfidenceMegakernelDocument>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
 struct ConfidenceArmDocument {
     enabled: bool,
     elapsed_ns: Vec<u64>,
     launches: ConfidenceLaunchDocument,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct ConfidenceLaunchDocument {
     fused: u64,
     parallel_qkv: u64,
@@ -912,8 +923,8 @@ fn paired_timing_metrics(
     Some((median, relative_mad))
 }
 
-fn assess_confidence_document(
-    document: &ConfidenceBatchDocument,
+fn assess_megakernel_case(
+    case: &ConfidenceMegakernelDocument,
     min_speedup: f64,
 ) -> ConfidenceAssessment {
     let reject = |reason: String| ConfidenceAssessment {
@@ -922,38 +933,25 @@ fn assess_confidence_document(
         relative_mad: f64::INFINITY,
         reason,
     };
-    if document.schema != "smid.confidence-batch.v1"
-        || document.megakernel_ab.schema != "smid.megakernel-ab.v1"
-    {
-        return reject("unsupported schema".into());
+    if case.schema != "smid.megakernel-ab.v1" {
+        return reject("unsupported megakernel case schema".into());
     }
-    if document
-        .megakernel_ab
-        .topology
-        .as_deref()
-        .is_some_and(|topology| topology != "qwen3-qkv-qk-rmsnorm-rope-attention")
-    {
-        return reject("unsupported megakernel topology".into());
-    }
-    if !confidence_correctness_gate(document) {
-        return reject("L1/L2 correctness gate failed".into());
-    }
-    if !document.megakernel_ab.max_abs_error.is_finite()
-        || !document.megakernel_ab.max_rel_error.is_finite()
-        || document.megakernel_ab.max_abs_error > 2e-3
-        || document.megakernel_ab.max_rel_error > 2e-2
+    if !case.max_abs_error.is_finite()
+        || !case.max_rel_error.is_finite()
+        || case.max_abs_error > 2e-3
+        || case.max_rel_error > 2e-2
     {
         return reject(format!(
             "A/B numerical gate failed ({:.3e} abs, {:.3e} rel)",
-            document.megakernel_ab.max_abs_error, document.megakernel_ab.max_rel_error
+            case.max_abs_error, case.max_rel_error
         ));
     }
-    let pairs = document.megakernel_ab.measured_pairs;
-    let Some(expected_steps) = pairs.checked_mul(document.megakernel_ab.steps_per_trial) else {
+    let pairs = case.measured_pairs;
+    let Some(expected_steps) = pairs.checked_mul(case.steps_per_trial) else {
         return reject("sample step count overflow".into());
     };
-    let baseline = &document.megakernel_ab.baseline;
-    let megakernel = &document.megakernel_ab.megakernel;
+    let baseline = &case.baseline;
+    let megakernel = &case.megakernel;
     let Some(expected_baseline_fused) = expected_steps.checked_mul(2) else {
         return reject("baseline launch count overflow".into());
     };
@@ -1000,6 +998,138 @@ fn assess_confidence_document(
             paired_median_speedup,
             relative_mad,
             reason: format!("median paired speedup is below {min_speedup:.3}x gate"),
+        }
+    }
+}
+
+fn assess_confidence_document(
+    document: &ConfidenceBatchDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    if document.schema != "smid.confidence-batch.v1" {
+        return reject("unsupported schema".into());
+    }
+    if !confidence_correctness_gate(document) {
+        return reject("L1/L2 correctness gate failed".into());
+    }
+
+    let Some(matrix) = document.megakernel_matrix_ab.as_ref() else {
+        if document
+            .megakernel_ab
+            .topology
+            .as_deref()
+            .is_some_and(|topology| topology != "qwen3-qkv-qk-rmsnorm-rope-attention")
+        {
+            return reject("unsupported megakernel topology".into());
+        }
+        return assess_megakernel_case(&document.megakernel_ab, min_speedup);
+    };
+    if matrix.schema != "smid.megakernel-matrix-ab.v1" {
+        return reject("unsupported megakernel matrix schema".into());
+    }
+    if matrix.gpu_sku != document.megakernel_ab.gpu_sku {
+        return reject("GPU SKU disagrees across megakernel telemetry".into());
+    }
+    if matrix.cases.is_empty() {
+        return reject("megakernel topology matrix is empty".into());
+    }
+
+    const REQUIRED_TOPOLOGIES: [&str; 6] = [
+        "llama-mistral-standard-rope-attention",
+        "qwen2-qkv-bias-rope-attention",
+        "llama3-qkv-scaled-rope-attention",
+        "qwen3-qkv-qk-rmsnorm-rope-attention",
+        "gemma2-qkv-softcap-rope-attention",
+        "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
+    ];
+    let required = REQUIRED_TOPOLOGIES
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut observed = std::collections::BTreeSet::new();
+    for case in &matrix.cases {
+        let Some(topology) = case.topology.as_deref() else {
+            return ConfidenceAssessment {
+                decision: ConfidenceDecision::CollectMore,
+                paired_median_speedup: 0.0,
+                relative_mad: f64::INFINITY,
+                reason: "megakernel topology label missing".into(),
+            };
+        };
+        if !required.contains(topology) {
+            return reject(format!("unsupported megakernel topology {topology}"));
+        }
+        if !observed.insert(topology) {
+            return reject(format!("duplicate megakernel topology {topology}"));
+        }
+        if case.gpu_sku != matrix.gpu_sku
+            || case.measured_pairs != matrix.measured_pairs
+            || case.steps_per_trial != matrix.steps_per_trial
+        {
+            return reject(format!(
+                "megakernel matrix contract disagrees for {topology}"
+            ));
+        }
+    }
+    if observed != required {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: 0.0,
+            relative_mad: f64::INFINITY,
+            reason: "megakernel major-family topology matrix is incomplete".into(),
+        };
+    }
+
+    let mut minimum_speedup = f64::INFINITY;
+    let mut maximum_relative_mad = 0.0f64;
+    let mut slowest_topology = "unknown";
+    let mut needs_more = false;
+    for case in &matrix.cases {
+        let topology = case.topology.as_deref().unwrap_or("unknown");
+        let assessment = assess_megakernel_case(case, min_speedup);
+        if assessment.decision == ConfidenceDecision::Reject {
+            return reject(format!("{topology}: {}", assessment.reason));
+        }
+        needs_more |= assessment.decision == ConfidenceDecision::CollectMore;
+        if assessment.paired_median_speedup < minimum_speedup {
+            minimum_speedup = assessment.paired_median_speedup;
+            slowest_topology = topology;
+        }
+        maximum_relative_mad = maximum_relative_mad.max(assessment.relative_mad);
+    }
+    if needs_more {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "megakernel family samples unstable/insufficient (n={}, max relative MAD={maximum_relative_mad:.3})",
+                matrix.measured_pairs
+            ),
+        };
+    }
+    if minimum_speedup >= min_speedup {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::Enable,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "megakernel clears {min_speedup:.3}x on every family (minimum {minimum_speedup:.4}x at {slowest_topology})"
+            ),
+        }
+    } else {
+        ConfidenceAssessment {
+            decision: ConfidenceDecision::KeepBaseline,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: format!(
+                "megakernel misses {min_speedup:.3}x on {slowest_topology} ({minimum_speedup:.4}x)"
+            ),
         }
     }
 }
@@ -3324,11 +3454,17 @@ async fn cmd_component_tests_confidence(
     let l2_total = l2_module_cases().len();
     cmd_component_tests_fingerprint(true, run_id.clone()).await?;
 
-    let megakernel = smid_component_tests::run_decode_megakernel_ab(
+    let megakernel_matrix = smid_component_tests::run_decode_megakernel_matrix_ab(
         measured_pairs,
         warmup_pairs,
         steps_per_trial,
     )?;
+    let megakernel = megakernel_matrix
+        .cases
+        .iter()
+        .find(|case| case.topology == "qwen3-qkv-qk-rmsnorm-rope-attention")
+        .cloned()
+        .context("megakernel matrix omitted its Qwen 3 compatibility case")?;
     let exact_prefill =
         smid_component_tests::run_exact_prefill_tiling_ab(measured_pairs, warmup_pairs)?;
     let packed_bf16_gemv =
@@ -3352,6 +3488,7 @@ async fn cmd_component_tests_confidence(
             "failed": 0,
         },
         "megakernel_ab": megakernel,
+        "megakernel_matrix_ab": megakernel_matrix,
         "exact_prefill_tiling_ab": exact_prefill,
         "packed_bf16_gemv_ab": packed_bf16_gemv,
         "greedy_prefill_ab": greedy_prefill,
@@ -3364,9 +3501,17 @@ async fn cmd_component_tests_confidence(
     std::fs::write(&output, &encoded)
         .with_context(|| format!("write confidence result {}", output.display()))?;
 
-    let speedup = report["megakernel_ab"]["speedup"].as_f64().unwrap_or(0.0);
+    let speedup = report["megakernel_matrix_ab"]["cases"]
+        .as_array()
+        .and_then(|cases| {
+            cases
+                .iter()
+                .filter_map(|case| case["speedup"].as_f64())
+                .reduce(f64::min)
+        })
+        .unwrap_or(0.0);
     println!(
-        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_speedup={:.4} exact_prefill_k32_speedup={:.4} packed_bf16_gemv_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
+        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_min_family_speedup={:.4} exact_prefill_k32_speedup={:.4} packed_bf16_gemv_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
         report["run_id"].as_str().unwrap_or("unknown"),
         l1_total,
         l1_total,
@@ -5110,8 +5255,8 @@ mod confidence_analysis_tests {
         assess_packed_bf16_gemv_document, ConfidenceArmDocument, ConfidenceBatchDocument,
         ConfidenceDecision, ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
         ConfidenceGreedyPrefillDocument, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
-        ConfidencePackedBf16GemvCaseDocument, ConfidencePackedBf16GemvDocument,
-        ConfidenceSuiteSummary,
+        ConfidenceMegakernelMatrixDocument, ConfidencePackedBf16GemvCaseDocument,
+        ConfidencePackedBf16GemvDocument, ConfidenceSuiteSummary,
     };
 
     fn document(baseline_ns: Vec<u64>, megakernel_ns: Vec<u64>) -> ConfidenceBatchDocument {
@@ -5164,10 +5309,37 @@ mod confidence_analysis_tests {
                 max_abs_error: 1e-4,
                 max_rel_error: 1e-3,
             },
+            megakernel_matrix_ab: None,
             exact_prefill_tiling_ab: None,
             packed_bf16_gemv_ab: None,
             greedy_prefill_ab: None,
         }
+    }
+
+    fn add_megakernel_matrix(document: &mut ConfidenceBatchDocument) {
+        const TOPOLOGIES: [&str; 6] = [
+            "llama-mistral-standard-rope-attention",
+            "qwen2-qkv-bias-rope-attention",
+            "llama3-qkv-scaled-rope-attention",
+            "qwen3-qkv-qk-rmsnorm-rope-attention",
+            "gemma2-qkv-softcap-rope-attention",
+            "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
+        ];
+        let cases = TOPOLOGIES
+            .into_iter()
+            .map(|topology| {
+                let mut case = document.megakernel_ab.clone();
+                case.topology = Some(topology.into());
+                case
+            })
+            .collect();
+        document.megakernel_matrix_ab = Some(ConfidenceMegakernelMatrixDocument {
+            schema: "smid.megakernel-matrix-ab.v1".into(),
+            gpu_sku: document.megakernel_ab.gpu_sku.clone(),
+            measured_pairs: document.megakernel_ab.measured_pairs,
+            steps_per_trial: document.megakernel_ab.steps_per_trial,
+            cases,
+        });
     }
 
     #[test]
@@ -5211,6 +5383,46 @@ mod confidence_analysis_tests {
             1.03,
         );
         assert_eq!(noisy.decision, ConfidenceDecision::CollectMore);
+    }
+
+    #[test]
+    fn megakernel_matrix_requires_every_major_family_to_clear_the_gate() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        add_megakernel_matrix(&mut doc);
+        let result = assess_confidence_document(&doc, 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::Enable);
+        assert!((result.paired_median_speedup - 1.10).abs() < 1e-12);
+
+        let gemma3 = doc
+            .megakernel_matrix_ab
+            .as_mut()
+            .unwrap()
+            .cases
+            .last_mut()
+            .unwrap();
+        gemma3.baseline.elapsed_ns = vec![101; 7];
+        assert_eq!(
+            assess_confidence_document(&doc, 1.03).decision,
+            ConfidenceDecision::KeepBaseline
+        );
+    }
+
+    #[test]
+    fn megakernel_matrix_rejects_bad_cases_and_collects_missing_families() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        add_megakernel_matrix(&mut doc);
+        doc.megakernel_matrix_ab.as_mut().unwrap().cases.pop();
+        assert_eq!(
+            assess_confidence_document(&doc, 1.03).decision,
+            ConfidenceDecision::CollectMore
+        );
+
+        add_megakernel_matrix(&mut doc);
+        doc.megakernel_matrix_ab.as_mut().unwrap().cases[1].max_abs_error = 0.1;
+        assert_eq!(
+            assess_confidence_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
     }
 
     #[test]
