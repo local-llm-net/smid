@@ -4,7 +4,8 @@ name: megakernel-confidence
 # alternating same-engine comparison of split Qwen 3 QKV + per-head Q/K
 # RMSNorm + RoPE-attention against the full one-launch decode megakernel,
 # an exact BF16 prefill K=16/K=32 tiling comparison over attention and MLP
-# projection shapes, and the full-logits/indexed greedy-prefill boundary.
+# projection shapes, scalar/pair-loaded BF16 decode GEMV over attention and
+# MLP widths, and the full-logits/indexed greedy-prefill boundary.
 #
 # The command uploads a structured confidence.json containing every timing
 # sample, launch-counter deltas, numerical A/B error, and throughput speedup.
@@ -22,8 +23,8 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/d1/d187e9dbd33ef51fe2419086afc069df8faccd5b350f7e2629a4f169848e7988"
-smid_git_sha: "78a8266f46ac35d19bdd0881bbfb1dfab05ffc06"
+smid_binary_key: "artifacts/smid-binary/d7/d77d7398e8ee336a50db61a75a5ea5f5bd81bfc89f53eef23ad9e48a72ae2f44"
+smid_git_sha: "af035da9a4f3298b3d55542aa0968641ef894084"
 runtime_env:
   - "SMID_REQUIRE_CUDA=1"
   - "SMID_DEVICE_ACTIVATIONS=1"
