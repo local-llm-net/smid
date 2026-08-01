@@ -1905,6 +1905,8 @@ pub struct MegakernelLaunchCounts {
     pub kv_append: u64,
     /// Full projection-to-attention megakernel launches.
     pub full_decode: u64,
+    /// Physical request-grid attention launches.
+    pub batched_attention: u64,
 }
 
 impl MegakernelLaunchCounts {
@@ -1915,6 +1917,7 @@ impl MegakernelLaunchCounts {
             rope_attention: engine.fused_rope_attention_launch_count(),
             kv_append: engine.attention_kv_append_launch_count(),
             full_decode: engine.fused_decode_qkv_rope_attention_launch_count(),
+            batched_attention: engine.batched_attention_launch_count(),
         }
     }
 
@@ -1925,6 +1928,7 @@ impl MegakernelLaunchCounts {
             rope_attention: self.rope_attention - before.rope_attention,
             kv_append: self.kv_append - before.kv_append,
             full_decode: self.full_decode - before.full_decode,
+            batched_attention: self.batched_attention - before.batched_attention,
         }
     }
 
@@ -1934,6 +1938,7 @@ impl MegakernelLaunchCounts {
         self.rope_attention += other.rope_attention;
         self.kv_append += other.kv_append;
         self.full_decode += other.full_decode;
+        self.batched_attention += other.batched_attention;
     }
 }
 
@@ -2001,6 +2006,56 @@ pub struct MegakernelMatrixReport {
     pub steps_per_trial: u32,
     /// Independently compiled and alternated topology reports.
     pub cases: Vec<MegakernelAbReport>,
+}
+
+/// One paired continuous-batch decode experiment.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchedMegakernelAbReport {
+    /// Stable schema identifier for uploaded results.
+    pub schema: &'static str,
+    /// Model-family graph exercised by both arms.
+    pub topology: &'static str,
+    /// Marketplace SKU reported by the campaign environment.
+    pub gpu_sku: String,
+    /// CUDA architecture selected by the engine.
+    pub cuda_arch: String,
+    /// Independently cached requests decoded in each launch.
+    pub batch_size: u32,
+    /// Number of warmup pairs excluded from telemetry.
+    pub warmup_pairs: u32,
+    /// Number of timed pairs.
+    pub measured_pairs: u32,
+    /// Decode steps in each timed trial.
+    pub steps_per_trial: u32,
+    /// Batched split QKV and RoPE-attention baseline.
+    pub baseline: MegakernelArmReport,
+    /// One-launch batched projection-to-attention megakernel.
+    pub megakernel: MegakernelArmReport,
+    /// `megakernel.tokens_per_second / baseline.tokens_per_second`.
+    pub speedup: f64,
+    /// Maximum absolute difference between the paired final outputs.
+    pub max_abs_error: f64,
+    /// Maximum relative difference between the paired final outputs.
+    pub max_rel_error: f64,
+}
+
+/// Cross-family, cross-batch evidence for continuous-batch decode fusion.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchedMegakernelMatrixReport {
+    /// Stable schema identifier for the matrix wrapper.
+    pub schema: &'static str,
+    /// Marketplace SKU shared by every case.
+    pub gpu_sku: String,
+    /// Request counts measured for every topology.
+    pub batch_sizes: Vec<u32>,
+    /// Number of warmup pairs per topology and batch size.
+    pub warmup_pairs: u32,
+    /// Number of measured pairs per topology and batch size.
+    pub measured_pairs: u32,
+    /// Decode steps in every timed trial.
+    pub steps_per_trial: u32,
+    /// One independently paired report per topology and batch size.
+    pub cases: Vec<BatchedMegakernelAbReport>,
 }
 
 /// GPU A/B telemetry for the greedy ragged-prefill output boundary.
@@ -2699,6 +2754,46 @@ fn run_decode_megakernel_arm(
     Ok((output, elapsed_ns, launches))
 }
 
+fn run_batched_decode_megakernel_arm(
+    engine: &mut Engine,
+    case: &KernelCase,
+    enabled: bool,
+    batch_size: u32,
+    steps: u32,
+) -> Result<(Vec<f32>, u64, MegakernelLaunchCounts)> {
+    let _mode = EnvOverride::set(
+        "SMID_FUSED_DECODE_MEGAKERNEL",
+        if enabled { "1" } else { "0" },
+    );
+    let batch_size = usize::try_from(batch_size).context("batch size exceeds usize")?;
+    anyhow::ensure!(batch_size > 1, "batched megakernel requires batch size > 1");
+    let base_input = bytes_to_f32_vec(
+        case.extra_input_bytes
+            .first()
+            .context("decode megakernel case has no activation input")?,
+    );
+    let mut inputs = HashMap::from([(case.module.inputs[0], vec![0.0; batch_size])]);
+    let mut caches = vec![RequestKvCache::new(); batch_size];
+    let before = MegakernelLaunchCounts::read(engine);
+    let started = std::time::Instant::now();
+    let mut output = Vec::new();
+    for step in 0..steps {
+        let mut packed_input = Vec::with_capacity(batch_size * base_input.len());
+        for request in 0..batch_size {
+            packed_input.extend(attention_history_row(
+                &base_input,
+                step,
+                0.01 + request as f32 * 0.002,
+            ));
+        }
+        inputs.insert(case.module.inputs[1], packed_input);
+        output = engine.run_module_with_batched_kv_caches(&inputs, step, &mut caches)?;
+    }
+    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let launches = MegakernelLaunchCounts::read(engine).delta(before);
+    Ok((output, elapsed_ns, launches))
+}
+
 fn decode_megakernel_weights(case: &KernelCase) -> Result<HashMap<String, Vec<f32>>> {
     anyhow::ensure!(
         is_fused_decode_case(&case.op_kind) && case.shape.len() >= 4,
@@ -2775,10 +2870,28 @@ fn run_decode_megakernel_case_ab(
     warmup_pairs: u32,
     steps_per_trial: u32,
 ) -> Result<MegakernelAbReport> {
-    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
-    anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
     let weights = decode_megakernel_weights(&case)?;
     let mut engine = Engine::compile_cuda_with_weights(&case.module, &weights)?;
+    run_decode_megakernel_case_ab_with_engine(
+        &mut engine,
+        topology,
+        &case,
+        measured_pairs,
+        warmup_pairs,
+        steps_per_trial,
+    )
+}
+
+fn run_decode_megakernel_case_ab_with_engine(
+    engine: &mut Engine,
+    topology: &'static str,
+    case: &KernelCase,
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+) -> Result<MegakernelAbReport> {
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
     let strict = std::env::var("SMID_STRICT_KERNELS").as_deref() == Ok("1");
     anyhow::ensure!(
         engine.cuda_dev().is_some() || !strict,
@@ -2797,7 +2910,7 @@ fn run_decode_megakernel_case_ab(
             [true, false]
         };
         for enabled in order {
-            let _ = run_decode_megakernel_arm(&mut engine, &case, enabled, steps_per_trial)?;
+            let _ = run_decode_megakernel_arm(engine, case, enabled, steps_per_trial)?;
         }
     }
 
@@ -2815,7 +2928,7 @@ fn run_decode_megakernel_case_ab(
         };
         for enabled in order {
             let (output, elapsed_ns, launches) =
-                run_decode_megakernel_arm(&mut engine, &case, enabled, steps_per_trial)?;
+                run_decode_megakernel_arm(engine, case, enabled, steps_per_trial)?;
             if enabled {
                 megakernel_ns.push(elapsed_ns);
                 megakernel_launches.add_assign(launches);
@@ -2878,6 +2991,137 @@ fn run_decode_megakernel_case_ab(
             .or_else(|_| std::env::var("SMID_TARGET"))
             .unwrap_or_else(|_| "unknown".into()),
         cuda_arch,
+        warmup_pairs,
+        measured_pairs,
+        steps_per_trial,
+        speedup: megakernel.tokens_per_second / baseline.tokens_per_second,
+        baseline,
+        megakernel,
+        max_abs_error: compare.max_abs_error,
+        max_rel_error: compare.max_rel_error,
+    })
+}
+
+fn run_batched_decode_megakernel_case_ab_with_engine(
+    engine: &mut Engine,
+    topology: &'static str,
+    case: &KernelCase,
+    batch_size: u32,
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+) -> Result<BatchedMegakernelAbReport> {
+    anyhow::ensure!(batch_size > 1, "batch_size must exceed one");
+    anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
+    anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
+    anyhow::ensure!(
+        engine.cuda_dev().is_some(),
+        "batched decode megakernel A/B requires CUDA; run it in a GPU confidence job"
+    );
+    let cuda_arch = engine.cuda_arch().unwrap_or("unknown").to_owned();
+
+    for pair in 0..warmup_pairs {
+        let order = if pair % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        for enabled in order {
+            let _ = run_batched_decode_megakernel_arm(
+                engine,
+                case,
+                enabled,
+                batch_size,
+                steps_per_trial,
+            )?;
+        }
+    }
+
+    let mut baseline_ns = Vec::with_capacity(measured_pairs as usize);
+    let mut megakernel_ns = Vec::with_capacity(measured_pairs as usize);
+    let mut baseline_launches = MegakernelLaunchCounts::default();
+    let mut megakernel_launches = MegakernelLaunchCounts::default();
+    let mut paired_baseline = Vec::new();
+    let mut paired_megakernel = Vec::new();
+    for pair in 0..measured_pairs {
+        let order = if pair % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        for enabled in order {
+            let (output, elapsed_ns, launches) = run_batched_decode_megakernel_arm(
+                engine,
+                case,
+                enabled,
+                batch_size,
+                steps_per_trial,
+            )?;
+            if enabled {
+                megakernel_ns.push(elapsed_ns);
+                megakernel_launches.add_assign(launches);
+                paired_megakernel = output;
+            } else {
+                baseline_ns.push(elapsed_ns);
+                baseline_launches.add_assign(launches);
+                paired_baseline = output;
+            }
+        }
+    }
+
+    let compare = reference::compare(&paired_megakernel, &paired_baseline, case.rtol, case.atol);
+    anyhow::ensure!(
+        compare.passed,
+        "batched decode megakernel A/B output mismatch at batch {batch_size}: max_abs={:.3e} max_rel={:.3e}",
+        compare.max_abs_error,
+        compare.max_rel_error
+    );
+    let expected_steps = u64::from(measured_pairs) * u64::from(steps_per_trial);
+    anyhow::ensure!(
+        baseline_launches.full_decode == 0
+            && baseline_launches.fused == 2 * expected_steps
+            && baseline_launches.parallel_qkv == expected_steps
+            && baseline_launches.rope_attention == expected_steps
+            && baseline_launches.kv_append == expected_steps
+            && baseline_launches.batched_attention == expected_steps,
+        "invalid split {topology} batch-{batch_size} telemetry: {baseline_launches:?}"
+    );
+    anyhow::ensure!(
+        megakernel_launches.full_decode == expected_steps
+            && megakernel_launches.fused == expected_steps
+            && megakernel_launches.parallel_qkv == expected_steps
+            && megakernel_launches.rope_attention == expected_steps
+            && megakernel_launches.kv_append == expected_steps
+            && megakernel_launches.batched_attention == expected_steps,
+        "invalid one-launch {topology} batch-{batch_size} telemetry: {megakernel_launches:?}"
+    );
+
+    let baseline_median = median_u64(&baseline_ns);
+    let megakernel_median = median_u64(&megakernel_ns);
+    let tokens_per_trial = f64::from(batch_size) * f64::from(steps_per_trial);
+    let throughput = |median_ns: u64| tokens_per_trial * 1_000_000_000.0 / median_ns.max(1) as f64;
+    let baseline = MegakernelArmReport {
+        enabled: false,
+        elapsed_ns: baseline_ns,
+        median_ns: baseline_median,
+        tokens_per_second: throughput(baseline_median),
+        launches: baseline_launches,
+    };
+    let megakernel = MegakernelArmReport {
+        enabled: true,
+        elapsed_ns: megakernel_ns,
+        median_ns: megakernel_median,
+        tokens_per_second: throughput(megakernel_median),
+        launches: megakernel_launches,
+    };
+    Ok(BatchedMegakernelAbReport {
+        schema: "smid.batched-megakernel-ab.v1",
+        topology,
+        gpu_sku: std::env::var("SMID_GPU_SKU")
+            .or_else(|_| std::env::var("SMID_TARGET"))
+            .unwrap_or_else(|_| "unknown".into()),
+        cuda_arch,
+        batch_size,
         warmup_pairs,
         measured_pairs,
         steps_per_trial,
@@ -2968,8 +3212,36 @@ pub fn run_decode_megakernel_matrix_ab(
     warmup_pairs: u32,
     steps_per_trial: u32,
 ) -> Result<MegakernelMatrixReport> {
+    Ok(run_decode_megakernel_matrices_ab(measured_pairs, warmup_pairs, steps_per_trial, &[])?.0)
+}
+
+/// Run the batch-one family matrix and requested continuous-batch matrix while
+/// compiling each family only once.
+///
+/// Batch sizes must be unique request counts in `2..=16`. The upper bound
+/// matches the production scheduler's current admission limit.
+pub fn run_decode_megakernel_matrices_ab(
+    measured_pairs: u32,
+    warmup_pairs: u32,
+    steps_per_trial: u32,
+    batch_sizes: &[u32],
+) -> Result<(MegakernelMatrixReport, BatchedMegakernelMatrixReport)> {
     anyhow::ensure!(measured_pairs > 0, "measured_pairs must be positive");
     anyhow::ensure!(steps_per_trial > 0, "steps_per_trial must be positive");
+    anyhow::ensure!(
+        batch_sizes
+            .iter()
+            .all(|&batch_size| (2..=16).contains(&batch_size)),
+        "continuous-batch sizes must be in 2..=16"
+    );
+    let unique_batch_sizes = batch_sizes
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    anyhow::ensure!(
+        unique_batch_sizes.len() == batch_sizes.len(),
+        "continuous-batch sizes must be unique"
+    );
     let _env_lock = L1_ENV_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
@@ -2978,14 +3250,31 @@ pub fn run_decode_megakernel_matrix_ab(
     let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
     let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
     let mut cases = Vec::with_capacity(MEGAKERNEL_MATRIX_TOPOLOGIES.len());
+    let mut batched_cases =
+        Vec::with_capacity(MEGAKERNEL_MATRIX_TOPOLOGIES.len() * batch_sizes.len());
     for topology in MEGAKERNEL_MATRIX_TOPOLOGIES {
-        cases.push(run_decode_megakernel_case_ab(
+        let case = production_megakernel_case(topology, steps_per_trial);
+        let weights = decode_megakernel_weights(&case)?;
+        let mut engine = Engine::compile_cuda_with_weights(&case.module, &weights)?;
+        cases.push(run_decode_megakernel_case_ab_with_engine(
+            &mut engine,
             topology,
-            production_megakernel_case(topology, steps_per_trial),
+            &case,
             measured_pairs,
             warmup_pairs,
             steps_per_trial,
         )?);
+        for &batch_size in batch_sizes {
+            batched_cases.push(run_batched_decode_megakernel_case_ab_with_engine(
+                &mut engine,
+                topology,
+                &case,
+                batch_size,
+                measured_pairs,
+                warmup_pairs,
+                steps_per_trial,
+            )?);
+        }
     }
     let gpu_sku = cases
         .first()
@@ -2995,14 +3284,29 @@ pub fn run_decode_megakernel_matrix_ab(
         cases.iter().all(|case| case.gpu_sku == gpu_sku),
         "GPU SKU changed while collecting the megakernel matrix"
     );
-    Ok(MegakernelMatrixReport {
-        schema: "smid.megakernel-matrix-ab.v1",
-        gpu_sku,
-        warmup_pairs,
-        measured_pairs,
-        steps_per_trial,
-        cases,
-    })
+    anyhow::ensure!(
+        batched_cases.iter().all(|case| case.gpu_sku == gpu_sku),
+        "GPU SKU changed while collecting the batched megakernel matrix"
+    );
+    Ok((
+        MegakernelMatrixReport {
+            schema: "smid.megakernel-matrix-ab.v1",
+            gpu_sku: gpu_sku.clone(),
+            warmup_pairs,
+            measured_pairs,
+            steps_per_trial,
+            cases,
+        },
+        BatchedMegakernelMatrixReport {
+            schema: "smid.batched-megakernel-matrix-ab.v1",
+            gpu_sku,
+            batch_sizes: batch_sizes.to_vec(),
+            warmup_pairs,
+            measured_pairs,
+            steps_per_trial,
+            cases: batched_cases,
+        },
+    ))
 }
 
 /// Run a list of kernel cases, return a verifier report.
@@ -4208,6 +4512,14 @@ mod tests {
         assert_eq!(median_u64(&[9, 1, 5]), 5);
         assert_eq!(median_u64(&[10, 4, 8, 2]), 6);
         assert_eq!(median_u64(&[u64::MAX, u64::MAX]), u64::MAX);
+    }
+
+    #[test]
+    fn batched_megakernel_matrix_rejects_invalid_campaign_sizes_before_cuda() {
+        let range_error = run_decode_megakernel_matrices_ab(1, 0, 1, &[1]).unwrap_err();
+        assert!(range_error.to_string().contains("2..=16"));
+        let duplicate_error = run_decode_megakernel_matrices_ab(1, 0, 1, &[2, 2]).unwrap_err();
+        assert!(duplicate_error.to_string().contains("unique"));
     }
 
     #[test]

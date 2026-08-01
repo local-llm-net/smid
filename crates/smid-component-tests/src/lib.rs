@@ -18,8 +18,9 @@ pub mod reference;
 
 pub use l0::run_smoke;
 pub use l1::{
-    run_decode_megakernel_ab, run_decode_megakernel_matrix_ab, run_exact_prefill_tiling_ab,
-    run_greedy_prefill_boundary_ab, run_kernel_verifier, run_packed_bf16_gemv_ab,
+    run_decode_megakernel_ab, run_decode_megakernel_matrices_ab, run_decode_megakernel_matrix_ab,
+    run_exact_prefill_tiling_ab, run_greedy_prefill_boundary_ab, run_kernel_verifier,
+    run_packed_bf16_gemv_ab, BatchedMegakernelAbReport, BatchedMegakernelMatrixReport,
     ExactPrefillTilingCaseReport, ExactPrefillTilingReport, GreedyPrefillBoundaryReport,
     KernelCase, MegakernelAbReport, MegakernelArmReport, MegakernelLaunchCounts,
     MegakernelMatrixReport, PackedBf16GemvCaseReport, PackedBf16GemvReport,

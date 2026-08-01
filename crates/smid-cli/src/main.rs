@@ -407,7 +407,8 @@ enum ComponentTestsCmd {
     },
     /// Run the complete GPU confidence batch in one provisioned job: L1
     /// kernel correctness, L2 real-family fingerprints, then alternating
-    /// decode-megakernel, prefill-tile, packed-GEMV, and indexed-output A/Bs.
+    /// batch-1 and batch-2/4/8 decode-megakernel, prefill-tile, packed-GEMV,
+    /// and indexed-output A/Bs.
     Confidence {
         /// Stable run id used in storage keys and the result document.
         #[arg(long, default_value = "local")]
@@ -745,6 +746,8 @@ struct ConfidenceBatchDocument {
     #[serde(default)]
     megakernel_matrix_ab: Option<ConfidenceMegakernelMatrixDocument>,
     #[serde(default)]
+    batched_megakernel_matrix_ab: Option<ConfidenceBatchedMegakernelMatrixDocument>,
+    #[serde(default)]
     exact_prefill_tiling_ab: Option<ConfidenceExactPrefillDocument>,
     #[serde(default)]
     packed_bf16_gemv_ab: Option<ConfidencePackedBf16GemvDocument>,
@@ -783,6 +786,30 @@ struct ConfidenceMegakernelMatrixDocument {
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
+struct ConfidenceBatchedMegakernelDocument {
+    schema: String,
+    topology: String,
+    gpu_sku: String,
+    batch_size: u64,
+    measured_pairs: u64,
+    steps_per_trial: u64,
+    baseline: ConfidenceArmDocument,
+    megakernel: ConfidenceArmDocument,
+    max_abs_error: f64,
+    max_rel_error: f64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ConfidenceBatchedMegakernelMatrixDocument {
+    schema: String,
+    gpu_sku: String,
+    batch_sizes: Vec<u64>,
+    measured_pairs: u64,
+    steps_per_trial: u64,
+    cases: Vec<ConfidenceBatchedMegakernelDocument>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
 struct ConfidenceArmDocument {
     enabled: bool,
     elapsed_ns: Vec<u64>,
@@ -796,6 +823,8 @@ struct ConfidenceLaunchDocument {
     rope_attention: u64,
     kv_append: u64,
     full_decode: u64,
+    #[serde(default)]
+    batched_attention: u64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1131,6 +1160,186 @@ fn assess_confidence_document(
                 "megakernel misses {min_speedup:.3}x on {slowest_topology} ({minimum_speedup:.4}x)"
             ),
         }
+    }
+}
+
+fn assess_batched_megakernel_case(
+    case: &ConfidenceBatchedMegakernelDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    if case.schema != "smid.batched-megakernel-ab.v1" || case.batch_size <= 1 {
+        return reject("unsupported batched megakernel case schema or batch size".into());
+    }
+    if !case.max_abs_error.is_finite()
+        || !case.max_rel_error.is_finite()
+        || case.max_abs_error > 2e-3
+        || case.max_rel_error > 2e-2
+    {
+        return reject(format!(
+            "A/B numerical gate failed ({:.3e} abs, {:.3e} rel)",
+            case.max_abs_error, case.max_rel_error
+        ));
+    }
+    let pairs = case.measured_pairs;
+    let Some(expected_steps) = pairs.checked_mul(case.steps_per_trial) else {
+        return reject("sample step count overflow".into());
+    };
+    let Some(expected_baseline_fused) = expected_steps.checked_mul(2) else {
+        return reject("baseline launch count overflow".into());
+    };
+    let baseline = &case.baseline;
+    let megakernel = &case.megakernel;
+    let baseline_contract = !baseline.enabled
+        && baseline.launches.full_decode == 0
+        && baseline.launches.fused == expected_baseline_fused
+        && baseline.launches.parallel_qkv == expected_steps
+        && baseline.launches.rope_attention == expected_steps
+        && baseline.launches.kv_append == expected_steps
+        && baseline.launches.batched_attention == expected_steps;
+    let megakernel_contract = megakernel.enabled
+        && megakernel.launches.full_decode == expected_steps
+        && megakernel.launches.fused == expected_steps
+        && megakernel.launches.parallel_qkv == expected_steps
+        && megakernel.launches.rope_attention == expected_steps
+        && megakernel.launches.kv_append == expected_steps
+        && megakernel.launches.batched_attention == expected_steps;
+    if !baseline_contract || !megakernel_contract {
+        return reject("physical launch contract failed".into());
+    }
+    let Some((paired_median_speedup, relative_mad)) =
+        paired_timing_metrics(&baseline.elapsed_ns, &megakernel.elapsed_ns, pairs)
+    else {
+        return reject("paired sample count mismatch".into());
+    };
+    if pairs < 5 || relative_mad > 0.10 {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup,
+            relative_mad,
+            reason: format!(
+                "unstable/insufficient samples (n={pairs}, relative MAD={relative_mad:.3})"
+            ),
+        };
+    }
+    let decision = if paired_median_speedup >= min_speedup {
+        ConfidenceDecision::Enable
+    } else {
+        ConfidenceDecision::KeepBaseline
+    };
+    ConfidenceAssessment {
+        decision,
+        paired_median_speedup,
+        relative_mad,
+        reason: format!(
+            "batch {} median paired speedup is {:.4}x",
+            case.batch_size, paired_median_speedup
+        ),
+    }
+}
+
+fn assess_batched_megakernel_document(
+    document: &ConfidenceBatchDocument,
+    min_speedup: f64,
+) -> ConfidenceAssessment {
+    let reject = |reason: String| ConfidenceAssessment {
+        decision: ConfidenceDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: f64::INFINITY,
+        reason,
+    };
+    if !confidence_correctness_gate(document) {
+        return reject("L1/L2 correctness gate failed".into());
+    }
+    let Some(matrix) = document.batched_megakernel_matrix_ab.as_ref() else {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: 0.0,
+            relative_mad: f64::INFINITY,
+            reason: "continuous-batch megakernel matrix missing".into(),
+        };
+    };
+    if matrix.schema != "smid.batched-megakernel-matrix-ab.v1"
+        || matrix.gpu_sku != document.megakernel_ab.gpu_sku
+        || matrix.batch_sizes != [2, 4, 8]
+    {
+        return reject("batched megakernel matrix contract failed".into());
+    }
+    const REQUIRED_TOPOLOGIES: [&str; 6] = [
+        "llama-mistral-standard-rope-attention",
+        "qwen2-qkv-bias-rope-attention",
+        "llama3-qkv-scaled-rope-attention",
+        "qwen3-qkv-qk-rmsnorm-rope-attention",
+        "gemma2-qkv-softcap-rope-attention",
+        "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
+    ];
+    let required = REQUIRED_TOPOLOGIES
+        .into_iter()
+        .flat_map(|topology| [2, 4, 8].map(move |batch_size| (topology, batch_size)))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut observed = std::collections::BTreeSet::new();
+    let mut minimum_speedup = f64::INFINITY;
+    let mut maximum_relative_mad = 0.0f64;
+    let mut slowest = ("unknown", 0);
+    let mut needs_more = false;
+    let mut keep_baseline = false;
+    for case in &matrix.cases {
+        if !required.contains(&(case.topology.as_str(), case.batch_size)) {
+            return reject(format!(
+                "unsupported batched megakernel cell {}/batch-{}",
+                case.topology, case.batch_size
+            ));
+        }
+        if case.gpu_sku != matrix.gpu_sku
+            || case.measured_pairs != matrix.measured_pairs
+            || case.steps_per_trial != matrix.steps_per_trial
+            || !observed.insert((case.topology.as_str(), case.batch_size))
+        {
+            return reject("batched megakernel case disagrees with matrix contract".into());
+        }
+        let assessment = assess_batched_megakernel_case(case, min_speedup);
+        if assessment.decision == ConfidenceDecision::Reject {
+            return reject(format!(
+                "{}/batch-{}: {}",
+                case.topology, case.batch_size, assessment.reason
+            ));
+        }
+        needs_more |= assessment.decision == ConfidenceDecision::CollectMore;
+        keep_baseline |= assessment.decision == ConfidenceDecision::KeepBaseline;
+        if assessment.paired_median_speedup < minimum_speedup {
+            minimum_speedup = assessment.paired_median_speedup;
+            slowest = (&case.topology, case.batch_size);
+        }
+        maximum_relative_mad = maximum_relative_mad.max(assessment.relative_mad);
+    }
+    if observed != required {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: 0.0,
+            relative_mad: f64::INFINITY,
+            reason: "continuous-batch family/size matrix is incomplete".into(),
+        };
+    }
+    let decision = if needs_more {
+        ConfidenceDecision::CollectMore
+    } else if keep_baseline {
+        ConfidenceDecision::KeepBaseline
+    } else {
+        ConfidenceDecision::Enable
+    };
+    ConfidenceAssessment {
+        decision,
+        paired_median_speedup: minimum_speedup,
+        relative_mad: maximum_relative_mad,
+        reason: format!(
+            "18-case batch matrix minimum {:.4}x at {}/batch-{}",
+            minimum_speedup, slowest.0, slowest.1
+        ),
     }
 }
 
@@ -1472,26 +1681,30 @@ async fn cmd_telemetry_confidence(
 
     println!("# GPU confidence — {campaign}\n");
     println!(
-        "| captured_at | run_id | gpu | megakernel | exact K32 | packed BF16 GEMV | indexed prefill |"
+        "| captured_at | run_id | gpu | megakernel | batched megakernel | exact K32 | packed BF16 GEMV | indexed prefill |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|");
     let mut latest_megakernel_by_sku = std::collections::BTreeMap::new();
+    let mut latest_batched_megakernel_by_sku = std::collections::BTreeMap::new();
     let mut latest_exact_prefill_by_sku = std::collections::BTreeMap::new();
     let mut latest_packed_bf16_gemv_by_sku = std::collections::BTreeMap::new();
     let mut latest_greedy_prefill_by_sku = std::collections::BTreeMap::new();
     let mut reasons = Vec::new();
     for document in &documents {
         let megakernel = assess_confidence_document(document, min_speedup);
+        let batched_megakernel = assess_batched_megakernel_document(document, min_speedup);
         let exact_prefill = assess_exact_prefill_document(document, min_speedup);
         let packed_bf16_gemv = assess_packed_bf16_gemv_document(document, min_speedup);
         let greedy_prefill = assess_greedy_prefill_document(document, min_speedup);
         println!(
-            "| {} | {} | {} | {:.4}x {} | {:.4}x {} | {:.4}x {} | {:.4}x {} |",
+            "| {} | {} | {} | {:.4}x {} | {:.4}x {} | {:.4}x {} | {:.4}x {} | {:.4}x {} |",
             document.captured_at.to_rfc3339(),
             document.run_id,
             document.megakernel_ab.gpu_sku,
             megakernel.paired_median_speedup,
             megakernel.decision.label(),
+            batched_megakernel.paired_median_speedup,
+            batched_megakernel.decision.label(),
             exact_prefill.paired_median_speedup,
             exact_prefill.decision.label(),
             packed_bf16_gemv.paired_median_speedup,
@@ -1502,6 +1715,10 @@ async fn cmd_telemetry_confidence(
         reasons.push(format!(
             "{} megakernel (rel MAD {:.3}): {}",
             document.run_id, megakernel.relative_mad, megakernel.reason
+        ));
+        reasons.push(format!(
+            "{} batched-megakernel (max rel MAD {:.3}): {}",
+            document.run_id, batched_megakernel.relative_mad, batched_megakernel.reason
         ));
         reasons.push(format!(
             "{} exact-prefill (max rel MAD {:.3}): {}",
@@ -1518,6 +1735,9 @@ async fn cmd_telemetry_confidence(
         latest_megakernel_by_sku
             .entry(document.megakernel_ab.gpu_sku.clone())
             .or_insert(megakernel.decision);
+        latest_batched_megakernel_by_sku
+            .entry(document.megakernel_ab.gpu_sku.clone())
+            .or_insert(batched_megakernel.decision);
         latest_exact_prefill_by_sku
             .entry(document.megakernel_ab.gpu_sku.clone())
             .or_insert(exact_prefill.decision);
@@ -1551,6 +1771,7 @@ async fn cmd_telemetry_confidence(
         .iter()
         .filter(|sku| {
             !latest_megakernel_by_sku.contains_key(*sku)
+                || !latest_batched_megakernel_by_sku.contains_key(*sku)
                 || !latest_exact_prefill_by_sku.contains_key(*sku)
                 || !latest_packed_bf16_gemv_by_sku.contains_key(*sku)
                 || !latest_greedy_prefill_by_sku.contains_key(*sku)
@@ -1574,10 +1795,29 @@ async fn cmd_telemetry_confidence(
             })
         })
         .collect::<Vec<_>>();
+    let invalid_batched_policy = required_skus
+        .iter()
+        .filter_map(|sku| {
+            latest_batched_megakernel_by_sku
+                .get(sku)
+                .filter(|decision| {
+                    matches!(
+                        decision,
+                        ConfidenceDecision::CollectMore | ConfidenceDecision::Reject
+                    )
+                })
+                .map(|decision| format!("{sku}/batched-megakernel={}", decision.label()))
+        })
+        .collect::<Vec<_>>();
+    let all_batched_enable = required_skus
+        .iter()
+        .all(|sku| latest_batched_megakernel_by_sku.get(sku) == Some(&ConfidenceDecision::Enable));
     let overall = if !missing.is_empty() {
         "incomplete"
-    } else if non_enable.is_empty() {
+    } else if non_enable.is_empty() && invalid_batched_policy.is_empty() && all_batched_enable {
         "enable-on-required-skus"
+    } else if non_enable.is_empty() && invalid_batched_policy.is_empty() {
+        "batch-policy-ready"
     } else {
         "keep-default-off"
     };
@@ -1591,9 +1831,15 @@ async fn cmd_telemetry_confidence(
     if !non_enable.is_empty() {
         println!("Non-enable decisions: {}", non_enable.join(", "));
     }
+    if !invalid_batched_policy.is_empty() {
+        println!(
+            "Invalid batched policies: {}",
+            invalid_batched_policy.join(", ")
+        );
+    }
     if enforce {
         anyhow::ensure!(
-            missing.is_empty() && non_enable.is_empty(),
+            missing.is_empty() && non_enable.is_empty() && invalid_batched_policy.is_empty(),
             "GPU confidence gate failed: overall={overall}"
         );
     }
@@ -3454,11 +3700,13 @@ async fn cmd_component_tests_confidence(
     let l2_total = l2_module_cases().len();
     cmd_component_tests_fingerprint(true, run_id.clone()).await?;
 
-    let megakernel_matrix = smid_component_tests::run_decode_megakernel_matrix_ab(
-        measured_pairs,
-        warmup_pairs,
-        steps_per_trial,
-    )?;
+    let (megakernel_matrix, batched_megakernel_matrix) =
+        smid_component_tests::run_decode_megakernel_matrices_ab(
+            measured_pairs,
+            warmup_pairs,
+            steps_per_trial,
+            &[2, 4, 8],
+        )?;
     let megakernel = megakernel_matrix
         .cases
         .iter()
@@ -3489,6 +3737,7 @@ async fn cmd_component_tests_confidence(
         },
         "megakernel_ab": megakernel,
         "megakernel_matrix_ab": megakernel_matrix,
+        "batched_megakernel_matrix_ab": batched_megakernel_matrix,
         "exact_prefill_tiling_ab": exact_prefill,
         "packed_bf16_gemv_ab": packed_bf16_gemv,
         "greedy_prefill_ab": greedy_prefill,
@@ -3511,13 +3760,17 @@ async fn cmd_component_tests_confidence(
         })
         .unwrap_or(0.0);
     println!(
-        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_min_family_speedup={:.4} exact_prefill_k32_speedup={:.4} packed_bf16_gemv_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
+        "component-tests/confidence run_id={} l1={}/{} l2={}/{} megakernel_min_family_speedup={:.4} batched_megakernel_min_speedup={:.4} exact_prefill_k32_speedup={:.4} packed_bf16_gemv_speedup={:.4} greedy_prefill_speedup={:.4} output={}",
         report["run_id"].as_str().unwrap_or("unknown"),
         l1_total,
         l1_total,
         l2_total,
         l2_total,
         speedup,
+        report["batched_megakernel_matrix_ab"]["cases"]
+            .as_array()
+            .and_then(|cases| cases.iter().filter_map(|case| case["speedup"].as_f64()).reduce(f64::min))
+            .unwrap_or(0.0),
         report["exact_prefill_tiling_ab"]["geometric_mean_speedup"]
             .as_f64()
             .unwrap_or(0.0),
@@ -5251,8 +5504,10 @@ async fn cmd_eval(binary: PathBuf, suite: String, count: usize, via_server: bool
 #[cfg(test)]
 mod confidence_analysis_tests {
     use super::{
-        assess_confidence_document, assess_exact_prefill_document, assess_greedy_prefill_document,
+        assess_batched_megakernel_document, assess_confidence_document,
+        assess_exact_prefill_document, assess_greedy_prefill_document,
         assess_packed_bf16_gemv_document, ConfidenceArmDocument, ConfidenceBatchDocument,
+        ConfidenceBatchedMegakernelDocument, ConfidenceBatchedMegakernelMatrixDocument,
         ConfidenceDecision, ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
         ConfidenceGreedyPrefillDocument, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
         ConfidenceMegakernelMatrixDocument, ConfidencePackedBf16GemvCaseDocument,
@@ -5293,6 +5548,7 @@ mod confidence_analysis_tests {
                         rope_attention: expected_steps,
                         kv_append: expected_steps,
                         full_decode: 0,
+                        batched_attention: 0,
                     },
                 },
                 megakernel: ConfidenceArmDocument {
@@ -5304,12 +5560,14 @@ mod confidence_analysis_tests {
                         rope_attention: expected_steps,
                         kv_append: expected_steps,
                         full_decode: expected_steps,
+                        batched_attention: 0,
                     },
                 },
                 max_abs_error: 1e-4,
                 max_rel_error: 1e-3,
             },
             megakernel_matrix_ab: None,
+            batched_megakernel_matrix_ab: None,
             exact_prefill_tiling_ab: None,
             packed_bf16_gemv_ab: None,
             greedy_prefill_ab: None,
@@ -5336,6 +5594,48 @@ mod confidence_analysis_tests {
         document.megakernel_matrix_ab = Some(ConfidenceMegakernelMatrixDocument {
             schema: "smid.megakernel-matrix-ab.v1".into(),
             gpu_sku: document.megakernel_ab.gpu_sku.clone(),
+            measured_pairs: document.megakernel_ab.measured_pairs,
+            steps_per_trial: document.megakernel_ab.steps_per_trial,
+            cases,
+        });
+    }
+
+    fn add_batched_megakernel_matrix(document: &mut ConfidenceBatchDocument) {
+        const TOPOLOGIES: [&str; 6] = [
+            "llama-mistral-standard-rope-attention",
+            "qwen2-qkv-bias-rope-attention",
+            "llama3-qkv-scaled-rope-attention",
+            "qwen3-qkv-qk-rmsnorm-rope-attention",
+            "gemma2-qkv-softcap-rope-attention",
+            "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
+        ];
+        let expected_steps =
+            document.megakernel_ab.measured_pairs * document.megakernel_ab.steps_per_trial;
+        let mut cases = Vec::new();
+        for topology in TOPOLOGIES {
+            for batch_size in [2, 4, 8] {
+                let mut baseline = document.megakernel_ab.baseline.clone();
+                baseline.launches.batched_attention = expected_steps;
+                let mut megakernel = document.megakernel_ab.megakernel.clone();
+                megakernel.launches.batched_attention = expected_steps;
+                cases.push(ConfidenceBatchedMegakernelDocument {
+                    schema: "smid.batched-megakernel-ab.v1".into(),
+                    topology: topology.into(),
+                    gpu_sku: document.megakernel_ab.gpu_sku.clone(),
+                    batch_size,
+                    measured_pairs: document.megakernel_ab.measured_pairs,
+                    steps_per_trial: document.megakernel_ab.steps_per_trial,
+                    baseline,
+                    megakernel,
+                    max_abs_error: 1e-4,
+                    max_rel_error: 1e-3,
+                });
+            }
+        }
+        document.batched_megakernel_matrix_ab = Some(ConfidenceBatchedMegakernelMatrixDocument {
+            schema: "smid.batched-megakernel-matrix-ab.v1".into(),
+            gpu_sku: document.megakernel_ab.gpu_sku.clone(),
+            batch_sizes: vec![2, 4, 8],
             measured_pairs: document.megakernel_ab.measured_pairs,
             steps_per_trial: document.megakernel_ab.steps_per_trial,
             cases,
@@ -5422,6 +5722,35 @@ mod confidence_analysis_tests {
         assert_eq!(
             assess_confidence_document(&doc, 1.03).decision,
             ConfidenceDecision::Reject
+        );
+    }
+
+    #[test]
+    fn batched_megakernel_matrix_requires_all_families_sizes_and_physical_launches() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        add_batched_megakernel_matrix(&mut doc);
+        let result = assess_batched_megakernel_document(&doc, 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::Enable);
+        assert!((result.paired_median_speedup - 1.10).abs() < 1e-12);
+
+        doc.batched_megakernel_matrix_ab.as_mut().unwrap().cases[5]
+            .megakernel
+            .launches
+            .full_decode -= 1;
+        assert_eq!(
+            assess_batched_megakernel_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+
+        add_batched_megakernel_matrix(&mut doc);
+        doc.batched_megakernel_matrix_ab
+            .as_mut()
+            .unwrap()
+            .cases
+            .pop();
+        assert_eq!(
+            assess_batched_megakernel_document(&doc, 1.03).decision,
+            ConfidenceDecision::CollectMore
         );
     }
 

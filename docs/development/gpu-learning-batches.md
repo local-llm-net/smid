@@ -33,7 +33,11 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    exact BF16 device residency with `SMID_FUSED_DECODE_MEGAKERNEL` disabled
    then enabled across production-shaped standard Llama/Mistral, Qwen 2 bias,
    Llama 3 scaled-RoPE, Qwen 3 Q/K RMSNorm, Gemma 2 score-softcap, and Gemma 3
-   Q/K RMSNorm + linear-RoPE topologies; exact prefill with
+   Q/K RMSNorm + linear-RoPE topologies at batch 1, then the same six-family
+   matrix at continuous-batch sizes 2, 4, and 8. Compile each family once,
+   alternate both arms at every request count, and require the physical launch
+   counters to remain one versus two per decode step rather than scaling with
+   the number of requests. Also measure exact prefill with
    K=16 then K=32 tiles over attention and MLP projection shapes; scalar then
    pair-loaded BF16 decode GEMV over standalone attention/MLP, fused-SiLU MLP,
    and fused-GQA QKV topologies; and
@@ -71,9 +75,12 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   adds only a request grid axis plus the established
   packed per-request K/V pointer/length metadata; each request still owns an
   isolated cache and can carry an unrelated absolute age without splitting
-  the model pass. Architecture-specific register tiers and the added shared-memory staging
-  may still reduce occupancy; the A/B result decides whether it remains
-  enabled per model/SKU.
+  the model pass. The 18-cell family/request-count matrix decides the policy
+  per model, SKU, and batch-size tier: reliable evidence may either enable the
+  one-launch path or retain the two-launch baseline. Missing, noisy, numerically
+  divergent, or logical-per-request launch telemetry cannot produce a policy.
+  Architecture-specific register tiers and the added shared-memory staging may
+  still reduce occupancy.
 - Promote the wider exact prefill tile only when every measured projection
   class clears the per-SKU threshold. Use the minimum per-shape paired median
   and maximum per-shape relative MAD; do not hide one regression in a
