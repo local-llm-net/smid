@@ -2059,6 +2059,8 @@ pub struct ExactPrefillTilingReport {
 /// One representative single-row BF16 projection shape.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PackedBf16GemvCaseReport {
+    /// Runtime topology exercised by both arms.
+    pub topology: &'static str,
     /// Output width.
     pub n: usize,
     /// Reduction width.
@@ -2092,7 +2094,7 @@ pub struct PackedBf16GemvReport {
     pub warmup_pairs: u32,
     /// Alternating measured pairs per shape.
     pub measured_pairs: u32,
-    /// Attention-width and MLP-expansion projection shapes.
+    /// Standalone and fused attention/MLP projection topologies.
     pub cases: Vec<PackedBf16GemvCaseReport>,
     /// Geometric mean of the per-shape median speedups.
     pub geometric_mean_speedup: f64,
@@ -2135,44 +2137,113 @@ pub fn run_packed_bf16_gemv_ab(
     let _bf16 = EnvOverride::set("SMID_BF16_MATMUL", "1");
     let _bf16_activations = EnvOverride::unset("SMID_BF16_MATMUL_ACTIVATIONS");
     let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
-    let _fused = EnvOverride::unset("SMID_FUSED_MATMUL");
+    let _fused = EnvOverride::set("SMID_FUSED_MATMUL", "1");
 
-    const SHAPES: [(usize, usize); 2] = [(4_096, 4_096), (11_008, 4_096)];
-    let mut reports = Vec::with_capacity(SHAPES.len());
+    struct Case {
+        topology: &'static str,
+        widths: &'static [usize],
+        silu: bool,
+    }
+    const CASES: [Case; 4] = [
+        Case {
+            topology: "standalone-attention",
+            widths: &[4_096],
+            silu: false,
+        },
+        Case {
+            topology: "standalone-mlp",
+            widths: &[11_008],
+            silu: false,
+        },
+        Case {
+            topology: "fused-silu-mlp",
+            widths: &[11_008],
+            silu: true,
+        },
+        Case {
+            topology: "fused-qkv-gqa",
+            widths: &[4_096, 1_024, 1_024],
+            silu: false,
+        },
+    ];
+    const K: usize = 4_096;
+    let mut reports = Vec::with_capacity(CASES.len());
     let mut cuda_arch = None;
-    for (case_index, (n, k)) in SHAPES.into_iter().enumerate() {
+    for (case_index, case) in CASES.iter().enumerate() {
+        let projection = |id: u32, output: u32, n: usize, weight_name: String| Node {
+            id: NodeId(id),
+            op: Op::MatMul(MatMul {
+                m: 1,
+                n: n as u32,
+                k: K as u32,
+                a_dtype: DType::F32,
+                b_dtype: DType::F32,
+                c_dtype: DType::F32,
+                b_is_weight: true,
+                weight_name: Some(weight_name),
+            }),
+            inputs: vec![TensorId(0)],
+            outputs: vec![TensorId(output)],
+        };
+        let (nodes, outputs) = if case.silu {
+            (
+                vec![
+                    projection(0, 1, case.widths[0], "projection.0.weight".into()),
+                    Node {
+                        id: NodeId(1),
+                        op: Op::Elementwise(Elementwise {
+                            expr: ElementwiseExpr::Silu,
+                        }),
+                        inputs: vec![TensorId(1)],
+                        outputs: vec![TensorId(2)],
+                    },
+                ],
+                vec![TensorId(2)],
+            )
+        } else {
+            let nodes = case
+                .widths
+                .iter()
+                .enumerate()
+                .map(|(index, &width)| {
+                    projection(
+                        index as u32,
+                        index as u32 + 1,
+                        width,
+                        format!("projection.{index}.weight"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let outputs = (1..=case.widths.len() as u32).map(TensorId).collect();
+            (nodes, outputs)
+        };
         let module = IrModule {
             inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(1)],
-            nodes: vec![Node {
-                id: NodeId(0),
-                op: Op::MatMul(MatMul {
-                    m: 1,
-                    n: n as u32,
-                    k: k as u32,
-                    a_dtype: DType::F32,
-                    b_dtype: DType::F32,
-                    c_dtype: DType::F32,
-                    b_is_weight: true,
-                    weight_name: Some("projection.weight".into()),
-                }),
-                inputs: vec![TensorId(0)],
-                outputs: vec![TensorId(1)],
-            }],
+            outputs,
+            nodes,
         };
-        let weight = (0..n * k)
-            .map(|i| {
-                let mixed = i.wrapping_mul(1_103_515_245).wrapping_add(case_index * 97);
-                ((mixed % 257) as f32 - 128.0) / 512.0
+        let weights = case
+            .widths
+            .iter()
+            .enumerate()
+            .map(|(projection_index, &width)| {
+                let weight = (0..width * K)
+                    .map(|i| {
+                        let mixed = i
+                            .wrapping_mul(1_103_515_245)
+                            .wrapping_add(case_index * 97 + projection_index * 17);
+                        ((mixed % 257) as f32 - 128.0) / 512.0
+                    })
+                    .collect::<Vec<_>>();
+                (format!("projection.{projection_index}.weight"), weight)
             })
-            .collect::<Vec<_>>();
-        let input = (0..k)
+            .collect::<HashMap<_, _>>();
+        let input = (0..K)
             .map(|i| {
                 let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
                 ((mixed % 193) as f32 - 96.0) / 256.0
             })
             .collect::<Vec<_>>();
-        let weights = HashMap::from([("projection.weight".into(), weight)]);
         let scalar_engine = {
             let _packed = EnvOverride::unset("SMID_PACKED_BF16_GEMV");
             Engine::compile_cuda_with_weights(&module, &weights)?
@@ -2186,14 +2257,18 @@ pub fn run_packed_bf16_gemv_ab(
             "packed BF16 GEMV A/B requires CUDA"
         );
         anyhow::ensure!(
-            scalar_engine.has_bf16_device_weight(NodeId(0))
-                && scalar_engine.has_gemv_kernel(NodeId(0))
-                && packed_engine.has_bf16_device_weight(NodeId(0))
-                && packed_engine.has_gemv_kernel(NodeId(0)),
+            (0..case.widths.len() as u32).all(|node_id| {
+                scalar_engine.has_bf16_device_weight(NodeId(node_id))
+                    && scalar_engine.has_gemv_kernel(NodeId(node_id))
+                    && packed_engine.has_bf16_device_weight(NodeId(node_id))
+                    && packed_engine.has_gemv_kernel(NodeId(node_id))
+            }),
             "packed BF16 GEMV A/B did not register both BF16 decode engines"
         );
         cuda_arch.get_or_insert_with(|| packed_engine.cuda_arch().unwrap_or("unknown").to_owned());
         let inputs = HashMap::from([(TensorId(0), input)]);
+        let n = case.widths.iter().sum::<usize>();
+        let k = K;
 
         for pair in 0..warmup_pairs {
             let order = if pair % 2 == 0 {
@@ -2237,6 +2312,7 @@ pub fn run_packed_bf16_gemv_ab(
         let scalar_median_ns = median_u64(&scalar_elapsed_ns);
         let packed_median_ns = median_u64(&packed_elapsed_ns);
         reports.push(PackedBf16GemvCaseReport {
+            topology: case.topology,
             n,
             k,
             scalar_elapsed_ns,

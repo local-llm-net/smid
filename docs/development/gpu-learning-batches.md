@@ -33,7 +33,8 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    exact BF16 device residency on the Qwen 3 Q/K RMSNorm topology with
    `SMID_FUSED_DECODE_MEGAKERNEL` disabled then enabled; exact prefill with
    K=16 then K=32 tiles over attention and MLP projection shapes; scalar then
-   pair-loaded BF16 decode GEMV over attention and MLP projection shapes; and
+   pair-loaded BF16 decode GEMV over standalone attention/MLP, fused-SiLU MLP,
+   and fused-GQA QKV topologies; and
    full-logits then indexed greedy-prefill boundaries.
    Alternate arm order, exclude warmups, and record raw samples, kernel
    counters, numerical differences, transfer bytes, and GPU identity. A run is

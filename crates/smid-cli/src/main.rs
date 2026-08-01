@@ -816,6 +816,8 @@ struct ConfidencePackedBf16GemvDocument {
 
 #[derive(Debug, serde::Deserialize)]
 struct ConfidencePackedBf16GemvCaseDocument {
+    #[serde(default)]
+    topology: Option<String>,
     n: u64,
     k: u64,
     scalar_elapsed_ns: Vec<u64>,
@@ -1130,7 +1132,17 @@ fn assess_packed_bf16_gemv_document(
     let mut minimum_speedup = f64::INFINITY;
     let mut maximum_relative_mad = 0.0f64;
     let mut slowest_shape = None;
+    let mut topologies = std::collections::BTreeSet::new();
     for case in &experiment.cases {
+        let Some(topology) = case.topology.as_deref() else {
+            return ConfidenceAssessment {
+                decision: ConfidenceDecision::CollectMore,
+                paired_median_speedup: 0.0,
+                relative_mad: f64::INFINITY,
+                reason: "packed BF16 GEMV fused-topology telemetry missing".into(),
+            };
+        };
+        topologies.insert(topology);
         if case.n == 0 || case.k == 0 || case.k % 2 != 0 {
             return reject("packed BF16 GEMV shape is zero or pair-unaligned".into());
         }
@@ -1158,6 +1170,23 @@ fn assess_packed_bf16_gemv_document(
             slowest_shape = Some((case.n, case.k));
         }
         maximum_relative_mad = maximum_relative_mad.max(relative_mad);
+    }
+    const REQUIRED_TOPOLOGIES: [&str; 4] = [
+        "standalone-attention",
+        "standalone-mlp",
+        "fused-silu-mlp",
+        "fused-qkv-gqa",
+    ];
+    if REQUIRED_TOPOLOGIES
+        .iter()
+        .any(|topology| !topologies.contains(topology))
+    {
+        return ConfidenceAssessment {
+            decision: ConfidenceDecision::CollectMore,
+            paired_median_speedup: minimum_speedup,
+            relative_mad: maximum_relative_mad,
+            reason: "packed BF16 GEMV topology matrix is incomplete".into(),
+        };
     }
     if experiment.measured_pairs < 5 || maximum_relative_mad > 0.10 {
         return ConfidenceAssessment {
@@ -5238,6 +5267,7 @@ mod confidence_analysis_tests {
             measured_pairs: 7,
             cases: vec![
                 ConfidencePackedBf16GemvCaseDocument {
+                    topology: Some("standalone-attention".into()),
                     n: 4096,
                     k: 4096,
                     scalar_elapsed_ns: vec![110; 7],
@@ -5246,9 +5276,28 @@ mod confidence_analysis_tests {
                     max_rel_error: 1e-4,
                 },
                 ConfidencePackedBf16GemvCaseDocument {
+                    topology: Some("standalone-mlp".into()),
                     n: 11008,
                     k: 4096,
                     scalar_elapsed_ns: vec![101; 7],
+                    packed_elapsed_ns: vec![100; 7],
+                    max_abs_error: 1e-5,
+                    max_rel_error: 1e-4,
+                },
+                ConfidencePackedBf16GemvCaseDocument {
+                    topology: Some("fused-silu-mlp".into()),
+                    n: 11008,
+                    k: 4096,
+                    scalar_elapsed_ns: vec![108; 7],
+                    packed_elapsed_ns: vec![100; 7],
+                    max_abs_error: 1e-5,
+                    max_rel_error: 1e-4,
+                },
+                ConfidencePackedBf16GemvCaseDocument {
+                    topology: Some("fused-qkv-gqa".into()),
+                    n: 6144,
+                    k: 4096,
+                    scalar_elapsed_ns: vec![108; 7],
                     packed_elapsed_ns: vec![100; 7],
                     max_abs_error: 1e-5,
                     max_rel_error: 1e-4,

@@ -250,7 +250,8 @@ suite, and four alternating paired comparisons:
 
 - split Qwen 3 QKV/QK-RMSNorm/RoPE decode versus the full attention megakernel;
 - exact BF16 prefill K=16 versus K=32 over attention and MLP shapes;
-- scalar versus pair-loaded BF16 decode GEMV over attention and MLP shapes;
+- scalar versus pair-loaded BF16 decode GEMV over standalone attention/MLP,
+  fused-SiLU MLP, and fused-GQA QKV topologies;
 - full-logits greedy prefill versus indexed terminal-row ArgMax.
 
 ```bash
