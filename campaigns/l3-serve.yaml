@@ -4,7 +4,7 @@ name: l3-serve
 # the OK marker. Proves the full deployment loop end-to-end on a
 # CUDA-capable spot box.
 
-models:    ["SmolLM2-135M-Instruct"]
+models:    ["HuggingFaceTB/SmolLM2-135M-Instruct"]
 gpus:      ["a100-sxm-40gb"]
 workloads: ["serve-probe"]
 layers:    ["L3"]
@@ -16,8 +16,9 @@ allow_on_demand: false
 region:          us-west-000
 bucket:          smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
-smid_binary_key: "artifacts/smid-binary/7e/7eb4057f948d678a92447e261758e9e7ae983a79a31b2dc8c18743e53ae35644"
-smid_model_key:  "artifacts/model-weights/80/8021a13f2a69851fdc920ea7c5f3b5fd9f92b2c2fee567f4c96246913a1b5280"
+smid_binary_key: "artifacts/smid-binary/92/9293956828ee1ea241fb2feb3ef31397025e003b8abad9d1f3d08fbaee17b34c"
+smid_git_sha: "c19f260781a6ec08935f114ff205d84e80bd463c"
+smid_model_key:  "artifacts/model-weights/79/79c56be19ad0292d28882cec00d989b4521ba47706d23715e25661f2de06f011"
 # Engine reads this at compile time. Promotes weighted MatMuls with
 # n*k >= 100k to a bf16-weight × f32-activation CUDA kernel (half the
 # HBM bytes per decode step). The bf16 path is fully gated by this

@@ -122,9 +122,9 @@ container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 # for sm_90. The runtime JIT consumes its IR and emits the current GEMV kernel,
 # so duplicating the immutable 15.24 GB model object would add storage without
 # changing the executed code.
-smid_binary_key: "artifacts/smid-binary/06/064c50020f381dbabe24758424caad1f771154a27a075c65814df283f084ff36"
-smid_git_sha:    "1415b0b"
-smid_model_key:  "artifacts/model-weights/f3/f3d2ed757db5d68ceeea4c15f60abd1af9c77ba30f9316b6c89ba0081019b253"
+smid_binary_key: "artifacts/smid-binary/92/9293956828ee1ea241fb2feb3ef31397025e003b8abad9d1f3d08fbaee17b34c"
+smid_git_sha:    "c19f260781a6ec08935f114ff205d84e80bd463c"
+smid_model_key:  "artifacts/model-weights/24/24a9ddd965a1dd2d23eaa0ad648c1eb0293951849cf49de171d36b0764f3298e"
 # Conservative production path after run 93c3b8b3: bf16 weights reduce HBM
 # traffic and device residency avoids host round-trips. The activation-WMMA
 # and fused-epilogue opt-ins remain deliberately absent: the paid H100 trace

@@ -302,6 +302,22 @@ enum StorageCmd {
         /// Artifact kind. Defaults to `smid-binary`.
         #[arg(long, default_value = "smid-binary")]
         kind: String,
+        /// Expected embedded serving/model ID. Required for model-weights.
+        #[arg(long)]
+        model_id: Option<String>,
+    },
+    /// Build a campaign-ready model-to-artifact manifest from local `.smid`
+    /// files without uploading them
+    ModelManifest {
+        /// Model artifact in `MODEL_ID=PATH` form. Repeat for each family.
+        #[arg(long = "model", required = true, value_name = "MODEL_ID=PATH")]
+        models: Vec<String>,
+        /// Check that every content-addressed key already exists remotely
+        #[arg(long, default_value_t = false)]
+        verify_remote: bool,
+        /// Emit detailed machine-readable JSON instead of campaign YAML
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// List smid-labelled vast.ai instances in any non-destroyed state
     /// (running, loading, stopped). With `--destroy`, issue DELETE on
@@ -687,9 +703,16 @@ async fn main() -> Result<()> {
                 orphans_only,
             } => cmd_storage_heartbeats(orphan_after_s, orphans_only).await,
             StorageCmd::VolumeLayout { root } => cmd_storage_volume_layout(root).await,
-            StorageCmd::UploadBinary { binary, kind } => {
-                cmd_storage_upload_binary(binary, kind).await
-            }
+            StorageCmd::UploadBinary {
+                binary,
+                kind,
+                model_id,
+            } => cmd_storage_upload_binary(binary, kind, model_id).await,
+            StorageCmd::ModelManifest {
+                models,
+                verify_remote,
+                json,
+            } => cmd_storage_model_manifest(models, verify_remote, json).await,
             StorageCmd::VastaiOrphans { destroy } => cmd_storage_vastai_orphans(destroy).await,
             StorageCmd::VolumeInventory {
                 root,
@@ -3643,7 +3666,11 @@ async fn cmd_storage_heartbeats(orphan_after_s: i64, orphans_only: bool) -> Resu
     Ok(())
 }
 
-async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> {
+async fn cmd_storage_upload_binary(
+    binary: PathBuf,
+    kind: String,
+    model_id: Option<String>,
+) -> Result<()> {
     use smid_storage::backend::ObjectStore;
     use smid_storage::paths::{artifact_key, ArtifactKind};
 
@@ -3657,29 +3684,19 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
         ),
     };
 
-    // Stream-hash so we don't materialise the full file in RAM —
-    // critical for 14 GB+ model.smid uploads where a `std::fs::read`
-    // would OOM on a 16 GB Mac before the upload even begins.
-    let file_size = std::fs::metadata(&binary)
-        .with_context(|| format!("stat {}", binary.display()))?
-        .len();
-    let mut hasher = blake3::Hasher::new();
-    {
-        use std::io::Read as _;
-        let mut f =
-            std::fs::File::open(&binary).with_context(|| format!("open {}", binary.display()))?;
-        let mut buf = vec![0u8; 8 * 1024 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-    }
-    let hash = hasher.finalize();
+    let (key, file_size) = if artifact_kind == ArtifactKind::ModelWeights {
+        let model_id = model_id.context("--model-id is required for --kind model-weights")?;
+        let entry = inspect_model_manifest_spec(&format!("{model_id}={}", binary.display()))?;
+        (entry.artifact_key, entry.bytes)
+    } else {
+        anyhow::ensure!(
+            model_id.is_none(),
+            "--model-id is only valid with --kind model-weights"
+        );
+        let (hash, file_size) = hash_artifact_file(&binary)?;
+        (artifact_key(artifact_kind, &hash), file_size)
+    };
     let size = file_size as usize;
-    let key = artifact_key(artifact_kind, &hash);
 
     let s = open_storage().await?;
     // Content-addressed: if the same hash is already present, skip the put.
@@ -3704,6 +3721,287 @@ async fn cmd_storage_upload_binary(binary: PathBuf, kind: String) -> Result<()> 
         started.elapsed().as_millis()
     );
     Ok(())
+}
+
+fn hash_artifact_file(path: &std::path::Path) -> Result<(blake3::Hash, u64)> {
+    // Stream-hash so we don't materialise the full file in RAM — critical for
+    // 14 GB+ model.smid artifacts on memory-constrained build hosts.
+    let file_size = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    let mut hasher = blake3::Hasher::new();
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut buffer = vec![0u8; 8 * 1024 * 1024];
+    use std::io::Read as _;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok((hasher.finalize(), file_size))
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ModelManifestEntry {
+    model_id: String,
+    path: String,
+    artifact_key: String,
+    bytes: u64,
+    embedded_model_id: String,
+    weight_tensors: usize,
+    weight_bytes: u64,
+    tokenizer_embedded: bool,
+    chat_template_embedded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_present: Option<bool>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ModelManifestFailure {
+    spec: String,
+    error: String,
+}
+
+#[derive(serde::Serialize)]
+struct ModelManifestReport<'a> {
+    schema: &'static str,
+    models: &'a [ModelManifestEntry],
+    errors: &'a [ModelManifestFailure],
+}
+
+fn inspect_model_manifest_spec(spec: &str) -> Result<ModelManifestEntry> {
+    use smid_storage::paths::{artifact_key, ArtifactKind};
+
+    let (model_id, path) = spec
+        .split_once('=')
+        .with_context(|| format!("invalid --model '{spec}'; expected MODEL_ID=PATH"))?;
+    anyhow::ensure!(!model_id.trim().is_empty(), "--model has an empty model id");
+    anyhow::ensure!(
+        !path.trim().is_empty(),
+        "--model '{model_id}' has an empty path"
+    );
+    let path = PathBuf::from(path);
+    let archive = smid_ir::binary::SmidBinaryArchive::open(&path)
+        .with_context(|| format!("inspect compiled model {}", path.display()))?;
+    let metadata = archive.metadata();
+    let embedded_model_id = metadata.model_name.as_str().to_string();
+    anyhow::ensure!(
+        embedded_model_id == model_id,
+        "model id mismatch for {}: manifest declares '{}' but binary embeds '{}'",
+        path.display(),
+        model_id,
+        embedded_model_id
+    );
+    anyhow::ensure!(
+        !metadata.tokenizer.is_empty(),
+        "compiled model '{}' has no embedded tokenizer",
+        model_id
+    );
+    anyhow::ensure!(
+        !metadata.tokenizer_config.is_empty(),
+        "compiled model '{}' has no embedded tokenizer_config/chat template",
+        model_id
+    );
+    let (hash, bytes) = hash_artifact_file(&path)?;
+
+    Ok(ModelManifestEntry {
+        model_id: model_id.to_string(),
+        path: path.display().to_string(),
+        artifact_key: artifact_key(ArtifactKind::ModelWeights, &hash),
+        bytes,
+        embedded_model_id,
+        weight_tensors: metadata.weight_entries.len(),
+        weight_bytes: metadata.weight_data_size.to_native(),
+        tokenizer_embedded: true,
+        chat_template_embedded: true,
+        remote_present: None,
+    })
+}
+
+async fn cmd_storage_model_manifest(
+    model_specs: Vec<String>,
+    verify_remote: bool,
+    json: bool,
+) -> Result<()> {
+    let mut entries = Vec::with_capacity(model_specs.len());
+    let mut model_ids = std::collections::BTreeSet::new();
+    let mut failures = Vec::new();
+    for spec in &model_specs {
+        match inspect_model_manifest_spec(spec) {
+            Ok(entry) if model_ids.insert(entry.model_id.clone()) => entries.push(entry),
+            Ok(entry) => failures.push(ModelManifestFailure {
+                spec: spec.clone(),
+                error: format!("duplicate --model entry for '{}'", entry.model_id),
+            }),
+            Err(error) => failures.push(ModelManifestFailure {
+                spec: spec.clone(),
+                error: format!("{error:#}"),
+            }),
+        }
+    }
+    entries.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+
+    if verify_remote {
+        use smid_storage::ObjectStore;
+        let storage = open_storage().await?;
+        let mut checks = tokio::task::JoinSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let storage = storage.clone();
+            let key = entry.artifact_key.clone();
+            checks.spawn(async move { Ok::<_, anyhow::Error>((index, storage.head(&key).await?)) });
+        }
+        while let Some(result) = checks.join_next().await {
+            let (index, present) = result.context("remote artifact check task failed")??;
+            entries[index].remote_present = Some(present);
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ModelManifestReport {
+                schema: "smid.model-manifest.v1",
+                models: &entries,
+                errors: &failures,
+            })?
+        );
+    } else {
+        println!("smid_model_keys:");
+        for entry in &entries {
+            println!(
+                "  {}: {}",
+                serde_json::to_string(&entry.model_id)?,
+                serde_json::to_string(&entry.artifact_key)?,
+            );
+        }
+        println!("\n# inspected model artifacts:");
+        for entry in &entries {
+            let remote = match entry.remote_present {
+                Some(true) => "present",
+                Some(false) => "MISSING",
+                None => "not-checked",
+            };
+            println!(
+                "# {}: bytes={} weights={} weight_bytes={} remote={}",
+                entry.model_id, entry.bytes, entry.weight_tensors, entry.weight_bytes, remote,
+            );
+        }
+        if !failures.is_empty() {
+            println!("\n# invalid model artifacts:");
+            for failure in &failures {
+                println!("# {}: {}", failure.spec, failure.error.replace('\n', " | "));
+            }
+        }
+    }
+
+    let missing: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.remote_present == Some(false))
+        .map(|entry| entry.model_id.as_str())
+        .collect();
+    anyhow::ensure!(
+        failures.is_empty(),
+        "{} model artifact(s) failed local validation",
+        failures.len()
+    );
+    anyhow::ensure!(
+        missing.is_empty(),
+        "remote model artifacts missing for: {}",
+        missing.join(", ")
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod model_manifest_tests {
+    use super::{cmd_storage_upload_binary, inspect_model_manifest_spec};
+    use smid_ir::binary::{SmidBinary, WeightEntry};
+    use smid_ir::ops::DType;
+
+    fn write_model(model_id: &str, include_assets: bool) -> tempfile::NamedTempFile {
+        let mut binary = SmidBinary::new(model_id);
+        binary.schema_version = 1;
+        binary.weight_entries.push(WeightEntry {
+            name: "model.weight".into(),
+            hash: [0; 32],
+            shape: vec![2],
+            dtype: DType::Bf16,
+            offset: 0,
+            size: 4,
+        });
+        binary.weight_data_size = 4;
+        if include_assets {
+            binary.tokenizer = br#"{"version":"1.0"}"#.to_vec();
+            binary.tokenizer_config = br#"{"chat_template":"{{ messages }}"}"#.to_vec();
+        }
+        let bytes = binary.to_bytes(&[0, 0, 0, 0]).unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        file
+    }
+
+    #[test]
+    fn manifest_inspection_validates_identity_assets_and_hashes() {
+        let file = write_model("Qwen/Qwen2.5-7B-Instruct", true);
+        let spec = format!("Qwen/Qwen2.5-7B-Instruct={}", file.path().display());
+        let entry = inspect_model_manifest_spec(&spec).unwrap();
+        assert_eq!(entry.model_id, "Qwen/Qwen2.5-7B-Instruct");
+        assert_eq!(entry.embedded_model_id, entry.model_id);
+        assert_eq!(entry.weight_tensors, 1);
+        assert_eq!(entry.weight_bytes, 4);
+        assert!(entry.tokenizer_embedded);
+        assert!(entry.chat_template_embedded);
+        assert!(entry.artifact_key.starts_with("artifacts/model-weights/"));
+        assert_eq!(entry.remote_present, None);
+    }
+
+    #[test]
+    fn manifest_inspection_fails_closed_on_mismatch_or_missing_assets() {
+        let file = write_model("embedded/model", true);
+        let error =
+            inspect_model_manifest_spec(&format!("declared/model={}", file.path().display()))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("model id mismatch"), "{error}");
+
+        let file = write_model("assetless/model", false);
+        let error =
+            inspect_model_manifest_spec(&format!("assetless/model={}", file.path().display()))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("no embedded tokenizer"), "{error}");
+
+        let error = inspect_model_manifest_spec("missing-separator")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected MODEL_ID=PATH"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn model_publication_requires_identity_before_storage_is_opened() {
+        let file = write_model("valid/model", true);
+        let error =
+            cmd_storage_upload_binary(file.path().to_path_buf(), "model-weights".into(), None)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("--model-id is required"), "{error}");
+
+        let error = cmd_storage_upload_binary(
+            file.path().to_path_buf(),
+            "smid-binary".into(),
+            Some("valid/model".into()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("only valid with --kind model-weights"),
+            "{error}"
+        );
+    }
 }
 
 async fn cmd_component_tests_smoke() -> Result<()> {

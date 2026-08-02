@@ -124,6 +124,24 @@ The bucket is created out-of-band via the B2 console — smid never calls `Creat
 
 Artifact keys use `<kind>/<hex_prefix_2>/<full_blake3>` to keep directory listings tractable. The artifact's content hash *is* the key; we never overwrite. New version → new key. Dedup markers point at run ids, not at artifact hashes, so a single artifact can be the "winning" result for many `(gpu_sku, workload)` combinations.
 
+Model artifacts are compiled `.smid` products stored under
+`artifacts/model-weights/`. Publish one idempotently with:
+
+```sh
+smid storage upload-binary --kind model-weights \
+  --model-id Qwen/Qwen2.5-7B-Instruct \
+  --binary build/model.smid
+```
+
+Model publication requires `--model-id` and applies the same current-schema,
+embedded-identity, tokenizer, and chat-template checks as manifest generation
+before opening the object store. Other artifact kinds reject `--model-id`.
+
+For a multi-family campaign, use `smid storage model-manifest --model
+'MODEL_ID=PATH' ...` to derive the exact YAML map and `--verify-remote` to
+HEAD every key. This local inspection mmaps the archive metadata and hashes the
+file as a stream, so a 15 GB model does not become a 15 GB process allocation.
+
 ## Concurrency and atomicity
 
 S3 `PUT` is single-object atomic. We use that as the primitive for every write — there is no read-modify-write loop that could race. Heartbeats deliberately overwrite the same key every 30 s (the value is "last_seen", so a stale write is no worse than no write). Telemetry is write-once per run.

@@ -130,6 +130,24 @@ smid_model_keys:
 The parser rejects unknown/missing entries before credentials are read. Live
 preflight then checks every distinct artifact in the selected bucket, and the
 per-cell key participates in the execution hash so dedup cannot cross models.
+Generate the mapping from the compiled products instead of copying hashes by
+hand:
+
+```sh
+smid storage model-manifest \
+  --model 'meta-llama/Llama-3.1-8B-Instruct=build/llama/model.smid' \
+  --model 'Qwen/Qwen2.5-7B-Instruct=build/qwen/model.smid'
+
+# After publishing each missing content-addressed file, make remote presence a gate:
+smid storage model-manifest --verify-remote \
+  --model 'meta-llama/Llama-3.1-8B-Instruct=build/llama/model.smid' \
+  --model 'Qwen/Qwen2.5-7B-Instruct=build/qwen/model.smid'
+```
+
+The command stream-hashes large files, validates the current archive schema,
+requires the declared model ID to equal the embedded serving ID, and rejects
+missing tokenizer/chat-template assets. It reports every invalid input in one
+pass so its failures form a complete rebuild/publication queue.
 
 ### 4.2 Read failures
 
