@@ -2526,19 +2526,34 @@ async fn cmd_orchestrate(
             "no smid binary key: pass `--binary-key <KEY>` or set `smid_binary_key:` in the campaign yaml. \
              Run `smid storage upload-binary --binary <path>` to publish a binary first."
         ))?;
-    let smid_model_key = campaign.smid_model_key.clone();
-    let smid_binary_hash = preflight_campaign_artifacts(
-        &storage,
-        &smid_binary_key,
-        smid_model_key.as_deref(),
-        jobs.iter().any(|job| {
-            matches!(
-                job.layer,
-                smid_orchestrate::TestLayer::L3 | smid_orchestrate::TestLayer::L4
-            )
-        }),
-    )
-    .await?;
+    let model_required = jobs.iter().any(|job| {
+        matches!(
+            job.layer,
+            smid_orchestrate::TestLayer::L3 | smid_orchestrate::TestLayer::L4
+        )
+    });
+    let mut smid_model_keys: Vec<String> = if model_required {
+        jobs.iter()
+            .map(|job| {
+                campaign
+                    .model_key_for(&job.model)
+                    .map(str::to_owned)
+                    .with_context(|| {
+                        format!(
+                            "L3/L4 campaign has no compiled model artifact for '{}'",
+                            job.model
+                        )
+                    })
+            })
+            .collect::<Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    smid_model_keys.sort();
+    smid_model_keys.dedup();
+    let smid_binary_hash =
+        preflight_campaign_artifacts(&storage, &smid_binary_key, &smid_model_keys, model_required)
+            .await?;
 
     let container_image = campaign
         .container_image
@@ -2553,13 +2568,9 @@ async fn cmd_orchestrate(
     let vastai_client = VastAiClient::new(vastai_key);
     if preflight {
         println!(
-            "\n- storage: bucket={} binary=present model={}",
+            "\n- storage: bucket={} binary=present model_artifacts={}",
             s3_bucket,
-            if smid_model_key.is_some() {
-                "present"
-            } else {
-                "not required"
-            }
+            smid_model_keys.len(),
         );
         preflight_vast_campaign(
             &vastai_client,
@@ -2657,7 +2668,10 @@ async fn cmd_orchestrate(
         // resumable) — not a presigned URL — because the curl path stalled
         // at 0 bytes on a 15 GB transfer (2026-06-25 L4 runs). The onstart
         // prelude already exports the AWS creds, so the raw key is enough.
-        let model_key = smid_model_key.clone().unwrap_or_default();
+        let model_key = campaign
+            .model_key_for(&job.model)
+            .unwrap_or_default()
+            .to_string();
 
         // Presigned PUT URL for the `.STARTED` beacon, written by raw `curl
         // -X PUT` BEFORE `apt-get`/`pip install awscli` run — so a box that
@@ -2686,7 +2700,7 @@ async fn cmd_orchestrate(
                 .and_then(|acceptance| acceptance.min_mmlu),
             binary_url,
             started_put_url,
-            model_key,
+            model_key: model_key.clone(),
             ok_key: format!("runs/{run_id}/.OK"),
             fail_key: format!("runs/{run_id}/.FAIL"),
             instance_id: None,
@@ -2696,7 +2710,7 @@ async fn cmd_orchestrate(
             smid_binary_hash,
             execution_spec_hash: campaign_execution_spec_hash(
                 job,
-                smid_model_key.as_deref(),
+                (!model_key.is_empty()).then_some(model_key.as_str()),
                 &container_image,
                 &execution_runtime_env,
             )?,
@@ -3296,24 +3310,27 @@ echo "[$(date -u +%FT%TZ)] done"
 async fn preflight_campaign_artifacts<S: smid_storage::ObjectStore>(
     storage: &S,
     binary_key: &str,
-    model_key: Option<&str>,
-    model_required: bool,
+    model_keys: &[String],
+    models_required: bool,
 ) -> Result<blake3::Hash> {
     let binary_hash = content_addressed_artifact_hash(binary_key, "smid-binary")?;
     if !storage.head(binary_key).await? {
         anyhow::bail!("campaign binary artifact is absent from the selected bucket: {binary_key}");
     }
 
-    if model_required {
-        let model_key = model_key.context("L3/L4 campaign requires smid_model_key")?;
+    if models_required {
+        anyhow::ensure!(
+            !model_keys.is_empty(),
+            "L3/L4 campaign requires at least one compiled model artifact"
+        );
+    }
+    for model_key in model_keys {
         content_addressed_artifact_hash(model_key, "model-weights")?;
         if !storage.head(model_key).await? {
             anyhow::bail!(
                 "campaign model artifact is absent from the selected bucket: {model_key}"
             );
         }
-    } else if let Some(model_key) = model_key {
-        content_addressed_artifact_hash(model_key, "model-weights")?;
     }
 
     Ok(binary_hash)
@@ -6746,23 +6763,30 @@ mod onstart_tests {
         let storage = InMemoryObjectStore::new();
         let binary_key = artifact_key(ArtifactKind::SmidBinary, &blake3::hash(b"bin"));
         let model_key = artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"model"));
-        let err = preflight_campaign_artifacts(&storage, &binary_key, None, false)
+        let err = preflight_campaign_artifacts(&storage, &binary_key, &[], false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("binary artifact is absent"));
 
         storage.put(&binary_key, vec![1]).await.unwrap();
-        let err = preflight_campaign_artifacts(&storage, &binary_key, None, true)
+        let err = preflight_campaign_artifacts(&storage, &binary_key, &[], true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("requires smid_model_key"));
+        assert!(err
+            .to_string()
+            .contains("requires at least one compiled model artifact"));
 
-        let err = preflight_campaign_artifacts(&storage, &binary_key, Some(&model_key), true)
-            .await
-            .unwrap_err();
+        let err = preflight_campaign_artifacts(
+            &storage,
+            &binary_key,
+            std::slice::from_ref(&model_key),
+            true,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("model artifact is absent"));
 
-        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", None, false)
+        let err = preflight_campaign_artifacts(&storage, "artifacts/bin", &[], false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must be content-addressed"));
@@ -6931,12 +6955,20 @@ mod onstart_tests {
         let binary_hash = blake3::hash(b"bin");
         let binary_key = artifact_key(ArtifactKind::SmidBinary, &binary_hash);
         let model_key = artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"model"));
+        let second_model_key =
+            artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"second-model"));
         storage.put(&binary_key, vec![1]).await.unwrap();
         storage.put(&model_key, vec![2]).await.unwrap();
+        storage.put(&second_model_key, vec![3]).await.unwrap();
 
-        let parsed = preflight_campaign_artifacts(&storage, &binary_key, Some(&model_key), true)
-            .await
-            .unwrap();
+        let parsed = preflight_campaign_artifacts(
+            &storage,
+            &binary_key,
+            &[model_key, second_model_key],
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(parsed, binary_hash);
     }
 

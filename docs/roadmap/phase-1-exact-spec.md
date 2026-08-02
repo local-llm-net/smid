@@ -70,7 +70,7 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 
 #### Autonomous dev loop (new in 2026-05)
 - ✅ `smid-storage` — Hetzner Object Storage client. Content-addressed artifacts, dedup index, telemetry, heartbeats, failure capture, reproducer schema. `InMemoryObjectStore` powers all orchestrator unit tests.
-- ✅ `smid-orchestrate` — campaign YAML parser, `TestLayer` (L0–L4) + component-tag taxonomy, cost-ceiling state machine ($1/job + $20/session defaults), idle-timeout watchdog, heartbeat refresher (30 s), orphan detector, `/persistent` vs `/scratch` volume layout with protected-path checks, volume-inventory recorder.
+- ✅ `smid-orchestrate` — campaign YAML parser, `TestLayer` (L0–L4) + component-tag taxonomy, per-model immutable artifact mapping for multi-family batches, cost-ceiling state machine ($1/job + $20/session defaults), idle-timeout watchdog, heartbeat refresher (30 s), orphan detector, `/persistent` vs `/scratch` volume layout with protected-path checks, volume-inventory recorder.
 - ✅ `smid-component-tests` — L0 smoke (compile + one forward), L1 per-kernel verifier (random inputs vs CPU reference, emits `KernelDiffReport` + `Reproducer` on mismatch), L2 per-node fingerprint (`first_divergence` pinpoints the broken layer boundary).
 - ✅ CLI surface: `smid orchestrate --campaign foo.yaml [--layer Lx] [--only-tag ...]`, `smid storage list/heartbeats/volume-layout/volume-inventory`, `smid telemetry summary/triage/economics/confidence`, `smid replay --reproducer foo.json`.
 - ✅ Triage report ranks component tags by failure-rate × volume × spend; markdown rendered + optional upload to `reports/{date}/triage.md`.

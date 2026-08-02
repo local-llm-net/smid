@@ -157,9 +157,17 @@ pub struct Campaign {
     #[serde(default)]
     pub smid_git_sha: Option<String>,
     /// Optional object-store key for a compiled `.smid` model binary.
-    /// L3+ campaigns (serve / bench) need it; L0–L2 ignore it.
+    /// Single-model L3+ campaigns may use this backward-compatible field;
+    /// multi-model campaigns must use `smid_model_keys`.
     #[serde(default)]
     pub smid_model_key: Option<String>,
+    /// Per-model object-store keys for compiled `.smid` model binaries.
+    ///
+    /// Every model in a multi-model L3/L4 campaign must have an exact entry,
+    /// preventing a matrix from running distinct model labels against one
+    /// shared artifact. L0-L2 campaigns may omit model artifacts entirely.
+    #[serde(default)]
+    pub smid_model_keys: BTreeMap<String, String>,
     /// Docker image the onstart runs inside. Defaults to
     /// `python:3.11-slim` (fine for L0); L1+ campaigns set it to
     /// `nvidia/cuda:12.6.0-devel-ubuntu22.04` (or similar).
@@ -216,7 +224,45 @@ impl Campaign {
             );
             gate.validate_config(workload)?;
         }
+        for model in campaign.smid_model_keys.keys() {
+            anyhow::ensure!(
+                campaign.models.iter().any(|candidate| candidate == model),
+                "smid_model_keys contains unknown model '{model}'"
+            );
+        }
+        let model_artifacts_required = campaign
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, TestLayer::L3 | TestLayer::L4));
+        if model_artifacts_required && campaign.models.len() > 1 {
+            anyhow::ensure!(
+                campaign.smid_model_key.is_none(),
+                "multi-model L3/L4 campaigns must use smid_model_keys; the singular smid_model_key is ambiguous"
+            );
+            for model in &campaign.models {
+                anyhow::ensure!(
+                    campaign.smid_model_keys.contains_key(model),
+                    "multi-model L3/L4 campaign is missing smid_model_keys entry for '{model}'"
+                );
+            }
+        }
         Ok(campaign)
+    }
+
+    /// Resolve the immutable compiled artifact for a model matrix cell.
+    ///
+    /// The singular legacy key is deliberately available only when the
+    /// campaign contains one model. Multi-model callers must resolve through
+    /// the exact per-model map.
+    pub fn model_key_for(&self, model: &str) -> Option<&str> {
+        self.smid_model_keys
+            .get(model)
+            .map(String::as_str)
+            .or_else(|| {
+                (self.models.len() == 1)
+                    .then_some(self.smid_model_key.as_deref())
+                    .flatten()
+            })
     }
 
     /// Expand the matrix into individual jobs. One job per
@@ -345,10 +391,11 @@ name: x
 models: ["a", "b"]
 gpus: ["h100", "h200"]
 workloads: ["chat", "long"]
+layers: ["L2"]
 "#;
         let c = Campaign::from_yaml(yaml).unwrap();
         let jobs = c.jobs();
-        // 2 models × 2 gpus × 2 workloads × default 1 layer (L4) = 8
+        // 2 models × 2 gpus × 2 workloads × 1 layer = 8
         assert_eq!(jobs.len(), 2 * 2 * 2);
         assert!(jobs
             .iter()
@@ -356,9 +403,67 @@ workloads: ["chat", "long"]
         assert!(jobs
             .iter()
             .any(|j| j.model == "b" && j.gpu_sku == "h200" && j.workload == "long"));
-        // Default layer is L4.
-        assert!(jobs.iter().all(|j| j.layer == TestLayer::L4));
+        assert!(jobs.iter().all(|j| j.layer == TestLayer::L2));
         assert!(jobs.iter().all(|j| j.acceptance.is_none()));
+    }
+
+    #[test]
+    fn multi_model_release_campaign_requires_exact_artifact_map() {
+        let yaml = r#"
+name: families
+models: ["meta/llama", "qwen/qwen"]
+gpus: ["h100"]
+workloads: ["chat-mixed"]
+layers: ["L4"]
+smid_model_keys:
+  meta/llama: "artifacts/model-weights/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  qwen/qwen: "artifacts/model-weights/bb/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#;
+        let campaign = Campaign::from_yaml(yaml).unwrap();
+        assert!(campaign.smid_model_key.is_none());
+        assert_eq!(
+            campaign.model_key_for("meta/llama"),
+            Some(
+                "artifacts/model-weights/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+        );
+        assert_eq!(
+            campaign.model_key_for("qwen/qwen"),
+            Some(
+                "artifacts/model-weights/bb/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            )
+        );
+
+        let missing = yaml.replace(
+            "  qwen/qwen: \"artifacts/model-weights/bb/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n",
+            "",
+        );
+        let error = Campaign::from_yaml(&missing).unwrap_err().to_string();
+        assert!(error.contains("missing smid_model_keys entry for 'qwen/qwen'"));
+
+        let ambiguous = yaml.replace(
+            "smid_model_keys:",
+            "smid_model_key: \"artifacts/model-weights/cc/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"\nsmid_model_keys:",
+        );
+        let error = Campaign::from_yaml(&ambiguous).unwrap_err().to_string();
+        assert!(error.contains("singular smid_model_key is ambiguous"));
+    }
+
+    #[test]
+    fn singular_model_artifact_remains_backward_compatible() {
+        let yaml = r#"
+name: one
+models: ["qwen/qwen"]
+gpus: ["h100"]
+workloads: ["chat-mixed"]
+layers: ["L4"]
+smid_model_key: "artifacts/model-weights/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#;
+        let campaign = Campaign::from_yaml(yaml).unwrap();
+        assert_eq!(
+            campaign.model_key_for("qwen/qwen"),
+            campaign.smid_model_key.as_deref()
+        );
     }
 
     #[test]

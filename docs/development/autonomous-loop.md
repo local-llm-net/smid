@@ -115,13 +115,33 @@ region: fsn1
 # volume_id: "12345"
 ```
 
+For an L3/L4 model-family batch, map every model label to its own immutable
+compiled artifact. The singular `smid_model_key` remains valid only for a
+single-model campaign:
+
+```yaml
+models: ["meta-llama/Llama-3.1-8B-Instruct", "Qwen/Qwen2.5-7B-Instruct"]
+layers: ["L4"]
+smid_model_keys:
+  meta-llama/Llama-3.1-8B-Instruct: artifacts/model-weights/aa/<64-hex-blake3>
+  Qwen/Qwen2.5-7B-Instruct: artifacts/model-weights/bb/<64-hex-blake3>
+```
+
+The parser rejects unknown/missing entries before credentials are read. Live
+preflight then checks every distinct artifact in the selected bucket, and the
+per-cell key participates in the execution hash so dedup cannot cross models.
+
 ### 4.2 Read failures
 
 ```
 $ smid telemetry triage --last 50
+$ smid telemetry economics --last 200 --group-by model
 ```
 
-Aggregates the most recent runs by component tag, ranks by failure-rate × volume × spend. Use this to pick the highest-leverage thing to fix.
+`triage` ranks component tags by failure-rate × volume × spend. `economics`
+reports spend per acceptance-qualified result and shows missing model-family
+evidence without counting legacy ungated L4 completions as successes. Use both
+views to pick the highest-leverage fix and size the next batch.
 
 For a specific failed run:
 
