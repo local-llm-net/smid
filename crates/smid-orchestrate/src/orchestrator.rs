@@ -616,6 +616,7 @@ fn build_record(context: RecordContext<'_>) -> TelemetryRecord {
         },
         preempted: matches!(outcome, RunOutcome::Preempted),
         outcome,
+        acceptance_evaluated: job.acceptance.is_some(),
         failure_reason,
     }
 }
@@ -791,6 +792,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.outcome, RunOutcome::Failed);
+        assert!(stored.acceptance_evaluated);
         assert_eq!(stored.speedup_vs_baseline, 1.7);
         assert_eq!(stored.mmlu, 68.0);
         assert!(DedupIndex::new(storage)
@@ -826,6 +828,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.outcome, JobOutcome::Success);
+        let stored = TelemetryStore::new(storage.clone())
+            .get("test-gate-pass")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.acceptance_evaluated);
         assert!(DedupIndex::new(storage)
             .lookup(&sample_identity().job_hash(&job))
             .await

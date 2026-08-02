@@ -207,6 +207,7 @@ mod tests {
             cost_per_successful_test_usd: 0.0,
             preempted: matches!(outcome, RunOutcome::Preempted),
             outcome,
+            acceptance_evaluated: false,
             failure_reason: None,
         }
     }

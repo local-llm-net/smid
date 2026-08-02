@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 mod orchestrate_smoke;
 mod vastai_provider;
@@ -338,6 +338,33 @@ enum TelemetryCmd {
         #[arg(long, default_value = "20")]
         last: usize,
     },
+    /// Aggregate spend per quality-qualified result across campaign runs
+    Economics {
+        /// Number of recent runs to consider
+        #[arg(long, default_value = "200")]
+        last: usize,
+        /// Dimension used to split the report
+        #[arg(long, value_enum, default_value_t = TelemetryEconomicsGroup::Gpu)]
+        group_by: TelemetryEconomicsGroup,
+        /// Phase-1 cost-per-qualified-success target in USD
+        #[arg(long, default_value_t = 0.05)]
+        target_usd: f64,
+        /// Restrict the report to one exact GPU SKU
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Restrict the report to one exact model identifier
+        #[arg(long)]
+        model: Option<String>,
+        /// Restrict the report to one exact workload
+        #[arg(long)]
+        workload: Option<String>,
+        /// Restrict the report to one exact campaign
+        #[arg(long)]
+        campaign: Option<String>,
+        /// Emit machine-readable JSON instead of Markdown
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Aggregate by component tag and rank by failure-rate × spend
     Triage {
         /// Number of runs to consider (most recent)
@@ -371,6 +398,40 @@ enum TelemetryCmd {
         policy_output: Option<PathBuf>,
     },
 }
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TelemetryEconomicsGroup {
+    All,
+    Gpu,
+    Model,
+    Workload,
+    Campaign,
+}
+
+impl From<TelemetryEconomicsGroup> for smid_storage::EconomicsGroupBy {
+    fn from(value: TelemetryEconomicsGroup) -> Self {
+        match value {
+            TelemetryEconomicsGroup::All => Self::All,
+            TelemetryEconomicsGroup::Gpu => Self::Gpu,
+            TelemetryEconomicsGroup::Model => Self::Model,
+            TelemetryEconomicsGroup::Workload => Self::Workload,
+            TelemetryEconomicsGroup::Campaign => Self::Campaign,
+        }
+    }
+}
+
+struct TelemetryEconomicsOptions {
+    last: usize,
+    group_by: TelemetryEconomicsGroup,
+    target_usd: f64,
+    gpu: Option<String>,
+    model: Option<String>,
+    workload: Option<String>,
+    campaign: Option<String>,
+    json: bool,
+}
+
+const TELEMETRY_READ_CONCURRENCY: usize = 16;
 
 #[derive(Subcommand)]
 enum ComponentTestsCmd {
@@ -639,6 +700,28 @@ async fn main() -> Result<()> {
         },
         Commands::Telemetry { cmd } => match cmd {
             TelemetryCmd::Summary { last } => cmd_telemetry_summary(last).await,
+            TelemetryCmd::Economics {
+                last,
+                group_by,
+                target_usd,
+                gpu,
+                model,
+                workload,
+                campaign,
+                json,
+            } => {
+                cmd_telemetry_economics(TelemetryEconomicsOptions {
+                    last,
+                    group_by,
+                    target_usd,
+                    gpu,
+                    model,
+                    workload,
+                    campaign,
+                    json,
+                })
+                .await
+            }
             TelemetryCmd::Triage { last, upload } => cmd_telemetry_triage(last, upload).await,
             TelemetryCmd::Confidence {
                 last,
@@ -727,12 +810,7 @@ async fn cmd_telemetry_triage(last: usize, upload: bool) -> Result<()> {
     ids.reverse();
     let ids: Vec<String> = ids.into_iter().take(last).collect();
 
-    let mut records: Vec<smid_storage::TelemetryRecord> = Vec::with_capacity(ids.len());
-    for id in &ids {
-        if let Some(r) = store.get(id).await? {
-            records.push(r);
-        }
-    }
+    let records = store.get_many(&ids, TELEMETRY_READ_CONCURRENCY).await?;
     let report = smid_orchestrate::TriageReport::from_records(&records);
     let md = report.to_markdown();
     println!("{md}");
@@ -4290,26 +4368,110 @@ async fn cmd_telemetry_summary(last: usize) -> Result<()> {
     ids.sort();
     ids.reverse();
     let ids: Vec<String> = ids.into_iter().take(last).collect();
-    println!("# Telemetry summary (last {})\n", ids.len());
+    let records = store.get_many(&ids, TELEMETRY_READ_CONCURRENCY).await?;
+    println!("# Telemetry summary (last {})\n", records.len());
     println!("| run_id | campaign | gpu | model | outcome | tok/s | mmlu | $ | $/test |");
     println!("|---|---|---|---|---|---|---|---|---|");
-    for id in ids {
-        if let Some(r) = store.get(&id).await? {
-            println!(
-                "| {} | {} | {} | {} | {:?} | {:.0} | {:.2} | {:.3} | {:.3} |",
-                r.run_id,
-                r.campaign,
-                r.gpu_sku,
-                r.model,
-                r.outcome,
-                r.throughput_tok_s,
-                r.mmlu,
-                r.total_cost_usd,
-                r.cost_per_successful_test_usd
-            );
-        }
+    for r in records {
+        println!(
+            "| {} | {} | {} | {} | {:?} | {:.0} | {:.2} | {:.3} | {:.3} |",
+            r.run_id,
+            r.campaign,
+            r.gpu_sku,
+            r.model,
+            r.outcome,
+            r.throughput_tok_s,
+            r.mmlu,
+            r.total_cost_usd,
+            r.cost_per_successful_test_usd
+        );
     }
     Ok(())
+}
+
+async fn cmd_telemetry_economics(options: TelemetryEconomicsOptions) -> Result<()> {
+    let s = open_storage().await?;
+    let store = smid_storage::TelemetryStore::new(s);
+    let mut ids = store.list_run_ids().await?;
+    ids.sort();
+    ids.reverse();
+
+    let ids: Vec<_> = ids.into_iter().take(options.last).collect();
+    let mut records = store.get_many(&ids, TELEMETRY_READ_CONCURRENCY).await?;
+    records.retain(|record| {
+        if options.gpu.as_ref().is_some_and(|v| v != &record.gpu_sku)
+            || options.model.as_ref().is_some_and(|v| v != &record.model)
+            || options
+                .workload
+                .as_ref()
+                .is_some_and(|v| v != &record.workload)
+            || options
+                .campaign
+                .as_ref()
+                .is_some_and(|v| v != &record.campaign)
+        {
+            return false;
+        }
+        true
+    });
+
+    let windows =
+        smid_storage::aggregate_economics(&records, options.group_by.into(), options.target_usd)?;
+    if options.json {
+        println!("{}", serde_json::to_string_pretty(&windows)?);
+    } else {
+        print!("{}", render_economics_dashboard(&windows, records.len()));
+    }
+    Ok(())
+}
+
+fn render_economics_dashboard(
+    windows: &[smid_storage::EconomicsWindow],
+    record_count: usize,
+) -> String {
+    use std::fmt::Write;
+
+    let mut output = format!(
+        "# Campaign economics ({record_count} selected records)\n\n\
+         Terminal L0-L3 component successes qualify directly; L4 requires an explicit acceptance policy. \
+         Dedup hits do not inflate successes or attempts.\n\n\
+         | group | qualified / attempts | ungated L4 success | failed | preempted | ceiling | idle | dedup | unfinished | spend | $ / qualified | success rate | verdict |\n\
+         |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n"
+    );
+    for window in windows {
+        let cost = window
+            .cost_per_qualified_success_usd
+            .map(|value| format!("${value:.4}"))
+            .unwrap_or_else(|| "N/A".into());
+        let verdict = match window.verdict {
+            smid_storage::EconomicsVerdict::Pass => "PASS",
+            smid_storage::EconomicsVerdict::Fail => "FAIL",
+            smid_storage::EconomicsVerdict::NoEvidence => "NO EVIDENCE",
+        };
+        writeln!(
+            output,
+            "| {} | {} / {} | {} | {} | {} | {} | {} | {} | {} | ${:.4} | {} | {:.1}% | {} |",
+            window.group,
+            window.qualified_successes,
+            window.attempted_runs,
+            window.unqualified_successes,
+            window.failed_runs,
+            window.preempted_runs,
+            window.cost_ceiling_runs,
+            window.idle_timeout_runs,
+            window.dedup_hits,
+            window.unfinished_runs,
+            window.total_cost_usd,
+            cost,
+            window.qualified_success_rate * 100.0,
+            verdict,
+        )
+        .expect("writing to a String cannot fail");
+    }
+    if windows.is_empty() {
+        output.push_str("\nNo telemetry matched the selected window and filters.\n");
+    }
+    output
 }
 
 async fn cmd_ingest(checkpoint: PathBuf, out: PathBuf) -> Result<()> {

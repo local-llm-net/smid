@@ -38,4 +38,7 @@ pub use failure::{
     FailureCapture, FailureStore, KernelDiffReport, KernelMismatch, MismatchSample, Reproducer,
 };
 pub use heartbeat::{HeartbeatStore, InstanceHeartbeat};
-pub use telemetry::{TelemetryRecord, TelemetryStore};
+pub use telemetry::{
+    aggregate_economics, EconomicsGroupBy, EconomicsVerdict, EconomicsWindow, TelemetryRecord,
+    TelemetryStore,
+};

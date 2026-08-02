@@ -1,6 +1,6 @@
 # Phase 1 — Exact Specialization (months 4–6, `v0.2`) — **IN PROGRESS**
 
-> **Status (2026-06-25):** IN PROGRESS (begins 2026-05-10). ~95% complete. Runtime + benchmark harness wired end-to-end; **the GPU path is validated live through L3** (L0 smoke, L1 per-kernel, L2 fingerprint, L3 serve+probe all pass on real vast.ai silicon). The `VastAiProvider` is implemented and driving instances; object-storage substrate is now **Backblaze B2** (`smid-test`, `us-west-000`). Autonomous dev-loop infrastructure (storage, orchestrator, L0–L3 verifiers, replay, triage) is live at **357 workspace tests**. **The only remaining exit-bar is the L4 headline benchmark**, in live shake-out — see "What's blocking" below.
+> **Status (2026-08-02):** IN PROGRESS (began 2026-05-10). Runtime + benchmark harness are wired end-to-end; **the GPU path is validated live through L3** (L0 smoke, L1 per-kernel, L2 fingerprint, L3 serve+probe all pass on real vast.ai silicon). The `VastAiProvider`, Backblaze B2 storage, acceptance-gated telemetry, confidence-to-runtime policy compiler, and autonomous L0–L4 loop are live. **There is still no acceptance-qualified L4 headline result** — historical infrastructure-only successes now fail closed in economics — see "What's blocking" below.
 
 The "free wins" phase. We have not yet introduced approximation; the goal is to capture what knowing the weights and the hardware buys us when we still must produce exact-equivalent output.
 
@@ -72,19 +72,18 @@ Smid binaries on H100/H200 demonstrate **1.5–2× throughput over TensorRT-LLM 
 - ✅ `smid-storage` — Hetzner Object Storage client. Content-addressed artifacts, dedup index, telemetry, heartbeats, failure capture, reproducer schema. `InMemoryObjectStore` powers all orchestrator unit tests.
 - ✅ `smid-orchestrate` — campaign YAML parser, `TestLayer` (L0–L4) + component-tag taxonomy, cost-ceiling state machine ($1/job + $20/session defaults), idle-timeout watchdog, heartbeat refresher (30 s), orphan detector, `/persistent` vs `/scratch` volume layout with protected-path checks, volume-inventory recorder.
 - ✅ `smid-component-tests` — L0 smoke (compile + one forward), L1 per-kernel verifier (random inputs vs CPU reference, emits `KernelDiffReport` + `Reproducer` on mismatch), L2 per-node fingerprint (`first_divergence` pinpoints the broken layer boundary).
-- ✅ CLI surface: `smid orchestrate --campaign foo.yaml [--layer Lx] [--only-tag ...]`, `smid storage list/heartbeats/volume-layout/volume-inventory`, `smid telemetry summary/triage`, `smid replay --reproducer foo.json`.
+- ✅ CLI surface: `smid orchestrate --campaign foo.yaml [--layer Lx] [--only-tag ...]`, `smid storage list/heartbeats/volume-layout/volume-inventory`, `smid telemetry summary/triage/economics/confidence`, `smid replay --reproducer foo.json`.
 - ✅ Triage report ranks component tags by failure-rate × volume × spend; markdown rendered + optional upload to `reports/{date}/triage.md`.
 - ✅ `smid_orchestrate::Provider` — `VastAiProvider` implemented and live: cheap-spot search, try/destroy-on-error provision, double-DELETE teardown for failed-boot contracts, never touches `/persistent`. The orchestrator still refuses to provision without a provider, so ceilings can't be bypassed by accident.
 - ✅ Reproducibility protocol — TTFT/throughput are now p50 across `protocol.measured_runs` (no longer single-shot).
-- ⚠️ `$/successful-test` dashboard — telemetry records the value per run; the aggregation widget is still pending (L0–L3 cost data now exists).
+- ✅ `$/qualified-success` dashboard — `smid telemetry economics` aggregates persisted records by GPU/model/workload/campaign, retains failed and unfinished spend, excludes dedup hits from the paid denominator, and reports `NO EVIDENCE` instead of a zero-cost pass. L4 success only qualifies when an explicit acceptance policy was evaluated. Bounded concurrent object reads keep the 87-record production rollup near seven seconds.
 
 ### What's blocking the exit criteria
 
 The infrastructure blockers are cleared (provider live, GPU validated through L3, p50 metrics landed). What remains is the **L4 headline benchmark itself**:
 
-1. **A clean L4 measurement.** L4 runs on **pivot A** — vast.ai disables Docker-in-Docker, so vLLM + SGLang pip-install into isolated venvs and run as background processes (`smid bench` launches each via a `Process` `LaunchSpec`); TRT-LLM is deferred (not pip-installable). The onstart path has been hardened through a series of single-bug-per-run failures (model-fetch stall → `aws s3 cp`; baseline health-timeout 120→600s; vLLM 0.6.3 rope_scaling → 0.6.6; transformers v5 `all_special_tokens_extended` → `transformers<5.0` cap; a vast.ai container restart → SIGKILL timeout + idempotent fetch + observable pip). The `transformers<5.0` fix is committed but **not yet validated live** — the next run is the first to exercise it. **L4 is operator-gated (bright line #4).**
+1. **An acceptance-qualified L4 measurement.** L4 runs on **pivot A** — vast.ai disables Docker-in-Docker, so vLLM + SGLang install into isolated venvs and run as background processes (`smid bench` launches each via a `Process` `LaunchSpec`); TRT-LLM is deferred (not pip-installable). A real Qwen2.5-7B H100 run reached the harness but measured 0 MMLU and 0.09× baseline speed, exposing deterministic prefill-token and RoPE-position bugs that are now fixed. Acceptance gates, a pre-baseline Smid quality floor, structured-result requirements, and fail-closed economics landed afterward. As of 2026-08-02, stored H100 telemetry contains 22 paid attempts and $24.9346 spend, but its two historical `Success` records are explicitly classified as ungated and therefore provide **no release evidence**. The next silicon campaign must validate the corrected binary and produce a fresh gated result.
 2. **TRT-LLM baseline (deferred).** The exit-bar's "≥1.5× TRT-LLM" claim can't be made under pivot A — only vs vLLM + SGLang. A later pass adds TRT-LLM via a separate instance per baseline or a multi-service image.
-3. **`$/successful-test` dashboard** — depends on the telemetry rollup widget, not a runtime change.
 
 ## Critical path
 

@@ -386,6 +386,7 @@ mod tests {
             cost_per_successful_test_usd: 0.12,
             preempted: false,
             outcome: RunOutcome::Success,
+            acceptance_evaluated: false,
             failure_reason: None,
         }
     }
