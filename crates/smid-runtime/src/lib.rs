@@ -10,6 +10,7 @@ pub mod cache;
 pub mod chat_template;
 pub mod dtype;
 pub mod engine;
+pub mod policy;
 pub mod sampling;
 pub mod scheduler;
 pub mod server;

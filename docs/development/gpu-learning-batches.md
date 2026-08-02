@@ -84,6 +84,13 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   divergent, or logical-per-request launch telemetry cannot produce a policy.
   Architecture-specific register tiers and the added shared-memory staging may
   still reduce occupancy.
+  Compile accepted evidence with `smid telemetry confidence --policy-output
+  <path>` and deploy that immutable `smid.runtime-policy.v1` artifact via
+  `SMID_RUNTIME_POLICY=<path>` plus the active `SMID_GPU_SKU`. Runtime dispatch
+  selects the full-decode launch by topology and live request count; only an
+  explicit `enable` is promotable, and every absent/rejected/noisy cell retains
+  the split baseline. `SMID_FUSED_DECODE_MEGAKERNEL` remains the explicit
+  diagnostic override used to alternate both arms during confidence runs.
 - Promote the wider exact prefill tile only when every measured projection
   class clears the per-SKU threshold. Use the minimum per-shape paired median
   and maximum per-shape relative MAD; do not hide one regression in a

@@ -555,10 +555,10 @@ fn fused_matmul_epilogue() -> bool {
 /// because its one-block-per-KV-head topology trades launch/intermediate
 /// savings against lower decode occupancy. Cross-SKU A/B measurements decide
 /// whether a model/SKU policy should enable it.
-fn fused_decode_qkv_rope_attention() -> bool {
+fn fused_decode_qkv_rope_attention_override() -> Option<bool> {
     std::env::var("SMID_FUSED_DECODE_MEGAKERNEL")
+        .ok()
         .map(|value| value == "1")
-        .unwrap_or(false)
 }
 
 fn op_label(op: &smid_ir::ops::Op) -> &'static str {
@@ -617,6 +617,125 @@ pub struct FusionPlanStats {
     pub matmul_elementwise_groups: usize,
     /// Weighted MatMul followed by a learned BiasAdd epilogue.
     pub matmul_bias_groups: usize,
+}
+
+fn decode_megakernel_topology(
+    module: &IrModule,
+    group: &smid_codegen_cuda::fusion::FusionGroup,
+) -> Option<&'static str> {
+    let ids = smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group)?;
+    let q_rope = module
+        .nodes
+        .iter()
+        .find(|node| node.id == ids.ropes[0])
+        .and_then(|node| match &node.op {
+            Op::RotaryPositionEmbedding(rope) => Some(rope),
+            _ => None,
+        })?;
+    let attention = module
+        .nodes
+        .iter()
+        .find(|node| node.id == ids.attention)
+        .and_then(|node| match &node.op {
+            Op::Attention(attention) => Some(attention),
+            _ => None,
+        })?;
+    Some(classify_decode_megakernel_topology(
+        ids.biases.is_some(),
+        ids.qk_norms.is_some(),
+        &q_rope.scaling,
+        attention.score_softcap,
+    ))
+}
+
+fn classify_decode_megakernel_topology(
+    has_bias: bool,
+    has_qk_norm: bool,
+    rope_scaling: &smid_ir::ops::RopeScaling,
+    score_softcap: f32,
+) -> &'static str {
+    if has_bias {
+        "qwen2-qkv-bias-rope-attention"
+    } else if has_qk_norm {
+        if matches!(rope_scaling, smid_ir::ops::RopeScaling::Linear(_)) {
+            "gemma3-qkv-qk-rmsnorm-linear-rope-attention"
+        } else {
+            "qwen3-qkv-qk-rmsnorm-rope-attention"
+        }
+    } else if score_softcap > 0.0 {
+        "gemma2-qkv-softcap-rope-attention"
+    } else if matches!(rope_scaling, smid_ir::ops::RopeScaling::Llama3(_)) {
+        "llama3-qkv-scaled-rope-attention"
+    } else {
+        "llama-mistral-standard-rope-attention"
+    }
+}
+
+fn load_decode_megakernel_policy(
+    module: &IrModule,
+    fusion_index: &FusionIndex,
+) -> Result<HashMap<NodeId, std::collections::BTreeSet<usize>>> {
+    let Some(path) = std::env::var_os("SMID_RUNTIME_POLICY") else {
+        return Ok(HashMap::new());
+    };
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read SMID_RUNTIME_POLICY {}", path.to_string_lossy()))?;
+    let policy: crate::policy::RuntimePolicy = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse SMID_RUNTIME_POLICY {}", path.to_string_lossy()))?;
+    policy
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("validate SMID_RUNTIME_POLICY")?;
+    let gpu_sku = std::env::var("SMID_GPU_SKU")
+        .or_else(|_| std::env::var("SMID_TARGET"))
+        .context("SMID_RUNTIME_POLICY requires SMID_GPU_SKU or SMID_TARGET")?;
+    let sku_policy = policy.skus.get(&gpu_sku).with_context(|| {
+        format!("SMID_RUNTIME_POLICY has no policy for active GPU SKU {gpu_sku}")
+    })?;
+    let mut enabled = HashMap::new();
+    for &head in &fusion_index.multi_node_heads {
+        let group_index = fusion_index
+            .head_to_group
+            .get(&head)
+            .copied()
+            .expect("fusion head has group index");
+        let group = &fusion_index.groups[group_index];
+        let Some(topology) = decode_megakernel_topology(module, group) else {
+            continue;
+        };
+        let batches = sku_policy
+            .decode_megakernel
+            .get(topology)
+            .into_iter()
+            .flat_map(|batches| batches.iter())
+            .filter_map(|(&batch_size, candidate)| {
+                (candidate.decision == crate::policy::PolicyDecision::Enable)
+                    .then_some(batch_size as usize)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if !batches.is_empty() {
+            enabled.insert(head, batches);
+        }
+    }
+    tracing::info!(
+        "runtime policy loaded: campaign={} gpu={} enabled_decode_groups={}",
+        policy.campaign,
+        gpu_sku,
+        enabled.len()
+    );
+    Ok(enabled)
+}
+
+fn decode_megakernel_policy_enabled(
+    policy: &HashMap<NodeId, std::collections::BTreeSet<usize>>,
+    head: Option<NodeId>,
+    batch_size: usize,
+    explicit_override: Option<bool>,
+) -> bool {
+    explicit_override.unwrap_or_else(|| {
+        head.and_then(|head| policy.get(&head))
+            .is_some_and(|batches| batches.contains(&batch_size))
+    })
 }
 
 /// Per-invocation state needed by fused kernels whose behavior depends on
@@ -947,6 +1066,10 @@ pub struct Engine {
     /// index in every decode step repeated graph walks and hash allocations
     /// even when fusion was disabled.
     fusion_index: FusionIndex,
+    /// Fusion heads and live request-count tiers enabled by the validated
+    /// runtime policy. An explicit `SMID_FUSED_DECODE_MEGAKERNEL` value takes
+    /// precedence so paired A/B experiments remain deterministic.
+    decode_megakernel_policy: HashMap<NodeId, std::collections::BTreeSet<usize>>,
     /// Immutable graph input-edge counts used for per-pass activation
     /// reclamation.
     tensor_liveness: TensorLiveness,
@@ -1682,6 +1805,7 @@ impl Engine {
         // fallback. GPU fused launch remains gated on device-resident
         // activations (workstream B).
         let fusion_index = build_fusion_index(module);
+        let decode_megakernel_policy = load_decode_megakernel_policy(module, &fusion_index)?;
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -1900,6 +2024,7 @@ impl Engine {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
+            decode_megakernel_policy,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
@@ -2134,6 +2259,19 @@ impl Engine {
         }
     }
 
+    fn decode_megakernel_enabled(
+        &self,
+        group: &smid_codegen_cuda::fusion::FusionGroup,
+        batch_size: usize,
+    ) -> bool {
+        decode_megakernel_policy_enabled(
+            &self.decode_megakernel_policy,
+            group.nodes.first().copied(),
+            batch_size,
+            fused_decode_qkv_rope_attention_override(),
+        )
+    }
+
     /// GPU-launch the fused `smid_fused_<head>` kernel for a multi-node
     /// fusion group, returning the group's external output activations
     /// keyed by `TensorId`. Returns `Ok(None)` for any group shape this
@@ -2165,7 +2303,7 @@ impl Engine {
                 return Ok(None);
             };
             if let KvBatchRef::Batch(caches) = cache_batch {
-                if fused_decode_qkv_rope_attention() {
+                if self.decode_megakernel_enabled(group, caches.len()) {
                     return self.exec_batched_decode_qkv_rope_attention_dev(
                         group, tensors, caches, context,
                     );
@@ -2185,7 +2323,7 @@ impl Engine {
                 });
             }
             let device_kv = cache.device.as_mut().expect("initialized decode KV cache");
-            if fused_decode_qkv_rope_attention() {
+            if self.decode_megakernel_enabled(group, 1) {
                 if let Some(outputs) =
                     self.exec_decode_qkv_rope_attention_dev(group, tensors, device_kv, context)?
                 {
@@ -4107,6 +4245,7 @@ impl Engine {
                 module: module.clone(),
                 logits_node_id: logits_producer_node(module).ok(),
                 fusion_index: build_fusion_index(module),
+                decode_megakernel_policy: HashMap::new(),
                 tensor_liveness: build_tensor_liveness(module),
                 kernels: HashMap::new(),
                 target: ExecutionTarget::Cpu,
@@ -4165,6 +4304,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
+                    decode_megakernel_policy: HashMap::new(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels,
                     target: ExecutionTarget::Cpu,
@@ -4201,6 +4341,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
+                    decode_megakernel_policy: HashMap::new(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cpu,
@@ -4265,6 +4406,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
+                    decode_megakernel_policy: HashMap::new(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
@@ -4311,6 +4453,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
+                    decode_megakernel_policy: HashMap::new(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
@@ -4373,6 +4516,7 @@ impl Engine {
         // The symbols are already in PTX for every module; listing them
         // here is what makes `dev.get_func("smid_module", ..)` resolve.
         let fusion_index = build_fusion_index(module);
+        let decode_megakernel_policy = load_decode_megakernel_policy(module, &fusion_index)?;
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -4472,6 +4616,7 @@ impl Engine {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
+            decode_megakernel_policy,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
@@ -4664,6 +4809,7 @@ impl Engine {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index: build_fusion_index(module),
+            decode_megakernel_policy: HashMap::new(),
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cpu,
@@ -7857,6 +8003,87 @@ mod tests {
         assert!(error.contains("requires Ampere or newer"));
         assert!(validate_bf16_cuda_arch(true, "sm_80").is_ok());
         assert!(validate_bf16_cuda_arch(true, "sm_90").is_ok());
+    }
+
+    #[test]
+    fn runtime_policy_classifies_all_confidence_model_families() {
+        use smid_ir::ops::{LinearRopeScaling, Llama3RopeScaling, RopeScaling};
+
+        assert_eq!(
+            classify_decode_megakernel_topology(false, false, &RopeScaling::None, 0.0),
+            "llama-mistral-standard-rope-attention"
+        );
+        assert_eq!(
+            classify_decode_megakernel_topology(true, false, &RopeScaling::None, 0.0),
+            "qwen2-qkv-bias-rope-attention"
+        );
+        assert_eq!(
+            classify_decode_megakernel_topology(
+                false,
+                false,
+                &RopeScaling::Llama3(Llama3RopeScaling { factors: vec![1.0] }),
+                0.0,
+            ),
+            "llama3-qkv-scaled-rope-attention"
+        );
+        assert_eq!(
+            classify_decode_megakernel_topology(false, true, &RopeScaling::None, 0.0),
+            "qwen3-qkv-qk-rmsnorm-rope-attention"
+        );
+        assert_eq!(
+            classify_decode_megakernel_topology(false, false, &RopeScaling::None, 30.0),
+            "gemma2-qkv-softcap-rope-attention"
+        );
+        assert_eq!(
+            classify_decode_megakernel_topology(
+                false,
+                true,
+                &RopeScaling::Linear(LinearRopeScaling { factor: 8.0 }),
+                0.0,
+            ),
+            "gemma3-qkv-qk-rmsnorm-linear-rope-attention"
+        );
+    }
+
+    #[test]
+    fn runtime_policy_enables_only_recorded_batch_tiers_and_honors_override() {
+        let head = NodeId(7);
+        let policy = HashMap::from([(
+            head,
+            [1usize, 4]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+        )]);
+        assert!(decode_megakernel_policy_enabled(
+            &policy,
+            Some(head),
+            1,
+            None
+        ));
+        assert!(!decode_megakernel_policy_enabled(
+            &policy,
+            Some(head),
+            2,
+            None
+        ));
+        assert!(!decode_megakernel_policy_enabled(
+            &policy,
+            Some(NodeId(8)),
+            4,
+            None
+        ));
+        assert!(!decode_megakernel_policy_enabled(
+            &policy,
+            Some(head),
+            4,
+            Some(false)
+        ));
+        assert!(decode_megakernel_policy_enabled(
+            &HashMap::new(),
+            Some(head),
+            8,
+            Some(true)
+        ));
     }
 
     #[test]

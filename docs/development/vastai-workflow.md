@@ -248,7 +248,8 @@ The orchestrator on the host side handles cost accounting, heartbeat, and termin
 Each provision runs the complete L1 kernel suite, the L2 real-family graph
 suite, and four alternating paired comparisons:
 
-- split Qwen 3 QKV/QK-RMSNorm/RoPE decode versus the full attention megakernel;
+- split QKV/RoPE-attention versus the full decode megakernel across six major
+  model-family topologies at batch 1 and continuous-batch sizes 2/4/8;
 - exact BF16 prefill K=16 versus K=32 over attention and MLP shapes;
 - scalar versus pair-loaded BF16 decode GEMV over standalone attention/MLP,
   fused-SiLU MLP, and fused-GQA QKV topologies;
@@ -279,6 +280,7 @@ smid telemetry confidence \
   --require-sku h100-sxm-80gb \
   --require-sku l4-24gb \
   --min-speedup 1.03 \
+  --policy-output /etc/smid/runtime-policy.json \
   --enforce
 ```
 
@@ -287,8 +289,18 @@ contracts, and inconsistent transfer-byte claims. Fewer than five pairs or
 relative median absolute deviation above 10% yields `collect-more`. K=32 is
 recommended only when every measured shape clears the speedup threshold; one
 shape regression retains K=16. Packed GEMV follows the same every-shape rule
-and remains scalar if either projection class regresses. `--enforce` requires
-all four candidates on every required SKU.
+and remains scalar if either projection class regresses. Decode decisions are
+retained independently for every GPU SKU, model-family topology, and batch
+size, so a slow cell cannot hide a win or disable another valid tier.
+`--policy-output` writes `smid.runtime-policy.v1` with the exact run/source SHA,
+decision, paired median, relative MAD, and reason for every cell. Set
+`SMID_RUNTIME_POLICY` to that file and `SMID_GPU_SKU` to the active campaign SKU
+to enable only cells carrying an explicit `enable`; missing, rejected, or
+unknown cells fail closed to the split baseline. An explicitly set
+`SMID_FUSED_DECODE_MEGAKERNEL=0|1` overrides the artifact for deterministic A/B
+diagnostics. `--enforce` requires all non-batched candidates on every required
+SKU and rejects incomplete/noisy batched evidence while allowing valid
+per-cell keep-baseline decisions.
 
 ## Pricing and bid strategy
 

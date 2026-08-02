@@ -365,6 +365,10 @@ enum TelemetryCmd {
         /// Exit non-zero unless every required SKU recommends every candidate.
         #[arg(long, default_value_t = false)]
         enforce: bool,
+        /// Write a versioned fail-closed runtime policy compiled from the
+        /// newest confidence document for each GPU SKU.
+        #[arg(long)]
+        policy_output: Option<PathBuf>,
     },
 }
 
@@ -642,8 +646,17 @@ async fn main() -> Result<()> {
                 required_skus,
                 min_speedup,
                 enforce,
+                policy_output,
             } => {
-                cmd_telemetry_confidence(last, campaign, required_skus, min_speedup, enforce).await
+                cmd_telemetry_confidence(
+                    last,
+                    campaign,
+                    required_skus,
+                    min_speedup,
+                    enforce,
+                    policy_output,
+                )
+                .await
             }
         },
         Commands::Replay {
@@ -740,6 +753,8 @@ struct ConfidenceBatchDocument {
     run_id: String,
     campaign: String,
     captured_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    git_sha: String,
     #[serde(default)]
     gpu_sku: Option<String>,
     l1: ConfidenceSuiteSummary,
@@ -938,12 +953,42 @@ impl ConfidenceDecision {
     }
 }
 
+impl From<ConfidenceDecision> for smid_runtime::policy::PolicyDecision {
+    fn from(value: ConfidenceDecision) -> Self {
+        match value {
+            ConfidenceDecision::Enable => Self::Enable,
+            ConfidenceDecision::KeepBaseline => Self::KeepBaseline,
+            ConfidenceDecision::CollectMore => Self::CollectMore,
+            ConfidenceDecision::Reject => Self::Reject,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ConfidenceAssessment {
     decision: ConfidenceDecision,
     paired_median_speedup: f64,
     relative_mad: f64,
     reason: String,
+}
+
+impl ConfidenceAssessment {
+    fn runtime_candidate(&self) -> smid_runtime::policy::PolicyCandidate {
+        smid_runtime::policy::PolicyCandidate {
+            decision: self.decision.into(),
+            paired_median_speedup: if self.paired_median_speedup.is_finite() {
+                self.paired_median_speedup.max(0.0)
+            } else {
+                0.0
+            },
+            relative_mad: if self.relative_mad.is_finite() {
+                self.relative_mad.max(0.0)
+            } else {
+                0.0
+            },
+            reason: self.reason.clone(),
+        }
+    }
 }
 
 fn median_f64(values: &[f64]) -> Option<f64> {
@@ -1734,12 +1779,198 @@ fn assess_greedy_prefill_document(
     }
 }
 
+const RUNTIME_POLICY_TOPOLOGIES: [&str; 6] = [
+    "llama-mistral-standard-rope-attention",
+    "qwen2-qkv-bias-rope-attention",
+    "llama3-qkv-scaled-rope-attention",
+    "qwen3-qkv-qk-rmsnorm-rope-attention",
+    "gemma2-qkv-softcap-rope-attention",
+    "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
+];
+const RUNTIME_POLICY_BATCH_SIZES: [u32; 4] = [1, 2, 4, 8];
+
+fn rejected_runtime_candidate(reason: impl Into<String>) -> smid_runtime::policy::PolicyCandidate {
+    smid_runtime::policy::PolicyCandidate {
+        decision: smid_runtime::policy::PolicyDecision::Reject,
+        paired_median_speedup: 0.0,
+        relative_mad: 0.0,
+        reason: reason.into(),
+    }
+}
+
+fn collect_more_runtime_candidate(
+    reason: impl Into<String>,
+) -> smid_runtime::policy::PolicyCandidate {
+    smid_runtime::policy::PolicyCandidate {
+        decision: smid_runtime::policy::PolicyDecision::CollectMore,
+        paired_median_speedup: 0.0,
+        relative_mad: 0.0,
+        reason: reason.into(),
+    }
+}
+
+fn decode_policy_candidate(
+    document: &ConfidenceBatchDocument,
+    topology: &str,
+    batch_size: u32,
+    min_speedup: f64,
+) -> smid_runtime::policy::PolicyCandidate {
+    if !confidence_correctness_gate(document) {
+        return rejected_runtime_candidate("L1/L2 correctness gate failed");
+    }
+    let (experiment, failures) = if batch_size == 1 {
+        (
+            "decode-megakernel",
+            document
+                .megakernel_matrix_ab
+                .as_ref()
+                .map(|matrix| matrix.failures.as_slice())
+                .unwrap_or_default(),
+        )
+    } else {
+        (
+            "batched-decode-megakernel",
+            document
+                .batched_megakernel_matrix_ab
+                .as_ref()
+                .map(|matrix| matrix.failures.as_slice())
+                .unwrap_or_default(),
+        )
+    };
+    let matching_failure = failures
+        .iter()
+        .chain(document.experiment_failures.iter())
+        .find(|failure| {
+            failure.experiment == experiment
+                && failure
+                    .topology
+                    .as_deref()
+                    .map_or(true, |failed_topology| failed_topology == topology)
+                && failure
+                    .batch_size
+                    .map_or(true, |failed_batch| failed_batch == u64::from(batch_size))
+        });
+    if let Some(failure) = matching_failure {
+        return rejected_runtime_candidate(confidence_failure_summary(failure));
+    }
+    if batch_size == 1 {
+        let Some(case) = document.megakernel_matrix_ab.as_ref().and_then(|matrix| {
+            matrix
+                .cases
+                .iter()
+                .find(|case| case.topology.as_deref() == Some(topology))
+        }) else {
+            return collect_more_runtime_candidate(format!(
+                "decode megakernel cell {topology}/batch-1 is missing"
+            ));
+        };
+        return assess_megakernel_case(case, min_speedup).runtime_candidate();
+    }
+    let Some(case) = document
+        .batched_megakernel_matrix_ab
+        .as_ref()
+        .and_then(|matrix| {
+            matrix
+                .cases
+                .iter()
+                .find(|case| case.topology == topology && case.batch_size == u64::from(batch_size))
+        })
+    else {
+        return collect_more_runtime_candidate(format!(
+            "decode megakernel cell {topology}/batch-{batch_size} is missing"
+        ));
+    };
+    assess_batched_megakernel_case(case, min_speedup).runtime_candidate()
+}
+
+fn compile_runtime_policy(
+    documents: &[ConfidenceBatchDocument],
+    campaign: &str,
+    required_skus: &[String],
+    min_speedup: f64,
+) -> Result<smid_runtime::policy::RuntimePolicy> {
+    let mut latest = std::collections::BTreeMap::<String, &ConfidenceBatchDocument>::new();
+    for document in documents {
+        let Some(gpu_sku) = document.gpu_sku() else {
+            continue;
+        };
+        if required_skus.is_empty() || required_skus.iter().any(|required| required == gpu_sku) {
+            latest.entry(gpu_sku.to_owned()).or_insert(document);
+        }
+    }
+    for required in required_skus {
+        anyhow::ensure!(
+            latest.contains_key(required),
+            "cannot write runtime policy: no confidence document for required GPU SKU {required}"
+        );
+    }
+    anyhow::ensure!(
+        !latest.is_empty(),
+        "cannot write runtime policy without GPU confidence documents"
+    );
+
+    let mut sources = Vec::with_capacity(latest.len());
+    let mut skus = std::collections::BTreeMap::new();
+    for (gpu_sku, document) in latest {
+        anyhow::ensure!(
+            !document.git_sha.trim().is_empty(),
+            "cannot write runtime policy: confidence run {} has no source git SHA",
+            document.run_id
+        );
+        let mut decode_megakernel = std::collections::BTreeMap::new();
+        for topology in RUNTIME_POLICY_TOPOLOGIES {
+            let batches = RUNTIME_POLICY_BATCH_SIZES
+                .into_iter()
+                .map(|batch_size| {
+                    (
+                        batch_size,
+                        decode_policy_candidate(document, topology, batch_size, min_speedup),
+                    )
+                })
+                .collect();
+            decode_megakernel.insert(topology.to_owned(), batches);
+        }
+        sources.push(smid_runtime::policy::PolicySource {
+            gpu_sku: gpu_sku.clone(),
+            run_id: document.run_id.clone(),
+            captured_at: document.captured_at.to_rfc3339(),
+            git_sha: document.git_sha.clone(),
+        });
+        skus.insert(
+            gpu_sku,
+            smid_runtime::policy::GpuRuntimePolicy {
+                decode_megakernel,
+                exact_prefill_k32: assess_exact_prefill_document(document, min_speedup)
+                    .runtime_candidate(),
+                packed_bf16_gemv: assess_packed_bf16_gemv_document(document, min_speedup)
+                    .runtime_candidate(),
+                indexed_greedy_prefill: assess_greedy_prefill_document(document, min_speedup)
+                    .runtime_candidate(),
+            },
+        );
+    }
+    let policy = smid_runtime::policy::RuntimePolicy {
+        schema: smid_runtime::policy::RUNTIME_POLICY_SCHEMA.into(),
+        campaign: campaign.to_owned(),
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        min_speedup,
+        sources,
+        skus,
+    };
+    policy
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("compiled runtime policy is invalid")?;
+    Ok(policy)
+}
+
 async fn cmd_telemetry_confidence(
     last: usize,
     campaign: String,
     required_skus: Vec<String>,
     min_speedup: f64,
     enforce: bool,
+    policy_output: Option<PathBuf>,
 ) -> Result<()> {
     anyhow::ensure!(last > 0, "--last must be positive");
     anyhow::ensure!(
@@ -1931,6 +2162,13 @@ async fn cmd_telemetry_confidence(
             "Invalid batched policies: {}",
             invalid_batched_policy.join(", ")
         );
+    }
+    if let Some(path) = policy_output {
+        let policy = compile_runtime_policy(&documents, &campaign, &required_skus, min_speedup)?;
+        let bytes = serde_json::to_vec_pretty(&policy)?;
+        std::fs::write(&path, bytes)
+            .with_context(|| format!("write runtime policy {}", path.display()))?;
+        println!("Runtime policy: {}", path.display());
     }
     if enforce {
         anyhow::ensure!(
@@ -5652,9 +5890,10 @@ mod confidence_analysis_tests {
     use super::{
         assess_batched_megakernel_document, assess_confidence_document,
         assess_exact_prefill_document, assess_greedy_prefill_document,
-        assess_packed_bf16_gemv_document, ConfidenceArmDocument, ConfidenceBatchDocument,
-        ConfidenceBatchedMegakernelDocument, ConfidenceBatchedMegakernelMatrixDocument,
-        ConfidenceDecision, ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
+        assess_packed_bf16_gemv_document, compile_runtime_policy, ConfidenceArmDocument,
+        ConfidenceBatchDocument, ConfidenceBatchedMegakernelDocument,
+        ConfidenceBatchedMegakernelMatrixDocument, ConfidenceDecision,
+        ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
         ConfidenceExperimentFailureDocument, ConfidenceGreedyPrefillDocument,
         ConfidenceLaunchDocument, ConfidenceMegakernelDocument, ConfidenceMegakernelMatrixDocument,
         ConfidencePackedBf16GemvCaseDocument, ConfidencePackedBf16GemvDocument,
@@ -5670,6 +5909,7 @@ mod confidence_analysis_tests {
             run_id: "run-1".into(),
             campaign: "megakernel-confidence".into(),
             captured_at: chrono::Utc::now(),
+            git_sha: "confidence-source-sha".into(),
             gpu_sku: Some("h100-sxm-80gb".into()),
             l1: ConfidenceSuiteSummary {
                 total: 38,
@@ -5953,6 +6193,51 @@ mod confidence_analysis_tests {
             assess_batched_megakernel_document(&doc, 1.03).decision,
             ConfidenceDecision::CollectMore
         );
+    }
+
+    #[test]
+    fn runtime_policy_preserves_independent_family_and_batch_decisions() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        add_megakernel_matrix(&mut doc);
+        add_batched_megakernel_matrix(&mut doc);
+        let matrix = doc.batched_megakernel_matrix_ab.as_mut().unwrap();
+        let slow = matrix
+            .cases
+            .iter_mut()
+            .find(|case| {
+                case.topology == "gemma2-qkv-softcap-rope-attention" && case.batch_size == 4
+            })
+            .unwrap();
+        slow.megakernel.elapsed_ns = vec![120; 7];
+        matrix.failures.push(ConfidenceExperimentFailureDocument {
+            experiment: "batched-decode-megakernel".into(),
+            topology: Some("qwen2-qkv-bias-rope-attention".into()),
+            batch_size: Some(8),
+            error: "injected launch failure".into(),
+        });
+
+        let policy = compile_runtime_policy(
+            &[doc],
+            "megakernel-confidence",
+            &["h100-sxm-80gb".into()],
+            1.03,
+        )
+        .unwrap();
+        let decode = &policy.skus["h100-sxm-80gb"].decode_megakernel;
+        assert_eq!(
+            decode["llama-mistral-standard-rope-attention"][&1].decision,
+            smid_runtime::policy::PolicyDecision::Enable
+        );
+        assert_eq!(
+            decode["gemma2-qkv-softcap-rope-attention"][&4].decision,
+            smid_runtime::policy::PolicyDecision::KeepBaseline
+        );
+        assert_eq!(
+            decode["qwen2-qkv-bias-rope-attention"][&8].decision,
+            smid_runtime::policy::PolicyDecision::Reject
+        );
+        assert_eq!(policy.sources[0].git_sha, "confidence-source-sha");
+        assert_eq!(policy.validate(), Ok(()));
     }
 
     #[test]
