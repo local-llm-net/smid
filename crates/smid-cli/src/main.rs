@@ -740,9 +740,12 @@ struct ConfidenceBatchDocument {
     run_id: String,
     campaign: String,
     captured_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    gpu_sku: Option<String>,
     l1: ConfidenceSuiteSummary,
     l2: ConfidenceSuiteSummary,
-    megakernel_ab: ConfidenceMegakernelDocument,
+    #[serde(default)]
+    megakernel_ab: Option<ConfidenceMegakernelDocument>,
     #[serde(default)]
     megakernel_matrix_ab: Option<ConfidenceMegakernelMatrixDocument>,
     #[serde(default)]
@@ -753,6 +756,35 @@ struct ConfidenceBatchDocument {
     packed_bf16_gemv_ab: Option<ConfidencePackedBf16GemvDocument>,
     #[serde(default)]
     greedy_prefill_ab: Option<ConfidenceGreedyPrefillDocument>,
+    #[serde(default)]
+    experiment_failures: Vec<ConfidenceExperimentFailureDocument>,
+}
+
+impl ConfidenceBatchDocument {
+    fn gpu_sku(&self) -> Option<&str> {
+        self.gpu_sku
+            .as_deref()
+            .or_else(|| {
+                self.megakernel_ab
+                    .as_ref()
+                    .map(|case| case.gpu_sku.as_str())
+            })
+            .or_else(|| {
+                self.megakernel_matrix_ab
+                    .as_ref()
+                    .map(|matrix| matrix.gpu_sku.as_str())
+            })
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ConfidenceExperimentFailureDocument {
+    experiment: String,
+    #[serde(default)]
+    topology: Option<String>,
+    #[serde(default)]
+    batch_size: Option<u64>,
+    error: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -783,6 +815,8 @@ struct ConfidenceMegakernelMatrixDocument {
     measured_pairs: u64,
     steps_per_trial: u64,
     cases: Vec<ConfidenceMegakernelDocument>,
+    #[serde(default)]
+    failures: Vec<ConfidenceExperimentFailureDocument>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -807,6 +841,8 @@ struct ConfidenceBatchedMegakernelMatrixDocument {
     measured_pairs: u64,
     steps_per_trial: u64,
     cases: Vec<ConfidenceBatchedMegakernelDocument>,
+    #[serde(default)]
+    failures: Vec<ConfidenceExperimentFailureDocument>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -833,6 +869,8 @@ struct ConfidenceExactPrefillDocument {
     gpu_sku: String,
     measured_pairs: u64,
     cases: Vec<ConfidenceExactPrefillCaseDocument>,
+    #[serde(default)]
+    failures: Vec<ConfidenceExperimentFailureDocument>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -852,6 +890,8 @@ struct ConfidencePackedBf16GemvDocument {
     gpu_sku: String,
     measured_pairs: u64,
     cases: Vec<ConfidencePackedBf16GemvCaseDocument>,
+    #[serde(default)]
+    failures: Vec<ConfidenceExperimentFailureDocument>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -921,13 +961,41 @@ fn median_f64(values: &[f64]) -> Option<f64> {
 }
 
 fn confidence_correctness_gate(document: &ConfidenceBatchDocument) -> bool {
-    document.schema == "smid.confidence-batch.v1"
-        && document.l1.total > 0
+    matches!(
+        document.schema.as_str(),
+        "smid.confidence-batch.v1" | "smid.confidence-batch.v2"
+    ) && document.l1.total > 0
         && document.l1.passed == document.l1.total
         && document.l1.failed == 0
         && document.l2.total > 0
         && document.l2.passed == document.l2.total
         && document.l2.failed == 0
+}
+
+fn confidence_failure_summary(failure: &ConfidenceExperimentFailureDocument) -> String {
+    let topology = failure
+        .topology
+        .as_deref()
+        .map(|topology| format!("/{topology}"))
+        .unwrap_or_default();
+    let batch = failure
+        .batch_size
+        .map(|batch| format!("/batch-{batch}"))
+        .unwrap_or_default();
+    format!(
+        "{}{}{}: {}",
+        failure.experiment, topology, batch, failure.error
+    )
+}
+
+fn confidence_experiment_failure<'a>(
+    document: &'a ConfidenceBatchDocument,
+    experiment: &str,
+) -> Option<&'a ConfidenceExperimentFailureDocument> {
+    document
+        .experiment_failures
+        .iter()
+        .find(|failure| failure.experiment == experiment)
 }
 
 fn paired_timing_metrics(
@@ -1041,7 +1109,10 @@ fn assess_confidence_document(
         relative_mad: f64::INFINITY,
         reason,
     };
-    if document.schema != "smid.confidence-batch.v1" {
+    if !matches!(
+        document.schema.as_str(),
+        "smid.confidence-batch.v1" | "smid.confidence-batch.v2"
+    ) {
         return reject("unsupported schema".into());
     }
     if !confidence_correctness_gate(document) {
@@ -1049,21 +1120,26 @@ fn assess_confidence_document(
     }
 
     let Some(matrix) = document.megakernel_matrix_ab.as_ref() else {
-        if document
-            .megakernel_ab
+        let Some(megakernel) = document.megakernel_ab.as_ref() else {
+            return reject("megakernel telemetry missing".into());
+        };
+        if megakernel
             .topology
             .as_deref()
             .is_some_and(|topology| topology != "qwen3-qkv-qk-rmsnorm-rope-attention")
         {
             return reject("unsupported megakernel topology".into());
         }
-        return assess_megakernel_case(&document.megakernel_ab, min_speedup);
+        return assess_megakernel_case(megakernel, min_speedup);
     };
     if matrix.schema != "smid.megakernel-matrix-ab.v1" {
         return reject("unsupported megakernel matrix schema".into());
     }
-    if matrix.gpu_sku != document.megakernel_ab.gpu_sku {
+    if document.gpu_sku() != Some(matrix.gpu_sku.as_str()) {
         return reject("GPU SKU disagrees across megakernel telemetry".into());
+    }
+    if let Some(failure) = matrix.failures.first() {
+        return reject(confidence_failure_summary(failure));
     }
     if matrix.cases.is_empty() {
         return reject("megakernel topology matrix is empty".into());
@@ -1265,10 +1341,13 @@ fn assess_batched_megakernel_document(
         };
     };
     if matrix.schema != "smid.batched-megakernel-matrix-ab.v1"
-        || matrix.gpu_sku != document.megakernel_ab.gpu_sku
+        || document.gpu_sku() != Some(matrix.gpu_sku.as_str())
         || matrix.batch_sizes != [2, 4, 8]
     {
         return reject("batched megakernel matrix contract failed".into());
+    }
+    if let Some(failure) = matrix.failures.first() {
+        return reject(confidence_failure_summary(failure));
     }
     const REQUIRED_TOPOLOGIES: [&str; 6] = [
         "llama-mistral-standard-rope-attention",
@@ -1353,6 +1432,9 @@ fn assess_exact_prefill_document(
         relative_mad: f64::INFINITY,
         reason,
     };
+    if let Some(failure) = confidence_experiment_failure(document, "exact-prefill") {
+        return reject(confidence_failure_summary(failure));
+    }
     let Some(experiment) = document.exact_prefill_tiling_ab.as_ref() else {
         return ConfidenceAssessment {
             decision: ConfidenceDecision::CollectMore,
@@ -1361,12 +1443,15 @@ fn assess_exact_prefill_document(
             reason: "exact-prefill telemetry missing".into(),
         };
     };
+    if let Some(failure) = experiment.failures.first() {
+        return reject(confidence_failure_summary(failure));
+    }
     if !confidence_correctness_gate(document)
         || experiment.schema != "smid.exact-prefill-tiling-ab.v1"
     {
         return reject("unsupported schema or L1/L2 correctness gate failed".into());
     }
-    if experiment.gpu_sku != document.megakernel_ab.gpu_sku {
+    if document.gpu_sku() != Some(experiment.gpu_sku.as_str()) {
         return reject("GPU SKU disagrees across confidence experiments".into());
     }
     if experiment.cases.is_empty() {
@@ -1450,6 +1535,9 @@ fn assess_packed_bf16_gemv_document(
         relative_mad: f64::INFINITY,
         reason,
     };
+    if let Some(failure) = confidence_experiment_failure(document, "packed-bf16-gemv") {
+        return reject(confidence_failure_summary(failure));
+    }
     let Some(experiment) = document.packed_bf16_gemv_ab.as_ref() else {
         return ConfidenceAssessment {
             decision: ConfidenceDecision::CollectMore,
@@ -1458,11 +1546,14 @@ fn assess_packed_bf16_gemv_document(
             reason: "packed BF16 GEMV telemetry missing".into(),
         };
     };
+    if let Some(failure) = experiment.failures.first() {
+        return reject(confidence_failure_summary(failure));
+    }
     if !confidence_correctness_gate(document) || experiment.schema != "smid.packed-bf16-gemv-ab.v1"
     {
         return reject("unsupported schema or L1/L2 correctness gate failed".into());
     }
-    if experiment.gpu_sku != document.megakernel_ab.gpu_sku {
+    if document.gpu_sku() != Some(experiment.gpu_sku.as_str()) {
         return reject("GPU SKU disagrees across confidence experiments".into());
     }
     if experiment.cases.is_empty() {
@@ -1572,6 +1663,9 @@ fn assess_greedy_prefill_document(
         relative_mad: f64::INFINITY,
         reason,
     };
+    if let Some(failure) = confidence_experiment_failure(document, "greedy-prefill") {
+        return reject(confidence_failure_summary(failure));
+    }
     let Some(experiment) = document.greedy_prefill_ab.as_ref() else {
         return ConfidenceAssessment {
             decision: ConfidenceDecision::CollectMore,
@@ -1691,6 +1785,7 @@ async fn cmd_telemetry_confidence(
     let mut latest_greedy_prefill_by_sku = std::collections::BTreeMap::new();
     let mut reasons = Vec::new();
     for document in &documents {
+        let gpu_sku = document.gpu_sku().unwrap_or("unknown");
         let megakernel = assess_confidence_document(document, min_speedup);
         let batched_megakernel = assess_batched_megakernel_document(document, min_speedup);
         let exact_prefill = assess_exact_prefill_document(document, min_speedup);
@@ -1700,7 +1795,7 @@ async fn cmd_telemetry_confidence(
             "| {} | {} | {} | {:.4}x {} | {:.4}x {} | {:.4}x {} | {:.4}x {} | {:.4}x {} |",
             document.captured_at.to_rfc3339(),
             document.run_id,
-            document.megakernel_ab.gpu_sku,
+            gpu_sku,
             megakernel.paired_median_speedup,
             megakernel.decision.label(),
             batched_megakernel.paired_median_speedup,
@@ -1733,19 +1828,19 @@ async fn cmd_telemetry_confidence(
             document.run_id, greedy_prefill.relative_mad, greedy_prefill.reason
         ));
         latest_megakernel_by_sku
-            .entry(document.megakernel_ab.gpu_sku.clone())
+            .entry(gpu_sku.to_owned())
             .or_insert(megakernel.decision);
         latest_batched_megakernel_by_sku
-            .entry(document.megakernel_ab.gpu_sku.clone())
+            .entry(gpu_sku.to_owned())
             .or_insert(batched_megakernel.decision);
         latest_exact_prefill_by_sku
-            .entry(document.megakernel_ab.gpu_sku.clone())
+            .entry(gpu_sku.to_owned())
             .or_insert(exact_prefill.decision);
         latest_packed_bf16_gemv_by_sku
-            .entry(document.megakernel_ab.gpu_sku.clone())
+            .entry(gpu_sku.to_owned())
             .or_insert(packed_bf16_gemv.decision);
         latest_greedy_prefill_by_sku
-            .entry(document.megakernel_ab.gpu_sku.clone())
+            .entry(gpu_sku.to_owned())
             .or_insert(greedy_prefill.decision);
     }
     println!();
@@ -3711,20 +3806,65 @@ async fn cmd_component_tests_confidence(
         .cases
         .iter()
         .find(|case| case.topology == "qwen3-qkv-qk-rmsnorm-rope-attention")
-        .cloned()
-        .context("megakernel matrix omitted its Qwen 3 compatibility case")?;
+        .cloned();
+    let mut experiment_failures = Vec::new();
     let exact_prefill =
-        smid_component_tests::run_exact_prefill_tiling_ab(measured_pairs, warmup_pairs)?;
+        match smid_component_tests::run_exact_prefill_tiling_ab(measured_pairs, warmup_pairs) {
+            Ok(report) => Some(report),
+            Err(error) => {
+                experiment_failures.push(smid_component_tests::ConfidenceExperimentFailure {
+                    experiment: "exact-prefill",
+                    topology: None,
+                    batch_size: None,
+                    error: format!("{error:#}"),
+                });
+                None
+            }
+        };
     let packed_bf16_gemv =
-        smid_component_tests::run_packed_bf16_gemv_ab(measured_pairs, warmup_pairs)?;
+        match smid_component_tests::run_packed_bf16_gemv_ab(measured_pairs, warmup_pairs) {
+            Ok(report) => Some(report),
+            Err(error) => {
+                experiment_failures.push(smid_component_tests::ConfidenceExperimentFailure {
+                    experiment: "packed-bf16-gemv",
+                    topology: None,
+                    batch_size: None,
+                    error: format!("{error:#}"),
+                });
+                None
+            }
+        };
     let greedy_prefill =
-        smid_component_tests::run_greedy_prefill_boundary_ab(measured_pairs, warmup_pairs)?;
+        match smid_component_tests::run_greedy_prefill_boundary_ab(measured_pairs, warmup_pairs) {
+            Ok(report) => Some(report),
+            Err(error) => {
+                experiment_failures.push(smid_component_tests::ConfidenceExperimentFailure {
+                    experiment: "greedy-prefill",
+                    topology: None,
+                    batch_size: None,
+                    error: format!("{error:#}"),
+                });
+                None
+            }
+        };
+    let failure_count = megakernel_matrix.failures.len()
+        + batched_megakernel_matrix.failures.len()
+        + exact_prefill
+            .as_ref()
+            .map(|report| report.failures.len())
+            .unwrap_or(0)
+        + packed_bf16_gemv
+            .as_ref()
+            .map(|report| report.failures.len())
+            .unwrap_or(0)
+        + experiment_failures.len();
     let report = serde_json::json!({
-        "schema": "smid.confidence-batch.v1",
+        "schema": "smid.confidence-batch.v2",
         "run_id": run_id,
         "campaign": std::env::var("SMID_CAMPAIGN").unwrap_or_else(|_| "local".into()),
         "git_sha": std::env::var("SMID_GIT_SHA").unwrap_or_else(|_| "unknown".into()),
         "captured_at": chrono::Utc::now(),
+        "gpu_sku": megakernel_matrix.gpu_sku.clone(),
         "l1": {
             "total": l1_total,
             "passed": l1_total,
@@ -3741,6 +3881,7 @@ async fn cmd_component_tests_confidence(
         "exact_prefill_tiling_ab": exact_prefill,
         "packed_bf16_gemv_ab": packed_bf16_gemv,
         "greedy_prefill_ab": greedy_prefill,
+        "experiment_failures": experiment_failures,
     });
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)
@@ -3789,6 +3930,11 @@ async fn cmd_component_tests_confidence(
         open_storage().await?.put(&key, encoded).await?;
         println!("uploaded confidence result to {key}");
     }
+    anyhow::ensure!(
+        failure_count == 0,
+        "confidence batch retained {failure_count} failed experiment cell(s) in {}",
+        output.display()
+    );
     Ok(())
 }
 
@@ -5509,9 +5655,10 @@ mod confidence_analysis_tests {
         assess_packed_bf16_gemv_document, ConfidenceArmDocument, ConfidenceBatchDocument,
         ConfidenceBatchedMegakernelDocument, ConfidenceBatchedMegakernelMatrixDocument,
         ConfidenceDecision, ConfidenceExactPrefillCaseDocument, ConfidenceExactPrefillDocument,
-        ConfidenceGreedyPrefillDocument, ConfidenceLaunchDocument, ConfidenceMegakernelDocument,
-        ConfidenceMegakernelMatrixDocument, ConfidencePackedBf16GemvCaseDocument,
-        ConfidencePackedBf16GemvDocument, ConfidenceSuiteSummary,
+        ConfidenceExperimentFailureDocument, ConfidenceGreedyPrefillDocument,
+        ConfidenceLaunchDocument, ConfidenceMegakernelDocument, ConfidenceMegakernelMatrixDocument,
+        ConfidencePackedBf16GemvCaseDocument, ConfidencePackedBf16GemvDocument,
+        ConfidenceSuiteSummary,
     };
 
     fn document(baseline_ns: Vec<u64>, megakernel_ns: Vec<u64>) -> ConfidenceBatchDocument {
@@ -5523,6 +5670,7 @@ mod confidence_analysis_tests {
             run_id: "run-1".into(),
             campaign: "megakernel-confidence".into(),
             captured_at: chrono::Utc::now(),
+            gpu_sku: Some("h100-sxm-80gb".into()),
             l1: ConfidenceSuiteSummary {
                 total: 38,
                 passed: 38,
@@ -5533,7 +5681,7 @@ mod confidence_analysis_tests {
                 passed: 17,
                 failed: 0,
             },
-            megakernel_ab: ConfidenceMegakernelDocument {
+            megakernel_ab: Some(ConfidenceMegakernelDocument {
                 schema: "smid.megakernel-ab.v1".into(),
                 topology: Some("qwen3-qkv-qk-rmsnorm-rope-attention".into()),
                 gpu_sku: "h100-sxm-80gb".into(),
@@ -5565,12 +5713,13 @@ mod confidence_analysis_tests {
                 },
                 max_abs_error: 1e-4,
                 max_rel_error: 1e-3,
-            },
+            }),
             megakernel_matrix_ab: None,
             batched_megakernel_matrix_ab: None,
             exact_prefill_tiling_ab: None,
             packed_bf16_gemv_ab: None,
             greedy_prefill_ab: None,
+            experiment_failures: Vec::new(),
         }
     }
 
@@ -5586,17 +5735,18 @@ mod confidence_analysis_tests {
         let cases = TOPOLOGIES
             .into_iter()
             .map(|topology| {
-                let mut case = document.megakernel_ab.clone();
+                let mut case = document.megakernel_ab.as_ref().unwrap().clone();
                 case.topology = Some(topology.into());
                 case
             })
             .collect();
         document.megakernel_matrix_ab = Some(ConfidenceMegakernelMatrixDocument {
             schema: "smid.megakernel-matrix-ab.v1".into(),
-            gpu_sku: document.megakernel_ab.gpu_sku.clone(),
-            measured_pairs: document.megakernel_ab.measured_pairs,
-            steps_per_trial: document.megakernel_ab.steps_per_trial,
+            gpu_sku: document.megakernel_ab.as_ref().unwrap().gpu_sku.clone(),
+            measured_pairs: document.megakernel_ab.as_ref().unwrap().measured_pairs,
+            steps_per_trial: document.megakernel_ab.as_ref().unwrap().steps_per_trial,
             cases,
+            failures: Vec::new(),
         });
     }
 
@@ -5609,22 +5759,22 @@ mod confidence_analysis_tests {
             "gemma2-qkv-softcap-rope-attention",
             "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
         ];
-        let expected_steps =
-            document.megakernel_ab.measured_pairs * document.megakernel_ab.steps_per_trial;
+        let expected_steps = document.megakernel_ab.as_ref().unwrap().measured_pairs
+            * document.megakernel_ab.as_ref().unwrap().steps_per_trial;
         let mut cases = Vec::new();
         for topology in TOPOLOGIES {
             for batch_size in [2, 4, 8] {
-                let mut baseline = document.megakernel_ab.baseline.clone();
+                let mut baseline = document.megakernel_ab.as_ref().unwrap().baseline.clone();
                 baseline.launches.batched_attention = expected_steps;
-                let mut megakernel = document.megakernel_ab.megakernel.clone();
+                let mut megakernel = document.megakernel_ab.as_ref().unwrap().megakernel.clone();
                 megakernel.launches.batched_attention = expected_steps;
                 cases.push(ConfidenceBatchedMegakernelDocument {
                     schema: "smid.batched-megakernel-ab.v1".into(),
                     topology: topology.into(),
-                    gpu_sku: document.megakernel_ab.gpu_sku.clone(),
+                    gpu_sku: document.megakernel_ab.as_ref().unwrap().gpu_sku.clone(),
                     batch_size,
-                    measured_pairs: document.megakernel_ab.measured_pairs,
-                    steps_per_trial: document.megakernel_ab.steps_per_trial,
+                    measured_pairs: document.megakernel_ab.as_ref().unwrap().measured_pairs,
+                    steps_per_trial: document.megakernel_ab.as_ref().unwrap().steps_per_trial,
                     baseline,
                     megakernel,
                     max_abs_error: 1e-4,
@@ -5634,11 +5784,12 @@ mod confidence_analysis_tests {
         }
         document.batched_megakernel_matrix_ab = Some(ConfidenceBatchedMegakernelMatrixDocument {
             schema: "smid.batched-megakernel-matrix-ab.v1".into(),
-            gpu_sku: document.megakernel_ab.gpu_sku.clone(),
+            gpu_sku: document.megakernel_ab.as_ref().unwrap().gpu_sku.clone(),
             batch_sizes: vec![2, 4, 8],
-            measured_pairs: document.megakernel_ab.measured_pairs,
-            steps_per_trial: document.megakernel_ab.steps_per_trial,
+            measured_pairs: document.megakernel_ab.as_ref().unwrap().measured_pairs,
+            steps_per_trial: document.megakernel_ab.as_ref().unwrap().steps_per_trial,
             cases,
+            failures: Vec::new(),
         });
     }
 
@@ -5659,14 +5810,24 @@ mod confidence_analysis_tests {
     #[test]
     fn launch_or_numerical_mismatch_is_rejected() {
         let mut launch_mismatch = document(vec![110; 7], vec![100; 7]);
-        launch_mismatch.megakernel_ab.baseline.launches.fused -= 1;
+        launch_mismatch
+            .megakernel_ab
+            .as_mut()
+            .unwrap()
+            .baseline
+            .launches
+            .fused -= 1;
         assert_eq!(
             assess_confidence_document(&launch_mismatch, 1.03).decision,
             ConfidenceDecision::Reject
         );
 
         let mut numerical_mismatch = document(vec![110; 7], vec![100; 7]);
-        numerical_mismatch.megakernel_ab.max_abs_error = 0.1;
+        numerical_mismatch
+            .megakernel_ab
+            .as_mut()
+            .unwrap()
+            .max_abs_error = 0.1;
         assert_eq!(
             assess_confidence_document(&numerical_mismatch, 1.03).decision,
             ConfidenceDecision::Reject
@@ -5726,6 +5887,46 @@ mod confidence_analysis_tests {
     }
 
     #[test]
+    fn v2_matrix_survives_missing_legacy_case_and_rejects_retained_failures() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        add_megakernel_matrix(&mut doc);
+        doc.schema = "smid.confidence-batch.v2".into();
+        doc.megakernel_ab = None;
+        assert_eq!(
+            assess_confidence_document(&doc, 1.03).decision,
+            ConfidenceDecision::Enable
+        );
+
+        doc.megakernel_matrix_ab.as_mut().unwrap().failures.push(
+            ConfidenceExperimentFailureDocument {
+                experiment: "decode-megakernel".into(),
+                topology: Some("qwen2-qkv-bias-rope-attention".into()),
+                batch_size: Some(1),
+                error: "launch failed".into(),
+            },
+        );
+        let result = assess_confidence_document(&doc, 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::Reject);
+        assert!(result.reason.contains("qwen2-qkv-bias-rope-attention"));
+    }
+
+    #[test]
+    fn retained_top_level_failure_is_not_misclassified_as_missing_telemetry() {
+        let mut doc = document(vec![110; 7], vec![100; 7]);
+        doc.schema = "smid.confidence-batch.v2".into();
+        doc.experiment_failures
+            .push(ConfidenceExperimentFailureDocument {
+                experiment: "exact-prefill".into(),
+                topology: None,
+                batch_size: None,
+                error: "numerical mismatch".into(),
+            });
+        let result = assess_exact_prefill_document(&doc, 1.03);
+        assert_eq!(result.decision, ConfidenceDecision::Reject);
+        assert!(result.reason.contains("numerical mismatch"));
+    }
+
+    #[test]
     fn batched_megakernel_matrix_requires_all_families_sizes_and_physical_launches() {
         let mut doc = document(vec![110; 7], vec![100; 7]);
         add_batched_megakernel_matrix(&mut doc);
@@ -5781,6 +5982,7 @@ mod confidence_analysis_tests {
                     max_rel_error: 0.0,
                 },
             ],
+            failures: Vec::new(),
         });
         let result = assess_exact_prefill_document(&doc, 1.03);
         assert_eq!(result.decision, ConfidenceDecision::KeepBaseline);
@@ -5844,6 +6046,7 @@ mod confidence_analysis_tests {
                     max_rel_error: 1e-4,
                 },
             ],
+            failures: Vec::new(),
         });
         let result = assess_packed_bf16_gemv_document(&doc, 1.03);
         assert_eq!(result.decision, ConfidenceDecision::KeepBaseline);

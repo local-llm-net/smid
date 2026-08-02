@@ -45,7 +45,10 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
    Alternate arm order, exclude warmups, and record raw samples, kernel
    counters, numerical differences, transfer bytes, and GPU identity. A run is
    invalid if its required topology, launch counter, bit-exact prefill output,
-   or request-token parity is absent.
+   or request-token parity is absent. Confidence schema v2 retains every
+   successful cell and a structured failure for every unsuccessful cell;
+   independent family, batch-size, prefill-shape, and GEMV-topology cells keep
+   running after a peer fails.
 4. **Headline L4 only after L1/L2 pass.** Reuse the warmed model/tool cache,
    compare against the pinned baseline, and retain both successes and misses as
    immutable run reports.
@@ -89,5 +92,8 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   a strict numerical gate because its pair-per-lane mapping changes F32
   reduction order. Odd K widths always retain the scalar kernel.
 - If one case fails, upload its source, PTX, launch telemetry, reproducer, and
-  first divergent boundary while the remaining matrix continues.
+  first divergent boundary while the remaining matrix continues. Write and
+  upload the complete partial `confidence.json` before returning a non-zero
+  status, so orchestration marks the job failed without discarding paid
+  learnings from successful or later cells.
 - Package once per confidence batch, not once per micro-change.

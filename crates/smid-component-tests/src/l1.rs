@@ -2006,6 +2006,22 @@ pub struct MegakernelMatrixReport {
     pub steps_per_trial: u32,
     /// Independently compiled and alternated topology reports.
     pub cases: Vec<MegakernelAbReport>,
+    /// Cells that failed compilation, execution, parity, or launch validation.
+    pub failures: Vec<ConfidenceExperimentFailure>,
+}
+
+/// Structured failure retained when an independent confidence cell cannot
+/// produce a valid timing report.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConfidenceExperimentFailure {
+    /// Stable experiment family label.
+    pub experiment: &'static str,
+    /// Model-family topology when the experiment is topology-specific.
+    pub topology: Option<&'static str>,
+    /// Request count when the experiment is batch-specific.
+    pub batch_size: Option<u32>,
+    /// Full error chain rendered at the cell boundary.
+    pub error: String,
 }
 
 /// One paired continuous-batch decode experiment.
@@ -2056,6 +2072,8 @@ pub struct BatchedMegakernelMatrixReport {
     pub steps_per_trial: u32,
     /// One independently paired report per topology and batch size.
     pub cases: Vec<BatchedMegakernelAbReport>,
+    /// Cells that failed compilation, execution, parity, or launch validation.
+    pub failures: Vec<ConfidenceExperimentFailure>,
 }
 
 /// GPU A/B telemetry for the greedy ragged-prefill output boundary.
@@ -2129,6 +2147,8 @@ pub struct ExactPrefillTilingReport {
     pub measured_pairs: u32,
     /// Square attention-style and expansion MLP-style shapes.
     pub cases: Vec<ExactPrefillTilingCaseReport>,
+    /// Shapes that failed compilation, execution, or exact parity.
+    pub failures: Vec<ConfidenceExperimentFailure>,
     /// Geometric mean of the per-shape median speedups.
     pub geometric_mean_speedup: f64,
 }
@@ -2173,6 +2193,8 @@ pub struct PackedBf16GemvReport {
     pub measured_pairs: u32,
     /// Standalone and fused attention/MLP projection topologies.
     pub cases: Vec<PackedBf16GemvCaseReport>,
+    /// Topologies that failed compilation, execution, or numerical parity.
+    pub failures: Vec<ConfidenceExperimentFailure>,
     /// Geometric mean of the per-shape median speedups.
     pub geometric_mean_speedup: f64,
 }
@@ -2245,163 +2267,180 @@ pub fn run_packed_bf16_gemv_ab(
     ];
     const K: usize = 4_096;
     let mut reports = Vec::with_capacity(CASES.len());
+    let mut failures = Vec::new();
     let mut cuda_arch = None;
     for (case_index, case) in CASES.iter().enumerate() {
-        let projection = |id: u32, output: u32, n: usize, weight_name: String| Node {
-            id: NodeId(id),
-            op: Op::MatMul(MatMul {
-                m: 1,
-                n: n as u32,
-                k: K as u32,
-                a_dtype: DType::F32,
-                b_dtype: DType::F32,
-                c_dtype: DType::F32,
-                b_is_weight: true,
-                weight_name: Some(weight_name),
-            }),
-            inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(output)],
-        };
-        let (nodes, outputs) = if case.silu {
-            (
-                vec![
-                    projection(0, 1, case.widths[0], "projection.0.weight".into()),
-                    Node {
-                        id: NodeId(1),
-                        op: Op::Elementwise(Elementwise {
-                            expr: ElementwiseExpr::Silu,
-                        }),
-                        inputs: vec![TensorId(1)],
-                        outputs: vec![TensorId(2)],
-                    },
-                ],
-                vec![TensorId(2)],
-            )
-        } else {
-            let nodes = case
+        let result = (|| -> Result<PackedBf16GemvCaseReport> {
+            let projection = |id: u32, output: u32, n: usize, weight_name: String| Node {
+                id: NodeId(id),
+                op: Op::MatMul(MatMul {
+                    m: 1,
+                    n: n as u32,
+                    k: K as u32,
+                    a_dtype: DType::F32,
+                    b_dtype: DType::F32,
+                    c_dtype: DType::F32,
+                    b_is_weight: true,
+                    weight_name: Some(weight_name),
+                }),
+                inputs: vec![TensorId(0)],
+                outputs: vec![TensorId(output)],
+            };
+            let (nodes, outputs) = if case.silu {
+                (
+                    vec![
+                        projection(0, 1, case.widths[0], "projection.0.weight".into()),
+                        Node {
+                            id: NodeId(1),
+                            op: Op::Elementwise(Elementwise {
+                                expr: ElementwiseExpr::Silu,
+                            }),
+                            inputs: vec![TensorId(1)],
+                            outputs: vec![TensorId(2)],
+                        },
+                    ],
+                    vec![TensorId(2)],
+                )
+            } else {
+                let nodes = case
+                    .widths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &width)| {
+                        projection(
+                            index as u32,
+                            index as u32 + 1,
+                            width,
+                            format!("projection.{index}.weight"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let outputs = (1..=case.widths.len() as u32).map(TensorId).collect();
+                (nodes, outputs)
+            };
+            let module = IrModule {
+                inputs: vec![TensorId(0)],
+                outputs,
+                nodes,
+            };
+            let weights = case
                 .widths
                 .iter()
                 .enumerate()
-                .map(|(index, &width)| {
-                    projection(
-                        index as u32,
-                        index as u32 + 1,
-                        width,
-                        format!("projection.{index}.weight"),
-                    )
+                .map(|(projection_index, &width)| {
+                    let weight = (0..width * K)
+                        .map(|i| {
+                            let mixed = i
+                                .wrapping_mul(1_103_515_245)
+                                .wrapping_add(case_index * 97 + projection_index * 17);
+                            ((mixed % 257) as f32 - 128.0) / 512.0
+                        })
+                        .collect::<Vec<_>>();
+                    (format!("projection.{projection_index}.weight"), weight)
+                })
+                .collect::<HashMap<_, _>>();
+            let input = (0..K)
+                .map(|i| {
+                    let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
+                    ((mixed % 193) as f32 - 96.0) / 256.0
                 })
                 .collect::<Vec<_>>();
-            let outputs = (1..=case.widths.len() as u32).map(TensorId).collect();
-            (nodes, outputs)
-        };
-        let module = IrModule {
-            inputs: vec![TensorId(0)],
-            outputs,
-            nodes,
-        };
-        let weights = case
-            .widths
-            .iter()
-            .enumerate()
-            .map(|(projection_index, &width)| {
-                let weight = (0..width * K)
-                    .map(|i| {
-                        let mixed = i
-                            .wrapping_mul(1_103_515_245)
-                            .wrapping_add(case_index * 97 + projection_index * 17);
-                        ((mixed % 257) as f32 - 128.0) / 512.0
-                    })
-                    .collect::<Vec<_>>();
-                (format!("projection.{projection_index}.weight"), weight)
-            })
-            .collect::<HashMap<_, _>>();
-        let input = (0..K)
-            .map(|i| {
-                let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
-                ((mixed % 193) as f32 - 96.0) / 256.0
-            })
-            .collect::<Vec<_>>();
-        let scalar_engine = {
-            let _packed = EnvOverride::unset("SMID_PACKED_BF16_GEMV");
-            Engine::compile_cuda_with_weights(&module, &weights)?
-        };
-        let packed_engine = {
-            let _packed = EnvOverride::set("SMID_PACKED_BF16_GEMV", "1");
-            Engine::compile_cuda_with_weights(&module, &weights)?
-        };
-        anyhow::ensure!(
-            scalar_engine.cuda_dev().is_some() && packed_engine.cuda_dev().is_some(),
-            "packed BF16 GEMV A/B requires CUDA"
-        );
-        anyhow::ensure!(
-            (0..case.widths.len() as u32).all(|node_id| {
-                scalar_engine.has_bf16_device_weight(NodeId(node_id))
-                    && scalar_engine.has_gemv_kernel(NodeId(node_id))
-                    && packed_engine.has_bf16_device_weight(NodeId(node_id))
-                    && packed_engine.has_gemv_kernel(NodeId(node_id))
-            }),
-            "packed BF16 GEMV A/B did not register both BF16 decode engines"
-        );
-        cuda_arch.get_or_insert_with(|| packed_engine.cuda_arch().unwrap_or("unknown").to_owned());
-        let inputs = HashMap::from([(TensorId(0), input)]);
-        let n = case.widths.iter().sum::<usize>();
-        let k = K;
-
-        for pair in 0..warmup_pairs {
-            let order = if pair % 2 == 0 {
-                [&scalar_engine, &packed_engine]
-            } else {
-                [&packed_engine, &scalar_engine]
+            let scalar_engine = {
+                let _packed = EnvOverride::unset("SMID_PACKED_BF16_GEMV");
+                Engine::compile_cuda_with_weights(&module, &weights)?
             };
-            for engine in order {
-                let _ = run_packed_bf16_gemv_arm(engine, &inputs)?;
-            }
-        }
-
-        let mut scalar_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
-        let mut packed_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
-        let mut scalar_output = Vec::new();
-        let mut packed_output = Vec::new();
-        for pair in 0..measured_pairs {
-            let order = if pair % 2 == 0 {
-                [(false, &scalar_engine), (true, &packed_engine)]
-            } else {
-                [(true, &packed_engine), (false, &scalar_engine)]
+            let packed_engine = {
+                let _packed = EnvOverride::set("SMID_PACKED_BF16_GEMV", "1");
+                Engine::compile_cuda_with_weights(&module, &weights)?
             };
-            for (packed, engine) in order {
-                let (output, elapsed_ns) = run_packed_bf16_gemv_arm(engine, &inputs)?;
-                if packed {
-                    packed_elapsed_ns.push(elapsed_ns);
-                    packed_output = output;
+            anyhow::ensure!(
+                scalar_engine.cuda_dev().is_some() && packed_engine.cuda_dev().is_some(),
+                "packed BF16 GEMV A/B requires CUDA"
+            );
+            anyhow::ensure!(
+                (0..case.widths.len() as u32).all(|node_id| {
+                    scalar_engine.has_bf16_device_weight(NodeId(node_id))
+                        && scalar_engine.has_gemv_kernel(NodeId(node_id))
+                        && packed_engine.has_bf16_device_weight(NodeId(node_id))
+                        && packed_engine.has_gemv_kernel(NodeId(node_id))
+                }),
+                "packed BF16 GEMV A/B did not register both BF16 decode engines"
+            );
+            cuda_arch
+                .get_or_insert_with(|| packed_engine.cuda_arch().unwrap_or("unknown").to_owned());
+            let inputs = HashMap::from([(TensorId(0), input)]);
+            let n = case.widths.iter().sum::<usize>();
+            let k = K;
+
+            for pair in 0..warmup_pairs {
+                let order = if pair % 2 == 0 {
+                    [&scalar_engine, &packed_engine]
                 } else {
-                    scalar_elapsed_ns.push(elapsed_ns);
-                    scalar_output = output;
+                    [&packed_engine, &scalar_engine]
+                };
+                for engine in order {
+                    let _ = run_packed_bf16_gemv_arm(engine, &inputs)?;
                 }
             }
+
+            let mut scalar_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+            let mut packed_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+            let mut scalar_output = Vec::new();
+            let mut packed_output = Vec::new();
+            for pair in 0..measured_pairs {
+                let order = if pair % 2 == 0 {
+                    [(false, &scalar_engine), (true, &packed_engine)]
+                } else {
+                    [(true, &packed_engine), (false, &scalar_engine)]
+                };
+                for (packed, engine) in order {
+                    let (output, elapsed_ns) = run_packed_bf16_gemv_arm(engine, &inputs)?;
+                    if packed {
+                        packed_elapsed_ns.push(elapsed_ns);
+                        packed_output = output;
+                    } else {
+                        scalar_elapsed_ns.push(elapsed_ns);
+                        scalar_output = output;
+                    }
+                }
+            }
+            let compare = reference::compare(&packed_output, &scalar_output, 2e-5, 2e-4);
+            anyhow::ensure!(
+                compare.mismatched_samples.is_empty(),
+                "packed BF16 GEMV output mismatch for n={n} k={k}: max_abs={:.3e} max_rel={:.3e}",
+                compare.max_abs_error,
+                compare.max_rel_error
+            );
+            let scalar_median_ns = median_u64(&scalar_elapsed_ns);
+            let packed_median_ns = median_u64(&packed_elapsed_ns);
+            Ok(PackedBf16GemvCaseReport {
+                topology: case.topology,
+                n,
+                k,
+                scalar_elapsed_ns,
+                packed_elapsed_ns,
+                scalar_median_ns,
+                packed_median_ns,
+                speedup: scalar_median_ns as f64 / packed_median_ns.max(1) as f64,
+                max_abs_error: compare.max_abs_error,
+                max_rel_error: compare.max_rel_error,
+            })
+        })();
+        match result {
+            Ok(report) => reports.push(report),
+            Err(error) => failures.push(ConfidenceExperimentFailure {
+                experiment: "packed-bf16-gemv",
+                topology: Some(case.topology),
+                batch_size: None,
+                error: format!("{error:#}"),
+            }),
         }
-        let compare = reference::compare(&packed_output, &scalar_output, 2e-5, 2e-4);
-        anyhow::ensure!(
-            compare.mismatched_samples.is_empty(),
-            "packed BF16 GEMV output mismatch for n={n} k={k}: max_abs={:.3e} max_rel={:.3e}",
-            compare.max_abs_error,
-            compare.max_rel_error
-        );
-        let scalar_median_ns = median_u64(&scalar_elapsed_ns);
-        let packed_median_ns = median_u64(&packed_elapsed_ns);
-        reports.push(PackedBf16GemvCaseReport {
-            topology: case.topology,
-            n,
-            k,
-            scalar_elapsed_ns,
-            packed_elapsed_ns,
-            scalar_median_ns,
-            packed_median_ns,
-            speedup: scalar_median_ns as f64 / packed_median_ns.max(1) as f64,
-            max_abs_error: compare.max_abs_error,
-            max_rel_error: compare.max_rel_error,
-        });
     }
-    let log_mean = reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64;
+    let geometric_mean_speedup = if reports.is_empty() {
+        0.0
+    } else {
+        (reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64).exp()
+    };
     Ok(PackedBf16GemvReport {
         schema: "smid.packed-bf16-gemv-ab.v1",
         gpu_sku: std::env::var("SMID_GPU_SKU")
@@ -2411,7 +2450,8 @@ pub fn run_packed_bf16_gemv_ab(
         warmup_pairs,
         measured_pairs,
         cases: reports,
-        geometric_mean_speedup: log_mean.exp(),
+        failures,
+        geometric_mean_speedup,
     })
 }
 
@@ -2444,101 +2484,121 @@ pub fn run_exact_prefill_tiling_ab(
     let _device = EnvOverride::set("SMID_DEVICE_ACTIVATIONS", "1");
     let _fused = EnvOverride::unset("SMID_FUSED_MATMUL");
 
-    const SHAPES: [(usize, usize, usize); 2] = [(257, 2_048, 1_024), (129, 4_096, 1_024)];
+    const SHAPES: [(&str, usize, usize, usize); 2] = [
+        ("attention-projection", 257, 2_048, 1_024),
+        ("mlp-projection", 129, 4_096, 1_024),
+    ];
     let mut reports = Vec::with_capacity(SHAPES.len());
+    let mut failures = Vec::new();
     let mut cuda_arch = None;
-    for (case_index, (m, n, k)) in SHAPES.into_iter().enumerate() {
-        let module = IrModule {
-            inputs: vec![TensorId(0)],
-            outputs: vec![TensorId(1)],
-            nodes: vec![Node {
-                id: NodeId(0),
-                op: Op::MatMul(MatMul {
-                    m: 1,
-                    n: n as u32,
-                    k: k as u32,
-                    a_dtype: DType::F32,
-                    b_dtype: DType::F32,
-                    c_dtype: DType::F32,
-                    b_is_weight: true,
-                    weight_name: Some("projection.weight".into()),
-                }),
+    for (case_index, (topology, m, n, k)) in SHAPES.into_iter().enumerate() {
+        let result = (|| -> Result<ExactPrefillTilingCaseReport> {
+            let module = IrModule {
                 inputs: vec![TensorId(0)],
                 outputs: vec![TensorId(1)],
-            }],
-        };
-        let weight = (0..n * k)
-            .map(|i| {
-                let mixed = i.wrapping_mul(1_103_515_245).wrapping_add(case_index * 97);
-                ((mixed % 257) as f32 - 128.0) / 512.0
-            })
-            .collect::<Vec<_>>();
-        let input = (0..m * k)
-            .map(|i| {
-                let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
-                ((mixed % 193) as f32 - 96.0) / 256.0
-            })
-            .collect::<Vec<_>>();
-        let weights = HashMap::from([("projection.weight".into(), weight)]);
-        let engine = Engine::compile_cuda_with_weights(&module, &weights)?;
-        anyhow::ensure!(
-            engine.cuda_dev().is_some(),
-            "exact prefill tiling A/B requires CUDA"
-        );
-        anyhow::ensure!(
-            engine.has_bf16_device_weight(NodeId(0)) && engine.has_exact_k32_kernel(NodeId(0)),
-            "exact prefill tiling A/B did not register both BF16 variants"
-        );
-        cuda_arch.get_or_insert_with(|| engine.cuda_arch().unwrap_or("unknown").to_owned());
-        let inputs = HashMap::from([(TensorId(0), input)]);
+                nodes: vec![Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 1,
+                        n: n as u32,
+                        k: k as u32,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("projection.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                }],
+            };
+            let weight = (0..n * k)
+                .map(|i| {
+                    let mixed = i.wrapping_mul(1_103_515_245).wrapping_add(case_index * 97);
+                    ((mixed % 257) as f32 - 128.0) / 512.0
+                })
+                .collect::<Vec<_>>();
+            let input = (0..m * k)
+                .map(|i| {
+                    let mixed = i.wrapping_mul(16_807).wrapping_add(case_index * 31);
+                    ((mixed % 193) as f32 - 96.0) / 256.0
+                })
+                .collect::<Vec<_>>();
+            let weights = HashMap::from([("projection.weight".into(), weight)]);
+            let engine = Engine::compile_cuda_with_weights(&module, &weights)?;
+            anyhow::ensure!(
+                engine.cuda_dev().is_some(),
+                "exact prefill tiling A/B requires CUDA"
+            );
+            anyhow::ensure!(
+                engine.has_bf16_device_weight(NodeId(0)) && engine.has_exact_k32_kernel(NodeId(0)),
+                "exact prefill tiling A/B did not register both BF16 variants"
+            );
+            cuda_arch.get_or_insert_with(|| engine.cuda_arch().unwrap_or("unknown").to_owned());
+            let inputs = HashMap::from([(TensorId(0), input)]);
 
-        for pair in 0..warmup_pairs {
-            let order = if pair % 2 == 0 { [16, 32] } else { [32, 16] };
-            for k_tile in order {
-                let _ = run_exact_prefill_tiling_arm(&engine, &inputs, k_tile)?;
-            }
-        }
-
-        let mut k16_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
-        let mut k32_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
-        let mut k16_output = Vec::new();
-        let mut k32_output = Vec::new();
-        for pair in 0..measured_pairs {
-            let order = if pair % 2 == 0 { [16, 32] } else { [32, 16] };
-            for k_tile in order {
-                let (output, elapsed_ns) = run_exact_prefill_tiling_arm(&engine, &inputs, k_tile)?;
-                if k_tile == 32 {
-                    k32_elapsed_ns.push(elapsed_ns);
-                    k32_output = output;
-                } else {
-                    k16_elapsed_ns.push(elapsed_ns);
-                    k16_output = output;
+            for pair in 0..warmup_pairs {
+                let order = if pair % 2 == 0 { [16, 32] } else { [32, 16] };
+                for k_tile in order {
+                    let _ = run_exact_prefill_tiling_arm(&engine, &inputs, k_tile)?;
                 }
             }
-        }
-        let compare = reference::compare(&k32_output, &k16_output, 0.0, 0.0);
-        anyhow::ensure!(
+
+            let mut k16_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+            let mut k32_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
+            let mut k16_output = Vec::new();
+            let mut k32_output = Vec::new();
+            for pair in 0..measured_pairs {
+                let order = if pair % 2 == 0 { [16, 32] } else { [32, 16] };
+                for k_tile in order {
+                    let (output, elapsed_ns) =
+                        run_exact_prefill_tiling_arm(&engine, &inputs, k_tile)?;
+                    if k_tile == 32 {
+                        k32_elapsed_ns.push(elapsed_ns);
+                        k32_output = output;
+                    } else {
+                        k16_elapsed_ns.push(elapsed_ns);
+                        k16_output = output;
+                    }
+                }
+            }
+            let compare = reference::compare(&k32_output, &k16_output, 0.0, 0.0);
+            anyhow::ensure!(
             compare.passed,
             "exact prefill K=32 output mismatch for m={m} n={n} k={k}: max_abs={:.3e} max_rel={:.3e}",
             compare.max_abs_error,
             compare.max_rel_error
         );
-        let k16_median_ns = median_u64(&k16_elapsed_ns);
-        let k32_median_ns = median_u64(&k32_elapsed_ns);
-        reports.push(ExactPrefillTilingCaseReport {
-            m,
-            n,
-            k,
-            k16_elapsed_ns,
-            k32_elapsed_ns,
-            k16_median_ns,
-            k32_median_ns,
-            speedup: k16_median_ns as f64 / k32_median_ns.max(1) as f64,
-            max_abs_error: compare.max_abs_error,
-            max_rel_error: compare.max_rel_error,
-        });
+            let k16_median_ns = median_u64(&k16_elapsed_ns);
+            let k32_median_ns = median_u64(&k32_elapsed_ns);
+            Ok(ExactPrefillTilingCaseReport {
+                m,
+                n,
+                k,
+                k16_elapsed_ns,
+                k32_elapsed_ns,
+                k16_median_ns,
+                k32_median_ns,
+                speedup: k16_median_ns as f64 / k32_median_ns.max(1) as f64,
+                max_abs_error: compare.max_abs_error,
+                max_rel_error: compare.max_rel_error,
+            })
+        })();
+        match result {
+            Ok(report) => reports.push(report),
+            Err(error) => failures.push(ConfidenceExperimentFailure {
+                experiment: "exact-prefill",
+                topology: Some(topology),
+                batch_size: None,
+                error: format!("{error:#}"),
+            }),
+        }
     }
-    let log_mean = reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64;
+    let geometric_mean_speedup = if reports.is_empty() {
+        0.0
+    } else {
+        (reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64).exp()
+    };
     Ok(ExactPrefillTilingReport {
         schema: "smid.exact-prefill-tiling-ab.v1",
         gpu_sku: std::env::var("SMID_GPU_SKU")
@@ -2548,7 +2608,8 @@ pub fn run_exact_prefill_tiling_ab(
         warmup_pairs,
         measured_pairs,
         cases: reports,
-        geometric_mean_speedup: log_mean.exp(),
+        failures,
+        geometric_mean_speedup,
     })
 }
 
@@ -3142,6 +3203,32 @@ const MEGAKERNEL_MATRIX_TOPOLOGIES: [&str; 6] = [
     "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
 ];
 
+fn record_megakernel_topology_failure(
+    single_failures: &mut Vec<ConfidenceExperimentFailure>,
+    batched_failures: &mut Vec<ConfidenceExperimentFailure>,
+    topology: &'static str,
+    batch_sizes: &[u32],
+    error: &anyhow::Error,
+) {
+    let error = format!("{error:#}");
+    single_failures.push(ConfidenceExperimentFailure {
+        experiment: "decode-megakernel",
+        topology: Some(topology),
+        batch_size: Some(1),
+        error: error.clone(),
+    });
+    batched_failures.extend(
+        batch_sizes
+            .iter()
+            .map(|&batch_size| ConfidenceExperimentFailure {
+                experiment: "batched-decode-megakernel",
+                topology: Some(topology),
+                batch_size: Some(batch_size),
+                error: error.clone(),
+            }),
+    );
+}
+
 fn production_megakernel_case(topology: &str, steps: u32) -> KernelCase {
     match topology {
         "llama-mistral-standard-rope-attention" => {
@@ -3252,20 +3339,43 @@ pub fn run_decode_megakernel_matrices_ab(
     let mut cases = Vec::with_capacity(MEGAKERNEL_MATRIX_TOPOLOGIES.len());
     let mut batched_cases =
         Vec::with_capacity(MEGAKERNEL_MATRIX_TOPOLOGIES.len() * batch_sizes.len());
+    let mut failures = Vec::new();
+    let mut batched_failures = Vec::new();
     for topology in MEGAKERNEL_MATRIX_TOPOLOGIES {
         let case = production_megakernel_case(topology, steps_per_trial);
-        let weights = decode_megakernel_weights(&case)?;
-        let mut engine = Engine::compile_cuda_with_weights(&case.module, &weights)?;
-        cases.push(run_decode_megakernel_case_ab_with_engine(
+        let engine = decode_megakernel_weights(&case)
+            .and_then(|weights| Engine::compile_cuda_with_weights(&case.module, &weights));
+        let mut engine = match engine {
+            Ok(engine) => engine,
+            Err(error) => {
+                record_megakernel_topology_failure(
+                    &mut failures,
+                    &mut batched_failures,
+                    topology,
+                    batch_sizes,
+                    &error,
+                );
+                continue;
+            }
+        };
+        match run_decode_megakernel_case_ab_with_engine(
             &mut engine,
             topology,
             &case,
             measured_pairs,
             warmup_pairs,
             steps_per_trial,
-        )?);
+        ) {
+            Ok(report) => cases.push(report),
+            Err(error) => failures.push(ConfidenceExperimentFailure {
+                experiment: "decode-megakernel",
+                topology: Some(topology),
+                batch_size: Some(1),
+                error: format!("{error:#}"),
+            }),
+        }
         for &batch_size in batch_sizes {
-            batched_cases.push(run_batched_decode_megakernel_case_ab_with_engine(
+            match run_batched_decode_megakernel_case_ab_with_engine(
                 &mut engine,
                 topology,
                 &case,
@@ -3273,21 +3383,24 @@ pub fn run_decode_megakernel_matrices_ab(
                 measured_pairs,
                 warmup_pairs,
                 steps_per_trial,
-            )?);
+            ) {
+                Ok(report) => batched_cases.push(report),
+                Err(error) => batched_failures.push(ConfidenceExperimentFailure {
+                    experiment: "batched-decode-megakernel",
+                    topology: Some(topology),
+                    batch_size: Some(batch_size),
+                    error: format!("{error:#}"),
+                }),
+            }
         }
     }
     let gpu_sku = cases
         .first()
         .map(|case| case.gpu_sku.clone())
+        .or_else(|| batched_cases.first().map(|case| case.gpu_sku.clone()))
+        .or_else(|| std::env::var("SMID_GPU_SKU").ok())
+        .or_else(|| std::env::var("SMID_TARGET").ok())
         .unwrap_or_else(|| "unknown".into());
-    anyhow::ensure!(
-        cases.iter().all(|case| case.gpu_sku == gpu_sku),
-        "GPU SKU changed while collecting the megakernel matrix"
-    );
-    anyhow::ensure!(
-        batched_cases.iter().all(|case| case.gpu_sku == gpu_sku),
-        "GPU SKU changed while collecting the batched megakernel matrix"
-    );
     Ok((
         MegakernelMatrixReport {
             schema: "smid.megakernel-matrix-ab.v1",
@@ -3296,6 +3409,7 @@ pub fn run_decode_megakernel_matrices_ab(
             measured_pairs,
             steps_per_trial,
             cases,
+            failures,
         },
         BatchedMegakernelMatrixReport {
             schema: "smid.batched-megakernel-matrix-ab.v1",
@@ -3305,6 +3419,7 @@ pub fn run_decode_megakernel_matrices_ab(
             measured_pairs,
             steps_per_trial,
             cases: batched_cases,
+            failures: batched_failures,
         },
     ))
 }
@@ -4520,6 +4635,30 @@ mod tests {
         assert!(range_error.to_string().contains("2..=16"));
         let duplicate_error = run_decode_megakernel_matrices_ab(1, 0, 1, &[2, 2]).unwrap_err();
         assert!(duplicate_error.to_string().contains("unique"));
+    }
+
+    #[test]
+    fn compile_failure_expands_to_every_independent_megakernel_cell() {
+        let mut single = Vec::new();
+        let mut batched = Vec::new();
+        record_megakernel_topology_failure(
+            &mut single,
+            &mut batched,
+            "qwen2-qkv-bias-rope-attention",
+            &[2, 4, 8],
+            &anyhow::anyhow!("nvcc failed"),
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].batch_size, Some(1));
+        assert_eq!(batched.len(), 3);
+        assert_eq!(
+            batched
+                .iter()
+                .map(|failure| failure.batch_size.unwrap())
+                .collect::<Vec<_>>(),
+            [2, 4, 8]
+        );
+        assert!(batched.iter().all(|failure| failure.error == "nvcc failed"));
     }
 
     #[test]
