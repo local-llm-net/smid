@@ -511,8 +511,14 @@ fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
     )
 }
 
-fn use_bf16_gemm_k32() -> bool {
-    std::env::var("SMID_BF16_GEMM_K_TILE").as_deref() == Ok("32")
+fn exact_prefill_k32_override() -> Option<bool> {
+    std::env::var("SMID_BF16_GEMM_K_TILE")
+        .ok()
+        .map(|value| value == "32")
+}
+
+fn boolean_env_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|value| value == "1")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,12 +677,20 @@ fn classify_decode_megakernel_topology(
     }
 }
 
-fn load_decode_megakernel_policy(
+#[derive(Debug, Default)]
+struct EngineRuntimePolicy {
+    decode_megakernel: HashMap<NodeId, std::collections::BTreeSet<usize>>,
+    exact_prefill_k32: bool,
+    packed_bf16_gemv: bool,
+    indexed_greedy_prefill: bool,
+}
+
+fn load_runtime_policy(
     module: &IrModule,
     fusion_index: &FusionIndex,
-) -> Result<HashMap<NodeId, std::collections::BTreeSet<usize>>> {
+) -> Result<EngineRuntimePolicy> {
     let Some(path) = std::env::var_os("SMID_RUNTIME_POLICY") else {
-        return Ok(HashMap::new());
+        return Ok(EngineRuntimePolicy::default());
     };
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read SMID_RUNTIME_POLICY {}", path.to_string_lossy()))?;
@@ -723,7 +737,15 @@ fn load_decode_megakernel_policy(
         gpu_sku,
         enabled.len()
     );
-    Ok(enabled)
+    Ok(EngineRuntimePolicy {
+        decode_megakernel: enabled,
+        exact_prefill_k32: sku_policy.exact_prefill_k32.decision
+            == crate::policy::PolicyDecision::Enable,
+        packed_bf16_gemv: sku_policy.packed_bf16_gemv.decision
+            == crate::policy::PolicyDecision::Enable,
+        indexed_greedy_prefill: sku_policy.indexed_greedy_prefill.decision
+            == crate::policy::PolicyDecision::Enable,
+    })
 }
 
 fn decode_megakernel_policy_enabled(
@@ -736,6 +758,10 @@ fn decode_megakernel_policy_enabled(
         head.and_then(|head| policy.get(&head))
             .is_some_and(|batches| batches.contains(&batch_size))
     })
+}
+
+fn candidate_policy_enabled(policy_enabled: bool, explicit_override: Option<bool>) -> bool {
+    explicit_override.unwrap_or(policy_enabled)
 }
 
 /// Per-invocation state needed by fused kernels whose behavior depends on
@@ -1066,10 +1092,10 @@ pub struct Engine {
     /// index in every decode step repeated graph walks and hash allocations
     /// even when fusion was disabled.
     fusion_index: FusionIndex,
-    /// Fusion heads and live request-count tiers enabled by the validated
-    /// runtime policy. An explicit `SMID_FUSED_DECODE_MEGAKERNEL` value takes
-    /// precedence so paired A/B experiments remain deterministic.
-    decode_megakernel_policy: HashMap<NodeId, std::collections::BTreeSet<usize>>,
+    /// Candidate paths enabled by the validated per-SKU runtime policy.
+    /// Explicit experiment environment variables take precedence so paired
+    /// A/B runs remain deterministic.
+    runtime_policy: EngineRuntimePolicy,
     /// Immutable graph input-edge counts used for per-pass activation
     /// reclamation.
     tensor_liveness: TensorLiveness,
@@ -1687,9 +1713,6 @@ impl Engine {
         let bf16_enabled = std::env::var("SMID_BF16_MATMUL")
             .map(|v| v == "1")
             .unwrap_or(false);
-        let packed_bf16_gemv_enabled = std::env::var("SMID_PACKED_BF16_GEMV")
-            .map(|value| value == "1")
-            .unwrap_or(false);
         validate_bf16_cuda_arch(bf16_enabled, &arch)?;
         let mut bf16_node_ids: std::collections::HashSet<smid_ir::ir::NodeId> =
             std::collections::HashSet::new();
@@ -1805,7 +1828,9 @@ impl Engine {
         // fallback. GPU fused launch remains gated on device-resident
         // activations (workstream B).
         let fusion_index = build_fusion_index(module);
-        let decode_megakernel_policy = load_decode_megakernel_policy(module, &fusion_index)?;
+        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
+        let packed_bf16_gemv_enabled = boolean_env_override("SMID_PACKED_BF16_GEMV")
+            .unwrap_or(runtime_policy.packed_bf16_gemv);
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -2024,7 +2049,7 @@ impl Engine {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
-            decode_megakernel_policy,
+            runtime_policy,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
@@ -2196,7 +2221,7 @@ impl Engine {
                 block_dim,
                 shared_mem_bytes: 0,
             };
-            let exact_func = if use_bf16_gemm_k32() {
+            let exact_func = if self.exact_prefill_k32_enabled() {
                 self.exact_k32_kernels
                     .get(&node_id)
                     .and_then(|entry| match entry {
@@ -2265,10 +2290,34 @@ impl Engine {
         batch_size: usize,
     ) -> bool {
         decode_megakernel_policy_enabled(
-            &self.decode_megakernel_policy,
+            &self.runtime_policy.decode_megakernel,
             group.nodes.first().copied(),
             batch_size,
             fused_decode_qkv_rope_attention_override(),
+        )
+    }
+
+    fn exact_prefill_k32_enabled(&self) -> bool {
+        candidate_policy_enabled(
+            self.runtime_policy.exact_prefill_k32,
+            exact_prefill_k32_override(),
+        )
+    }
+
+    fn packed_bf16_gemv_enabled(&self) -> bool {
+        candidate_policy_enabled(
+            self.runtime_policy.packed_bf16_gemv,
+            boolean_env_override("SMID_PACKED_BF16_GEMV"),
+        )
+    }
+
+    /// Whether validated policy promotes indexed terminal-row ArgMax for
+    /// greedy prefill. `SMID_INDEXED_GREEDY_PREFILL=0|1` is the explicit
+    /// diagnostic override.
+    pub fn indexed_greedy_prefill_enabled(&self) -> bool {
+        candidate_policy_enabled(
+            self.runtime_policy.indexed_greedy_prefill,
+            boolean_env_override("SMID_INDEXED_GREEDY_PREFILL"),
         )
     }
 
@@ -2478,10 +2527,7 @@ impl Engine {
         // production mode instead of silently falling back to two launches.
         let sym = match fused_variant {
             Some(Bf16FusedKernel::Gemv)
-                if use_packed_bf16_gemv(
-                    k,
-                    std::env::var("SMID_PACKED_BF16_GEMV").as_deref() == Ok("1"),
-                ) =>
+                if use_packed_bf16_gemv(k, self.packed_bf16_gemv_enabled()) =>
             {
                 format!("smid_fused_{}_gemv_packed", head_node.id.0)
             }
@@ -2771,11 +2817,7 @@ impl Engine {
         let symbol_prefix = symbol_prefix
             .map(str::to_owned)
             .unwrap_or_else(|| format!("smid_fused_{}", projections[0].0.id.0));
-        let symbol = if gemv
-            && use_packed_bf16_gemv(
-                k,
-                std::env::var("SMID_PACKED_BF16_GEMV").as_deref() == Ok("1"),
-            ) {
+        let symbol = if gemv && use_packed_bf16_gemv(k, self.packed_bf16_gemv_enabled()) {
             format!("{symbol_prefix}_gemv_packed")
         } else if gemv {
             format!("{symbol_prefix}_gemv")
@@ -3460,10 +3502,8 @@ impl Engine {
             })
             .unwrap_or(0);
         let qkv_symbol = if use_bf16_gemv(context.num_rows, false)
-            && use_packed_bf16_gemv(
-                qkv_k,
-                std::env::var("SMID_PACKED_BF16_GEMV").as_deref() == Ok("1"),
-            ) {
+            && use_packed_bf16_gemv(qkv_k, self.packed_bf16_gemv_enabled())
+        {
             format!("{qkv_prefix}_gemv_packed")
         } else if use_bf16_gemv(context.num_rows, false) {
             format!("{qkv_prefix}_gemv")
@@ -4245,7 +4285,7 @@ impl Engine {
                 module: module.clone(),
                 logits_node_id: logits_producer_node(module).ok(),
                 fusion_index: build_fusion_index(module),
-                decode_megakernel_policy: HashMap::new(),
+                runtime_policy: EngineRuntimePolicy::default(),
                 tensor_liveness: build_tensor_liveness(module),
                 kernels: HashMap::new(),
                 target: ExecutionTarget::Cpu,
@@ -4304,7 +4344,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
-                    decode_megakernel_policy: HashMap::new(),
+                    runtime_policy: EngineRuntimePolicy::default(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels,
                     target: ExecutionTarget::Cpu,
@@ -4341,7 +4381,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
-                    decode_megakernel_policy: HashMap::new(),
+                    runtime_policy: EngineRuntimePolicy::default(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cpu,
@@ -4406,7 +4446,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
-                    decode_megakernel_policy: HashMap::new(),
+                    runtime_policy: EngineRuntimePolicy::default(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
@@ -4453,7 +4493,7 @@ impl Engine {
                     module: module.clone(),
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
-                    decode_megakernel_policy: HashMap::new(),
+                    runtime_policy: EngineRuntimePolicy::default(),
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
@@ -4516,7 +4556,7 @@ impl Engine {
         // The symbols are already in PTX for every module; listing them
         // here is what makes `dev.get_func("smid_module", ..)` resolve.
         let fusion_index = build_fusion_index(module);
-        let decode_megakernel_policy = load_decode_megakernel_policy(module, &fusion_index)?;
+        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
@@ -4616,7 +4656,7 @@ impl Engine {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
-            decode_megakernel_policy,
+            runtime_policy,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
@@ -4809,7 +4849,7 @@ impl Engine {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index: build_fusion_index(module),
-            decode_megakernel_policy: HashMap::new(),
+            runtime_policy: EngineRuntimePolicy::default(),
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cpu,
@@ -8084,6 +8124,10 @@ mod tests {
             8,
             Some(true)
         ));
+        assert!(candidate_policy_enabled(true, None));
+        assert!(!candidate_policy_enabled(false, None));
+        assert!(!candidate_policy_enabled(true, Some(false)));
+        assert!(candidate_policy_enabled(false, Some(true)));
     }
 
     #[test]

@@ -685,13 +685,25 @@ impl Scheduler {
                                 })
                                 .collect::<Vec<_>>()
                         })
-                    } else {
+                    } else if eng.indexed_greedy_prefill_enabled() {
                         eng.run_chunked_prefill_tokens(
                             &prompts,
                             &base_positions,
                             &mut batch_caches,
                             self.max_prefill_tokens_per_pass,
                         )
+                    } else {
+                        eng.run_chunked_prefill_logits(
+                            &prompts,
+                            &base_positions,
+                            &mut batch_caches,
+                            self.max_prefill_tokens_per_pass,
+                        )
+                        .map(|rows| {
+                            rows.into_iter()
+                                .map(|logits| crate::sampling::greedy_argmax(&logits))
+                                .collect()
+                        })
                     };
                     match batch_result {
                         Ok(next_tokens) => {
@@ -1170,7 +1182,7 @@ fn run_prefill_request(
                     &mut request.rng,
                 ))
             })
-    } else {
+    } else if engine.indexed_greedy_prefill_enabled() {
         engine
             .run_chunked_prefill_tokens(
                 &[prompt_tokens.as_slice()],
@@ -1183,6 +1195,21 @@ fn run_prefill_request(
                     .first()
                     .copied()
                     .context("prefill returned no greedy token")
+            })
+    } else {
+        engine
+            .run_chunked_prefill_logits(
+                &[prompt_tokens.as_slice()],
+                &[0],
+                std::slice::from_mut(cache),
+                max_prefill_tokens_per_pass,
+            )
+            .and_then(|mut logits_rows| {
+                let logits = logits_rows
+                    .pop()
+                    .filter(|logits| !logits.is_empty())
+                    .context("prefill returned empty logits")?;
+                Ok(crate::sampling::greedy_argmax(&logits))
             })
     };
     match prefill_result {

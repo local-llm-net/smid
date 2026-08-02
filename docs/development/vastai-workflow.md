@@ -295,12 +295,15 @@ size, so a slow cell cannot hide a win or disable another valid tier.
 `--policy-output` writes `smid.runtime-policy.v1` with the exact run/source SHA,
 decision, paired median, relative MAD, and reason for every cell. Set
 `SMID_RUNTIME_POLICY` to that file and `SMID_GPU_SKU` to the active campaign SKU
-to enable only cells carrying an explicit `enable`; missing, rejected, or
-unknown cells fail closed to the split baseline. An explicitly set
-`SMID_FUSED_DECODE_MEGAKERNEL=0|1` overrides the artifact for deterministic A/B
-diagnostics. `--enforce` requires all non-batched candidates on every required
-SKU and rejects incomplete/noisy batched evidence while allowing valid
-per-cell keep-baseline decisions.
+to enable only candidates carrying an explicit `enable`: per-topology/batch
+decode megakernels, exact-prefill K=32, packed BF16 GEMV, and indexed greedy
+prefill. Missing, rejected, or unknown evidence fails closed to the established
+candidate-specific baseline. `SMID_FUSED_DECODE_MEGAKERNEL=0|1`,
+`SMID_BF16_GEMM_K_TILE=16|32`, `SMID_PACKED_BF16_GEMV=0|1`, and
+`SMID_INDEXED_GREEDY_PREFILL=0|1` explicitly override the artifact for
+deterministic A/B diagnostics. `--enforce` requires all non-batched candidates
+on every required SKU and rejects incomplete/noisy batched evidence while
+allowing valid per-cell keep-baseline decisions.
 
 ## Pricing and bid strategy
 
