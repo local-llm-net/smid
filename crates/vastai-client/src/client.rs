@@ -4,9 +4,10 @@
 //! search offers, create instance, get instance status, destroy instance.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -15,6 +16,17 @@ pub struct VastAiClient {
     client: Client,
     api_key: String,
     base_url: String,
+}
+
+const READ_REQUEST_ATTEMPTS: u32 = 3;
+const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn retryable_read_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(250 * 2_u64.pow(attempt.saturating_sub(1)))
 }
 
 impl VastAiClient {
@@ -35,6 +47,45 @@ impl VastAiClient {
         Ok(Self::new(key))
     }
 
+    /// Send an idempotent Vast API request with a bounded transient-failure
+    /// retry policy. Mutation endpoints deliberately do not use this helper:
+    /// a timed-out create may already have allocated a billable contract, so
+    /// replaying it could leak a second instance.
+    async fn send_read(&self, request: RequestBuilder, operation: &str) -> Result<Response> {
+        for attempt in 1..=READ_REQUEST_ATTEMPTS {
+            let cloned = request
+                .try_clone()
+                .with_context(|| format!("vast.ai {operation} request is not retryable"))?
+                .timeout(READ_REQUEST_TIMEOUT);
+            match cloned.send().await {
+                Ok(response)
+                    if retryable_read_status(response.status())
+                        && attempt < READ_REQUEST_ATTEMPTS =>
+                {
+                    tracing::warn!(
+                        "vast.ai {operation} attempt {attempt}/{READ_REQUEST_ATTEMPTS} returned {}; retrying",
+                        response.status()
+                    );
+                }
+                Ok(response) => return Ok(response),
+                Err(error)
+                    if (error.is_connect() || error.is_timeout())
+                        && attempt < READ_REQUEST_ATTEMPTS =>
+                {
+                    tracing::warn!(
+                        "vast.ai {operation} attempt {attempt}/{READ_REQUEST_ATTEMPTS} failed transiently: {error}; retrying"
+                    );
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("vast.ai {operation} request failed"));
+                }
+            }
+            tokio::time::sleep(retry_delay(attempt)).await;
+        }
+        unreachable!("bounded Vast read loop always returns on its final attempt")
+    }
+
     // ----------------------------------------------------------------
     // Search offers
     // ----------------------------------------------------------------
@@ -47,14 +98,12 @@ impl VastAiClient {
     pub async fn search_offers(&self, query: &SearchQuery) -> Result<SearchResponse> {
         let url = format!("{}/bundles/", self.base_url);
         let body = query.to_search_body();
-        let resp = self
+        let request = self
             .client
             .post(&url)
             .query(&[("api_key", &self.api_key)])
-            .json(&body)
-            .send()
-            .await
-            .context("vast.ai search_offers request failed")?;
+            .json(&body);
+        let resp = self.send_read(request, "search_offers").await?;
 
         let status = resp.status();
         let body = resp.text().await.context("failed to read response body")?;
@@ -120,13 +169,11 @@ impl VastAiClient {
     /// caller (e.g. the provider's poll loop) should retry on `None`.
     pub async fn get_instance(&self, instance_id: i64) -> Result<Option<Instance>> {
         let url = format!("{}/instances/{}/", self.base_url, instance_id);
-        let resp = self
+        let request = self
             .client
             .get(&url)
-            .query(&[("api_key", self.api_key.as_str()), ("owner", "me")])
-            .send()
-            .await
-            .context("vast.ai get_instance request failed")?;
+            .query(&[("api_key", self.api_key.as_str()), ("owner", "me")]);
+        let resp = self.send_read(request, "get_instance").await?;
 
         let status = resp.status();
         let body = resp.text().await.context("failed to read response body")?;
@@ -215,13 +262,8 @@ impl VastAiClient {
     /// detect a prior paid instance before another one can be provisioned.
     pub async fn list_instances(&self) -> Result<Vec<AccountInstance>> {
         let url = format!("{}/instances", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .context("vast.ai list_instances request failed")?;
+        let request = self.client.get(&url).bearer_auth(&self.api_key);
+        let resp = self.send_read(request, "list_instances").await?;
 
         let status = resp.status();
         let body = resp
@@ -244,13 +286,8 @@ impl VastAiClient {
     /// use this before searching for a compatible compute offer.
     pub async fn list_volumes(&self) -> Result<Vec<Volume>> {
         let url = format!("{}/volumes/", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .context("vast.ai list_volumes request failed")?;
+        let request = self.client.get(&url).bearer_auth(&self.api_key);
+        let resp = self.send_read(request, "list_volumes").await?;
 
         let status = resp.status();
         let body = resp
@@ -729,6 +766,23 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_retries_only_rate_limits_and_server_failures() {
+        assert!(retryable_read_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_read_status(StatusCode::BAD_GATEWAY));
+        assert!(retryable_read_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!retryable_read_status(StatusCode::BAD_REQUEST));
+        assert!(!retryable_read_status(StatusCode::UNAUTHORIZED));
+        assert!(!retryable_read_status(StatusCode::NOT_FOUND));
+    }
+
+    #[test]
+    fn read_retry_backoff_is_short_and_exponential() {
+        assert_eq!(retry_delay(1), Duration::from_millis(250));
+        assert_eq!(retry_delay(2), Duration::from_millis(500));
+        assert_eq!(retry_delay(3), Duration::from_millis(1_000));
+    }
 
     #[test]
     fn search_body_uses_nested_dsl() {
