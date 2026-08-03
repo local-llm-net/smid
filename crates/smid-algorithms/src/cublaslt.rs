@@ -1,4 +1,4 @@
-//! cuBLASLt profiling wrapper algorithm for NVIDIA tensor-core GPUs.
+//! cuBLASLt planning algorithm for NVIDIA tensor-core GPUs.
 //!
 //! cuBLASLt autotunes matmul configurations (tiling, swizzling, split-K)
 //! at runtime and caches the best kernel. This algorithm provides
@@ -11,7 +11,7 @@ use crate::algorithm::{Algorithm, Applicability, Context, OpKind, Target};
 use crate::cost_model::CostEstimate;
 use crate::error_model::ErrorEstimate;
 
-/// cuBLASLt-based dense matmul with autotuning.
+/// cuBLASLt-based dense matmul candidate with autotuning estimates.
 ///
 /// Applicable on SM 80+ (A100+) for FP16/BF16/TF32, and SM 89+ (H100/L40S)
 /// for FP8. cuBLASLt probes the problem space at first encounter and caches
@@ -33,6 +33,12 @@ impl Algorithm for CuBlasLtMatMul {
             return Applicability {
                 can_apply: false,
                 reason: Some("cuBLASLt requires an NVIDIA GPU".into()),
+            };
+        }
+        if !ctx.has_cublaslt {
+            return Applicability {
+                can_apply: false,
+                reason: Some("cuBLASLt has no executable lowering in this artifact".into()),
             };
         }
         if !ctx.has_tensor_cores {
@@ -206,6 +212,25 @@ mod tests {
         let app = algo.applicability(&op, &ctx);
         assert!(!app.can_apply);
         assert!(app.reason.unwrap().contains("NVIDIA GPU"));
+    }
+
+    #[test]
+    fn cublaslt_rejects_planning_only_targets_without_a_lowering() {
+        let algo = CuBlasLtMatMul;
+        let op = Op::MatMul(MatMul {
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F16,
+            b_is_weight: false,
+            weight_name: None,
+        });
+        let ctx = Context::cuda(90, false);
+        let app = algo.applicability(&op, &ctx);
+        assert!(!app.can_apply);
+        assert!(app.reason.unwrap().contains("no executable lowering"));
     }
 
     #[test]

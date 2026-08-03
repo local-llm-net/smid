@@ -98,6 +98,13 @@ Adding a new target SKU is a `Target` config addition, not a rewrite. New archit
 
 ## What the user sees
 
+The target capability context is derived from the requested CUDA SM. Algorithm
+selection is an executable contract: a planning-only candidate cannot be
+reported as selected unless the artifact format, emitter, and runtime all carry
+its lowering. In the default exact path, weight-structure scans are skipped
+because they cannot change code generation; they run only while explicitly
+evaluating experimental approximation candidates.
+
 ```
 $ smid compile \
     --selection ./selection/3a4f...c2-h100.selection \

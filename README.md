@@ -97,7 +97,10 @@ processes, reuses only publication-valid archives, collects cell failures, and
 prints the exact campaign artifact map.
 
 Unvalidated approximate algorithms are disabled by default. Enabling them
-requires the explicit `smid compile --experimental-approx` flag.
+requires the explicit `smid compile --experimental-approx` flag. Compilation
+also requires every selected algorithm to have an executable lowering;
+planning-only candidates such as the current cuBLASLt model are never silently
+reported as active while a different kernel is emitted.
 
 ## Architecture
 

@@ -5,7 +5,7 @@
 //! detector re-runs the calibration set and compares outputs against
 //! the fingerprint. Divergence above the threshold raises an alert.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use half::f16;
@@ -25,7 +25,7 @@ pub struct QualityFingerprint {
     pub calibration_set_hash: String,
     /// Per-sample expected output hashes.
     /// Key: sample_id, Value: blake3 hex hash of the output text.
-    pub expected_output_hashes: HashMap<String, String>,
+    pub expected_output_hashes: BTreeMap<String, String>,
     /// Maximum allowed divergence (0.0 = exact match, 1.0 = any).
     /// Divergence is computed as 1.0 - token overlap ratio.
     pub divergence_threshold: f64,
@@ -38,7 +38,7 @@ impl QualityFingerprint {
     pub fn new(calibration_set_hash: impl Into<String>, divergence_threshold: f64) -> Self {
         Self {
             calibration_set_hash: calibration_set_hash.into(),
-            expected_output_hashes: HashMap::new(),
+            expected_output_hashes: BTreeMap::new(),
             divergence_threshold,
             version: 1,
         }
@@ -321,6 +321,19 @@ mod tests {
         let json = fp.to_json().unwrap();
         let fp2 = QualityFingerprint::from_json(&json).unwrap();
         assert_eq!(fp, fp2);
+    }
+
+    #[test]
+    fn quality_fingerprint_json_is_independent_of_insertion_order() {
+        let mut forward = QualityFingerprint::new("abc123", 0.05);
+        forward.add_expected("a", "first");
+        forward.add_expected("z", "last");
+
+        let mut reverse = QualityFingerprint::new("abc123", 0.05);
+        reverse.add_expected("z", "last");
+        reverse.add_expected("a", "first");
+
+        assert_eq!(forward.to_json().unwrap(), reverse.to_json().unwrap());
     }
 
     #[test]

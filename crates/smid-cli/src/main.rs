@@ -5549,6 +5549,38 @@ async fn cmd_compile_matrix(
     Ok(())
 }
 
+fn executable_selection_histogram(
+    selection: &smid_selection::result::SelectionResult,
+) -> Result<std::collections::BTreeMap<String, usize>> {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut unsupported = std::collections::BTreeMap::<String, Vec<u32>>::new();
+    for choice in &selection.choices {
+        let name = choice.algorithm.name().to_owned();
+        *counts.entry(name.clone()).or_default() += 1;
+        // The current CUDA emitter/runtime implements the exact IR operations
+        // with custom kernels and fusion groups. Planning-only cuBLASLt and
+        // approximation candidates must not be advertised as compiled until
+        // they have a selection-aware lowering.
+        if !name.starts_with("exact-") {
+            unsupported.entry(name).or_default().push(choice.node_id.0);
+        }
+    }
+    anyhow::ensure!(
+        unsupported.is_empty(),
+        "algorithm selection chose backend(s) without executable lowering: {}",
+        unsupported
+            .iter()
+            .map(|(name, nodes)| format!("{name} at nodes {nodes:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(counts)
+}
+
+fn should_analyze_weight_structure(rows: usize, cols: usize, experimental_approx: bool) -> bool {
+    experimental_approx && rows.saturating_mul(cols) < 1_000_000
+}
+
 async fn cmd_compile(
     checkpoint: PathBuf,
     target: String,
@@ -5597,15 +5629,14 @@ async fn cmd_compile(
             let rows = m.k as usize;
             let cols = m.n as usize;
 
-            // Phase 2/3 weight-structure analysis (sparsity, low-rank,
-            // outliers). For Phase 1 we never use the result for
-            // selection — the exact algorithm wins regardless — so
-            // skip the whole load+analyze pass for non-trivially-sized
-            // matrices. On SmolLM2-1.7B this saves ~15 minutes of
-            // safetensors decoding (each weight is bf16 → f32 = 8 MB
-            // up to ~100 MB) per compile. Small matrices are cheap
-            // enough to keep analyzing for the Phase 2 fingerprint.
-            let analysis = if rows.saturating_mul(cols) >= 1_000_000 {
+            // Weight-structure analysis only influences experimental
+            // approximate selection. In the deployable exact-only path it was
+            // pure work: SmolLM2 spent ~30 seconds decoding and scanning 210
+            // small matrices, then emitted the same kernels. Skip every scan
+            // unless the operator explicitly asks to evaluate approximate
+            // candidates; even then retain the existing one-million-element
+            // bound to avoid multi-minute checkpoint expansion.
+            let analysis = if !should_analyze_weight_structure(rows, cols, experimental_approx) {
                 smid_analysis::weight_structure::WeightAnalysis::default()
             } else if let Some(name) = m.weight_name.as_ref() {
                 tracing::info!("analyzing weight: {} ({}x{})", name, rows, cols);
@@ -5643,10 +5674,14 @@ async fn cmd_compile(
         id: cuda_target.name.clone(),
         hbm_bandwidth_gb_s: cuda_target.hbm_bandwidth_gb_s,
     };
-    let sel_ctx = smid_algorithms::algorithm::Context {
-        allow_unvalidated_approx: experimental_approx,
-        ..Default::default()
-    };
+    // Selection must describe executable output, not merely a backend that is
+    // present in the dependency graph. cuBLASLt remains planning-only until a
+    // selection-aware mixed BF16/F32 runtime lowering exists, so it is not an
+    // applicable candidate here. Capabilities otherwise come from the exact
+    // requested SM instead of the historical all-targets-look-like-H100
+    // default.
+    let mut sel_ctx = smid_algorithms::algorithm::Context::cuda(cuda_target.sm, false);
+    sel_ctx.allow_unvalidated_approx = experimental_approx;
     if experimental_approx {
         tracing::warn!(
             "--experimental-approx enabled: unvalidated approximation algorithms may be selected"
@@ -5659,19 +5694,24 @@ async fn cmd_compile(
         &target_desc,
         &sel_ctx,
     )?;
+    let selection_histogram = executable_selection_histogram(&selection)?;
     tracing::info!(
-        "selection complete: {} choices, total cost: {:.2}",
+        "selection complete: {} choices, total cost: {:.2}, executable algorithms: {:?}",
         selection.choices.len(),
-        selection.total_cost()
+        selection.total_cost(),
+        selection_histogram,
     );
 
-    // 5. Tile-shape autotuning (Phase 1: lookup table).
+    // 5. Tile-shape candidate lookup (planning telemetry only). These entries
+    // are not applied until a selection-aware cuBLASLt lowering is wired.
     let tile_db = smid_codegen_cuda::autotune::default_tile_database();
     let arch = cuda_target.arch();
     let mut tiled_nodes = 0u32;
+    let mut matmul_nodes = 0u32;
     for node in &module.nodes {
         use smid_ir::ops::Op;
         if let Op::MatMul(m) = &node.op {
+            matmul_nodes += 1;
             let key = smid_codegen_cuda::autotune::MatmulKey::with_sku(
                 m.m,
                 m.n,
@@ -5699,7 +5739,7 @@ async fn cmd_compile(
     tracing::info!(
         "tile-shape lookup: {} / {} matmul nodes matched",
         tiled_nodes,
-        weight_map.len() as u32
+        matmul_nodes
     );
 
     // 5. Emit GPU kernels (with constant-folded weights).
@@ -7348,7 +7388,11 @@ async fn cmd_lora() -> Result<()> {
 
 #[cfg(test)]
 mod compile_weight_tests {
-    use super::{packed_weight_plan, validate_packed_weight_metadata};
+    use super::{
+        executable_selection_histogram, packed_weight_plan, should_analyze_weight_structure,
+        validate_packed_weight_metadata,
+    };
+    use smid_algorithms::{algorithm::OpKind, CuBlasLtMatMul, ExactMatMul};
     use smid_ir::{
         ir::{IrModule, Node, NodeId},
         ops::{DType, Gather, MatMul, Op},
@@ -7443,6 +7487,44 @@ mod compile_weight_tests {
             .to_string();
         assert!(error.contains("required checkpoint tensor 'required.weight' is missing"));
         assert!(error.contains("refusing to emit a synthetic model"));
+    }
+
+    #[test]
+    fn selection_contract_accepts_exact_and_rejects_planning_only_backends() {
+        let exact = smid_selection::result::SelectionResult {
+            choices: vec![smid_selection::result::AlgorithmChoice {
+                node_id: NodeId(7),
+                op_kind: OpKind::MatMul,
+                algorithm: std::sync::Arc::new(ExactMatMul),
+                estimated_cost: 1.0,
+            }],
+        };
+        assert_eq!(
+            executable_selection_histogram(&exact)
+                .unwrap()
+                .get("exact-matmul"),
+            Some(&1)
+        );
+
+        let planning_only = smid_selection::result::SelectionResult {
+            choices: vec![smid_selection::result::AlgorithmChoice {
+                node_id: NodeId(11),
+                op_kind: OpKind::MatMul,
+                algorithm: std::sync::Arc::new(CuBlasLtMatMul),
+                estimated_cost: 0.5,
+            }],
+        };
+        let error = executable_selection_histogram(&planning_only)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cublaslt-matmul at nodes [11]"), "{error}");
+    }
+
+    #[test]
+    fn exact_compilation_skips_structure_scans_that_cannot_change_codegen() {
+        assert!(!should_analyze_weight_structure(576, 1_536, false));
+        assert!(should_analyze_weight_structure(576, 1_536, true));
+        assert!(!should_analyze_weight_structure(4_096, 4_096, true));
     }
 }
 

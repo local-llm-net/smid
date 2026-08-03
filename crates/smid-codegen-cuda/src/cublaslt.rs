@@ -1,10 +1,12 @@
 //! cuBLASLt integration for fast GEMM at runtime.
 //!
-//! Phase 1: compile-time algorithm selection.
-//! The runtime (`smid-runtime`) uses `cudarc` to actually call cuBLASLt.
-//! This module bridges the Smid IR `MatMul` op to the compile-time
-//! decision of whether to emit a naive CUDA kernel or delegate to
-//! cuBLASLt at runtime.
+//! Planning helpers for a future selection-aware cuBLASLt lowering.
+//!
+//! The production runtime currently executes Smid's emitted CUDA kernels; it
+//! does not consume [`MatmulBackend::CublasLt`]. Callers must therefore expose
+//! cuBLASLt as an applicable algorithm only after they also provide that
+//! executable lowering. Keeping the shape/target policy here makes that future
+//! integration testable without pretending the planning decision is active.
 
 use smid_ir::ops::{DType, MatMul};
 
@@ -17,8 +19,7 @@ pub enum MatmulBackend {
     NaiveKernel,
     /// Use cuBLASLt at runtime with the given tile configuration.
     ///
-    /// The `.smid` binary carries a `KernelEntry` of kind
-    /// `Backend::CublasLt` instead of raw cubin bytes.
+    /// Reserved for a future `.smid` backend entry and runtime dispatch.
     CublasLt(TileConfig),
 }
 

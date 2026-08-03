@@ -151,6 +151,9 @@ accepts the same `MODEL_ID=CHECKPOINT` shape, assigns deterministic output
 directories, and runs one to four isolated compiler workers. It reuses only
 archives that pass the publication checks and emits the model-key map directly,
 so a large successful cell is not rebuilt merely because another family fails.
+Embedded quality-fingerprint maps serialize in sorted key order, making
+byte-for-byte rebuilds deterministic and allowing content addressing to dedupe
+them reliably.
 
 ## Concurrency and atomicity
 

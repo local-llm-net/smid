@@ -68,52 +68,37 @@ pub struct Context {
 }
 
 impl Context {
-    /// Context for an H100 SXM target with full CUDA capabilities.
-    pub fn h100() -> Self {
+    /// Context for a CUDA target and the backends that the compiler can
+    /// actually lower into the deployable artifact.
+    pub fn cuda(sm_arch: u32, has_cublaslt: bool) -> Self {
         Self {
-            sm_arch: Some(90),
-            has_tensor_cores: true,
-            has_fp8_tensor_cores: true,
-            has_cublaslt: true,
+            sm_arch: Some(sm_arch),
+            has_tensor_cores: sm_arch >= 80,
+            has_fp8_tensor_cores: sm_arch >= 89,
+            has_cublaslt,
             is_cpu: false,
             allow_unvalidated_approx: false,
         }
+    }
+
+    /// Context for an H100 SXM target with full CUDA capabilities.
+    pub fn h100() -> Self {
+        Self::cuda(90, true)
     }
 
     /// Context for an H200 SXM target.
     pub fn h200() -> Self {
-        Self {
-            sm_arch: Some(90),
-            has_tensor_cores: true,
-            has_fp8_tensor_cores: true,
-            has_cublaslt: true,
-            is_cpu: false,
-            allow_unvalidated_approx: false,
-        }
+        Self::cuda(90, true)
     }
 
     /// Context for an A100 SXM target (no FP8 tensor cores).
     pub fn a100() -> Self {
-        Self {
-            sm_arch: Some(80),
-            has_tensor_cores: true,
-            has_fp8_tensor_cores: false,
-            has_cublaslt: true,
-            is_cpu: false,
-            allow_unvalidated_approx: false,
-        }
+        Self::cuda(80, true)
     }
 
     /// Context for an L40S target.
     pub fn l40s() -> Self {
-        Self {
-            sm_arch: Some(89),
-            has_tensor_cores: true,
-            has_fp8_tensor_cores: true,
-            has_cublaslt: true,
-            is_cpu: false,
-            allow_unvalidated_approx: false,
-        }
+        Self::cuda(89, true)
     }
 
     /// Context for a CPU target (no GPU capabilities).
