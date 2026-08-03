@@ -1,0 +1,21 @@
+name: startup-canary-l4
+# One-cell paid canary for the exact CUDA image and compact orchestrate
+# onstart envelope used by GPU confidence campaigns. It intentionally stops
+# after the cheapest component smoke: this proves provider startup, immutable
+# binary download, artifact upload, and terminal-state reporting before a
+# larger H100/L4 batch is allowed to spend.
+
+models:    ["n/a"]
+gpus:      ["l4-24gb"]
+workloads: ["component-tests-smoke"]
+layers:    ["L0"]
+max_cost_per_job_usd:     0.10
+max_cost_per_session_usd: 0.15
+idle_timeout_s: 180
+max_wall_s:     600
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+smid_binary_key: "artifacts/smid-binary/cc/ccf012b1808010c9a3607edf12451505ccf36005338c0fef93aa879851ace089"
+smid_git_sha: "408fa62a60c8b813fd54ac40e9bbd3958d9d7c47"
