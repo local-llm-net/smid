@@ -11,13 +11,43 @@
 //! only invokes `terminate_instance` after a *successful* provision.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use chrono::Utc;
+use flate2::{write::GzEncoder, Compression};
 use smid_orchestrate::{Provider, ProvisionRequest, ProvisionedInstance, TestLayer};
 use vastai_client::{BundleOffer, CreateParams, SearchQuery, VastAiClient, Volume, VolumeMount};
+
+/// Vast's create-instance API limits inline onstart commands to 16 KiB.
+pub(crate) const VAST_ONSTART_MAX_BYTES: usize = 16 * 1024;
+
+/// Gzip+base64 every script using Vast's documented long-onstart workaround.
+/// Keeping even today's ~12 KiB campaign script well below the 16 KiB ceiling
+/// leaves headroom for presigned URLs and future test families. The returned
+/// shell command itself must still fit the provider limit or provisioning
+/// fails locally before any contract is created.
+pub(crate) fn compact_onstart_script(script: &str) -> Result<String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(script.as_bytes())
+        .context("compress Vast onstart script")?;
+    let compressed = encoder.finish().context("finish Vast onstart gzip")?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(compressed);
+    let payload = format!(
+        "printf '%s' '{encoded}' | base64 -d | gzip -d > /tmp/smid-onstart.sh && chmod 700 /tmp/smid-onstart.sh && /bin/bash /tmp/smid-onstart.sh"
+    );
+    anyhow::ensure!(
+        payload.len() <= VAST_ONSTART_MAX_BYTES,
+        "compressed Vast onstart payload is {} bytes, above the {}-byte provider limit",
+        payload.len(),
+        VAST_ONSTART_MAX_BYTES
+    );
+    Ok(payload)
+}
 
 /// Per-job coordination between the provider and the runner: the
 /// caller (cmd_orchestrate / smoke driver) populates a `JobContext`
@@ -111,14 +141,14 @@ impl RunCoordinator {
 /// the caller); the factory itself is free of per-job state.
 pub trait OnstartFactory: Send + Sync + 'static {
     /// Build the onstart bash content for one job.
-    fn build(&self, ctx: &JobContext) -> String;
+    fn build(&self, ctx: &JobContext) -> Result<String>;
 }
 
 impl<F> OnstartFactory for F
 where
-    F: Fn(&JobContext) -> String + Send + Sync + 'static,
+    F: Fn(&JobContext) -> Result<String> + Send + Sync + 'static,
 {
-    fn build(&self, ctx: &JobContext) -> String {
+    fn build(&self, ctx: &JobContext) -> Result<String> {
         (self)(ctx)
     }
 }
@@ -190,18 +220,21 @@ impl VastAiProvider {
                     volume_id,
                 });
             }
-            if matches!(current.cur_state.as_str(), "offline" | "exited") {
+            if matches!(current.state(), "offline" | "exited" | "unknown") {
                 bail!(
-                    "vast.ai instance {} entered terminal state {}",
+                    "vast.ai instance {} entered terminal state {} ({})",
                     instance_id,
-                    current.cur_state
+                    current.state(),
+                    current.status_msg
                 );
             }
             if Instant::now() >= inner_deadline {
                 bail!(
-                    "vast.ai instance {} did not become running within 5 min (state={})",
+                    "vast.ai instance {} did not become running within 5 min (state={}, cur_state={}, status_msg={})",
                     instance_id,
-                    current.cur_state
+                    current.state(),
+                    current.cur_state,
+                    current.status_msg
                 );
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -446,7 +479,13 @@ impl Provider for VastAiProvider {
         let ctx = self.coordinator.current().context(
             "vastai provider: RunCoordinator empty — caller must begin() before run_job",
         )?;
-        let onstart = self.onstart_factory.build(&ctx);
+        let onstart = self.onstart_factory.build(&ctx)?;
+        anyhow::ensure!(
+            onstart.len() <= VAST_ONSTART_MAX_BYTES,
+            "Vast onstart payload is {} bytes, above the {}-byte provider limit",
+            onstart.len(),
+            VAST_ONSTART_MAX_BYTES
+        );
 
         let params = CreateParams {
             image: request.image.clone(),
@@ -521,12 +560,12 @@ impl Provider for VastAiProvider {
                 Ok(Some(inst)) => {
                     tracing::debug!(
                         "vastai provider: post-destroy state for {id} attempt={attempt}: {}",
-                        inst.cur_state
+                        inst.state()
                     );
-                    if matches!(inst.cur_state.as_str(), "stopped" | "exited" | "offline") {
+                    if matches!(inst.state(), "stopped" | "exited" | "offline" | "unknown") {
                         tracing::warn!(
                             "vastai provider: instance {id} still {} after destroy; re-issuing DELETE",
-                            inst.cur_state
+                            inst.state()
                         );
                         // Best-effort second destroy; do not error if it fails.
                         if let Err(e) = self.client.destroy_instance(id).await {
@@ -550,16 +589,19 @@ impl Provider for VastAiProvider {
             .parse()
             .context("vastai provider: instance id must parse as i64")?;
         let inst = self.client.get_instance(id).await?;
-        Ok(matches!(
-            inst.map(|i| i.cur_state).as_deref(),
-            Some("offline" | "exited")
-        ))
+        Ok(inst.is_some_and(|instance| {
+            matches!(
+                instance.state(),
+                "offline" | "exited" | "stopped" | "unknown"
+            )
+        }))
     }
 }
 
 #[cfg(test)]
 mod sku_tests {
     use super::*;
+    use std::io::Read;
 
     fn offer(id: i64, dph_total: f64) -> BundleOffer {
         BundleOffer {
@@ -649,6 +691,27 @@ mod sku_tests {
         assert_eq!(selected.id, 20);
         assert_eq!(selected.dph_total, 0.15);
         assert!(select_unexcluded_offer(&offers, &HashSet::from([10, 20, 30])).is_none());
+    }
+
+    #[test]
+    fn oversized_onstart_round_trips_through_the_documented_compact_wrapper() {
+        let raw = "#!/bin/bash\necho campaign-start\n".repeat(2_000);
+        assert!(raw.len() > VAST_ONSTART_MAX_BYTES);
+        let payload = compact_onstart_script(&raw).unwrap();
+        assert!(payload.len() <= VAST_ONSTART_MAX_BYTES);
+
+        let encoded = payload
+            .strip_prefix("printf '%s' '")
+            .and_then(|value| value.split_once("' | base64 -d | gzip -d"))
+            .map(|(encoded, _)| encoded)
+            .expect("compact wrapper carries a single-quoted base64 payload");
+        let compressed = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut decoded = String::new();
+        decoder.read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, raw);
     }
 
     #[test]

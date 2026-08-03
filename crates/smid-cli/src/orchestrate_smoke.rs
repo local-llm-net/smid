@@ -96,15 +96,16 @@ pub async fn run_smoke(
         let s3_endpoint = inputs.s3_endpoint.clone();
         let s3_bucket = inputs.s3_bucket.clone();
         let s3_region = inputs.s3_region.clone();
-        Arc::new(move |ctx: &JobContext| -> String {
-            smoke_onstart_script(
+        Arc::new(move |ctx: &JobContext| -> Result<String> {
+            let raw = smoke_onstart_script(
                 &b2_key_id,
                 &b2_application_key,
                 &s3_endpoint,
                 &s3_bucket,
                 &s3_region,
                 &ctx.ok_key,
-            )
+            );
+            super::vastai_provider::compact_onstart_script(&raw)
         })
     };
 

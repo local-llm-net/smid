@@ -2731,8 +2731,8 @@ async fn cmd_orchestrate(
         let runtime_env = runtime_env_with_git_sha(&execution_runtime_env, &smid_git_sha);
         let requested_tags = requested_tags.clone();
         let persistent = campaign.volume_id.is_some();
-        std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> String {
-            orchestrate_onstart_script(
+        std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> Result<String> {
+            let raw = orchestrate_onstart_script(
                 OnstartStorage {
                     b2_key_id: &b2_key_id,
                     b2_application_key: &b2_application_key,
@@ -2745,7 +2745,8 @@ async fn cmd_orchestrate(
                 &runtime_env,
                 &requested_tags,
                 ctx,
-            )
+            );
+            vastai_provider::compact_onstart_script(&raw)
         })
     };
 
@@ -7629,7 +7630,7 @@ mod onstart_tests {
         l2_module_cases, orchestrate_onstart_script, preflight_campaign_artifacts,
         projected_job_cost, runtime_env_with_git_sha, OnstartStorage,
     };
-    use crate::vastai_provider::JobContext;
+    use crate::vastai_provider::{self, JobContext};
     use smid_orchestrate::TestLayer;
     use smid_storage::paths::{artifact_key, ArtifactKind};
     use smid_storage::{backend::InMemoryObjectStore, ObjectStore};
@@ -8305,6 +8306,15 @@ mod onstart_tests {
         assert!(s.contains("component-tests confidence"));
         assert!(s.contains("--upload"));
         assert!(s.contains("/tmp/smid-confidence.json"));
+    }
+
+    #[test]
+    fn confidence_onstart_is_compacted_below_vast_inline_limit() {
+        let raw = script(TestLayer::L2, "component-tests-confidence", "h100-sxm-80gb");
+        let payload = vastai_provider::compact_onstart_script(&raw).unwrap();
+        assert!(payload.len() <= vastai_provider::VAST_ONSTART_MAX_BYTES);
+        assert!(payload.len() < raw.len());
+        assert!(payload.contains("base64 -d | gzip -d"));
     }
 
     #[test]

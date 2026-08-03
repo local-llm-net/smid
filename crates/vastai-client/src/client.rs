@@ -161,6 +161,11 @@ impl VastAiClient {
         Ok(Some(Instance {
             id,
             cur_state: inner["cur_state"].as_str().unwrap_or_default().to_string(),
+            actual_status: inner["actual_status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            status_msg: inner["status_msg"].as_str().unwrap_or_default().to_string(),
             gpu_name: inner["gpu_name"].as_str().unwrap_or_default().to_string(),
             ssh_host: inner["ssh_host"].as_str().unwrap_or_default().to_string(),
             ssh_port: inner["ssh_port"].as_u64().unwrap_or(0) as u16,
@@ -654,6 +659,12 @@ pub struct Instance {
     /// Current status: "running", "loading", "stopped", "offline", "exited".
     #[serde(default)]
     pub cur_state: String,
+    /// Provider's higher-level lifecycle status, when present.
+    #[serde(default)]
+    pub actual_status: String,
+    /// Provider diagnostic attached to the current lifecycle state.
+    #[serde(default)]
+    pub status_msg: String,
     /// The GPU name this instance is running on.
     #[serde(default)]
     pub gpu_name: String,
@@ -689,9 +700,18 @@ pub struct PortMapping {
 }
 
 impl Instance {
+    /// Best available provider lifecycle state.
+    pub fn state(&self) -> &str {
+        if self.actual_status.is_empty() {
+            &self.cur_state
+        } else {
+            &self.actual_status
+        }
+    }
+
     /// Whether the instance is ready to accept work (status is "running").
     pub fn is_running(&self) -> bool {
-        self.cur_state == "running"
+        self.state() == "running"
     }
 
     /// Get the HTTP URL for a mapped container port.
@@ -890,6 +910,8 @@ mod tests {
         let inst = Instance {
             id: 42,
             cur_state: "running".into(),
+            actual_status: String::new(),
+            status_msg: String::new(),
             gpu_name: String::new(),
             ssh_host: String::new(),
             ssh_port: 0,
@@ -915,6 +937,8 @@ mod tests {
         let inst = Instance {
             id: 42,
             cur_state: "running".into(),
+            actual_status: "running".into(),
+            status_msg: String::new(),
             gpu_name: "H100".into(),
             ssh_host: "h100-host.vast.ai".into(),
             ssh_port: 22000,
