@@ -524,6 +524,7 @@ mod failure_summary_tests {
             kernel_diff_key: Some("runs/r-test/kernel-diff.json".into()),
             compile_log_key: None,
             reproducer_key: Some("runs/r-test/reproducer.json".into()),
+            reproducer_keys: vec!["runs/r-test/reproducers/000.json".into()],
             cu_source_key: None,
             ptx_key: None,
             smid_git_sha: "abc".into(),

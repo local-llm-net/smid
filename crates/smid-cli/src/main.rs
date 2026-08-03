@@ -4266,11 +4266,12 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Fused MatMul→SiLU at a prefill-ish row count (grid_y > 1).
         KernelCase::fused_matmul_silu(8, 32, 16, 21),
         // Production precision path: f32 activation tiles + bf16 weights,
-        // WMMA accumulation, and SiLU applied inside the fused kernel.
-        KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 22),
+        // WMMA accumulation, and SiLU applied inside the fused kernel. M=2
+        // stays outside the deliberate single-row GEMV dispatch tier.
+        KernelCase::fused_matmul_silu_bf16ab(2, 320, 320, 22),
         // Qwen-family attention projection: WMMA matmul plus learned column
         // bias in the masked output store, with both named resources loaded.
-        KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 26),
+        KernelCase::fused_matmul_bias_bf16ab(2, 320, 320, 26),
         // Exact production path: F32 activations with BF16 weights. Cover
         // both the fused decode GEMV (M=1) and tiled prefill (M=16) symbols.
         KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 28),
@@ -4337,8 +4338,14 @@ async fn cmd_component_tests_kernels(
     // carries a quick-look diagnosis even when the upload step is off.
     for m in &report.diff_report.mismatches {
         println!(
-            "  fail kernel={} tag={} shape={:?} max_abs={:.3e} max_rel={:.3e}",
-            m.kernel_name, m.tag, m.shape, m.max_abs_error, m.max_rel_error,
+            "  fail case={} kernel={} tag={} shape={:?} max_abs={:.3e} max_rel={:.3e} error={}",
+            m.case_name,
+            m.kernel_name,
+            m.tag,
+            m.shape,
+            m.max_abs_error,
+            m.max_rel_error,
+            m.error.as_deref().unwrap_or("none"),
         );
     }
 
@@ -4354,12 +4361,12 @@ async fn cmd_component_tests_kernels(
             .collect();
         let kd_key = store.put_kernel_diff(&report.diff_report).await?;
         let mut repro_key: Option<String> = None;
-        for r in &report.reproducers {
-            // The first reproducer wins the canonical reproducer.json
-            // key; additional ones can be reconstructed from the diff
-            // report. (For multi-failure runs we'd extend the schema.)
-            let k = store.put_reproducer(&run_id, r).await?;
-            repro_key.get_or_insert(k);
+        let mut repro_keys = Vec::with_capacity(report.reproducers.len());
+        for (index, r) in report.reproducers.iter().enumerate() {
+            if index == 0 {
+                repro_key = Some(store.put_reproducer(&run_id, r).await?);
+            }
+            repro_keys.push(store.put_indexed_reproducer(&run_id, index, r).await?);
         }
 
         // Capture the emitted `.cu` + `.ptx` + nvcc log for the *first*
@@ -4394,6 +4401,7 @@ async fn cmd_component_tests_kernels(
             kernel_diff_key: Some(kd_key),
             compile_log_key,
             reproducer_key: repro_key,
+            reproducer_keys: repro_keys,
             cu_source_key: cu_key,
             ptx_key,
             smid_git_sha,
@@ -4555,6 +4563,7 @@ async fn cmd_component_tests_fingerprint(upload_on_failure: bool, run_id: String
             kernel_diff_key: None,
             compile_log_key: None,
             reproducer_key: None,
+            reproducer_keys: vec![],
             cu_source_key: None,
             ptx_key: None,
             smid_git_sha,
@@ -7637,6 +7646,10 @@ mod onstart_tests {
                 .count(),
             3
         );
+        assert!(cases
+            .iter()
+            .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE)
+            .all(|case| case.shape.first().copied().unwrap_or_default() > 1));
         assert_eq!(
             cases
                 .iter()

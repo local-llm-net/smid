@@ -48,6 +48,10 @@ pub struct FailureCapture {
     pub compile_log_key: Option<String>,
     /// Storage key for the reproducer, if any.
     pub reproducer_key: Option<String>,
+    /// Storage keys for every per-case reproducer in suite order. The legacy
+    /// singular key remains the canonical first failure for old consumers.
+    #[serde(default)]
+    pub reproducer_keys: Vec<String>,
     /// Storage key for the emitted `.cu` source captured at failure
     /// time. `None` for failures that didn't go through the codegen
     /// path (e.g. an L2 fingerprint mismatch in a non-kernel layer).
@@ -102,6 +106,9 @@ impl FailureCapture {
 /// Per-kernel diff entry: a smid output that didn't match the reference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelMismatch {
+    /// Stable human-readable verifier case name.
+    #[serde(default)]
+    pub case_name: String,
     /// IR node id whose kernel produced the wrong output.
     pub node_id: u32,
     /// Kernel name as emitted (`smid_kernel_{node_id}`).
@@ -118,6 +125,9 @@ pub struct KernelMismatch {
     pub max_abs_error: f64,
     /// Max relative error across the whole output.
     pub max_rel_error: f64,
+    /// Execution or strict-contract error when no output comparison exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One mismatched output element.
@@ -183,6 +193,11 @@ impl Reproducer {
     pub fn key_for(run_id: &str) -> String {
         FailureCapture::reproducer_key_for(run_id)
     }
+
+    /// Storage key for one member of a multi-failure suite.
+    pub fn indexed_key_for(run_id: &str, index: usize) -> String {
+        format!("runs/{run_id}/reproducers/{index:03}.json")
+    }
 }
 
 /// Helper that writes the full capture bundle to object storage.
@@ -247,6 +262,20 @@ impl<S: ObjectStore> FailureStore<S> {
         Ok(key)
     }
 
+    /// Upload one reproducer without overwriting another failure from the
+    /// same verifier run.
+    pub async fn put_indexed_reproducer(
+        &self,
+        run_id: &str,
+        index: usize,
+        repro: &Reproducer,
+    ) -> Result<String> {
+        let key = Reproducer::indexed_key_for(run_id, index);
+        let bytes = serde_json::to_vec_pretty(repro)?;
+        self.store.put(&key, bytes).await?;
+        Ok(key)
+    }
+
     /// Read back a capture index.
     pub async fn get_capture(&self, run_id: &str) -> Result<Option<FailureCapture>> {
         let key = format!("runs/{run_id}/capture.json");
@@ -291,6 +320,7 @@ mod tests {
             kernel_diff_key: Some("runs/r1/kernel-diff.json".into()),
             compile_log_key: Some("runs/r1/compile.log".into()),
             reproducer_key: Some("runs/r1/reproducer.json".into()),
+            reproducer_keys: vec!["runs/r1/reproducers/000.json".into()],
             cu_source_key: None,
             ptx_key: None,
             smid_git_sha: "abc".into(),
@@ -314,6 +344,7 @@ mod tests {
         let report = KernelDiffReport {
             run_id: "r1".into(),
             mismatches: vec![KernelMismatch {
+                case_name: "matmul-16x16x16".into(),
                 node_id: 3,
                 kernel_name: "smid_kernel_3".into(),
                 tag: "kernel:matmul-tensorcore".into(),
@@ -328,12 +359,14 @@ mod tests {
                 }],
                 max_abs_error: 0.1,
                 max_rel_error: 0.0714,
+                error: None,
             }],
         };
         store.put_kernel_diff(&report).await.unwrap();
         let back = store.get_kernel_diff("r1").await.unwrap().unwrap();
         assert_eq!(back.mismatches.len(), 1);
         assert_eq!(back.mismatches[0].node_id, 3);
+        assert_eq!(back.mismatches[0].case_name, "matmul-16x16x16");
     }
 
     #[tokio::test]
@@ -358,6 +391,48 @@ mod tests {
         assert_eq!(back.notes.as_deref(), Some("first row off by 0.1"));
     }
 
+    #[tokio::test]
+    async fn indexed_reproducers_do_not_overwrite_each_other() {
+        let backend = InMemoryObjectStore::new();
+        let store = FailureStore::new(backend.clone());
+        let mut first = Reproducer {
+            op_kind: "Attention".into(),
+            dtypes: ["f32".into(), "f32".into(), "f32".into()],
+            shape: vec![4, 2, 8, 4],
+            weight_hash: None,
+            input_bytes_b64: Some("AAAA".into()),
+            input_object_keys: vec![],
+            input_hash: "first".into(),
+            expected_output_hash: None,
+            smid_output_hash: None,
+            notes: Some("first failure".into()),
+        };
+        let first_key = store.put_indexed_reproducer("r1", 0, &first).await.unwrap();
+        first.op_kind = "MatMul".into();
+        first.input_hash = "second".into();
+        let second_key = store.put_indexed_reproducer("r1", 1, &first).await.unwrap();
+
+        assert_ne!(first_key, second_key);
+        let first: Reproducer = serde_json::from_slice(
+            &backend
+                .get(&first_key)
+                .await
+                .unwrap()
+                .expect("first exists"),
+        )
+        .unwrap();
+        let second: Reproducer = serde_json::from_slice(
+            &backend
+                .get(&second_key)
+                .await
+                .unwrap()
+                .expect("second exists"),
+        )
+        .unwrap();
+        assert_eq!(first.op_kind, "Attention");
+        assert_eq!(second.op_kind, "MatMul");
+    }
+
     #[test]
     fn storage_key_layout() {
         assert_eq!(capture().storage_key(), "runs/r1/capture.json");
@@ -366,6 +441,10 @@ mod tests {
             "runs/r1/logs/stderr.txt"
         );
         assert_eq!(Reproducer::key_for("r1"), "runs/r1/reproducer.json");
+        assert_eq!(
+            Reproducer::indexed_key_for("r1", 7),
+            "runs/r1/reproducers/007.json"
+        );
         assert_eq!(
             FailureCapture::cu_source_key_for("r1"),
             "runs/r1/kernel_emit.cu"

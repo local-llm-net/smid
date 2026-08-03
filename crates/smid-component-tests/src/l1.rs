@@ -3486,6 +3486,7 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                 } else {
                     failed += 1;
                     mismatches.push(KernelMismatch {
+                        case_name: case.name.clone(),
                         node_id: 0,
                         kernel_name: "smid_kernel_0".into(),
                         tag: case.tag.clone(),
@@ -3494,6 +3495,7 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                         samples: compare.mismatched_samples.clone(),
                         max_abs_error: compare.max_abs_error,
                         max_rel_error: compare.max_rel_error,
+                        error: None,
                     });
                     reproducers.push(Reproducer {
                         op_kind: case.op_kind.clone(),
@@ -3522,7 +3524,9 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
             }
             Err(e) => {
                 failed += 1;
+                let error = e.to_string();
                 mismatches.push(KernelMismatch {
+                    case_name: case.name.clone(),
                     node_id: 0,
                     kernel_name: "smid_kernel_0".into(),
                     tag: case.tag.clone(),
@@ -3531,6 +3535,7 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                     samples: vec![],
                     max_abs_error: f64::INFINITY,
                     max_rel_error: f64::INFINITY,
+                    error: Some(error.clone()),
                 });
                 reproducers.push(Reproducer {
                     op_kind: case.op_kind.clone(),
@@ -3542,7 +3547,7 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
                     input_hash: blake3::hash(&all_input_bytes).to_hex().to_string(),
                     expected_output_hash: None,
                     smid_output_hash: None,
-                    notes: Some(format!("{}: engine error: {e}", case.name)),
+                    notes: Some(format!("{}: engine error: {error}", case.name)),
                 });
             }
         }
@@ -3560,13 +3565,9 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
     })
 }
 
-/// Run a single case through the engine, return `(smid_output, reference_output, compare)`.
-fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::CompareResult)> {
-    let _env_lock = L1_ENV_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
-    let is_bf16_weight = matches!(
-        case.op_kind.as_str(),
+fn is_bf16_weight_case(op_kind: &str) -> bool {
+    matches!(
+        op_kind,
         "MatMulBf16W"
             | "FusedMatmulSiluBf16W"
             | "FusedMatmulMulBf16W"
@@ -3574,13 +3575,20 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             | "FusedMatmulBiasBf16W"
             | "FusedQkvBf16W"
             | "FusedQkvBiasBf16W"
-            | "FusedRopeAttention"
             | FUSED_DECODE_QKV_ROPE_ATTENTION
             | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
             | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
             | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
-    );
+    )
+}
+
+/// Run a single case through the engine, return `(smid_output, reference_output, compare)`.
+fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::CompareResult)> {
+    let _env_lock = L1_ENV_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
+    let is_bf16_weight = is_bf16_weight_case(&case.op_kind);
     let is_bf16_tensorcore = matches!(
         case.op_kind.as_str(),
         "MatMulBf16AB" | "FusedMatmulSiluBf16AB" | "FusedMatmulBiasBf16AB"
@@ -4656,6 +4664,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fused_rope_attention_is_not_misclassified_as_bf16_weighted() {
+        assert!(!is_bf16_weight_case("FusedRopeAttention"));
+        assert!(is_bf16_weight_case(FUSED_DECODE_QKV_ROPE_ATTENTION));
+        assert!(is_bf16_weight_case("FusedMatmulSiluBf16W"));
+    }
+
+    #[test]
     fn megakernel_median_handles_odd_even_and_large_samples() {
         assert_eq!(median_u64(&[9, 1, 5]), 5);
         assert_eq!(median_u64(&[10, 4, 8, 2]), 6);
@@ -5025,8 +5040,8 @@ mod tests {
             KernelCase::fused_decode_qkv_llama3_rope_attention(8, 2, 32, 320, 4, 70),
             KernelCase::fused_decode_qkv_qk_norm_rope_attention(16, 8, 128, 1024, 4, 68),
             KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 69),
-            KernelCase::fused_matmul_silu_bf16ab(1, 320, 320, 73),
-            KernelCase::fused_matmul_bias_bf16ab(1, 320, 320, 74),
+            KernelCase::fused_matmul_silu_bf16ab(2, 320, 320, 73),
+            KernelCase::fused_matmul_bias_bf16ab(2, 320, 320, 74),
             KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 75),
             KernelCase::fused_matmul_silu_bf16w(16, 320, 320, 76),
             KernelCase::fused_matmul_bias_bf16w(1, 320, 320, 77),
