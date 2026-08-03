@@ -1,0 +1,38 @@
+name: l3-family-smoke
+# Deployment-level model-family matrix. Each cell downloads the same portable
+# runtime plus the exact model-specific archive, starts the CUDA server, probes
+# health, and exercises the OpenAI-compatible chat endpoint. Keep this campaign
+# separate from L4 so architecture regressions are isolated from baseline
+# installation and benchmark noise.
+models:
+  - "Qwen/Qwen2.5-0.5B-Instruct"
+  - "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+  - "microsoft/Phi-3-mini-4k-instruct"
+gpus:      ["a100-sxm-40gb"]
+workloads: ["serve-probe"]
+layers:    ["L3"]
+
+# Three independently capped cells. The session ceiling remains below the sum
+# of the per-job ceilings so a slow/unstable market cannot consume every cap.
+max_cost_per_job_usd:     0.50
+max_cost_per_session_usd: 1.20
+idle_timeout_s: 600
+max_wall_s:     1500
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+
+smid_binary_key: "artifacts/smid-binary/92/9293956828ee1ea241fb2feb3ef31397025e003b8abad9d1f3d08fbaee17b34c"
+smid_git_sha: "c19f260781a6ec08935f114ff205d84e80bd463c"
+smid_model_keys:
+  "Qwen/Qwen2.5-0.5B-Instruct": "artifacts/model-weights/0e/0eced773a226c7d9c84a62a71436c6b718505b0a54984416aefca6f28b71ea49"
+  "TinyLlama/TinyLlama-1.1B-Chat-v1.0": "artifacts/model-weights/ea/ead38ca60de5abc35da1d9bd59181f3bf00e19846c16fa02dd6705b953a6b1b0"
+  "microsoft/Phi-3-mini-4k-instruct": "artifacts/model-weights/f5/f54bb99d29dd939d0ac5c53b356f23b93627ee3295069223ee6db0e876d38575"
+
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_REQUIRE_MODEL_ASSETS=1"
+  - "SMID_BF16_MATMUL=1"
+  - "SMID_BF16_MATMUL_ACTIVATIONS=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"

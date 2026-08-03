@@ -149,6 +149,23 @@ requires the declared model ID to equal the embedded serving ID, and rejects
 missing tokenizer/chat-template assets. It reports every invalid input in one
 pass so its failures form a complete rebuild/publication queue.
 
+Build the family set itself with the bounded matrix compiler:
+
+```sh
+smid compile-matrix \
+  --model 'Qwen/Qwen2.5-0.5B-Instruct=checkpoints/qwen' \
+  --model 'TinyLlama/TinyLlama-1.1B-Chat-v1.0=checkpoints/tinyllama' \
+  --model 'microsoft/Phi-3-mini-4k-instruct=checkpoints/phi3' \
+  --target h100-sxm-80gb --out build-family --jobs 2
+```
+
+`--dry-run` resolves every stable per-model output path without starting a
+compiler. Valid existing archives are reused and stream-verified; invalid
+existing outputs fail closed unless `--force` is explicit. Cells run in
+separate processes with a hard 1–4 worker bound, failures are collected across
+the batch, and successful cells produce one campaign-ready `smid_model_keys`
+map without re-hashing the archives.
+
 ### 4.2 Read failures
 
 ```

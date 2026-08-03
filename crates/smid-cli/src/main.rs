@@ -78,6 +78,30 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         experimental_approx: bool,
     },
+    /// Compile a bounded batch of model families and emit one artifact manifest
+    CompileMatrix {
+        /// Model checkpoint in `MODEL_ID=CHECKPOINT` form. Repeat per family.
+        #[arg(long = "model", required = true, value_name = "MODEL_ID=CHECKPOINT")]
+        models: Vec<String>,
+        /// Target architecture shared by every model in the matrix.
+        #[arg(long)]
+        target: String,
+        /// Root directory for stable per-model output directories.
+        #[arg(long)]
+        out: PathBuf,
+        /// Maximum number of compiler processes running concurrently.
+        #[arg(long, default_value_t = 1, value_parser = parse_compile_jobs)]
+        jobs: usize,
+        /// Rebuild an existing invalid or stale output instead of failing closed.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Print resolved cells and output paths without compiling.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Opt-in for unvalidated approximate algorithms in every cell.
+        #[arg(long, default_value_t = false)]
+        experimental_approx: bool,
+    },
     /// Serve a compiled .smid binary
     Serve {
         /// Path to .smid binary
@@ -583,6 +607,26 @@ async fn main() -> Result<()> {
             name,
             experimental_approx,
         } => cmd_compile(checkpoint, target, out, name, experimental_approx).await,
+        Commands::CompileMatrix {
+            models,
+            target,
+            out,
+            jobs,
+            force,
+            dry_run,
+            experimental_approx,
+        } => {
+            cmd_compile_matrix(
+                models,
+                target,
+                out,
+                jobs,
+                force,
+                dry_run,
+                experimental_approx,
+            )
+            .await
+        }
         Commands::Serve {
             binary,
             addr,
@@ -3705,12 +3749,10 @@ async fn cmd_storage_upload_binary(
         return Ok(());
     }
     let started = std::time::Instant::now();
-    // B2's single-PUT limit is 5 GB; switch to S3 multipart upload
-    // (100 MB parts streamed from the file) for any larger object.
-    // The threshold is set at 4 GB so we leave room for multi-byte
-    // overhead in protobuf-style payloads.
-    const SINGLE_PUT_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
-    if file_size > SINGLE_PUT_LIMIT {
+    // Multipart parts are streamed from disk. Use them well below the
+    // provider's 5 GB single-PUT ceiling so a family batch cannot allocate a
+    // multi-gigabyte Vec per concurrent model publication.
+    if use_multipart_upload(file_size) {
         s.put_file_multipart(&key, &binary).await?;
     } else {
         let bytes = std::fs::read(&binary).with_context(|| format!("read {}", binary.display()))?;
@@ -3721,6 +3763,12 @@ async fn cmd_storage_upload_binary(
         started.elapsed().as_millis()
     );
     Ok(())
+}
+
+const MULTIPART_UPLOAD_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+
+fn use_multipart_upload(file_size: u64) -> bool {
+    file_size > MULTIPART_UPLOAD_THRESHOLD_BYTES
 }
 
 fn hash_artifact_file(path: &std::path::Path) -> Result<(blake3::Hash, u64)> {
@@ -3915,8 +3963,88 @@ async fn cmd_storage_model_manifest(
 }
 
 #[cfg(test)]
+mod compile_matrix_tests {
+    use super::{
+        command_failure_tail, compile_matrix_output_name, parse_compile_jobs,
+        parse_compile_matrix_models,
+    };
+
+    #[test]
+    fn matrix_worker_bound_is_hard_capped() {
+        assert_eq!(parse_compile_jobs("1").unwrap(), 1);
+        assert_eq!(parse_compile_jobs("4").unwrap(), 4);
+        assert!(parse_compile_jobs("0").is_err());
+        assert!(parse_compile_jobs("5").is_err());
+        assert!(parse_compile_jobs("many").is_err());
+    }
+
+    #[test]
+    fn matrix_planning_uses_stable_collision_resistant_output_names() {
+        let root = tempfile::tempdir().unwrap();
+        let qwen = root.path().join("qwen");
+        let llama = root.path().join("llama");
+        std::fs::create_dir_all(&qwen).unwrap();
+        std::fs::create_dir_all(&llama).unwrap();
+        let specs = vec![
+            format!("Qwen/Qwen2.5-0.5B={}", qwen.display()),
+            format!("TinyLlama/TinyLlama-1.1B={}", llama.display()),
+        ];
+        let output = root.path().join("out");
+        let models = parse_compile_matrix_models(&specs, &output).unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models[0].output.starts_with(&output));
+        assert!(models[0]
+            .output
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("qwen-qwen2-5-0-5b-"));
+        assert_ne!(models[0].output, models[1].output);
+        assert_eq!(
+            compile_matrix_output_name("same/model"),
+            compile_matrix_output_name("same/model")
+        );
+    }
+
+    #[test]
+    fn matrix_planning_fails_before_work_on_bad_or_duplicate_cells() {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = root.path().join("checkpoint");
+        std::fs::create_dir_all(&checkpoint).unwrap();
+        let duplicate = vec![
+            format!("model/id={}", checkpoint.display()),
+            format!("model/id={}", checkpoint.display()),
+        ];
+        let error = parse_compile_matrix_models(&duplicate, root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("duplicate --model entry"), "{error}");
+
+        let error = parse_compile_matrix_models(&["bad-spec".into()], root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MODEL_ID=CHECKPOINT"), "{error}");
+    }
+
+    #[test]
+    fn compiler_failure_output_is_bounded_to_the_actionable_tail() {
+        let input = (0..40)
+            .map(|line| format!("line-{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = command_failure_tail(input.as_bytes());
+        assert!(!tail.contains("line-15"));
+        assert!(tail.starts_with("line-16"));
+        assert!(tail.ends_with("line-39"));
+    }
+}
+
+#[cfg(test)]
 mod model_manifest_tests {
-    use super::{cmd_storage_upload_binary, inspect_model_manifest_spec};
+    use super::{
+        cmd_storage_upload_binary, inspect_model_manifest_spec, use_multipart_upload,
+        MULTIPART_UPLOAD_THRESHOLD_BYTES,
+    };
     use smid_ir::binary::{SmidBinary, WeightEntry};
     use smid_ir::ops::DType;
 
@@ -4001,6 +4129,13 @@ mod model_manifest_tests {
             error.contains("only valid with --kind model-weights"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn model_sized_uploads_stream_before_single_put_memory_becomes_material() {
+        assert!(!use_multipart_upload(MULTIPART_UPLOAD_THRESHOLD_BYTES));
+        assert!(use_multipart_upload(MULTIPART_UPLOAD_THRESHOLD_BYTES + 1));
+        assert!(use_multipart_upload(15 * 1024 * 1024 * 1024));
     }
 }
 
@@ -5144,6 +5279,273 @@ fn validate_packed_weight_metadata(
             );
         }
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompileMatrixModel {
+    model_id: String,
+    checkpoint: PathBuf,
+    output: PathBuf,
+}
+
+#[derive(Debug)]
+struct CompileMatrixCell {
+    model: CompileMatrixModel,
+    reused: bool,
+    manifest: Option<ModelManifestEntry>,
+    error: Option<String>,
+}
+
+fn parse_compile_jobs(value: &str) -> std::result::Result<usize, String> {
+    let jobs = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid worker count '{value}'; expected an integer from 1 to 4"))?;
+    if (1..=4).contains(&jobs) {
+        Ok(jobs)
+    } else {
+        Err(format!(
+            "invalid worker count '{value}'; expected an integer from 1 to 4"
+        ))
+    }
+}
+
+fn compile_matrix_output_name(model_id: &str) -> String {
+    let mut slug = model_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "model" } else { slug };
+    let digest = blake3::hash(model_id.as_bytes()).to_hex();
+    format!("{}-{}", slug, &digest[..8])
+}
+
+fn parse_compile_matrix_models(
+    specs: &[String],
+    output_root: &std::path::Path,
+) -> Result<Vec<CompileMatrixModel>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (model_id, checkpoint) = spec
+            .split_once('=')
+            .with_context(|| format!("invalid --model '{spec}'; expected MODEL_ID=CHECKPOINT"))?;
+        let model_id = model_id.trim();
+        let checkpoint = checkpoint.trim();
+        anyhow::ensure!(!model_id.is_empty(), "--model has an empty model id");
+        anyhow::ensure!(
+            !checkpoint.is_empty(),
+            "--model '{model_id}' has an empty checkpoint path"
+        );
+        anyhow::ensure!(
+            seen.insert(model_id.to_owned()),
+            "duplicate --model entry for '{model_id}'"
+        );
+        let checkpoint = PathBuf::from(checkpoint);
+        anyhow::ensure!(
+            checkpoint.exists(),
+            "checkpoint for '{model_id}' does not exist: {}",
+            checkpoint.display()
+        );
+        models.push(CompileMatrixModel {
+            model_id: model_id.to_owned(),
+            checkpoint,
+            output: output_root.join(compile_matrix_output_name(model_id)),
+        });
+    }
+    Ok(models)
+}
+
+fn command_failure_tail(bytes: &[u8]) -> String {
+    const MAX_LINES: usize = 24;
+    let text = String::from_utf8_lossy(bytes);
+    let lines = text.lines().collect::<Vec<_>>();
+    lines[lines.len().saturating_sub(MAX_LINES)..].join(" | ")
+}
+
+fn run_compile_matrix_cell(
+    executable: &std::path::Path,
+    model: CompileMatrixModel,
+    target: &str,
+    force: bool,
+    experimental_approx: bool,
+) -> CompileMatrixCell {
+    let binary = model.output.join("model.smid");
+    if binary.exists() && !force {
+        let spec = format!("{}={}", model.model_id, binary.display());
+        return match inspect_model_manifest_spec(&spec) {
+            Ok(manifest) => CompileMatrixCell {
+                model,
+                reused: true,
+                manifest: Some(manifest),
+                error: None,
+            },
+            Err(error) => CompileMatrixCell {
+                model,
+                reused: false,
+                manifest: None,
+                error: Some(format!(
+                    "existing output failed validation ({error:#}); pass --force to rebuild"
+                )),
+            },
+        };
+    }
+
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("compile")
+        .arg("--checkpoint")
+        .arg(&model.checkpoint)
+        .arg("--target")
+        .arg(target)
+        .arg("--out")
+        .arg(&model.output)
+        .arg("--name")
+        .arg(&model.model_id);
+    if experimental_approx {
+        command.arg("--experimental-approx");
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => {
+            return CompileMatrixCell {
+                model,
+                reused: false,
+                manifest: None,
+                error: Some(format!("failed to start compiler: {error}")),
+            };
+        }
+    };
+    if !output.status.success() {
+        let detail = command_failure_tail(&output.stderr);
+        return CompileMatrixCell {
+            model,
+            reused: false,
+            manifest: None,
+            error: Some(format!("compiler exited with {}: {detail}", output.status)),
+        };
+    }
+    let spec = format!("{}={}", model.model_id, binary.display());
+    let (manifest, error) = match inspect_model_manifest_spec(&spec) {
+        Ok(manifest) => (Some(manifest), None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "compiler output failed publication validation: {error:#}"
+            )),
+        ),
+    };
+    CompileMatrixCell {
+        model,
+        reused: false,
+        manifest,
+        error,
+    }
+}
+
+async fn cmd_compile_matrix(
+    specs: Vec<String>,
+    target: String,
+    output_root: PathBuf,
+    jobs: usize,
+    force: bool,
+    dry_run: bool,
+    experimental_approx: bool,
+) -> Result<()> {
+    let models = parse_compile_matrix_models(&specs, &output_root)?;
+    if dry_run {
+        println!("# Compile matrix plan: target={target} jobs={jobs}");
+        for model in &models {
+            println!(
+                "- {}: {} -> {}",
+                model.model_id,
+                model.checkpoint.display(),
+                model.output.join("model.smid").display()
+            );
+        }
+        println!("\n(dry-run): no compiler process started.");
+        return Ok(());
+    }
+    std::fs::create_dir_all(&output_root)
+        .with_context(|| format!("create matrix output root {}", output_root.display()))?;
+    let executable = std::env::current_exe().context("resolve current smid executable")?;
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(jobs));
+    let mut tasks = tokio::task::JoinSet::new();
+    for model in models {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .context("compile matrix semaphore closed")?;
+        let executable = executable.clone();
+        let target = target.clone();
+        tasks.spawn_blocking(move || {
+            let _permit = permit;
+            run_compile_matrix_cell(&executable, model, &target, force, experimental_approx)
+        });
+    }
+
+    let mut cells = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        cells.push(result.context("compile matrix worker panicked")?);
+    }
+    cells.sort_by(|left, right| left.model.model_id.cmp(&right.model.model_id));
+
+    println!("# Compile matrix: target={target} jobs={jobs}");
+    let mut failed = 0usize;
+    for cell in &cells {
+        let binary = cell.model.output.join("model.smid");
+        match &cell.error {
+            Some(error) => {
+                failed += 1;
+                println!("- {}: FAILED — {}", cell.model.model_id, error);
+            }
+            None => {
+                println!(
+                    "- {}: {} — {}",
+                    cell.model.model_id,
+                    if cell.reused { "reused" } else { "compiled" },
+                    binary.display()
+                );
+            }
+        }
+    }
+    let manifests = cells
+        .iter()
+        .filter_map(|cell| cell.manifest.as_ref())
+        .collect::<Vec<_>>();
+    if !manifests.is_empty() {
+        println!("\nsmid_model_keys:");
+        for manifest in &manifests {
+            println!(
+                "  {}: {}",
+                serde_json::to_string(&manifest.model_id)?,
+                serde_json::to_string(&manifest.artifact_key)?
+            );
+        }
+        println!("\n# inspected model artifacts:");
+        for manifest in &manifests {
+            println!(
+                "# {}: bytes={} weights={} weight_bytes={}",
+                manifest.model_id, manifest.bytes, manifest.weight_tensors, manifest.weight_bytes
+            );
+        }
+    }
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} of {} model-family compile cell(s) failed",
+        cells.len()
+    );
     Ok(())
 }
 

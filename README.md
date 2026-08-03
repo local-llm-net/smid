@@ -91,6 +91,11 @@ smid serve \
   --addr 127.0.0.1:3000
 ```
 
+For a release family matrix, repeat `--model MODEL_ID=CHECKPOINT` with
+`smid compile-matrix --target ... --out ... --jobs 2`; it bounds compiler
+processes, reuses only publication-valid archives, collects cell failures, and
+prints the exact campaign artifact map.
+
 Unvalidated approximate algorithms are disabled by default. Enabling them
 requires the explicit `smid compile --experimental-approx` flag.
 

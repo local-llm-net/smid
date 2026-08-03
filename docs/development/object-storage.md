@@ -136,11 +136,21 @@ smid storage upload-binary --kind model-weights \
 Model publication requires `--model-id` and applies the same current-schema,
 embedded-identity, tokenizer, and chat-template checks as manifest generation
 before opening the object store. Other artifact kinds reject `--model-id`.
+Files above 512 MiB use 100 MiB multipart parts streamed from disk. This is
+deliberately below the provider's single-PUT ceiling: publishing several model
+families concurrently must not allocate one archive-sized memory buffer per
+upload.
 
 For a multi-family campaign, use `smid storage model-manifest --model
 'MODEL_ID=PATH' ...` to derive the exact YAML map and `--verify-remote` to
 HEAD every key. This local inspection mmaps the archive metadata and hashes the
 file as a stream, so a 15 GB model does not become a 15 GB process allocation.
+
+For repeatable local production of those artifacts, `smid compile-matrix`
+accepts the same `MODEL_ID=CHECKPOINT` shape, assigns deterministic output
+directories, and runs one to four isolated compiler workers. It reuses only
+archives that pass the publication checks and emits the model-key map directly,
+so a large successful cell is not rebuilt merely because another family fails.
 
 ## Concurrency and atomicity
 
