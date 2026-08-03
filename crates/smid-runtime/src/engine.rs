@@ -1435,6 +1435,17 @@ fn required_cuda_host_weights(
     required
 }
 
+fn retain_cuda_host_weights(
+    module: &IrModule,
+    device_weight_nodes: &std::collections::HashSet<NodeId>,
+    weights: &HashMap<String, Vec<f32>>,
+) -> HashMap<String, Vec<f32>> {
+    required_cuda_host_weights(module, device_weight_nodes)
+        .into_iter()
+        .filter_map(|name| weights.get(&name).cloned().map(|weight| (name, weight)))
+        .collect()
+}
+
 fn arithmetic_position_spec(positions: &[u32]) -> Option<(u32, u32)> {
     let &base = positions.first()?;
     let stride = positions
@@ -2054,6 +2065,19 @@ impl Engine {
             }
         }
         let _ = Box::leak(Box::new(tmp));
+        // `compile_cuda_with_weights` is also a public execution constructor,
+        // not only an intermediate used by `from_binary`. Preserve the small
+        // set of host-side boundary/fallback tensors here so direct CUDA
+        // callers can execute Gather, BiasAdd, Norm fallback, and any
+        // unpromoted weighted MatMul. Previously direct confidence engines
+        // received an empty host map: greedy prefill lost its embedding table
+        // and batched biased QKV lost BQ/BK/BV after compilation.
+        let device_weight_nodes = device_weights
+            .keys()
+            .chain(device_weights_bf16.keys())
+            .copied()
+            .collect();
+        let host_weights = retain_cuda_host_weights(module, &device_weight_nodes, weights);
         Ok(Self {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
@@ -2066,7 +2090,7 @@ impl Engine {
             cuda_arch: Some(arch),
             _cpu_lib: None,
             _cuda_dev: Some(dev),
-            weights: HashMap::new(),
+            weights: host_weights,
             device_weights,
             device_weights_bf16,
             tc_kernels,
@@ -9775,6 +9799,25 @@ mod tests {
             ])
         );
         assert!(!required.contains("device.weight"));
+
+        let weights = HashMap::from([
+            ("model.embed_tokens.weight".to_owned(), vec![1.0]),
+            ("device.weight".to_owned(), vec![2.0]),
+            ("fallback.weight".to_owned(), vec![3.0]),
+            ("norm.weight".to_owned(), vec![4.0]),
+            ("proj.bias".to_owned(), vec![5.0]),
+            ("unused.weight".to_owned(), vec![6.0]),
+        ]);
+        let retained = retain_cuda_host_weights(
+            &module,
+            &std::collections::HashSet::from([NodeId(1)]),
+            &weights,
+        );
+        assert_eq!(retained.len(), 4);
+        assert_eq!(retained["model.embed_tokens.weight"], vec![1.0]);
+        assert_eq!(retained["fallback.weight"], vec![3.0]);
+        assert_eq!(retained["norm.weight"], vec![4.0]);
+        assert_eq!(retained["proj.bias"], vec![5.0]);
     }
 
     #[test]

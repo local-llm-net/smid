@@ -1942,6 +1942,31 @@ impl MegakernelLaunchCounts {
     }
 }
 
+fn valid_batched_split_launches(launches: MegakernelLaunchCounts, expected_steps: u64) -> bool {
+    // The split continuous-batch path deliberately uses ordinary per-node
+    // Q/K/V projections followed by one request-grid attention+KV-append
+    // launch. It does not traverse either nested single-request fusion
+    // boundary, so those counters must remain zero.
+    launches.full_decode == 0
+        && launches.fused == 0
+        && launches.parallel_qkv == 0
+        && launches.rope_attention == 0
+        && launches.kv_append == expected_steps
+        && launches.batched_attention == expected_steps
+}
+
+fn valid_batched_megakernel_launches(
+    launches: MegakernelLaunchCounts,
+    expected_steps: u64,
+) -> bool {
+    launches.full_decode == expected_steps
+        && launches.fused == expected_steps
+        && launches.parallel_qkv == expected_steps
+        && launches.rope_attention == expected_steps
+        && launches.kv_append == expected_steps
+        && launches.batched_attention == expected_steps
+}
+
 /// Timing and launch telemetry for one side of a paired decode experiment.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MegakernelArmReport {
@@ -3172,21 +3197,11 @@ fn run_batched_decode_megakernel_case_ab_with_engine(
     );
     let expected_steps = u64::from(measured_pairs) * u64::from(steps_per_trial);
     anyhow::ensure!(
-        baseline_launches.full_decode == 0
-            && baseline_launches.fused == 2 * expected_steps
-            && baseline_launches.parallel_qkv == expected_steps
-            && baseline_launches.rope_attention == expected_steps
-            && baseline_launches.kv_append == expected_steps
-            && baseline_launches.batched_attention == expected_steps,
+        valid_batched_split_launches(baseline_launches, expected_steps),
         "invalid split {topology} batch-{batch_size} telemetry: {baseline_launches:?}"
     );
     anyhow::ensure!(
-        megakernel_launches.full_decode == expected_steps
-            && megakernel_launches.fused == expected_steps
-            && megakernel_launches.parallel_qkv == expected_steps
-            && megakernel_launches.rope_attention == expected_steps
-            && megakernel_launches.kv_append == expected_steps
-            && megakernel_launches.batched_attention == expected_steps,
+        valid_batched_megakernel_launches(megakernel_launches, expected_steps),
         "invalid one-launch {topology} batch-{batch_size} telemetry: {megakernel_launches:?}"
     );
 
@@ -4683,6 +4698,29 @@ mod tests {
         assert!(range_error.to_string().contains("2..=16"));
         let duplicate_error = run_decode_megakernel_matrices_ab(1, 0, 1, &[2, 2]).unwrap_err();
         assert!(duplicate_error.to_string().contains("unique"));
+    }
+
+    #[test]
+    fn batched_megakernel_launch_contract_matches_physical_runtime_paths() {
+        let expected = 640;
+        let split = MegakernelLaunchCounts {
+            kv_append: expected,
+            batched_attention: expected,
+            ..Default::default()
+        };
+        assert!(valid_batched_split_launches(split, expected));
+        assert!(!valid_batched_megakernel_launches(split, expected));
+
+        let one_launch = MegakernelLaunchCounts {
+            fused: expected,
+            parallel_qkv: expected,
+            rope_attention: expected,
+            kv_append: expected,
+            full_decode: expected,
+            batched_attention: expected,
+        };
+        assert!(valid_batched_megakernel_launches(one_launch, expected));
+        assert!(!valid_batched_split_launches(one_launch, expected));
     }
 
     #[test]
