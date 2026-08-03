@@ -5946,20 +5946,32 @@ impl Engine {
                         explicit_positions: row_positions,
                     },
                 )? {
-                    // Materialise the group's external outputs.
+                    // Materialise and observe every external group output at
+                    // its semantic producer. Folded intermediates do not
+                    // exist on this path, so attributing the final value to
+                    // the fusion head would make L2 compare a tail epilogue
+                    // against the head's pre-epilogue reference.
                     let mut last_out = Activation::Host(Vec::new());
+                    let mut observed_nodes = Vec::new();
                     for &tid in &group.outputs {
                         let o = outs
                             .get(&tid)
                             .cloned()
                             .expect("exec_fused_dev returned the group outputs");
+                        let producer = nodes
+                            .iter()
+                            .find(|candidate| {
+                                group.nodes.contains(&candidate.id)
+                                    && candidate.outputs.contains(&tid)
+                            })
+                            .expect("fusion output has a producer in its group");
+                        if !observed_nodes.contains(&producer.id) {
+                            observer(producer.id, op_label(&producer.op), &o);
+                            observed_nodes.push(producer.id);
+                        }
                         last_out = o.clone();
                         tensors.insert(tid, o);
                     }
-                    // Observer for the head only; folded intermediates
-                    // are never materialised, so their per-node observers
-                    // don't fire on the fused path.
-                    observer(node.id, "MatMul", &last_out);
                     if stop_after.is_some_and(|target| group.nodes.contains(&target)) {
                         drop(outs);
                         self.recycle_device_activations(tensors.into_values());

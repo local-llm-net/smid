@@ -9,9 +9,10 @@
 //! 3. `first_divergence` returns the first node whose output disagrees,
 //!    pinpointing the broken component without re-running L3/L4.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use smid_codegen_cuda::fusion::fuse_module;
 use smid_eval::fingerprint::{ModuleFingerprint, NodeFingerprint};
 use smid_ir::{
     ir::{Node, NodeId},
@@ -140,7 +141,11 @@ impl ModuleCase {
             outputs: vec![TensorId(1)],
             nodes: vec![Node {
                 id: NodeId(0),
-                op: Op::Softmax(Softmax { dim: 0 }),
+                // `Softmax::dim` is the normalized row width, not an axis
+                // index. This single-row case therefore normalizes all `n`
+                // elements. A zero width happens to take the CPU fallback's
+                // whole-tensor branch but launches no CUDA softmax work.
+                op: Op::Softmax(Softmax { dim: n as u32 }),
                 inputs: vec![TensorId(0)],
                 outputs: vec![TensorId(1)],
             }],
@@ -757,19 +762,23 @@ pub fn run_self_consistency_suite(
 
     for case in cases {
         match run_one_module_case(&case) {
-            Ok((ref_fp, real_fp)) => match ref_fp.first_divergence(&real_fp) {
-                None => passed += 1,
-                Some(div) => {
-                    failed += 1;
-                    divergences.push(ModuleDivergence {
-                        case_name: case.name.clone(),
-                        node_index: div.node_index,
-                        reason: format!("{:?}", div.reason),
-                        reference_fp_json: ref_fp.to_json().unwrap_or_default(),
-                        real_fp_json: real_fp.to_json().unwrap_or_default(),
-                    });
+            Ok((ref_fp, real_fp)) => {
+                let comparable_ref =
+                    reference_at_materialized_boundaries(&ref_fp, &real_fp, &case.module);
+                match comparable_ref.first_divergence(&real_fp) {
+                    None => passed += 1,
+                    Some(div) => {
+                        failed += 1;
+                        divergences.push(ModuleDivergence {
+                            case_name: case.name.clone(),
+                            node_index: div.node_index,
+                            reason: format!("{:?}", div.reason),
+                            reference_fp_json: ref_fp.to_json().unwrap_or_default(),
+                            real_fp_json: real_fp.to_json().unwrap_or_default(),
+                        });
+                    }
                 }
-            },
+            }
             Err(e) => {
                 failed += 1;
                 divergences.push(ModuleDivergence {
@@ -790,6 +799,56 @@ pub fn run_self_consistency_suite(
         failed,
         divergences,
     })
+}
+
+/// Project the unfused reference fingerprint onto boundaries that the real
+/// engine actually materialized. A fused launch cannot expose an eliminated
+/// intermediate, but it must expose every external output producer in the
+/// fusion group. Missing singleton or external-output nodes remain in the
+/// reference so the normal comparator fails closed.
+fn reference_at_materialized_boundaries(
+    reference: &ModuleFingerprint,
+    real: &ModuleFingerprint,
+    module: &IrModule,
+) -> ModuleFingerprint {
+    let observed: HashSet<NodeId> = real.nodes.iter().map(|node| NodeId(node.node_id)).collect();
+    let mut folded = HashSet::new();
+
+    for group in fuse_module(module)
+        .into_iter()
+        .filter(|group| group.nodes.len() > 1)
+    {
+        let output_producers: HashSet<NodeId> = group
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                module
+                    .nodes
+                    .iter()
+                    .find(|node| group.nodes.contains(&node.id) && node.outputs.contains(output))
+                    .map(|node| node.id)
+            })
+            .collect();
+        let physically_observed = !output_producers.is_empty()
+            && output_producers
+                .iter()
+                .all(|node_id| observed.contains(node_id));
+        if physically_observed {
+            folded.extend(
+                group
+                    .nodes
+                    .into_iter()
+                    .filter(|node_id| !output_producers.contains(node_id))
+                    .filter(|node_id| !observed.contains(node_id)),
+            );
+        }
+    }
+
+    let mut projected = reference.clone();
+    projected
+        .nodes
+        .retain(|node| !folded.contains(&NodeId(node.node_id)));
+    projected
 }
 
 fn run_one_module_case(case: &ModuleCase) -> Result<(ModuleFingerprint, ModuleFingerprint)> {
@@ -965,6 +1024,46 @@ mod tests {
         assert_eq!(fp.nodes[1].op_kind, "MatMul");
         // Identity × identity × input = input → all rows have head[0]=1.
         assert!((fp.nodes[1].head[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn softmax_case_encodes_the_normalized_row_width() {
+        let case = ModuleCase::softmax_f32(64, 11);
+        let Op::Softmax(softmax) = &case.module.nodes[0].op else {
+            panic!("softmax constructor emitted a different op");
+        };
+        assert_eq!(softmax.dim, 64);
+    }
+
+    #[test]
+    fn fused_fingerprint_compares_the_materialized_tail_boundary() {
+        let case = ModuleCase::matmul_silu_f32(8, 70);
+        let hash = module_hash(&case.module);
+        let mut reference = ModuleFingerprint::new(hash.clone());
+        reference.push(NodeFingerprint::from_output(0, "MatMul", &[2.0]));
+        reference.push(NodeFingerprint::from_output(1, "Elementwise", &[1.0]));
+        let mut real = ModuleFingerprint::new(hash);
+        real.push(NodeFingerprint::from_output(1, "Elementwise", &[1.0]));
+
+        let comparable = reference_at_materialized_boundaries(&reference, &real, &case.module);
+        assert_eq!(
+            comparable
+                .nodes
+                .iter()
+                .map(|node| node.node_id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(comparable.first_divergence(&real).is_none());
+
+        // The old observer contract attributed the tail value to the fusion
+        // head. That must still fail closed rather than hiding the identity
+        // error behind an equal output hash.
+        let mut misattributed = ModuleFingerprint::new(module_hash(&case.module));
+        misattributed.push(NodeFingerprint::from_output(0, "MatMul", &[1.0]));
+        let comparable =
+            reference_at_materialized_boundaries(&reference, &misattributed, &case.module);
+        assert!(comparable.first_divergence(&misattributed).is_some());
     }
 
     #[test]

@@ -203,6 +203,16 @@ impl ModuleFingerprint {
         }
         let common = self.nodes.len().min(other.nodes.len());
         for i in 0..common {
+            if self.nodes[i].node_id != other.nodes[i].node_id
+                || self.nodes[i].op_kind != other.nodes[i].op_kind
+            {
+                return Some(NodeDivergence {
+                    node_index: i,
+                    self_fp: Some(&self.nodes[i]),
+                    other_fp: Some(&other.nodes[i]),
+                    reason: DivergenceReason::NodeIdentityMismatch,
+                });
+            }
             if self.nodes[i].output_hash != other.nodes[i].output_hash {
                 return Some(NodeDivergence {
                     node_index: i,
@@ -244,6 +254,8 @@ pub enum DivergenceReason {
     ModuleShapeMismatch,
     /// One module has more nodes than the other.
     NodeCountMismatch,
+    /// Nodes at the same topological position have different IDs or op kinds.
+    NodeIdentityMismatch,
     /// Two fingerprints with matching module shape disagree on output.
     OutputHashMismatch,
 }
@@ -416,6 +428,18 @@ mod tests {
         let d = a.first_divergence(&b).unwrap();
         assert_eq!(d.reason, DivergenceReason::NodeCountMismatch);
         assert_eq!(d.node_index, 1);
+    }
+
+    #[test]
+    fn module_fingerprint_node_identity_mismatch_fails_even_when_output_matches() {
+        let mut a = ModuleFingerprint::new("M");
+        a.push(NodeFingerprint::from_output(0, "MatMul", &[1.0]));
+        let mut b = ModuleFingerprint::new("M");
+        b.push(NodeFingerprint::from_output(1, "Elementwise", &[1.0]));
+
+        let d = a.first_divergence(&b).unwrap();
+        assert_eq!(d.reason, DivergenceReason::NodeIdentityMismatch);
+        assert_eq!(d.node_index, 0);
     }
 
     #[test]
