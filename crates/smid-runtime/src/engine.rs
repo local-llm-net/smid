@@ -1096,6 +1096,11 @@ pub struct Engine {
     /// Explicit experiment environment variables take precedence so paired
     /// A/B runs remain deterministic.
     runtime_policy: EngineRuntimePolicy,
+    /// Packed BF16 GEMV selection frozen when the engine is built. Kernel
+    /// registration and fused-symbol dispatch must use the same decision;
+    /// re-reading the environment at launch time can collapse an A/B pair
+    /// onto one physical kernel.
+    packed_bf16_gemv: bool,
     /// Immutable graph input-edge counts used for per-pass activation
     /// reclamation.
     tensor_liveness: TensorLiveness,
@@ -1156,6 +1161,10 @@ pub struct Engine {
     device_output_reuses: std::sync::atomic::AtomicU64,
     /// Successful WMMA launches by this engine instance.
     tensorcore_launches: std::sync::atomic::AtomicU64,
+    /// Successful scalar-load BF16 warp-GEMV launches.
+    scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64,
+    /// Successful pair-loaded BF16 warp-GEMV launches.
+    packed_bf16_gemv_launches: std::sync::atomic::AtomicU64,
     /// Successful multi-node fused launches by this engine instance.
     fused_launches: std::sync::atomic::AtomicU64,
     /// Successful weighted MatMul+unary-Elementwise fused launches.
@@ -2050,6 +2059,7 @@ impl Engine {
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
             runtime_policy,
+            packed_bf16_gemv: packed_bf16_gemv_enabled,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
@@ -2069,6 +2079,8 @@ impl Engine {
             device_output_allocations: std::sync::atomic::AtomicU64::new(0),
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+            packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2162,6 +2174,7 @@ impl Engine {
                             (a_ref, w_dev_bf16, &mut c_dev, m as u32, n as u32, k as u32),
                         )?;
                     }
+                    self.record_bf16_gemv_launch(k);
                     return self.finish_dev_matmul(dev, c_dev, dev_act);
                 }
             }
@@ -2305,10 +2318,16 @@ impl Engine {
     }
 
     fn packed_bf16_gemv_enabled(&self) -> bool {
-        candidate_policy_enabled(
-            self.runtime_policy.packed_bf16_gemv,
-            boolean_env_override("SMID_PACKED_BF16_GEMV"),
-        )
+        self.packed_bf16_gemv
+    }
+
+    fn record_bf16_gemv_launch(&self, k: usize) {
+        let counter = if use_packed_bf16_gemv(k, self.packed_bf16_gemv_enabled()) {
+            &self.packed_bf16_gemv_launches
+        } else {
+            &self.scalar_bf16_gemv_launches
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether validated policy promotes indexed terminal-row ArgMax for
@@ -2685,6 +2704,8 @@ impl Engine {
         if fused_variant == Some(Bf16FusedKernel::TensorCore) {
             self.tensorcore_launches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if fused_variant == Some(Bf16FusedKernel::Gemv) {
+            self.record_bf16_gemv_launch(k);
         }
         if elementwise.is_some() {
             self.fused_elementwise_launches
@@ -2884,6 +2905,9 @@ impl Engine {
                     ),
                 )?;
             }
+        }
+        if gemv {
+            self.record_bf16_gemv_launch(k);
         }
         tracing::trace!(
             "fused parallel BF16 projections: head={:?} m={} widths=[{},{},{}] k={}",
@@ -4286,6 +4310,7 @@ impl Engine {
                 logits_node_id: logits_producer_node(module).ok(),
                 fusion_index: build_fusion_index(module),
                 runtime_policy: EngineRuntimePolicy::default(),
+                packed_bf16_gemv: false,
                 tensor_liveness: build_tensor_liveness(module),
                 kernels: HashMap::new(),
                 target: ExecutionTarget::Cpu,
@@ -4305,6 +4330,8 @@ impl Engine {
                 device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                 device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                 tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+                packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4345,6 +4372,7 @@ impl Engine {
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     runtime_policy: EngineRuntimePolicy::default(),
+                    packed_bf16_gemv: false,
                     tensor_liveness: build_tensor_liveness(module),
                     kernels,
                     target: ExecutionTarget::Cpu,
@@ -4364,6 +4392,8 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+                    packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4382,6 +4412,7 @@ impl Engine {
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     runtime_policy: EngineRuntimePolicy::default(),
+                    packed_bf16_gemv: false,
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cpu,
@@ -4401,6 +4432,8 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+                    packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4447,6 +4480,7 @@ impl Engine {
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     runtime_policy: EngineRuntimePolicy::default(),
+                    packed_bf16_gemv: false,
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
@@ -4466,6 +4500,8 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+                    packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4494,6 +4530,7 @@ impl Engine {
                     logits_node_id: logits_producer_node(module).ok(),
                     fusion_index: build_fusion_index(module),
                     runtime_policy: EngineRuntimePolicy::default(),
+                    packed_bf16_gemv: false,
                     tensor_liveness: build_tensor_liveness(module),
                     kernels: HashMap::new(),
                     target: ExecutionTarget::Cuda,
@@ -4513,6 +4550,8 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+                    packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4651,12 +4690,17 @@ impl Engine {
                 kernels.insert(node.id, KernelEntry::Cuda { func, grid, block });
             }
         }
+        let packed_bf16_gemv = candidate_policy_enabled(
+            runtime_policy.packed_bf16_gemv,
+            boolean_env_override("SMID_PACKED_BF16_GEMV"),
+        );
 
         Ok(Self {
             module: module.clone(),
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index,
             runtime_policy,
+            packed_bf16_gemv,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cuda,
@@ -4676,6 +4720,8 @@ impl Engine {
             device_output_allocations: std::sync::atomic::AtomicU64::new(0),
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+            packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4850,6 +4896,7 @@ impl Engine {
             logits_node_id: logits_producer_node(module).ok(),
             fusion_index: build_fusion_index(module),
             runtime_policy: EngineRuntimePolicy::default(),
+            packed_bf16_gemv: false,
             tensor_liveness: build_tensor_liveness(module),
             kernels,
             target: ExecutionTarget::Cpu,
@@ -4869,6 +4916,8 @@ impl Engine {
             device_output_allocations: std::sync::atomic::AtomicU64::new(0),
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
+            packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
             fused_elementwise_launches: std::sync::atomic::AtomicU64::new(0),
             fused_bias_launches: std::sync::atomic::AtomicU64::new(0),
@@ -7032,6 +7081,18 @@ impl Engine {
     /// Number of successful WMMA launches made by this engine.
     pub fn tensorcore_launch_count(&self) -> u64 {
         self.tensorcore_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of successful scalar-load BF16 warp-GEMV launches.
+    pub fn scalar_bf16_gemv_launch_count(&self) -> u64 {
+        self.scalar_bf16_gemv_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of successful pair-loaded BF16 warp-GEMV launches.
+    pub fn packed_bf16_gemv_launch_count(&self) -> u64 {
+        self.packed_bf16_gemv_launches
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

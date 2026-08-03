@@ -2166,6 +2166,14 @@ pub struct PackedBf16GemvCaseReport {
     pub scalar_elapsed_ns: Vec<u64>,
     /// Timings for the pair-loaded BF16 companion.
     pub packed_elapsed_ns: Vec<u64>,
+    /// Scalar physical launches observed while timing the scalar engine.
+    pub scalar_arm_scalar_launches: u64,
+    /// Packed physical launches observed while timing the scalar engine.
+    pub scalar_arm_packed_launches: u64,
+    /// Scalar physical launches observed while timing the packed engine.
+    pub packed_arm_scalar_launches: u64,
+    /// Packed physical launches observed while timing the packed engine.
+    pub packed_arm_packed_launches: u64,
     /// Median scalar-kernel timing.
     pub scalar_median_ns: u64,
     /// Median packed-kernel timing.
@@ -2383,6 +2391,15 @@ pub fn run_packed_bf16_gemv_ab(
                 }
             }
 
+            let scalar_launches_before = (
+                scalar_engine.scalar_bf16_gemv_launch_count(),
+                scalar_engine.packed_bf16_gemv_launch_count(),
+            );
+            let packed_launches_before = (
+                packed_engine.scalar_bf16_gemv_launch_count(),
+                packed_engine.packed_bf16_gemv_launch_count(),
+            );
+
             let mut scalar_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
             let mut packed_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
             let mut scalar_output = Vec::new();
@@ -2413,12 +2430,28 @@ pub fn run_packed_bf16_gemv_ab(
             );
             let scalar_median_ns = median_u64(&scalar_elapsed_ns);
             let packed_median_ns = median_u64(&packed_elapsed_ns);
+            let scalar_arm_scalar_launches = scalar_engine
+                .scalar_bf16_gemv_launch_count()
+                .saturating_sub(scalar_launches_before.0);
+            let scalar_arm_packed_launches = scalar_engine
+                .packed_bf16_gemv_launch_count()
+                .saturating_sub(scalar_launches_before.1);
+            let packed_arm_scalar_launches = packed_engine
+                .scalar_bf16_gemv_launch_count()
+                .saturating_sub(packed_launches_before.0);
+            let packed_arm_packed_launches = packed_engine
+                .packed_bf16_gemv_launch_count()
+                .saturating_sub(packed_launches_before.1);
             Ok(PackedBf16GemvCaseReport {
                 topology: case.topology,
                 n,
                 k,
                 scalar_elapsed_ns,
                 packed_elapsed_ns,
+                scalar_arm_scalar_launches,
+                scalar_arm_packed_launches,
+                packed_arm_scalar_launches,
+                packed_arm_packed_launches,
                 scalar_median_ns,
                 packed_median_ns,
                 speedup: scalar_median_ns as f64 / packed_median_ns.max(1) as f64,
@@ -2442,7 +2475,7 @@ pub fn run_packed_bf16_gemv_ab(
         (reports.iter().map(|case| case.speedup.ln()).sum::<f64>() / reports.len() as f64).exp()
     };
     Ok(PackedBf16GemvReport {
-        schema: "smid.packed-bf16-gemv-ab.v1",
+        schema: "smid.packed-bf16-gemv-ab.v2",
         gpu_sku: std::env::var("SMID_GPU_SKU")
             .or_else(|_| std::env::var("SMID_TARGET"))
             .unwrap_or_else(|_| "unknown".into()),

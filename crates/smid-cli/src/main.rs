@@ -1062,6 +1062,14 @@ struct ConfidencePackedBf16GemvCaseDocument {
     k: u64,
     scalar_elapsed_ns: Vec<u64>,
     packed_elapsed_ns: Vec<u64>,
+    #[serde(default)]
+    scalar_arm_scalar_launches: u64,
+    #[serde(default)]
+    scalar_arm_packed_launches: u64,
+    #[serde(default)]
+    packed_arm_scalar_launches: u64,
+    #[serde(default)]
+    packed_arm_packed_launches: u64,
     max_abs_error: f64,
     max_rel_error: f64,
 }
@@ -1739,7 +1747,7 @@ fn assess_packed_bf16_gemv_document(
     if let Some(failure) = experiment.failures.first() {
         return reject(confidence_failure_summary(failure));
     }
-    if !confidence_correctness_gate(document) || experiment.schema != "smid.packed-bf16-gemv-ab.v1"
+    if !confidence_correctness_gate(document) || experiment.schema != "smid.packed-bf16-gemv-ab.v2"
     {
         return reject("unsupported schema or L1/L2 correctness gate failed".into());
     }
@@ -1765,6 +1773,20 @@ fn assess_packed_bf16_gemv_document(
         topologies.insert(topology);
         if case.n == 0 || case.k == 0 || case.k % 2 != 0 {
             return reject("packed BF16 GEMV shape is zero or pair-unaligned".into());
+        }
+        let expected_launches = experiment.measured_pairs;
+        if case.scalar_arm_scalar_launches != expected_launches
+            || case.scalar_arm_packed_launches != 0
+            || case.packed_arm_scalar_launches != 0
+            || case.packed_arm_packed_launches != expected_launches
+        {
+            return reject(format!(
+                "packed BF16 GEMV physical launch contract failed for {topology}: scalar arm scalar/packed={}/{}, packed arm scalar/packed={}/{} (expected {expected_launches}/0 and 0/{expected_launches})",
+                case.scalar_arm_scalar_launches,
+                case.scalar_arm_packed_launches,
+                case.packed_arm_scalar_launches,
+                case.packed_arm_packed_launches,
+            ));
         }
         if !case.max_abs_error.is_finite()
             || !case.max_rel_error.is_finite()
@@ -7209,7 +7231,7 @@ mod confidence_analysis_tests {
     fn packed_bf16_gemv_policy_requires_every_shape_and_numerical_gate() {
         let mut doc = document(vec![110; 7], vec![100; 7]);
         doc.packed_bf16_gemv_ab = Some(ConfidencePackedBf16GemvDocument {
-            schema: "smid.packed-bf16-gemv-ab.v1".into(),
+            schema: "smid.packed-bf16-gemv-ab.v2".into(),
             gpu_sku: "h100-sxm-80gb".into(),
             measured_pairs: 7,
             cases: vec![
@@ -7219,6 +7241,10 @@ mod confidence_analysis_tests {
                     k: 4096,
                     scalar_elapsed_ns: vec![110; 7],
                     packed_elapsed_ns: vec![100; 7],
+                    scalar_arm_scalar_launches: 7,
+                    scalar_arm_packed_launches: 0,
+                    packed_arm_scalar_launches: 0,
+                    packed_arm_packed_launches: 7,
                     max_abs_error: 1e-5,
                     max_rel_error: 1e-4,
                 },
@@ -7228,6 +7254,10 @@ mod confidence_analysis_tests {
                     k: 4096,
                     scalar_elapsed_ns: vec![101; 7],
                     packed_elapsed_ns: vec![100; 7],
+                    scalar_arm_scalar_launches: 7,
+                    scalar_arm_packed_launches: 0,
+                    packed_arm_scalar_launches: 0,
+                    packed_arm_packed_launches: 7,
                     max_abs_error: 1e-5,
                     max_rel_error: 1e-4,
                 },
@@ -7237,6 +7267,10 @@ mod confidence_analysis_tests {
                     k: 4096,
                     scalar_elapsed_ns: vec![108; 7],
                     packed_elapsed_ns: vec![100; 7],
+                    scalar_arm_scalar_launches: 7,
+                    scalar_arm_packed_launches: 0,
+                    packed_arm_scalar_launches: 0,
+                    packed_arm_packed_launches: 7,
                     max_abs_error: 1e-5,
                     max_rel_error: 1e-4,
                 },
@@ -7246,6 +7280,10 @@ mod confidence_analysis_tests {
                     k: 4096,
                     scalar_elapsed_ns: vec![108; 7],
                     packed_elapsed_ns: vec![100; 7],
+                    scalar_arm_scalar_launches: 7,
+                    scalar_arm_packed_launches: 0,
+                    packed_arm_scalar_launches: 0,
+                    packed_arm_packed_launches: 7,
                     max_abs_error: 1e-5,
                     max_rel_error: 1e-4,
                 },
@@ -7261,6 +7299,13 @@ mod confidence_analysis_tests {
             assess_packed_bf16_gemv_document(&doc, 1.03).decision,
             ConfidenceDecision::Enable
         );
+
+        doc.packed_bf16_gemv_ab.as_mut().unwrap().cases[0].packed_arm_scalar_launches = 7;
+        assert_eq!(
+            assess_packed_bf16_gemv_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+        doc.packed_bf16_gemv_ab.as_mut().unwrap().cases[0].packed_arm_scalar_launches = 0;
 
         doc.packed_bf16_gemv_ab.as_mut().unwrap().cases[0].max_abs_error = 1e-2;
         assert_eq!(
