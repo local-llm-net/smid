@@ -113,6 +113,7 @@ pub async fn run_smoke(
         inputs.max_dollars_per_hour,
         factory,
         coordinator.clone(),
+        Default::default(),
     ));
 
     let config = OrchestratorConfig {
@@ -343,9 +344,10 @@ impl JobRunner for OrchestrateRunner {
                         {
                             let summary = self.collect_failure_summary(&ctx).await;
                             bail!(
-                                "instance {} (run {}) produced no pre-apt startup beacon within {}s; \
+                                "instance {} on provider offer {} (run {}) produced no pre-apt startup beacon within {}s; \
                                  container/onstart did not begin. {}",
                                 instance.instance_id,
+                                instance.provider_offer_id.as_deref().unwrap_or("unknown"),
                                 ctx.run_id,
                                 self.startup_grace.expect("checked Some").as_secs(),
                                 summary,
@@ -709,6 +711,7 @@ mod failure_summary_tests {
         };
         let instance = smid_orchestrate::ProvisionedInstance {
             instance_id: "424242".into(),
+            provider_offer_id: Some("offer-1".into()),
             dollars_per_hour: 2.0,
             ssh_host: "127.0.0.1".into(),
             ssh_port: 22,

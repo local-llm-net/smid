@@ -29,6 +29,9 @@ pub struct ProvisionRequest {
 pub struct ProvisionedInstance {
     /// vast.ai instance id.
     pub instance_id: String,
+    /// Provider marketplace offer/contract id, when exposed by the provider.
+    #[serde(default)]
+    pub provider_offer_id: Option<String>,
     /// Negotiated dollars/hour.
     pub dollars_per_hour: f64,
     /// SSH host the orchestrator can reach the instance on.
@@ -122,6 +125,7 @@ pub mod stub {
             let id = format!("stub-{}", inner.next_id);
             Ok(ProvisionedInstance {
                 instance_id: id,
+                provider_offer_id: None,
                 dollars_per_hour: request.max_dollars_per_hour,
                 ssh_host: "127.0.0.1".into(),
                 ssh_port: 22,

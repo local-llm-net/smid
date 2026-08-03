@@ -10,14 +10,14 @@
 //! `destroy_instance` before returning — the upstream `Orchestrator`
 //! only invokes `terminate_instance` after a *successful* provision.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use smid_orchestrate::{Provider, ProvisionRequest, ProvisionedInstance, TestLayer};
-use vastai_client::{CreateParams, SearchQuery, VastAiClient, Volume, VolumeMount};
+use vastai_client::{BundleOffer, CreateParams, SearchQuery, VastAiClient, Volume, VolumeMount};
 
 /// Per-job coordination between the provider and the runner: the
 /// caller (cmd_orchestrate / smoke driver) populates a `JobContext`
@@ -130,6 +130,7 @@ pub struct VastAiProvider {
     bid_ceiling_dph: f64,
     onstart_factory: Arc<dyn OnstartFactory>,
     coordinator: Arc<RunCoordinator>,
+    excluded_offer_ids: HashSet<i64>,
 }
 
 impl VastAiProvider {
@@ -144,12 +145,14 @@ impl VastAiProvider {
         bid_ceiling_dph: f64,
         onstart_factory: Arc<dyn OnstartFactory>,
         coordinator: Arc<RunCoordinator>,
+        excluded_offer_ids: HashSet<i64>,
     ) -> Self {
         Self {
             client,
             bid_ceiling_dph,
             onstart_factory,
             coordinator,
+            excluded_offer_ids,
         }
     }
 
@@ -174,6 +177,7 @@ impl VastAiProvider {
             if current.is_running() {
                 return Ok(ProvisionedInstance {
                     instance_id: instance_id.to_string(),
+                    provider_offer_id: None,
                     dollars_per_hour: if current.dph_total > 0.0 {
                         current.dph_total
                     } else {
@@ -389,6 +393,16 @@ pub(crate) fn market_search_query(
     }
 }
 
+pub(crate) fn select_unexcluded_offer<'a>(
+    offers: &'a [BundleOffer],
+    excluded_offer_ids: &HashSet<i64>,
+) -> Option<&'a BundleOffer> {
+    offers
+        .iter()
+        .filter(|offer| !excluded_offer_ids.contains(&offer.id))
+        .min_by(|left, right| left.dph_total.total_cmp(&right.dph_total))
+}
+
 impl Provider for VastAiProvider {
     async fn provision(&self, request: ProvisionRequest) -> Result<ProvisionedInstance> {
         // Translate gpu_sku → vast.ai gpu_name filter and effective
@@ -414,11 +428,9 @@ impl Provider for VastAiProvider {
             .max_dph
             .expect("market search always carries a price ceiling");
         let resp = self.client.search_offers(&query).await?;
-        let offer = resp
-            .offers
-            .into_iter()
-            .next()
-            .context("vast.ai: no offer matched the search filters")?;
+        let offer = select_unexcluded_offer(&resp.offers, &self.excluded_offer_ids)
+            .cloned()
+            .context("vast.ai: no unexcluded offer matched the search filters")?;
 
         tracing::info!(
             "vastai provider: selected offer {} ({}, ${:.4}/hr) for sku={}",
@@ -474,7 +486,10 @@ impl Provider for VastAiProvider {
             )
             .await
         {
-            Ok(ready) => Ok(ready),
+            Ok(mut ready) => {
+                ready.provider_offer_id = Some(offer.id.to_string());
+                Ok(ready)
+            }
             Err(e) => {
                 tracing::warn!(
                     "vastai provider: wait_for_running failed for {instance_id}: {e}; tearing down"
@@ -546,6 +561,22 @@ impl Provider for VastAiProvider {
 mod sku_tests {
     use super::*;
 
+    fn offer(id: i64, dph_total: f64) -> BundleOffer {
+        BundleOffer {
+            id,
+            gpu_name: "L4".into(),
+            dph_total,
+            gpu_count: 1,
+            cpu_ram: 64_000,
+            gpu_ram: 24_000,
+            cpu_cores: 8,
+            verified: true,
+            geolocation: "US".into(),
+            inet_down: 1_000.0,
+            inet_up: 1_000.0,
+        }
+    }
+
     #[test]
     fn smoke_sentinel_yields_no_filter() {
         let m = sku_to_vastai("smoke-any-spot");
@@ -608,6 +639,16 @@ mod sku_tests {
         assert_eq!(query.offer_type.as_deref(), Some("on-demand"));
         assert_eq!(query.max_dph, Some(10.0));
         assert_eq!(query.machine_id, Some(987));
+    }
+
+    #[test]
+    fn unhealthy_offer_exclusion_selects_the_next_cheapest_host() {
+        let offers = vec![offer(10, 0.10), offer(20, 0.15), offer(30, 0.20)];
+        let excluded = HashSet::from([10, 30]);
+        let selected = select_unexcluded_offer(&offers, &excluded).unwrap();
+        assert_eq!(selected.id, 20);
+        assert_eq!(selected.dph_total, 0.15);
+        assert!(select_unexcluded_offer(&offers, &HashSet::from([10, 20, 30])).is_none());
     }
 
     #[test]

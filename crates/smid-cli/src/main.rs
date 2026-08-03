@@ -220,6 +220,10 @@ enum Commands {
         /// Repeat to allow multiple.
         #[arg(long = "only-tag")]
         only_tags: Vec<String>,
+        /// Exclude a known-unhealthy Vast marketplace offer. Repeatable;
+        /// applies identically to preflight and live provisioning.
+        #[arg(long = "exclude-offer-id")]
+        excluded_offer_ids: Vec<i64>,
     },
     /// S3-compatible object-storage operations (Backblaze B2 by default;
     /// Hetzner also supported via `from_hetzner_env`).
@@ -724,6 +728,7 @@ async fn main() -> Result<()> {
             binary_key,
             layers,
             only_tags,
+            excluded_offer_ids,
         } => {
             cmd_orchestrate(
                 campaign,
@@ -731,8 +736,11 @@ async fn main() -> Result<()> {
                 preflight,
                 confirm_spend,
                 binary_key,
-                layers,
-                only_tags,
+                OrchestrateFilters {
+                    layers,
+                    only_tags,
+                    excluded_offer_ids,
+                },
             )
             .await
         }
@@ -2492,15 +2500,25 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+struct OrchestrateFilters {
+    layers: Vec<String>,
+    only_tags: Vec<String>,
+    excluded_offer_ids: Vec<i64>,
+}
+
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
     preflight: bool,
     confirm_spend: bool,
     binary_key_override: Option<String>,
-    layers_filter: Vec<String>,
-    only_tags: Vec<String>,
+    filters: OrchestrateFilters,
 ) -> Result<()> {
+    let OrchestrateFilters {
+        layers: layers_filter,
+        only_tags,
+        excluded_offer_ids,
+    } = filters;
     let yaml = std::fs::read_to_string(&campaign_path)?;
     let campaign = smid_orchestrate::Campaign::from_yaml(&yaml)?;
     let mut jobs = campaign.jobs();
@@ -2553,6 +2571,19 @@ async fn cmd_orchestrate(
     }
     if !only_tags.is_empty() {
         println!("- only-tags: {}", only_tags.join(", "));
+    }
+    let excluded_offer_ids: std::collections::HashSet<i64> =
+        excluded_offer_ids.into_iter().collect();
+    if !excluded_offer_ids.is_empty() {
+        let mut ids: Vec<_> = excluded_offer_ids.iter().copied().collect();
+        ids.sort_unstable();
+        println!(
+            "- excluded Vast offers: {}",
+            ids.iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     println!(
         "- planned jobs: {} (of {} after filter)",
@@ -2668,6 +2699,7 @@ async fn cmd_orchestrate(
             bid_ceiling,
             campaign.volume_id.as_deref(),
             ceilings.per_session_usd,
+            &excluded_offer_ids,
         )
         .await?;
         println!("\n(preflight): PASS — read-only checks complete; no instance provisioned.");
@@ -2722,6 +2754,7 @@ async fn cmd_orchestrate(
         bid_ceiling,
         factory,
         coordinator.clone(),
+        excluded_offer_ids,
     ));
 
     let config = smid_orchestrate::orchestrator::OrchestratorConfig {
@@ -3489,6 +3522,7 @@ async fn preflight_vast_campaign(
     market_ceiling_dph: f64,
     volume_id: Option<&str>,
     session_ceiling_usd: f64,
+    excluded_offer_ids: &std::collections::HashSet<i64>,
 ) -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -3561,19 +3595,25 @@ async fn preflight_vast_campaign(
             .max_dph
             .expect("market search always carries a price ceiling");
         let response = client.search_offers(&query).await?;
-        let offer = response
-            .offers
-            .iter()
-            .min_by(|left, right| left.dph_total.total_cmp(&right.dph_total))
+        let offer =
+            vastai_provider::select_unexcluded_offer(&response.offers, excluded_offer_ids)
             .with_context(|| {
                 format!(
-                    "no compatible {} offer for {gpu_sku} below ${effective_ceiling_dph:.2}/hr",
+                    "no compatible unexcluded {} offer for {gpu_sku} below ${effective_ceiling_dph:.2}/hr",
                     if on_demand { "on-demand" } else { "bid/spot" }
                 )
             })?;
-        let available = response.total.max(response.offers.len() as u64);
+        let excluded_in_page = response
+            .offers
+            .iter()
+            .filter(|offer| excluded_offer_ids.contains(&offer.id))
+            .count() as u64;
+        let available = response
+            .total
+            .saturating_sub(excluded_in_page)
+            .max((response.offers.len() as u64).saturating_sub(excluded_in_page));
         println!(
-            "- market: {available} compatible {} {gpu_sku} offer(s); cheapest={} GPU(s) at ${:.4}/hr (offer {})",
+            "- market: {available} compatible unexcluded {} {gpu_sku} offer(s); cheapest={} GPU(s) at ${:.4}/hr (offer {})",
             if on_demand { "on-demand" } else { "bid/spot" },
             offer.gpu_count,
             offer.dph_total,
