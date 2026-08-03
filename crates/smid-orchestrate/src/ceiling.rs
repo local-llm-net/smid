@@ -102,6 +102,32 @@ impl SpendTracker {
         CeilingDecision::Continue
     }
 
+    /// Remaining wall time at the current hourly rate before either the
+    /// concrete job ceiling or the remaining session ceiling is exhausted.
+    /// `None` means no paid job is active or its negotiated rate is zero.
+    ///
+    /// The orchestrator uses this as an active cancellation deadline. Cost
+    /// ceilings therefore bound real provider time instead of merely being
+    /// reported after an over-budget runner eventually returns.
+    pub fn remaining_budget_duration(
+        &self,
+        now: DateTime<Utc>,
+        job_ceiling_usd: f64,
+    ) -> Option<std::time::Duration> {
+        let job = self.job?;
+        if job.rate_usd_per_hour <= 0.0 {
+            return None;
+        }
+        let job_spend = self.job_spend_estimate(now);
+        let session_spend = self.session_spend_estimate(now);
+        let job_remaining = (job_ceiling_usd.min(self.ceilings.per_job_usd) - job_spend).max(0.0);
+        let session_remaining = (self.ceilings.per_session_usd - session_spend).max(0.0);
+        let remaining_usd = job_remaining.min(session_remaining);
+        Some(std::time::Duration::from_secs_f64(
+            remaining_usd / job.rate_usd_per_hour * 3600.0,
+        ))
+    }
+
     /// Move the in-flight job spend into the session total.
     ///
     /// If the actual final spend is known (from provider invoices), pass
@@ -175,5 +201,29 @@ mod tests {
         t.start_job(3.0, at(0));
         let spent = t.complete_job(Some(0.42), at(60));
         assert_eq!(spent, 0.42);
+    }
+
+    #[test]
+    fn remaining_budget_duration_uses_tightest_job_or_session_guard() {
+        let mut tracker = SpendTracker::new(CostCeilings {
+            per_job_usd: 1.0,
+            per_session_usd: 0.5,
+        });
+        tracker.start_job(2.0, at(0));
+        assert_eq!(
+            tracker.remaining_budget_duration(at(0), 0.25),
+            Some(std::time::Duration::from_secs(450))
+        );
+        assert_eq!(
+            tracker.remaining_budget_duration(at(360), 0.25),
+            Some(std::time::Duration::from_secs(90))
+        );
+    }
+
+    #[test]
+    fn zero_rate_has_no_cost_deadline() {
+        let mut tracker = SpendTracker::new(CostCeilings::default());
+        tracker.start_job(0.0, at(0));
+        assert_eq!(tracker.remaining_budget_duration(at(0), 0.1), None);
     }
 }

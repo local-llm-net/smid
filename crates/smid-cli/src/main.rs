@@ -2746,7 +2746,7 @@ async fn cmd_orchestrate(
                 &requested_tags,
                 ctx,
             );
-            vastai_provider::compact_onstart_script(&raw)
+            Ok(raw)
         })
     };
 
@@ -8311,7 +8311,7 @@ mod onstart_tests {
     #[test]
     fn confidence_onstart_is_compacted_below_vast_inline_limit() {
         let raw = script(TestLayer::L2, "component-tests-confidence", "h100-sxm-80gb");
-        let payload = vastai_provider::compact_onstart_script(&raw).unwrap();
+        let payload = vastai_provider::compact_onstart_script(&raw, None).unwrap();
         assert!(payload.len() <= vastai_provider::VAST_ONSTART_MAX_BYTES);
         assert!(payload.len() < raw.len());
         assert!(payload.contains("base64 -d | gzip -d"));

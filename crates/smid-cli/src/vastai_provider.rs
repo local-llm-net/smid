@@ -30,15 +30,27 @@ pub(crate) const VAST_ONSTART_MAX_BYTES: usize = 16 * 1024;
 /// leaves headroom for presigned URLs and future test families. The returned
 /// shell command itself must still fit the provider limit or provisioning
 /// fails locally before any contract is created.
-pub(crate) fn compact_onstart_script(script: &str) -> Result<String> {
+pub(crate) fn compact_onstart_script(
+    script: &str,
+    started_put_url: Option<&str>,
+) -> Result<String> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
     encoder
         .write_all(script.as_bytes())
         .context("compress Vast onstart script")?;
     let compressed = encoder.finish().context("finish Vast onstart gzip")?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(compressed);
+    let outer_beacon = started_put_url
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            let quoted_url = format!("'{}'", url.replace('\'', "'\"'\"'"));
+            format!(
+                "if command -v curl >/dev/null 2>&1; then printf 'wrapper-started\\n' | curl -fsS --max-time 30 -X PUT --upload-file - {quoted_url} >/dev/null 2>&1 || true; fi; "
+            )
+        })
+        .unwrap_or_default();
     let payload = format!(
-        "printf '%s' '{encoded}' | base64 -d | gzip -d > /tmp/smid-onstart.sh && chmod 700 /tmp/smid-onstart.sh && /bin/bash /tmp/smid-onstart.sh"
+        "{outer_beacon}printf '%s' '{encoded}' | base64 -d | gzip -d > /tmp/smid-onstart.sh && chmod 700 /tmp/smid-onstart.sh && /bin/bash /tmp/smid-onstart.sh"
     );
     anyhow::ensure!(
         payload.len() <= VAST_ONSTART_MAX_BYTES,
@@ -192,6 +204,7 @@ impl VastAiProvider {
         fallback_dph: f64,
         is_spot: bool,
         volume_id: Option<String>,
+        billing_started_at: chrono::DateTime<Utc>,
     ) -> Result<ProvisionedInstance> {
         let inner_deadline = Instant::now() + Duration::from_secs(300);
         let mut current = loop {
@@ -215,7 +228,11 @@ impl VastAiProvider {
                     },
                     ssh_host: current.ssh_host.clone(),
                     ssh_port: current.ssh_port,
-                    started_at: Utc::now(),
+                    // Vast billing begins with the contract, not when its
+                    // container finally reports running. Preserve that
+                    // boundary so spend guards include provisioning/image
+                    // pull time instead of undercounting slow boots.
+                    started_at: billing_started_at,
                     is_spot,
                     volume_id,
                 });
@@ -421,6 +438,7 @@ pub(crate) fn market_search_query(
             "bid".into()
         }),
         limit: Some(5),
+        max_gpu_count: Some(1),
         order: Some("dph_total".into()),
         ..Default::default()
     }
@@ -479,7 +497,8 @@ impl Provider for VastAiProvider {
         let ctx = self.coordinator.current().context(
             "vastai provider: RunCoordinator empty — caller must begin() before run_job",
         )?;
-        let onstart = self.onstart_factory.build(&ctx)?;
+        let raw_onstart = self.onstart_factory.build(&ctx)?;
+        let onstart = compact_onstart_script(&raw_onstart, Some(&ctx.started_put_url))?;
         anyhow::ensure!(
             onstart.len() <= VAST_ONSTART_MAX_BYTES,
             "Vast onstart payload is {} bytes, above the {}-byte provider limit",
@@ -502,13 +521,17 @@ impl Provider for VastAiProvider {
             price_bid: (!request.allow_on_demand).then_some(effective_ceiling),
             env: BTreeMap::new(),
             label: Some(format!("smid-{}", ctx.run_id)),
-            runtype: Some("ssh".into()),
+            // Vast's current API documentation recommends the direct SSH
+            // runtype. This campaign is headless, so there is no reason to
+            // add the legacy proxy path to container startup.
+            runtype: Some("ssh_direct".into()),
             volume: volume.map(|(volume_id, _)| VolumeMount {
                 volume_id,
                 mount_path: "/workspace".into(),
             }),
         };
 
+        let billing_started_at = Utc::now();
         let instance_id = self.client.create_instance(offer.id, &params).await?;
         self.coordinator.record_instance(instance_id);
         tracing::info!("vastai provider: instance {} provisioned", instance_id);
@@ -522,6 +545,7 @@ impl Provider for VastAiProvider {
                 offer.dph_total,
                 !request.allow_on_demand,
                 request.volume_id.clone(),
+                billing_started_at,
             )
             .await
         {
@@ -681,6 +705,7 @@ mod sku_tests {
         assert_eq!(query.offer_type.as_deref(), Some("on-demand"));
         assert_eq!(query.max_dph, Some(10.0));
         assert_eq!(query.machine_id, Some(987));
+        assert_eq!(query.max_gpu_count, Some(1));
     }
 
     #[test]
@@ -697,7 +722,7 @@ mod sku_tests {
     fn oversized_onstart_round_trips_through_the_documented_compact_wrapper() {
         let raw = "#!/bin/bash\necho campaign-start\n".repeat(2_000);
         assert!(raw.len() > VAST_ONSTART_MAX_BYTES);
-        let payload = compact_onstart_script(&raw).unwrap();
+        let payload = compact_onstart_script(&raw, None).unwrap();
         assert!(payload.len() <= VAST_ONSTART_MAX_BYTES);
 
         let encoded = payload
@@ -712,6 +737,19 @@ mod sku_tests {
         let mut decoded = String::new();
         decoder.read_to_string(&mut decoded).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn compact_wrapper_beacons_before_decode_and_shell_quotes_the_url() {
+        let payload = compact_onstart_script(
+            "echo ok\n",
+            Some("https://example.test/upload?token=it's-safe"),
+        )
+        .unwrap();
+        assert!(payload.starts_with("if command -v curl"));
+        assert!(payload.contains("wrapper-started"));
+        assert!(payload.contains("token=it'\"'\"'s-safe'"));
+        assert!(payload.len() <= VAST_ONSTART_MAX_BYTES);
     }
 
     #[test]

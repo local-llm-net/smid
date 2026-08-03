@@ -105,7 +105,7 @@ pub async fn run_smoke(
                 &s3_region,
                 &ctx.ok_key,
             );
-            super::vastai_provider::compact_onstart_script(&raw)
+            Ok(raw)
         })
     };
 

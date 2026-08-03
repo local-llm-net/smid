@@ -30,7 +30,12 @@ impl TestLayer {
     /// to short-circuit a layer if the budget can't cover one job.
     pub fn budget_usd(self) -> f64 {
         match self {
-            TestLayer::L0 => 0.02,
+            // CUDA images can spend several minutes in provider image-pull
+            // and entrypoint setup before the first user command. A two-cent
+            // cap prematurely killed startup canaries and mislabeled slow
+            // boots as dead hosts; ten cents is still far below L1 while
+            // leaving enough room for a diagnostic bootstrap.
+            TestLayer::L0 => 0.10,
             TestLayer::L1 => 0.75,
             TestLayer::L2 => 1.50,
             TestLayer::L3 => 3.00,
@@ -41,7 +46,7 @@ impl TestLayer {
     /// Indicative wall-clock budget per job, in seconds.
     pub fn wall_s(self) -> u64 {
         match self {
-            TestLayer::L0 => 60,
+            TestLayer::L0 => 300,
             TestLayer::L1 => 600,
             TestLayer::L2 => 1200,
             TestLayer::L3 => 1800,

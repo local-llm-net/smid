@@ -345,7 +345,7 @@ where
         };
         let instance = self.provider.provision(req).await?;
         self.tracker
-            .start_job(instance.dollars_per_hour, Utc::now());
+            .start_job(instance.dollars_per_hour, instance.started_at);
 
         // 4. heartbeat — refreshed every 30 s by a background task while
         // the runner executes. The runner only resets the idle watchdog
@@ -380,7 +380,26 @@ where
         // 5. run
         let mut progress = TickProgress::default();
         let outcome_for_telemetry: RunOutcome;
-        let output = runner.run(job, &instance, &mut progress).await;
+        enum ExecutionResult {
+            Finished(Result<RunOutput>),
+            CostCeiling,
+        }
+        let cost_deadline = self
+            .tracker
+            .remaining_budget_duration(Utc::now(), job.max_cost_usd);
+        let execution = {
+            let run_future = runner.run(job, &instance, &mut progress);
+            tokio::pin!(run_future);
+            if let Some(remaining) = cost_deadline {
+                tokio::select! {
+                    biased;
+                    result = &mut run_future => ExecutionResult::Finished(result),
+                    _ = tokio::time::sleep(remaining) => ExecutionResult::CostCeiling,
+                }
+            } else {
+                ExecutionResult::Finished(run_future.await)
+            }
+        };
         refresh_handle.abort();
 
         // On Success, fetch the onstart log IMMEDIATELY — before
@@ -395,8 +414,8 @@ where
         // gets embedded into the host-uploaded `report.md`, which
         // persists. Best-effort — a miss appends a note, not a failure.
         let mut onstart_log: Option<Vec<u8>> = None;
-        let (job_outcome, failure_reason, headline) = match output {
-            Ok(out) => {
+        let (job_outcome, failure_reason, headline) = match execution {
+            ExecutionResult::Finished(Ok(out)) => {
                 let log_key = smid_storage::paths::onstart_log_key(&run_id);
                 match self.storage.get(&log_key).await {
                     Ok(b) => onstart_log = b,
@@ -417,7 +436,7 @@ where
                     }
                 }
             }
-            Err(e) => {
+            ExecutionResult::Finished(Err(e)) => {
                 let preempted = self
                     .provider
                     .check_preempted(&instance.instance_id)
@@ -430,6 +449,19 @@ where
                     outcome_for_telemetry = RunOutcome::Failed;
                     (JobOutcome::Failed, Some(format!("{e}")), None)
                 }
+            }
+            ExecutionResult::CostCeiling => {
+                outcome_for_telemetry = RunOutcome::CostCeilingTripped;
+                (
+                    JobOutcome::CostCeilingTripped,
+                    Some(format!(
+                        "active spend guard reached a job/session ceiling (job=${:.4}, session=${:.4}); terminating instance {}",
+                        job.max_cost_usd,
+                        self.config.ceilings.per_session_usd,
+                        instance.instance_id
+                    )),
+                    None,
+                )
             }
         };
 
@@ -684,6 +716,19 @@ mod tests {
             _progress: &mut dyn Progress,
         ) -> Result<RunOutput> {
             anyhow::bail!("smid binary crashed");
+        }
+    }
+
+    struct SleepingRunner;
+    impl JobRunner for SleepingRunner {
+        async fn run(
+            &self,
+            _job: &CampaignJob,
+            _instance: &ProvisionedInstance,
+            _progress: &mut dyn Progress,
+        ) -> Result<RunOutput> {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            anyhow::bail!("sleeping runner should have been cancelled by spend guard")
         }
     }
 
@@ -952,6 +997,40 @@ mod tests {
         );
         let hb = HeartbeatStore::new(storage);
         assert!(hb.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_job_ceiling_cancels_runner_and_terminates_instance() {
+        let storage = InMemoryObjectStore::new();
+        let provider = Arc::new(StubProvider::new());
+        let mut orch = Orchestrator::new(storage.clone(), provider.clone(), sample_config());
+        let mut job = sample_job();
+        // Stub rate is $3/hour, so this ceiling expires after ~60 ms.
+        job.max_cost_usd = 0.00005;
+
+        let report = orch
+            .run_job(
+                "test-cost-ceiling".to_string(),
+                &job,
+                &sample_identity(),
+                &SleepingRunner,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::CostCeilingTripped);
+        assert!(report
+            .failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("active spend guard"));
+        assert_eq!(provider.terminated(), vec!["stub-1".to_string()]);
+        let stored = TelemetryStore::new(storage)
+            .get("test-cost-ceiling")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.outcome, RunOutcome::CostCeilingTripped);
     }
 
     #[tokio::test]
