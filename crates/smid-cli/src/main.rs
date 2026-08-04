@@ -3796,8 +3796,9 @@ async fn cmd_storage_upload_binary(
         "analysis-bundle" => ArtifactKind::AnalysisBundle,
         "kernel-cubin" => ArtifactKind::KernelCubin,
         "model-weights" => ArtifactKind::ModelWeights,
+        "runtime-policy" => ArtifactKind::RuntimePolicy,
         other => anyhow::bail!(
-            "unknown kind '{other}' (expected: smid-binary, analysis-bundle, kernel-cubin, model-weights)"
+            "unknown kind '{other}' (expected: smid-binary, analysis-bundle, kernel-cubin, model-weights, runtime-policy)"
         ),
     };
 
@@ -3810,6 +3811,16 @@ async fn cmd_storage_upload_binary(
             model_id.is_none(),
             "--model-id is only valid with --kind model-weights"
         );
+        if artifact_kind == ArtifactKind::RuntimePolicy {
+            let bytes = std::fs::read(&binary)
+                .with_context(|| format!("read runtime policy {}", binary.display()))?;
+            let policy: smid_runtime::policy::RuntimePolicy = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse runtime policy {}", binary.display()))?;
+            policy
+                .validate()
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("validate runtime policy {}", binary.display()))?;
+        }
         let (hash, file_size) = hash_artifact_file(&binary)?;
         (artifact_key(artifact_kind, &hash), file_size)
     };
@@ -4120,6 +4131,7 @@ mod model_manifest_tests {
     };
     use smid_ir::binary::{SmidBinary, WeightEntry};
     use smid_ir::ops::DType;
+    use std::io::Write;
 
     fn write_model(model_id: &str, include_assets: bool) -> tempfile::NamedTempFile {
         let mut binary = SmidBinary::new(model_id);
@@ -4202,6 +4214,19 @@ mod model_manifest_tests {
             error.contains("only valid with --kind model-weights"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_publication_validates_before_storage_is_opened() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(br#"{"schema":"smid.runtime-policy.v0"}"#)
+            .unwrap();
+        let error =
+            cmd_storage_upload_binary(file.path().to_path_buf(), "runtime-policy".into(), None)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("parse runtime policy"), "{error}");
     }
 
     #[test]

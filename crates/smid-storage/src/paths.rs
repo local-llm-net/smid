@@ -16,6 +16,8 @@ pub enum ArtifactKind {
     /// Cached model weights (e.g. HF safetensors) when we want to avoid
     /// redownloading on a fresh instance.
     ModelWeights,
+    /// Evidence-derived fail-closed runtime dispatch policy.
+    RuntimePolicy,
 }
 
 impl ArtifactKind {
@@ -25,6 +27,7 @@ impl ArtifactKind {
             ArtifactKind::AnalysisBundle => "analysis-bundle",
             ArtifactKind::KernelCubin => "kernel-cubin",
             ArtifactKind::ModelWeights => "model-weights",
+            ArtifactKind::RuntimePolicy => "runtime-policy",
         }
     }
 }
@@ -87,6 +90,9 @@ mod tests {
         let h = blake3::hash(b"abc");
         let key = artifact_key(ArtifactKind::SmidBinary, &h);
         assert!(key.starts_with("artifacts/smid-binary/"));
+        assert!(
+            artifact_key(ArtifactKind::RuntimePolicy, &h).starts_with("artifacts/runtime-policy/")
+        );
         let hex = h.to_hex().to_string();
         assert!(key.ends_with(&hex));
         assert!(key.contains(&format!("/{}/", &hex[..2])));

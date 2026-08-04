@@ -11,7 +11,8 @@
 //! ```text
 //! artifacts/{kind}/{blake3}            — content-addressed blobs
 //!                                        kind ∈ {smid-binary, analysis-bundle,
-//!                                                kernel-cubin, model-weights}
+//!                                                kernel-cubin, model-weights,
+//!                                                runtime-policy}
 //! dedup/{job_hash}                     — JSON marker pointing at a run_id whose
 //!                                        result can be reused
 //! runs/{run_id}/telemetry.json         — per-run TelemetryRecord
