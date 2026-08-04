@@ -3095,14 +3095,21 @@ fn orchestrate_onstart_script(
                fi; \
                sleep 1; \
              done; \
-             curl -fsS --max-time 5 http://127.0.0.1:18080/health \
+             HEALTH=$(curl -fsS --max-time 5 http://127.0.0.1:18080/health) \
                || { echo 'L3: health probe failed after bounded 600s startup, dumping serve log'; tail -120 /var/log/smid-serve.log; exit 2; }; \
+             echo \"L3 health response: $HEALTH\"; \
+             if ! printf '%s' \"$HEALTH\" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get(\"status\") == \"ok\" and d.get(\"engine_ready\") is True and d.get(\"execution_target\") == \"cuda\" and d.get(\"tokenizer_ready\") is True and d.get(\"chat_template_ready\") is True, d'; then \
+               echo 'L3: health payload failed CUDA/model-asset readiness contract'; exit 5; \
+             fi; \
              echo \"L3: posting chat completion\"; \
              RESP=$(curl -fsS --max-time 120 -X POST http://127.0.0.1:18080/v1/chat/completions \
                -H 'Content-Type: application/json' \
-               -d '{\"model\":\"smid\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello, who are you?\"}],\"max_tokens\":32}') \
+               -d \"{\\\"model\\\":\\\"$SMID_MODEL_ID\\\",\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Hello, who are you?\\\"}],\\\"max_tokens\\\":32}\") \
                || { echo 'L3: chat completion probe FAILED (HTTP error or curl error), dumping serve log'; tail -80 /var/log/smid-serve.log; exit 3; }; \
              echo \"L3 chat response: $RESP\"; \
+             if ! printf '%s' \"$RESP\" | python3 -c 'import json,os,sys; d=json.load(sys.stdin); c=d.get(\"choices\", [{}])[0].get(\"message\", {}).get(\"content\"); assert d.get(\"model\") == os.environ[\"SMID_MODEL_ID\"] and isinstance(c, str) and c.strip(), d'; then \
+               echo 'L3: chat response failed model/content contract'; exit 4; \
+             fi; \
              echo \"L3: uploading serve log to s3://$S3_BUCKET/runs/$SMID_RUN_ID/logs/serve.log\"; \
              aws --endpoint-url \"$S3_ENDPOINT\" s3 cp /var/log/smid-serve.log \
                \"s3://$S3_BUCKET/runs/$SMID_RUN_ID/logs/serve.log\" || true; \
@@ -8487,6 +8494,17 @@ mod onstart_tests {
             "L3 lost its chat probe:\n{s}"
         );
         assert!(
+            s.contains("\\\"model\\\":\\\"$SMID_MODEL_ID\\\"")
+                && !s.contains("\\\"model\\\":\\\"smid\\\""),
+            "L3 chat probe does not request the loaded model identity:\n{s}"
+        );
+        assert!(
+            s.contains("d.get(\"execution_target\") == \"cuda\"")
+                && s.contains("os.environ[\"SMID_MODEL_ID\"]")
+                && s.contains("c.strip()"),
+            "L3 does not validate CUDA readiness and non-empty chat content:\n{s}"
+        );
+        assert!(
             s.contains("fail_capture"),
             "L3 lost its fail_capture trap:\n{s}"
         );
@@ -8507,6 +8525,33 @@ mod onstart_tests {
         assert!(
             !s.contains("unsupported layer"),
             "L3 hit the defensive stub:\n{s}"
+        );
+    }
+
+    #[test]
+    fn l3_onstart_is_valid_bash_with_response_contracts() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let script = script(TestLayer::L3, "serve-probe", "l4-24gb");
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash must be available for generated onstart validation");
+        child
+            .stdin
+            .take()
+            .expect("bash stdin")
+            .write_all(script.as_bytes())
+            .expect("write generated onstart to bash");
+        let output = child.wait_with_output().expect("wait for bash -n");
+        assert!(
+            output.status.success(),
+            "generated L3 onstart is not valid bash:\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
