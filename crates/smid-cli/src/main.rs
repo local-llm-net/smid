@@ -3000,9 +3000,16 @@ fn orchestrate_onstart_script(
         format!(
             "echo \"[$(date -u +%FT%TZ)] fetching runtime policy for {}\"\n\
              rm -f {runtime_policy_path}.partial\n\
-             timeout --signal=KILL 120 aws --endpoint-url \"{s3_endpoint}\" s3 cp \\\n+               \"s3://{s3_bucket}/{}\" {runtime_policy_path}.partial\n\
+             if ! timeout --signal=KILL 120 aws --endpoint-url \"{s3_endpoint}\" s3 cp \\\n               \"s3://{s3_bucket}/{}\" {runtime_policy_path}.partial; then\n\
+               echo \"[FATAL] runtime policy fetch failed for {}\" >&2\n\
+               exit 73\n\
+             fi\n\
+             if [ ! -s {runtime_policy_path}.partial ]; then\n\
+               echo \"[FATAL] runtime policy fetch produced an empty artifact\" >&2\n\
+               exit 74\n\
+             fi\n\
              mv {runtime_policy_path}.partial {runtime_policy_path}\n",
-            ctx.gpu_sku, ctx.runtime_policy_key,
+            ctx.gpu_sku, ctx.runtime_policy_key, ctx.runtime_policy_key,
         )
     };
     let runtime_policy_exports = if ctx.runtime_policy_key.is_empty() {
@@ -8236,6 +8243,17 @@ mod onstart_tests {
             &context,
         );
         assert!(s.contains("s3://smid-test/artifacts/runtime-policy/89/"));
+        assert!(
+            s.contains("if ! timeout --signal=KILL 120 aws")
+                && s.contains("[FATAL] runtime policy fetch failed")
+                && s.contains("exit 73")
+                && s.contains("exit 74"),
+            "runtime policy fetch is not fail-fast and bounded:\n{s}"
+        );
+        assert!(
+            !s.contains("\n+               \"s3://"),
+            "runtime policy fetch contains a stray shell argument:\n{s}"
+        );
         assert!(
             s.contains("mv /tmp/smid-runtime-policy.json.partial /tmp/smid-runtime-policy.json")
         );

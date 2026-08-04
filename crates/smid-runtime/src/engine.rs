@@ -1701,6 +1701,13 @@ impl Engine {
     ) -> Result<Self> {
         use smid_ir::ops::Op;
 
+        // A configured runtime policy is an authoritative deployment input.
+        // Validate and bind it before CUDA discovery or model-specialized JIT:
+        // a missing/malformed policy must fail in milliseconds, not after
+        // spending minutes compiling hundreds of weighted matmul kernels.
+        let fusion_index = build_fusion_index(module);
+        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
+
         // Short-circuit before emission. For a 30-layer real model
         // the constant-folded `.cu` source is ~1.5 GB of float
         // literals; we don't want to write it just to discover that
@@ -1847,8 +1854,6 @@ impl Engine {
         // MatMul+bias epilogues resolvable while retaining exact per-node
         // fallback. GPU fused launch remains gated on device-resident
         // activations (workstream B).
-        let fusion_index = build_fusion_index(module);
-        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
         let packed_bf16_gemv_enabled = boolean_env_override("SMID_PACKED_BF16_GEMV")
             .unwrap_or(runtime_policy.packed_bf16_gemv);
         for &head in &fusion_index.multi_node_heads {
@@ -4480,6 +4485,10 @@ impl Engine {
 
     /// Compile for CUDA using cudarc.
     pub fn compile_cuda(module: &IrModule) -> Result<Self> {
+        // Keep the generic CUDA constructor fail-closed on the same
+        // authoritative policy contract as the weighted production path.
+        let fusion_index = build_fusion_index(module);
+        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
         let tmp = tempfile::tempdir()?;
         let paths = smid_codegen_cuda::emit_and_compile(module, tmp.path())?;
         let cu_path = &paths[0];
@@ -4618,8 +4627,6 @@ impl Engine {
         // `SMID_DEVICE_ACTIVATIONS=1` and device resources are uploaded.
         // The symbols are already in PTX for every module; listing them
         // here is what makes `dev.get_func("smid_module", ..)` resolve.
-        let fusion_index = build_fusion_index(module);
-        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
         for &head in &fusion_index.multi_node_heads {
             let s = format!("smid_fused_{}", head.0);
             kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
