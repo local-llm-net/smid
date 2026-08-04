@@ -3074,15 +3074,22 @@ fn orchestrate_onstart_script(
             "nohup /usr/local/bin/smid serve --binary __SMID_MODEL_PATH__ --addr 127.0.0.1:18080 \
               > /var/log/smid-serve.log 2>&1 & \
              SERVE_PID=$!; \
-             echo \"L3: serve pid=$SERVE_PID, waiting for /health (up to 120s)\"; \
-             for i in $(seq 1 120); do \
+             echo \"L3: serve pid=$SERVE_PID, waiting for /health (up to 600s)\"; \
+             for i in $(seq 1 600); do \
                if curl -fsS --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1; then \
                  echo \"L3: /health up after ${i}s\"; break; \
+               fi; \
+               if ! kill -0 \"$SERVE_PID\" 2>/dev/null; then \
+                 echo \"L3: serve process exited before /health at ${i}s\"; break; \
+               fi; \
+               if [ $((i % 60)) -eq 0 ]; then \
+                 echo \"L3: still compiling/loading after ${i}s; latest serve log:\"; \
+                 tail -8 /var/log/smid-serve.log || true; \
                fi; \
                sleep 1; \
              done; \
              curl -fsS --max-time 5 http://127.0.0.1:18080/health \
-               || { echo 'L3: health probe failed after 120s, dumping serve log'; tail -50 /var/log/smid-serve.log; exit 2; }; \
+               || { echo 'L3: health probe failed after bounded 600s startup, dumping serve log'; tail -120 /var/log/smid-serve.log; exit 2; }; \
              echo \"L3: posting chat completion\"; \
              RESP=$(curl -fsS --max-time 120 -X POST http://127.0.0.1:18080/v1/chat/completions \
                -H 'Content-Type: application/json' \
@@ -3302,6 +3309,13 @@ fail_capture() {{
   if command -v aws >/dev/null 2>&1; then
     aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
       "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
+    # L3 starts `smid serve` with its stdout/stderr redirected away from the
+    # onstart log. Preserve that log on every exit so cold-JIT timeouts and
+    # early server crashes remain diagnosable instead of surfacing only rc=2.
+    if [ -s /var/log/smid-serve.log ]; then
+      aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-serve.log \
+        "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/serve.log" || true
+    fi
     # Gobble the per-baseline process logs (`smid bench` writes
     # /tmp/smid-bench-<name>.log per baseline — vLLM/SGLang stdout/stderr).
     # Without these a baseline health-timeout tells the operator NOTHING
@@ -3318,6 +3332,9 @@ fail_capture() {{
         aws --endpoint-url "{s3_endpoint}" s3 cp - \
         "s3://{s3_bucket}/{fail_key}" || true
     fi
+  fi
+  if [ -n "${{SERVE_PID:-}}" ]; then
+    kill -TERM "$SERVE_PID" 2>/dev/null || true
   fi
 }}
 # EXIT trap catches both errored exits (incl. explicit `exit N`) AND
@@ -8454,6 +8471,20 @@ mod onstart_tests {
         assert!(
             s.contains("fail_capture"),
             "L3 lost its fail_capture trap:\n{s}"
+        );
+        assert!(
+            s.contains("waiting for /health (up to 600s)")
+                && s.contains("for i in $(seq 1 600)")
+                && s.contains("kill -0 \"$SERVE_PID\""),
+            "L3 cold-JIT wait is not bounded or process-aware:\n{s}"
+        );
+        assert!(
+            s.contains("runs/$SMID_RUN_ID/logs/serve.log"),
+            "L3 server log is not preserved by fail_capture:\n{s}"
+        );
+        assert!(
+            s.contains("kill -TERM \"$SERVE_PID\""),
+            "L3 server is not cleaned up after a failed probe:\n{s}"
         );
         assert!(
             !s.contains("unsupported layer"),
