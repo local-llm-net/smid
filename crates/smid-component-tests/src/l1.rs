@@ -2416,19 +2416,14 @@ pub fn run_packed_bf16_gemv_ab(
                 }
             }
 
-            let scalar_launches_before = (
-                scalar_engine.scalar_bf16_gemv_launch_count(),
-                scalar_engine.packed_bf16_gemv_launch_count(),
-            );
-            let packed_launches_before = (
-                packed_engine.scalar_bf16_gemv_launch_count(),
-                packed_engine.packed_bf16_gemv_launch_count(),
-            );
-
             let mut scalar_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
             let mut packed_elapsed_ns = Vec::with_capacity(measured_pairs as usize);
             let mut scalar_output = Vec::new();
             let mut packed_output = Vec::new();
+            let mut scalar_arm_scalar_launches = 0u64;
+            let mut scalar_arm_packed_launches = 0u64;
+            let mut packed_arm_scalar_launches = 0u64;
+            let mut packed_arm_packed_launches = 0u64;
             for pair in 0..measured_pairs {
                 let order = if pair % 2 == 0 {
                     [(false, &scalar_engine), (true, &packed_engine)]
@@ -2436,13 +2431,36 @@ pub fn run_packed_bf16_gemv_ab(
                     [(true, &packed_engine), (false, &scalar_engine)]
                 };
                 for (packed, engine) in order {
+                    // Prime the same arm immediately before its timed sample.
+                    // Without this, AB/BA alternation makes the first arm of
+                    // every pair inherit its own hot L2 weight allocation from
+                    // the preceding pair while the second arm reads a cold,
+                    // independently allocated copy. On L4 that produced an
+                    // artificial 3x sawtooth whose winner was determined only
+                    // by order. Production decode repeatedly uses one engine,
+                    // so arm-local conditioning is the representative state.
+                    let _ = run_packed_bf16_gemv_arm(engine, &inputs)?;
+                    let launches_before = (
+                        engine.scalar_bf16_gemv_launch_count(),
+                        engine.packed_bf16_gemv_launch_count(),
+                    );
                     let (output, elapsed_ns) = run_packed_bf16_gemv_arm(engine, &inputs)?;
+                    let launches_after = (
+                        engine.scalar_bf16_gemv_launch_count(),
+                        engine.packed_bf16_gemv_launch_count(),
+                    );
+                    let scalar_delta = launches_after.0.saturating_sub(launches_before.0);
+                    let packed_delta = launches_after.1.saturating_sub(launches_before.1);
                     if packed {
                         packed_elapsed_ns.push(elapsed_ns);
                         packed_output = output;
+                        packed_arm_scalar_launches += scalar_delta;
+                        packed_arm_packed_launches += packed_delta;
                     } else {
                         scalar_elapsed_ns.push(elapsed_ns);
                         scalar_output = output;
+                        scalar_arm_scalar_launches += scalar_delta;
+                        scalar_arm_packed_launches += packed_delta;
                     }
                 }
             }
@@ -2455,18 +2473,6 @@ pub fn run_packed_bf16_gemv_ab(
             );
             let scalar_median_ns = median_u64(&scalar_elapsed_ns);
             let packed_median_ns = median_u64(&packed_elapsed_ns);
-            let scalar_arm_scalar_launches = scalar_engine
-                .scalar_bf16_gemv_launch_count()
-                .saturating_sub(scalar_launches_before.0);
-            let scalar_arm_packed_launches = scalar_engine
-                .packed_bf16_gemv_launch_count()
-                .saturating_sub(scalar_launches_before.1);
-            let packed_arm_scalar_launches = packed_engine
-                .scalar_bf16_gemv_launch_count()
-                .saturating_sub(packed_launches_before.0);
-            let packed_arm_packed_launches = packed_engine
-                .packed_bf16_gemv_launch_count()
-                .saturating_sub(packed_launches_before.1);
             Ok(PackedBf16GemvCaseReport {
                 topology: case.topology,
                 n,
@@ -3366,8 +3372,8 @@ pub fn run_decode_megakernel_matrices_ab(
     anyhow::ensure!(
         batch_sizes
             .iter()
-            .all(|&batch_size| (2..=16).contains(&batch_size)),
-        "continuous-batch sizes must be in 2..=16"
+            .all(|&batch_size| (2..=32).contains(&batch_size)),
+        "continuous-batch sizes must be in 2..=32"
     );
     let unique_batch_sizes = batch_sizes
         .iter()
@@ -3460,7 +3466,7 @@ pub fn run_decode_megakernel_matrices_ab(
             failures,
         },
         BatchedMegakernelMatrixReport {
-            schema: "smid.batched-megakernel-matrix-ab.v1",
+            schema: "smid.batched-megakernel-matrix-ab.v2",
             gpu_sku,
             batch_sizes: batch_sizes.to_vec(),
             warmup_pairs,
@@ -4695,7 +4701,7 @@ mod tests {
     #[test]
     fn batched_megakernel_matrix_rejects_invalid_campaign_sizes_before_cuda() {
         let range_error = run_decode_megakernel_matrices_ab(1, 0, 1, &[1]).unwrap_err();
-        assert!(range_error.to_string().contains("2..=16"));
+        assert!(range_error.to_string().contains("2..=32"));
         let duplicate_error = run_decode_megakernel_matrices_ab(1, 0, 1, &[2, 2]).unwrap_err();
         assert!(duplicate_error.to_string().contains("unique"));
     }
@@ -4731,18 +4737,18 @@ mod tests {
             &mut single,
             &mut batched,
             "qwen2-qkv-bias-rope-attention",
-            &[2, 4, 8],
+            &[2, 4, 8, 16, 32],
             &anyhow::anyhow!("nvcc failed"),
         );
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].batch_size, Some(1));
-        assert_eq!(batched.len(), 3);
+        assert_eq!(batched.len(), 5);
         assert_eq!(
             batched
                 .iter()
                 .map(|failure| failure.batch_size.unwrap())
                 .collect::<Vec<_>>(),
-            [2, 4, 8]
+            [2, 4, 8, 16, 32]
         );
         assert!(batched.iter().all(|failure| failure.error == "nvcc failed"));
     }

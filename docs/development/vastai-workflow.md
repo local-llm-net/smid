@@ -249,7 +249,7 @@ Each provision runs the complete L1 kernel suite, the L2 real-family graph
 suite, and four alternating paired comparisons:
 
 - split QKV/RoPE-attention versus the full decode megakernel across six major
-  model-family topologies at batch 1 and continuous-batch sizes 2/4/8;
+  model-family topologies at batch 1 and continuous-batch sizes 2/4/8/16/32;
 - exact BF16 prefill K=16 versus K=32 over attention and MLP shapes;
 - scalar versus pair-loaded BF16 decode GEMV over standalone attention/MLP,
   fused-SiLU MLP, and fused-GQA QKV topologies;

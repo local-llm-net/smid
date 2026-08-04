@@ -54,6 +54,9 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
     s.push('\n');
     s.push_str(&format!("- run_id: `{}`\n", record.run_id));
     s.push_str(&format!("- instance_id: `{}`\n", record.instance_id));
+    if let Some(offer_id) = record.provider_offer_id.as_deref() {
+        s.push_str(&format!("- provider_offer_id: `{offer_id}`\n"));
+    }
     s.push_str(&format!("- git_sha: `{}`\n", record.smid_git_sha));
     s.push_str(&format!("- model: {}\n", record.model));
     s.push_str(&format!("- gpu: {}\n", record.gpu_sku));
@@ -220,6 +223,9 @@ pub fn render_run_summary(report: &JobReport, position: usize, total: usize) -> 
     s.push('\n');
     s.push_str(&format!("- run_id: `{}`\n", report.run_id));
     s.push_str(&format!("- instance_id: `{}`\n", instance));
+    if let Some(offer_id) = report.provider_offer_id.as_deref() {
+        s.push_str(&format!("- provider_offer_id: `{offer_id}`\n"));
+    }
     s.push_str(&format!("- pos: {}/{}\n", position, total));
     s.push_str(&format!("- model: {}\n", report.model));
     s.push_str(&format!("- gpu: {}\n", report.gpu_sku));
@@ -354,6 +360,7 @@ mod tests {
             run_id: "r-123".into(),
             campaign: "nightly".into(),
             instance_id: "vast-1".into(),
+            provider_offer_id: Some("offer-1".into()),
             gpu_sku: "a100-sxm-40gb".into(),
             model: "meta-llama/Llama-3.1-8B".into(),
             workload: "chat-mixed".into(),
@@ -407,6 +414,7 @@ mod tests {
                 .checked_add_signed(chrono::Duration::seconds(30))
                 .unwrap(),
             instance_id: Some("vast-1".into()),
+            provider_offer_id: Some("offer-1".into()),
             failure_reason: None,
         }
     }
@@ -417,6 +425,7 @@ mod tests {
         assert!(md.starts_with("# L1 · nightly · Success"));
         assert!(md.contains("run_id: `r-123`"));
         assert!(md.contains("instance_id: `vast-1`"));
+        assert!(md.contains("provider_offer_id: `offer-1`"));
         assert!(md.contains("kernel:matmul-tensorcore"));
         assert!(md.contains("throughput_tok_s: 1500.0"));
         assert!(md.contains("runs/r-123/telemetry.json"));
@@ -441,6 +450,7 @@ mod tests {
     fn render_run_summary_has_pos_and_report_link() {
         let md = render_run_summary(&sample_report(), 2, 5);
         assert!(md.contains("# L1 · nightly · Success"));
+        assert!(md.contains("provider_offer_id: `offer-1`"));
         assert!(md.contains("pos: 2/5"));
         assert!(md.contains("runs/r-123/report.md"));
     }

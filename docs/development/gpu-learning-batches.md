@@ -78,7 +78,8 @@ Pin one pushed source SHA and one content-addressed portable binary, then run:
   adds only a request grid axis plus the established
   packed per-request K/V pointer/length metadata; each request still owns an
   isolated cache and can carry an unrelated absolute age without splitting
-  the model pass. The 18-cell family/request-count matrix decides the policy
+  the model pass. The 30-cell family/request-count matrix at live batch sizes
+  2/4/8/16/32 decides the policy
   per model, SKU, and batch-size tier: reliable evidence may either enable the
   one-launch path or retain the two-launch baseline. Missing, noisy, numerically
   divergent, or logical-per-request launch telemetry cannot produce a policy.

@@ -323,6 +323,7 @@ where
                 started_at: started,
                 finished_at: Utc::now(),
                 instance_id: None,
+                provider_offer_id: None,
                 failure_reason: None,
             });
         }
@@ -527,6 +528,7 @@ where
             started_at: started,
             finished_at: now,
             instance_id: Some(instance.instance_id),
+            provider_offer_id: instance.provider_offer_id,
             failure_reason,
         })
     }
@@ -551,6 +553,7 @@ where
             started_at: started,
             finished_at: Utc::now(),
             instance_id: None,
+            provider_offer_id: None,
             failure_reason: Some(format!("orchestrator aborted at {outcome:?}")),
         }
     }
@@ -575,6 +578,7 @@ where
             started_at: started,
             finished_at: Utc::now(),
             instance_id: None,
+            provider_offer_id: None,
             failure_reason: Some(failure_reason),
         }
     }
@@ -613,6 +617,7 @@ fn build_record(context: RecordContext<'_>) -> TelemetryRecord {
         run_id: run_id.to_string(),
         campaign: job.campaign.clone(),
         instance_id: instance.instance_id.clone(),
+        provider_offer_id: instance.provider_offer_id.clone(),
         gpu_sku: job.gpu_sku.clone(),
         model: job.model.clone(),
         workload: job.workload.clone(),

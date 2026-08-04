@@ -53,6 +53,9 @@ pub struct JobReport {
     pub finished_at: DateTime<Utc>,
     /// vast.ai instance id, if one was provisioned.
     pub instance_id: Option<String>,
+    /// Provider marketplace offer/contract selected for the instance.
+    #[serde(default)]
+    pub provider_offer_id: Option<String>,
     /// Optional failure-reason text.
     pub failure_reason: Option<String>,
 }

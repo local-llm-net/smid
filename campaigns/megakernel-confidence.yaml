@@ -3,7 +3,8 @@ name: megakernel-confidence
 # 44 L1 kernel cases, 17 L2 real-family module fingerprints, and an
 # alternating same-engine comparisons of split and one-launch decode paths
 # across Qwen 2/3, standard Llama/Mistral, scaled Llama 3, Gemma 2, and
-# Gemma 3 production topologies at batch 1 plus continuous-batch sizes 2/4/8,
+# Gemma 3 production topologies at batch 1 plus continuous-batch sizes
+# 2/4/8/16/32,
 # an exact BF16 prefill K=16/K=32 tiling comparison over attention and MLP
 # projection shapes, scalar/pair-loaded BF16 decode GEMV over standalone
 # attention/MLP, fused SiLU-MLP, and fused GQA-QKV topologies, and the

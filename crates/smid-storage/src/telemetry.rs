@@ -28,6 +28,10 @@ pub struct TelemetryRecord {
 
     /// vast.ai instance id (string so non-numeric ids survive).
     pub instance_id: String,
+    /// Provider marketplace offer/contract selected for this instance.
+    /// Absent on legacy records and providers without an offer concept.
+    #[serde(default)]
+    pub provider_offer_id: Option<String>,
     /// GPU SKU, e.g. `h100-sxm-80gb`.
     pub gpu_sku: String,
     /// Model identifier, e.g. `meta-llama/Llama-3.1-8B-Instruct`.
@@ -407,6 +411,7 @@ mod tests {
             run_id: "r1".into(),
             campaign: "nightly".into(),
             instance_id: "vast-7".into(),
+            provider_offer_id: Some("offer-9".into()),
             gpu_sku: "h100-sxm-80gb".into(),
             model: "llama-3.1-8b".into(),
             workload: "chat-mixed".into(),
@@ -456,6 +461,7 @@ mod tests {
         store.put(&r).await.unwrap();
         let back = store.get("r1").await.unwrap().unwrap();
         assert_eq!(back.run_id, "r1");
+        assert_eq!(back.provider_offer_id.as_deref(), Some("offer-9"));
         assert_eq!(back.outcome, RunOutcome::Success);
 
         let ids = store.list_run_ids().await.unwrap();

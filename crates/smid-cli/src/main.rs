@@ -516,7 +516,7 @@ enum ComponentTestsCmd {
     },
     /// Run the complete GPU confidence batch in one provisioned job: L1
     /// kernel correctness, L2 real-family fingerprints, then alternating
-    /// batch-1 and batch-2/4/8 decode-megakernel, prefill-tile, packed-GEMV,
+    /// batch-1 and batch-2/4/8/16/32 decode-megakernel, prefill-tile, packed-GEMV,
     /// and indexed-output A/Bs.
     Confidence {
         /// Stable run id used in storage keys and the result document.
@@ -1472,16 +1472,13 @@ fn assess_batched_megakernel_case(
     let Some(expected_steps) = pairs.checked_mul(case.steps_per_trial) else {
         return reject("sample step count overflow".into());
     };
-    let Some(expected_baseline_fused) = expected_steps.checked_mul(2) else {
-        return reject("baseline launch count overflow".into());
-    };
     let baseline = &case.baseline;
     let megakernel = &case.megakernel;
     let baseline_contract = !baseline.enabled
         && baseline.launches.full_decode == 0
-        && baseline.launches.fused == expected_baseline_fused
-        && baseline.launches.parallel_qkv == expected_steps
-        && baseline.launches.rope_attention == expected_steps
+        && baseline.launches.fused == 0
+        && baseline.launches.parallel_qkv == 0
+        && baseline.launches.rope_attention == 0
         && baseline.launches.kv_append == expected_steps
         && baseline.launches.batched_attention == expected_steps;
     let megakernel_contract = megakernel.enabled
@@ -1546,9 +1543,13 @@ fn assess_batched_megakernel_document(
             reason: "continuous-batch megakernel matrix missing".into(),
         };
     };
-    if matrix.schema != "smid.batched-megakernel-matrix-ab.v1"
-        || document.gpu_sku() != Some(matrix.gpu_sku.as_str())
-        || matrix.batch_sizes != [2, 4, 8]
+    let expected_batch_sizes: &[u64] = match matrix.schema.as_str() {
+        "smid.batched-megakernel-matrix-ab.v1" => &[2, 4, 8],
+        "smid.batched-megakernel-matrix-ab.v2" => &[2, 4, 8, 16, 32],
+        _ => return reject("unsupported batched megakernel matrix schema".into()),
+    };
+    if document.gpu_sku() != Some(matrix.gpu_sku.as_str())
+        || matrix.batch_sizes != expected_batch_sizes
     {
         return reject("batched megakernel matrix contract failed".into());
     }
@@ -1565,7 +1566,12 @@ fn assess_batched_megakernel_document(
     ];
     let required = REQUIRED_TOPOLOGIES
         .into_iter()
-        .flat_map(|topology| [2, 4, 8].map(move |batch_size| (topology, batch_size)))
+        .flat_map(|topology| {
+            expected_batch_sizes
+                .iter()
+                .copied()
+                .map(move |batch_size| (topology, batch_size))
+        })
         .collect::<std::collections::BTreeSet<_>>();
     let mut observed = std::collections::BTreeSet::new();
     let mut minimum_speedup = f64::INFINITY;
@@ -1622,8 +1628,11 @@ fn assess_batched_megakernel_document(
         paired_median_speedup: minimum_speedup,
         relative_mad: maximum_relative_mad,
         reason: format!(
-            "18-case batch matrix minimum {:.4}x at {}/batch-{}",
-            minimum_speedup, slowest.0, slowest.1
+            "{}-case batch matrix minimum {:.4}x at {}/batch-{}",
+            required.len(),
+            minimum_speedup,
+            slowest.0,
+            slowest.1
         ),
     }
 }
@@ -1962,7 +1971,7 @@ const RUNTIME_POLICY_TOPOLOGIES: [&str; 6] = [
     "gemma2-qkv-softcap-rope-attention",
     "gemma3-qkv-qk-rmsnorm-linear-rope-attention",
 ];
-const RUNTIME_POLICY_BATCH_SIZES: [u32; 4] = [1, 2, 4, 8];
+const RUNTIME_POLICY_BATCH_SIZES: [u32; 6] = [1, 2, 4, 8, 16, 32];
 
 fn rejected_runtime_candidate(reason: impl Into<String>) -> smid_runtime::policy::PolicyCandidate {
     smid_runtime::policy::PolicyCandidate {
@@ -2887,11 +2896,12 @@ async fn cmd_orchestrate(
                     failed += 1;
                 }
                 println!(
-                    "  → {:?} spend=${:.4} run={} instance={}",
+                    "  → {:?} spend=${:.4} run={} instance={} offer={}",
                     report.outcome,
                     report.spend_usd,
                     report.run_id,
                     report.instance_id.as_deref().unwrap_or("<none>"),
+                    report.provider_offer_id.as_deref().unwrap_or("<none>"),
                 );
                 if let Some(reason) = report.failure_reason.as_deref() {
                     println!("    failure_reason: {reason}");
@@ -4638,7 +4648,7 @@ async fn cmd_component_tests_confidence(
             measured_pairs,
             warmup_pairs,
             steps_per_trial,
-            &[2, 4, 8],
+            &[2, 4, 8, 16, 32],
         )?;
     let megakernel = megakernel_matrix
         .cases
@@ -6994,8 +7004,11 @@ mod confidence_analysis_tests {
             * document.megakernel_ab.as_ref().unwrap().steps_per_trial;
         let mut cases = Vec::new();
         for topology in TOPOLOGIES {
-            for batch_size in [2, 4, 8] {
+            for batch_size in [2, 4, 8, 16, 32] {
                 let mut baseline = document.megakernel_ab.as_ref().unwrap().baseline.clone();
+                baseline.launches.fused = 0;
+                baseline.launches.parallel_qkv = 0;
+                baseline.launches.rope_attention = 0;
                 baseline.launches.batched_attention = expected_steps;
                 let mut megakernel = document.megakernel_ab.as_ref().unwrap().megakernel.clone();
                 megakernel.launches.batched_attention = expected_steps;
@@ -7014,9 +7027,9 @@ mod confidence_analysis_tests {
             }
         }
         document.batched_megakernel_matrix_ab = Some(ConfidenceBatchedMegakernelMatrixDocument {
-            schema: "smid.batched-megakernel-matrix-ab.v1".into(),
+            schema: "smid.batched-megakernel-matrix-ab.v2".into(),
             gpu_sku: document.megakernel_ab.as_ref().unwrap().gpu_sku.clone(),
-            batch_sizes: vec![2, 4, 8],
+            batch_sizes: vec![2, 4, 8, 16, 32],
             measured_pairs: document.megakernel_ab.as_ref().unwrap().measured_pairs,
             steps_per_trial: document.megakernel_ab.as_ref().unwrap().steps_per_trial,
             cases,
@@ -7169,6 +7182,16 @@ mod confidence_analysis_tests {
             .megakernel
             .launches
             .full_decode -= 1;
+        assert_eq!(
+            assess_batched_megakernel_document(&doc, 1.03).decision,
+            ConfidenceDecision::Reject
+        );
+
+        add_batched_megakernel_matrix(&mut doc);
+        doc.batched_megakernel_matrix_ab.as_mut().unwrap().cases[5]
+            .baseline
+            .launches
+            .fused = 1;
         assert_eq!(
             assess_batched_megakernel_document(&doc, 1.03).decision,
             ConfidenceDecision::Reject

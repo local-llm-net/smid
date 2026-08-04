@@ -178,6 +178,7 @@ mod tests {
             run_id: run_id.into(),
             campaign: "c".into(),
             instance_id: "i".into(),
+            provider_offer_id: None,
             gpu_sku: "h100".into(),
             model: "m".into(),
             workload: "w".into(),
