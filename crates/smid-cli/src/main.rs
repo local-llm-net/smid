@@ -2494,7 +2494,11 @@ fn current_smid_git_sha() -> String {
 fn runtime_env_with_git_sha(runtime_env: &[String], smid_git_sha: &str) -> Vec<String> {
     let mut resolved: Vec<String> = runtime_env
         .iter()
-        .filter(|entry| !entry.starts_with("SMID_GIT_SHA="))
+        .filter(|entry| {
+            !entry.starts_with("SMID_GIT_SHA=")
+                && !entry.starts_with("SMID_RUNTIME_POLICY=")
+                && !entry.starts_with("SMID_GPU_SKU=")
+        })
         .cloned()
         .collect();
     // The typed campaign field is authoritative. Do not permit an unvalidated
@@ -2680,9 +2684,17 @@ async fn cmd_orchestrate(
     };
     smid_model_keys.sort();
     smid_model_keys.dedup();
+    let mut runtime_policy_keys = jobs
+        .iter()
+        .filter_map(|job| campaign.runtime_policy_key_for(&job.gpu_sku))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    runtime_policy_keys.sort();
+    runtime_policy_keys.dedup();
     let smid_binary_hash =
         preflight_campaign_artifacts(&storage, &smid_binary_key, &smid_model_keys, model_required)
             .await?;
+    preflight_runtime_policy_artifacts(&storage, &runtime_policy_keys).await?;
 
     let container_image = campaign
         .container_image
@@ -2697,9 +2709,10 @@ async fn cmd_orchestrate(
     let vastai_client = VastAiClient::new(vastai_key);
     if preflight {
         println!(
-            "\n- storage: bucket={} binary=present model_artifacts={}",
+            "\n- storage: bucket={} binary=present model_artifacts={} runtime_policies={}",
             s3_bucket,
             smid_model_keys.len(),
+            runtime_policy_keys.len(),
         );
         preflight_vast_campaign(
             &vastai_client,
@@ -2804,6 +2817,10 @@ async fn cmd_orchestrate(
             .model_key_for(&job.model)
             .unwrap_or_default()
             .to_string();
+        let runtime_policy_key = campaign
+            .runtime_policy_key_for(&job.gpu_sku)
+            .unwrap_or_default()
+            .to_owned();
 
         // Presigned PUT URL for the `.STARTED` beacon, written by raw `curl
         // -X PUT` BEFORE `apt-get`/`pip install awscli` run — so a box that
@@ -2833,6 +2850,7 @@ async fn cmd_orchestrate(
             binary_url,
             started_put_url,
             model_key: model_key.clone(),
+            runtime_policy_key: runtime_policy_key.clone(),
             ok_key: format!("runs/{run_id}/.OK"),
             fail_key: format!("runs/{run_id}/.FAIL"),
             instance_id: None,
@@ -2843,6 +2861,7 @@ async fn cmd_orchestrate(
             execution_spec_hash: campaign_execution_spec_hash(
                 job,
                 (!model_key.is_empty()).then_some(model_key.as_str()),
+                (!runtime_policy_key.is_empty()).then_some(runtime_policy_key.as_str()),
                 &container_image,
                 &execution_runtime_env,
             )?,
@@ -2974,6 +2993,26 @@ fn orchestrate_onstart_script(
     } else {
         "/opt/vllm-venv"
     };
+    let runtime_policy_path = "/tmp/smid-runtime-policy.json";
+    let runtime_policy_fetch = if ctx.runtime_policy_key.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "echo \"[$(date -u +%FT%TZ)] fetching runtime policy for {}\"\n\
+             rm -f {runtime_policy_path}.partial\n\
+             timeout --signal=KILL 120 aws --endpoint-url \"{s3_endpoint}\" s3 cp \\\n+               \"s3://{s3_bucket}/{}\" {runtime_policy_path}.partial\n\
+             mv {runtime_policy_path}.partial {runtime_policy_path}\n",
+            ctx.gpu_sku, ctx.runtime_policy_key,
+        )
+    };
+    let runtime_policy_exports = if ctx.runtime_policy_key.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "export SMID_RUNTIME_POLICY={runtime_policy_path};\nexport SMID_GPU_SKU={};\n",
+            shell_single_quote(&ctx.gpu_sku),
+        )
+    };
     let min_smid_mmlu_arg = ctx
         .min_smid_mmlu
         .map(|floor| format!(" --min-smid-mmlu {floor}"))
@@ -2986,6 +3025,15 @@ fn orchestrate_onstart_script(
     } else {
         ""
     };
+    // Typed per-SKU policy fields are authoritative even if this helper is
+    // called directly instead of through `runtime_env_with_git_sha`.
+    let runtime_env = runtime_env
+        .iter()
+        .map(String::as_str)
+        .filter(|entry| {
+            !entry.starts_with("SMID_RUNTIME_POLICY=") && !entry.starts_with("SMID_GPU_SKU=")
+        })
+        .collect::<Vec<_>>();
     // Bash `export` block emitted just before the layer command.
     // Empty when the campaign sets no `runtime_env:` field. Used for
     // runtime toggles like `SMID_BF16_MATMUL=1` that the engine reads
@@ -2994,7 +3042,7 @@ fn orchestrate_onstart_script(
         String::new()
     } else {
         let mut s = String::new();
-        for kv in runtime_env {
+        for kv in &runtime_env {
             s.push_str("export ");
             s.push_str(kv);
             s.push_str(";\n");
@@ -3379,8 +3427,9 @@ if [ -n "{model_key}" ]; then
   fi
 fi
 
+{runtime_policy_fetch}
 echo "[$(date -u +%FT%TZ)] running per-layer command (layer=$SMID_LAYER)"
-{runtime_env_exports}{layer_cmd}
+{runtime_env_exports}{runtime_policy_exports}{layer_cmd}
 rc=$?
 kill "$_smid_log_tail_pid" 2>/dev/null || true
 
@@ -3469,6 +3518,21 @@ async fn preflight_campaign_artifacts<S: smid_storage::ObjectStore>(
     Ok(binary_hash)
 }
 
+async fn preflight_runtime_policy_artifacts<S: smid_storage::ObjectStore>(
+    storage: &S,
+    policy_keys: &[String],
+) -> Result<()> {
+    for policy_key in policy_keys {
+        content_addressed_artifact_hash(policy_key, "runtime-policy")?;
+        if !storage.head(policy_key).await? {
+            anyhow::bail!(
+                "campaign runtime policy artifact is absent from the selected bucket: {policy_key}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn content_addressed_artifact_hash(key: &str, expected_kind: &str) -> Result<blake3::Hash> {
     let parts: Vec<_> = key.split('/').collect();
     anyhow::ensure!(
@@ -3488,6 +3552,7 @@ fn content_addressed_artifact_hash(key: &str, expected_kind: &str) -> Result<bla
 fn campaign_execution_spec_hash(
     job: &smid_orchestrate::CampaignJob,
     model_key: Option<&str>,
+    runtime_policy_key: Option<&str>,
     container_image: &str,
     runtime_env: &[String],
 ) -> Result<blake3::Hash> {
@@ -3495,9 +3560,10 @@ fn campaign_execution_spec_hash(
     // are re-evaluated against the current gate without paying for a rerun.
     // Cost and timeout fields likewise do not change benchmark semantics.
     let stable_spec = (
-        "smid-campaign-execution-spec-v1",
+        "smid-campaign-execution-spec-v2",
         job.model.as_str(),
         model_key,
+        runtime_policy_key,
         job.workload.as_str(),
         job.layer,
         container_image,
@@ -7676,7 +7742,8 @@ mod onstart_tests {
     use super::{
         benchmark_acceptance_summary, campaign_execution_spec_hash, l1_kernel_cases,
         l2_module_cases, orchestrate_onstart_script, preflight_campaign_artifacts,
-        projected_job_cost, runtime_env_with_git_sha, OnstartStorage,
+        preflight_runtime_policy_artifacts, projected_job_cost, runtime_env_with_git_sha,
+        OnstartStorage,
     };
     use crate::vastai_provider::{self, JobContext};
     use smid_orchestrate::TestLayer;
@@ -7715,6 +7782,14 @@ mod onstart_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must be content-addressed"));
+
+        let policy_key = artifact_key(ArtifactKind::RuntimePolicy, &blake3::hash(b"policy"));
+        let err = preflight_runtime_policy_artifacts(&storage, &[policy_key])
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("runtime policy artifact is absent"));
     }
 
     #[test]
@@ -7886,9 +7961,11 @@ mod onstart_tests {
         let model_key = artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"model"));
         let second_model_key =
             artifact_key(ArtifactKind::ModelWeights, &blake3::hash(b"second-model"));
+        let policy_key = artifact_key(ArtifactKind::RuntimePolicy, &blake3::hash(b"policy"));
         storage.put(&binary_key, vec![1]).await.unwrap();
         storage.put(&model_key, vec![2]).await.unwrap();
         storage.put(&second_model_key, vec![3]).await.unwrap();
+        storage.put(&policy_key, vec![4]).await.unwrap();
 
         let parsed = preflight_campaign_artifacts(
             &storage,
@@ -7899,6 +7976,9 @@ mod onstart_tests {
         .await
         .unwrap();
         assert_eq!(parsed, binary_hash);
+        preflight_runtime_policy_artifacts(&storage, &[policy_key])
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -7939,6 +8019,7 @@ mod onstart_tests {
         let base = campaign_execution_spec_hash(
             &job,
             Some("artifacts/model-weights/aa/aa00"),
+            None,
             "cuda:12.6",
             &["SMID_BF16_MATMUL=1".into()],
         )
@@ -7952,6 +8033,7 @@ mod onstart_tests {
             campaign_execution_spec_hash(
                 &job,
                 Some("artifacts/model-weights/aa/aa00"),
+                None,
                 "cuda:12.6",
                 &["SMID_BF16_MATMUL=1".into()],
             )
@@ -7962,6 +8044,7 @@ mod onstart_tests {
             campaign_execution_spec_hash(
                 &job,
                 Some("artifacts/model-weights/bb/bb00"),
+                None,
                 "cuda:12.6",
                 &["SMID_BF16_MATMUL=1".into()],
             )
@@ -7972,8 +8055,20 @@ mod onstart_tests {
             campaign_execution_spec_hash(
                 &job,
                 Some("artifacts/model-weights/aa/aa00"),
+                None,
                 "cuda:12.6",
                 &["SMID_BF16_MATMUL=0".into()],
+            )
+            .unwrap(),
+            base
+        );
+        assert_ne!(
+            campaign_execution_spec_hash(
+                &job,
+                Some("artifacts/model-weights/aa/aa00"),
+                Some("artifacts/runtime-policy/cc/cc00"),
+                "cuda:12.6",
+                &["SMID_BF16_MATMUL=1".into()],
             )
             .unwrap(),
             base
@@ -8010,6 +8105,7 @@ mod onstart_tests {
             binary_url: "http://example/binary".into(),
             started_put_url: "http://example/started-put".into(),
             model_key: "artifacts/model-weights/example".into(),
+            runtime_policy_key: String::new(),
             ok_key: "runs/test-run/.OK".into(),
             fail_key: "runs/test-run/.FAIL".into(),
             instance_id: None,
@@ -8088,6 +8184,8 @@ mod onstart_tests {
             &[
                 "SMID_BF16_MATMUL=1".to_string(),
                 "SMID_GIT_SHA=deadbeef".to_string(),
+                "SMID_RUNTIME_POLICY=/tmp/untrusted.json".to_string(),
+                "SMID_GPU_SKU=wrong-gpu".to_string(),
             ],
             "b63be5d",
         );
@@ -8098,6 +8196,35 @@ mod onstart_tests {
                 "SMID_GIT_SHA=b63be5d".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn onstart_fetches_typed_per_sku_runtime_policy_authoritatively() {
+        let mut context = ctx(TestLayer::L3, "serve-probe", "l4-24gb");
+        context.runtime_policy_key =
+            "artifacts/runtime-policy/89/891bc0abcf94b59dd277509bc0de6c3a1c3d472179c7f96f7b091f65ccbae479"
+                .into();
+        let s = orchestrate_onstart_script(
+            OnstartStorage {
+                b2_key_id: "keyid",
+                b2_application_key: "secret",
+                s3_endpoint: "https://s3.example",
+                s3_bucket: "smid-test",
+                s3_region: "us-west-000",
+                persistent: false,
+            },
+            "l3-policy-smoke",
+            &["SMID_RUNTIME_POLICY=/tmp/untrusted.json".into()],
+            &[],
+            &context,
+        );
+        assert!(s.contains("s3://smid-test/artifacts/runtime-policy/89/"));
+        assert!(
+            s.contains("mv /tmp/smid-runtime-policy.json.partial /tmp/smid-runtime-policy.json")
+        );
+        assert!(s.contains("export SMID_RUNTIME_POLICY=/tmp/smid-runtime-policy.json"));
+        assert!(s.contains("export SMID_GPU_SKU='l4-24gb'"));
+        assert!(!s.contains("export SMID_RUNTIME_POLICY=/tmp/untrusted.json"));
     }
 
     #[test]

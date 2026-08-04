@@ -168,6 +168,13 @@ pub struct Campaign {
     /// shared artifact. L0-L2 campaigns may omit model artifacts entirely.
     #[serde(default)]
     pub smid_model_keys: BTreeMap<String, String>,
+    /// Per-GPU immutable runtime-policy artifacts.
+    ///
+    /// Policies are architecture evidence: a policy compiled from L4 results
+    /// must never be applied to H100 by accident. The onstart resolves only
+    /// the exact entry matching the concrete job's `gpu_sku`.
+    #[serde(default)]
+    pub runtime_policy_keys: BTreeMap<String, String>,
     /// Docker image the onstart runs inside. Defaults to
     /// `python:3.11-slim` (fine for L0); L1+ campaigns set it to
     /// `nvidia/cuda:12.6.0-devel-ubuntu22.04` (or similar).
@@ -230,6 +237,12 @@ impl Campaign {
                 "smid_model_keys contains unknown model '{model}'"
             );
         }
+        for gpu in campaign.runtime_policy_keys.keys() {
+            anyhow::ensure!(
+                campaign.gpus.iter().any(|candidate| candidate == gpu),
+                "runtime_policy_keys contains unknown GPU '{gpu}'"
+            );
+        }
         let model_artifacts_required = campaign
             .layers
             .iter()
@@ -263,6 +276,11 @@ impl Campaign {
                     .then_some(self.smid_model_key.as_deref())
                     .flatten()
             })
+    }
+
+    /// Resolve the immutable evidence policy for one exact GPU SKU.
+    pub fn runtime_policy_key_for(&self, gpu_sku: &str) -> Option<&str> {
+        self.runtime_policy_keys.get(gpu_sku).map(String::as_str)
     }
 
     /// Expand the matrix into individual jobs. One job per
@@ -405,6 +423,31 @@ layers: ["L2"]
             .any(|j| j.model == "b" && j.gpu_sku == "h200" && j.workload == "long"));
         assert!(jobs.iter().all(|j| j.layer == TestLayer::L2));
         assert!(jobs.iter().all(|j| j.acceptance.is_none()));
+    }
+
+    #[test]
+    fn runtime_policies_resolve_only_for_declared_gpu_skus() {
+        let yaml = r#"
+name: policy
+models: ["n/a"]
+gpus: ["l4-24gb", "h100-sxm-80gb"]
+workloads: ["confidence"]
+layers: ["L2"]
+runtime_policy_keys:
+  l4-24gb: "artifacts/runtime-policy/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#;
+        let campaign = Campaign::from_yaml(yaml).unwrap();
+        assert_eq!(
+            campaign.runtime_policy_key_for("l4-24gb"),
+            Some(
+                "artifacts/runtime-policy/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+        );
+        assert_eq!(campaign.runtime_policy_key_for("h100-sxm-80gb"), None);
+
+        let invalid = yaml.replace("  l4-24gb:", "  a100-unknown:");
+        let error = Campaign::from_yaml(&invalid).unwrap_err().to_string();
+        assert!(error.contains("runtime_policy_keys contains unknown GPU"));
     }
 
     #[test]

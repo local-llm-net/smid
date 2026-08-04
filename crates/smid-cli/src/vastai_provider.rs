@@ -114,6 +114,9 @@ pub struct JobContext {
     /// 15 GB transfer (single TCP connection, no range/retry); `aws s3
     /// cp` uses the AWS creds already exported in the onstart prelude.
     pub model_key: String,
+    /// Raw object-store key for the optional per-SKU runtime policy. Empty
+    /// keeps all evidence-gated candidates on their built-in baselines.
+    pub runtime_policy_key: String,
     /// B2 key the onstart writes when the run succeeds.
     pub ok_key: String,
     /// B2 key the onstart writes when the run fails (after fail_capture
