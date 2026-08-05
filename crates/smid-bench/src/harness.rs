@@ -257,6 +257,15 @@ impl ReproProtocol {
         Self::nvidia_gpu("a100-sxm-40gb")
     }
 
+    /// Protocol for NVIDIA L4 24GB.
+    ///
+    /// L4 is an Ada inference SKU rather than an H100 compatibility alias.
+    /// Keeping its exact label in reports prevents cross-SKU performance
+    /// evidence from being mistaken for the Phase-1 Hopper exit bar.
+    pub fn l4_24gb() -> Self {
+        Self::nvidia_gpu("l4-24gb")
+    }
+
     /// Diagnostic protocol for an unpinned CUDA spot SKU.
     ///
     /// Release claims must use a concrete SKU; this preserves the campaign's
@@ -542,6 +551,7 @@ mod tests {
         assert_eq!(ReproProtocol::h200().gpu_sku, "h200-sxm-141gb");
         assert_eq!(ReproProtocol::a100_80gb().gpu_sku, "a100-sxm-80gb");
         assert_eq!(ReproProtocol::a100_40gb().gpu_sku, "a100-sxm-40gb");
+        assert_eq!(ReproProtocol::l4_24gb().gpu_sku, "l4-24gb");
         assert_eq!(ReproProtocol::any_cuda_spot().gpu_sku, "any-cuda-spot");
     }
 

@@ -139,7 +139,8 @@ enum Commands {
         #[arg(long, default_value = "chat-mixed")]
         workload: String,
         /// Target GPU SKU for reproducibility protocol (h100-sxm-80gb,
-        /// h200-sxm-141gb, a100-sxm-80gb, a100-sxm-40gb, any-cuda-spot)
+        /// h200-sxm-141gb, a100-sxm-80gb, a100-sxm-40gb, l4-24gb,
+        /// any-cuda-spot)
         #[arg(long, default_value = "h100-sxm-80gb")]
         target: String,
         /// HuggingFace model id the baselines serve (e.g.
@@ -6327,10 +6328,11 @@ fn benchmark_protocol_for_target(target: &str) -> Result<smid_bench::ReproProtoc
         "h200-sxm-141gb" => Ok(smid_bench::ReproProtocol::h200()),
         "a100-sxm-80gb" => Ok(smid_bench::ReproProtocol::a100_80gb()),
         "a100-sxm-40gb" => Ok(smid_bench::ReproProtocol::a100_40gb()),
+        "l4-24gb" => Ok(smid_bench::ReproProtocol::l4_24gb()),
         "any-cuda-spot" => Ok(smid_bench::ReproProtocol::any_cuda_spot()),
         other => anyhow::bail!(
             "unknown benchmark target '{other}' (supported: h100-sxm-80gb, \
-             h200-sxm-141gb, a100-sxm-80gb, a100-sxm-40gb, any-cuda-spot)"
+             h200-sxm-141gb, a100-sxm-80gb, a100-sxm-40gb, l4-24gb, any-cuda-spot)"
         ),
     }
 }
@@ -8824,6 +8826,7 @@ mod bench_config_tests {
             "h200-sxm-141gb",
             "a100-sxm-80gb",
             "a100-sxm-40gb",
+            "l4-24gb",
             "any-cuda-spot",
         ] {
             assert_eq!(
