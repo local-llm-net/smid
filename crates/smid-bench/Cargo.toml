@@ -25,6 +25,7 @@ futures = "0.3"
 
 [dev-dependencies]
 criterion = { workspace = true }
+tempfile = "3"
 
 [lib]
 name = "smid_bench"

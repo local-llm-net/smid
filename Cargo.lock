@@ -3934,6 +3934,7 @@ dependencies = [
  "serde_json",
  "smid-eval",
  "smid-runtime",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

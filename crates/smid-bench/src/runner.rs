@@ -136,13 +136,16 @@ fn start_baseline_process(baseline: &Baseline) -> Result<(std::process::Child, u
 const BASELINE_HEALTH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Poll the container's `/health` endpoint until it responds 200.
-async fn wait_for_health(port: u16, timeout: Duration) -> Result<()> {
+async fn wait_for_health(port: u16, timeout: Duration, handle: &mut Handle) -> Result<()> {
     let client = reqwest::Client::new();
     let url = format!("http://localhost:{port}/health");
     let start = Instant::now();
     loop {
         if start.elapsed() > timeout {
             anyhow::bail!("health check timed out after {:?}", timeout);
+        }
+        if let Some(reason) = handle.early_exit()? {
+            anyhow::bail!("baseline exited before health became ready: {reason}");
         }
         match client
             .get(&url)
@@ -629,6 +632,19 @@ enum Handle {
 }
 
 impl Handle {
+    /// Detect a process baseline that crashed during startup instead of
+    /// spending the rest of the cold-load window polling an empty port.
+    /// Docker health remains authoritative for container launch kinds.
+    fn early_exit(&mut self) -> Result<Option<String>> {
+        match self {
+            Handle::Docker(_) => Ok(None),
+            Handle::Process(child) => child
+                .try_wait()
+                .context("failed to inspect baseline process status")
+                .map(|status| status.map(|status| status.to_string())),
+        }
+    }
+
     /// Stop the baseline server (kill container / process) and reap it.
     fn stop(self) {
         match self {
@@ -650,7 +666,7 @@ pub async fn run_benchmark(
 ) -> Result<RunResult> {
     // Launch the baseline server. Dispatches on LaunchSpec; each arm applies
     // the require_real integrity gate on its own failure modes.
-    let (base_url, port, handle) = match &baseline.launch {
+    let (base_url, port, mut handle) = match &baseline.launch {
         LaunchSpec::Docker { .. } => {
             if !docker_available() {
                 if require_real {
@@ -712,7 +728,7 @@ pub async fn run_benchmark(
     };
 
     // Wait for server to be ready.
-    if let Err(e) = wait_for_health(port, BASELINE_HEALTH_TIMEOUT).await {
+    if let Err(e) = wait_for_health(port, BASELINE_HEALTH_TIMEOUT, &mut handle).await {
         handle.stop();
         if require_real {
             anyhow::bail!(
@@ -888,6 +904,44 @@ mod tests {
             err.to_string().contains("spawn"),
             "expected a spawn-failure error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_benchmark_process_arm_fails_fast_when_child_exits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let python = bin.join("python");
+        std::fs::write(&python, "#!/bin/sh\nexit 42\n").unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let baseline = Baseline {
+            name: "crash".into(),
+            model_name: "x".into(),
+            env: vec![],
+            launch: crate::harness::LaunchSpec::Process {
+                venv: root.path().display().to_string(),
+                cmd: vec![],
+                port: 9,
+            },
+        };
+
+        let start = Instant::now();
+        let error = run_benchmark(
+            &baseline,
+            &Workload::chat_mixed(),
+            &ReproProtocol::default(),
+            true,
+        )
+        .await
+        .expect_err("an exited baseline must fail the real benchmark");
+
+        assert!(
+            error.to_string().contains("exited before health"),
+            "unexpected error: {error}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
