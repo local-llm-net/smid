@@ -17,6 +17,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 mod orchestrate_smoke;
 mod vastai_provider;
 
+/// One bounded readiness window for model-specialized CUDA startup across
+/// both deployment probes and acceptance benchmarks. Qwen2.5-7B takes
+/// roughly 5-6 minutes to cold-compile on L4, so shorter benchmark-specific
+/// limits create false failures before any measurement can run.
+const COLD_MODEL_HEALTH_TIMEOUT_S: u64 = 600;
+
 #[derive(Parser)]
 #[command(name = "smid", version)]
 #[command(about = "Smid AOT inference compiler", long_about = None)]
@@ -3082,8 +3088,8 @@ fn orchestrate_onstart_script(
             "nohup /usr/local/bin/smid serve --binary __SMID_MODEL_PATH__ --addr 127.0.0.1:18080 \
               > /var/log/smid-serve.log 2>&1 & \
              SERVE_PID=$!; \
-             echo \"L3: serve pid=$SERVE_PID, waiting for /health (up to 600s)\"; \
-             for i in $(seq 1 600); do \
+             echo \"L3: serve pid=$SERVE_PID, waiting for /health (up to __SMID_HEALTH_TIMEOUT_S__s)\"; \
+             for i in $(seq 1 __SMID_HEALTH_TIMEOUT_S__); do \
                if curl -fsS --max-time 2 http://127.0.0.1:18080/health >/dev/null 2>&1; then \
                  echo \"L3: /health up after ${i}s\"; break; \
                fi; \
@@ -3097,7 +3103,7 @@ fn orchestrate_onstart_script(
                sleep 1; \
              done; \
              HEALTH=$(curl -fsS --max-time 5 http://127.0.0.1:18080/health) \
-               || { echo 'L3: health probe failed after bounded 600s startup, dumping serve log'; tail -120 /var/log/smid-serve.log; exit 2; }; \
+               || { echo 'L3: health probe failed after bounded __SMID_HEALTH_TIMEOUT_S__s startup, dumping serve log'; tail -120 /var/log/smid-serve.log; exit 2; }; \
              echo \"L3 health response: $HEALTH\"; \
              if ! printf '%s' \"$HEALTH\" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get(\"status\") == \"ok\" and d.get(\"engine_ready\") is True and d.get(\"execution_target\") == \"cuda\" and d.get(\"tokenizer_ready\") is True and d.get(\"chat_template_ready\") is True, d'; then \
                echo 'L3: health payload failed CUDA/model-asset readiness contract'; exit 5; \
@@ -3119,6 +3125,10 @@ fn orchestrate_onstart_script(
              kill -TERM $SERVE_PID 2>/dev/null || true; \
              true"
                 .replace("__SMID_MODEL_PATH__", &model_path)
+                .replace(
+                    "__SMID_HEALTH_TIMEOUT_S__",
+                    &COLD_MODEL_HEALTH_TIMEOUT_S.to_string(),
+                )
         }
         TestLayer::L4 => {
             // L4 = the Phase-1 headline benchmark. vast.ai disables
@@ -6405,21 +6415,27 @@ async fn cmd_bench(
     // ever listening, leaving `smid_port=None` (smid never measured) AND, worse,
     // letting smid's compile race into VRAM a baseline had already taken (L4 run
     // c6e937a9: 15s health fail → vLLM spawned at 0.9 util → smid compile OOM →
-    // CPU fallback). 180s lets smid come up and grab its ~15 GB FIRST; the
+    // CPU fallback). The shared cold-model window lets Smid come up and grab
+    // its ~15 GB FIRST on both H100 and slower L4 cold-JIT paths; the
     // baselines do not start until after the measured child is killed below.
-    let initial_health =
-        match wait_for_smid_health(port, std::time::Duration::from_secs(180), true).await {
-            Ok(health) => health,
-            Err(error) => {
-                // Kill the child so its VRAM is released even if engine compilation
-                // stalled. Baselines must not run when Smid itself was not measured.
-                let _ = server_child.start_kill();
-                let _ = server_child.wait().await;
-                anyhow::bail!(
-                    "Smid server health check failed ({error}); refusing baseline-only benchmark"
-                );
-            }
-        };
+    let initial_health = match wait_for_smid_health(
+        port,
+        std::time::Duration::from_secs(COLD_MODEL_HEALTH_TIMEOUT_S),
+        true,
+    )
+    .await
+    {
+        Ok(health) => health,
+        Err(error) => {
+            // Kill the child so its VRAM is released even if engine compilation
+            // stalled. Baselines must not run when Smid itself was not measured.
+            let _ = server_child.start_kill();
+            let _ = server_child.wait().await;
+            anyhow::bail!(
+                "Smid server health check failed ({error}); refusing baseline-only benchmark"
+            );
+        }
+    };
     if let Some(max_bytes) = max_host_weight_bytes {
         if let Err(error) = validate_host_weight_residency(&initial_health, max_bytes) {
             let _ = server_child.start_kill();
