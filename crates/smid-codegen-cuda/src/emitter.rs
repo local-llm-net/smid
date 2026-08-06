@@ -964,6 +964,37 @@ mod tests {
         println!("{}", path.display());
     }
 
+    #[test]
+    #[ignore = "diagnostic: emit attention CUDA source into SMID_ATTENTION_CUDA_DIR"]
+    fn dump_attention_cuda_source() {
+        let output_dir = std::env::var_os("SMID_ATTENTION_CUDA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("SMID_ATTENTION_CUDA_DIR must name an output directory");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(1), TensorId(2)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![Node {
+                id: NodeId(0),
+                op: Op::Attention(Attention {
+                    num_heads: 32,
+                    num_kv_heads: 8,
+                    head_dim: 128,
+                    cache_id: 0,
+                    window_size: 0,
+                    score_scale: 128.0f32.sqrt().recip(),
+                    score_softcap: 0.0,
+                }),
+                inputs: vec![TensorId(0), TensorId(1), TensorId(2)],
+                outputs: vec![TensorId(3)],
+            }],
+        };
+        let artifacts = emit_artifacts(&module, &WeightMap::new(), "sm_89");
+        let path = output_dir.join("attention.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
+    }
+
     /// End-to-end integration test: IR → codegen → PTX → cudarc → execute.
     ///
     /// This test proves the full Phase 1 pipeline works end-to-end.

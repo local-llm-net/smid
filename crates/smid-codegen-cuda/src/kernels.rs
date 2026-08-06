@@ -992,6 +992,9 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
     __shared__ float k_tile[{Bc} * {head_dim}];
     __shared__ float v_tile[{Bc} * {head_dim}];
     __shared__ float s_score[{Bc}];
+    __shared__ float s_alpha[{Bc}];
+    __shared__ float s_weight[{Bc}];
+    __shared__ float s_denom;
 
     // Load Q for this request + head.
     const float* Q_req = Q + req * num_heads * head_dim;
@@ -1035,22 +1038,35 @@ pub fn emit_batched_attention_kernel(a: &Attention, name: &str) -> String {
         }}
         __syncthreads();
 
-        for (uint32_t t = 0; t < tile_n; ++t) {{
-            float s = s_score[t];
-            float m_new = fmaxf(m, s);
-            float alpha = expf(m - m_new);
-            float pt = expf(s - m_new);
-            l = l * alpha + pt;
-            if (tid < head_dim) {{
-                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+        // The online-softmax scalar state is identical for every output
+        // dimension. Compute its expensive exponentials once per block,
+        // publish the recurrence coefficients, then let each lane update
+        // only its independent V accumulator.
+        if (tid == 0u) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                float s = s_score[t];
+                float m_new = fmaxf(m, s);
+                float alpha = expf(m - m_new);
+                float pt = expf(s - m_new);
+                l = l * alpha + pt;
+                s_alpha[t] = alpha;
+                s_weight[t] = pt;
+                m = m_new;
             }}
-            m = m_new;
+            s_denom = l;
+        }}
+        __syncthreads();
+        if (tid < head_dim) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                acc = acc * s_alpha[t] + s_weight[t] * v_tile[t * head_dim + tid];
+            }}
         }}
         __syncthreads();
     }}
 
     if (tid < head_dim) {{
-        out[(req * num_heads + q_head) * head_dim + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+        out[(req * num_heads + q_head) * head_dim + tid] =
+            (s_denom > 0.0f) ? (acc / s_denom) : 0.0f;
     }}
 }}
 ",
@@ -1122,6 +1138,9 @@ pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> Strin
     __shared__ float k_tile[{Bc} * {head_dim}];
     __shared__ float v_tile[{Bc} * {head_dim}];
     __shared__ float s_score[{Bc}];
+    __shared__ float s_alpha[{Bc}];
+    __shared__ float s_weight[{Bc}];
+    __shared__ float s_denom;
 
     const float* Q_row = Q + input_row * num_heads * head_dim;
     if (tid < head_dim) {{
@@ -1167,23 +1186,31 @@ pub fn emit_batched_prefill_attention_kernel(a: &Attention, name: &str) -> Strin
         }}
         __syncthreads();
 
-        for (uint32_t t = 0; t < tile_n; ++t) {{
-            float s = s_score[t];
-            float m_new = fmaxf(m, s);
-            float alpha = expf(m - m_new);
-            float pt = expf(s - m_new);
-            l = l * alpha + pt;
-            if (tid < head_dim) {{
-                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+        if (tid == 0u) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                float s = s_score[t];
+                float m_new = fmaxf(m, s);
+                float alpha = expf(m - m_new);
+                float pt = expf(s - m_new);
+                l = l * alpha + pt;
+                s_alpha[t] = alpha;
+                s_weight[t] = pt;
+                m = m_new;
             }}
-            m = m_new;
+            s_denom = l;
+        }}
+        __syncthreads();
+        if (tid < head_dim) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                acc = acc * s_alpha[t] + s_weight[t] * v_tile[t * head_dim + tid];
+            }}
         }}
         __syncthreads();
     }}
 
     if (tid < head_dim) {{
         out[(input_row * num_heads + q_head) * head_dim + tid] =
-            (l > 0.0f) ? (acc / l) : 0.0f;
+            (s_denom > 0.0f) ? (acc / s_denom) : 0.0f;
     }}
 }}
 ",
@@ -1491,6 +1518,9 @@ pub fn emit_standard_rope_attention_kernel(
     __shared__ float k_tile[{Bc} * {head_dim}];
     __shared__ float v_tile[{Bc} * {head_dim}];
     __shared__ float s_score[{Bc}];
+    __shared__ float s_alpha[{Bc}];
+    __shared__ float s_weight[{Bc}];
+    __shared__ float s_denom;
 
     // Rotate Q while loading it into the attention tile.
     if (tid < head_dim) {{
@@ -1550,23 +1580,31 @@ pub fn emit_standard_rope_attention_kernel(
         }}
         __syncthreads();
 
-        for (uint32_t t = 0; t < tile_n; ++t) {{
-            float s = s_score[t];
-            float m_new = fmaxf(m, s);
-            float alpha = expf(m - m_new);
-            float pt = expf(s - m_new);
-            l = l * alpha + pt;
-            if (tid < head_dim) {{
-                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+        if (tid == 0u) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                float s = s_score[t];
+                float m_new = fmaxf(m, s);
+                float alpha = expf(m - m_new);
+                float pt = expf(s - m_new);
+                l = l * alpha + pt;
+                s_alpha[t] = alpha;
+                s_weight[t] = pt;
+                m = m_new;
             }}
-            m = m_new;
+            s_denom = l;
+        }}
+        __syncthreads();
+        if (tid < head_dim) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                acc = acc * s_alpha[t] + s_weight[t] * v_tile[t * head_dim + tid];
+            }}
         }}
         __syncthreads();
     }}
 
     if (tid < head_dim) {{
         out[(q_row * num_heads + q_head) * head_dim + tid] =
-            (l > 0.0f) ? (acc / l) : 0.0f;
+            (s_denom > 0.0f) ? (acc / s_denom) : 0.0f;
     }}
 }}
 ",
@@ -2342,6 +2380,9 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
     __shared__ float k_tile[{Bc} * {head_dim}];
     __shared__ float v_tile[{Bc} * {head_dim}];
     __shared__ float s_score[{Bc}];
+    __shared__ float s_alpha[{Bc}];
+    __shared__ float s_weight[{Bc}];
+    __shared__ float s_denom;
 
     if (tid < head_dim) {{
         q_tile[tid] = Q[(q_row * num_heads + q_head) * head_dim + tid];
@@ -2391,25 +2432,35 @@ fn emit_attention_kernel(a: &Attention, name: &str) -> String {
         }}
         __syncthreads();
 
-        // Online-softmax update + V accumulation. Each thread owns
-        // output dim `tid` and rescales its accumulator on max change.
-        for (uint32_t t = 0; t < tile_n; ++t) {{
-            float s = s_score[t];
-            float m_new = fmaxf(m, s);
-            float alpha = expf(m - m_new);   // rescale factor
-            float pt = expf(s - m_new);       // new exp score
-            l = l * alpha + pt;
-            if (tid < head_dim) {{
-                acc = acc * alpha + pt * v_tile[t * head_dim + tid];
+        // One lane owns the shared online-softmax scalar recurrence. The
+        // remaining lanes consume its coefficients for their independent V
+        // dimensions instead of redundantly evaluating every exponential.
+        if (tid == 0u) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                float s = s_score[t];
+                float m_new = fmaxf(m, s);
+                float alpha = expf(m - m_new);
+                float pt = expf(s - m_new);
+                l = l * alpha + pt;
+                s_alpha[t] = alpha;
+                s_weight[t] = pt;
+                m = m_new;
             }}
-            m = m_new;
+            s_denom = l;
+        }}
+        __syncthreads();
+        if (tid < head_dim) {{
+            for (uint32_t t = 0; t < tile_n; ++t) {{
+                acc = acc * s_alpha[t] + s_weight[t] * v_tile[t * head_dim + tid];
+            }}
         }}
         __syncthreads();
     }}
 
     // Normalize by the running sum and write this thread's output dim.
     if (tid < head_dim) {{
-        out[(q_row * num_heads + q_head) * head_dim + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+        out[(q_row * num_heads + q_head) * head_dim + tid] =
+            (s_denom > 0.0f) ? (acc / s_denom) : 0.0f;
     }}
 }}
 ",
@@ -3258,13 +3309,17 @@ mod tests {
         assert!(kernel.contains("__shared__ float q_tile"));
         assert!(kernel.contains("__shared__ float k_tile"));
         assert!(kernel.contains("__shared__ float v_tile"));
-        // Online-softmax: running max + running sum + rescaled accumulator.
+        // Online-softmax: one scalar owner publishes recurrence coefficients
+        // that every output-dimension lane consumes.
         assert!(kernel.contains("float m = -INFINITY"));
         assert!(kernel.contains("float l = 0.0f"));
         assert!(kernel.contains("m_new = fmaxf(m, s)"));
         assert!(kernel.contains("alpha = expf(m - m_new)"));
         assert!(kernel.contains("l = l * alpha + pt"));
-        assert!(kernel.contains("acc = acc * alpha"));
+        assert!(kernel.contains("if (tid == 0u)"));
+        assert!(kernel.contains("s_alpha[t] = alpha"));
+        assert!(kernel.contains("acc = acc * s_alpha[t]"));
+        assert!(kernel.contains("acc / s_denom"));
         // Causal mask and local-window lower bound.
         assert!(kernel.contains("past_len + q_row + 1u"));
         assert!(kernel.contains("allowed > 4096u"));
@@ -3314,6 +3369,9 @@ mod tests {
         assert!(kernel.contains("K_cache[cache_idx] = K_now[now_base + tid]"));
         assert!(kernel.contains("V_cache[cache_idx] = V_now[now_base + tid]"));
         assert!(kernel.contains("if (absolute_row < past)"));
+        assert_eq!(kernel.matches("alpha = expf(").count(), 1);
+        assert!(kernel.contains("if (tid == 0u)"));
+        assert!(kernel.contains("acc = acc * s_alpha[t]"));
     }
 
     #[test]
@@ -3340,6 +3398,35 @@ mod tests {
         assert!(attention.contains("K_cache[cache_idx] = K_now[now_base + tid]"));
         assert!(attention.contains("V_cache[cache_idx] = V_now[now_base + tid]"));
         assert!(attention.contains("current_input_row = row_start + current_row"));
+        assert_eq!(attention.matches("alpha = expf(").count(), 1);
+        assert!(attention.contains("if (tid == 0u)"));
+        assert!(attention.contains("acc = acc * s_alpha[t]"));
+    }
+
+    #[test]
+    fn fused_rope_attention_has_one_online_softmax_scalar_owner() {
+        let rope = RotaryPositionEmbedding {
+            num_heads: 32,
+            head_dim: 128,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: 32_768,
+            scaling: RopeScaling::None,
+        };
+        let attention = Attention {
+            num_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            cache_id: 0,
+            window_size: 0,
+            score_scale: 128.0f32.sqrt().recip(),
+            score_softcap: 0.0,
+        };
+        let kernel =
+            emit_standard_rope_attention_kernel(&rope, &attention, "smid_fused_rope_attention");
+        assert_eq!(kernel.matches("alpha = expf(").count(), 1);
+        assert!(kernel.contains("if (tid == 0u)"));
+        assert!(kernel.contains("acc = acc * s_alpha[t]"));
+        assert!(kernel.contains("acc / s_denom"));
     }
 
     #[test]
