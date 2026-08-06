@@ -1,0 +1,63 @@
+name: l4-perf-attribution-qwen7b-l4
+# Four-regime attribution batch after the first exact Qwen2.5-7B L4 gate.
+# The initial chat-mixed run preserved MMLU but reached only 0.914x vLLM,
+# with a much larger TTFT gap than steady-state decode.  This batch keeps
+# every workload as an independently accepted and journaled evidence cell so
+# prefill, long decode, scheduler batching, and the mixed production path can
+# be compared without weakening the project performance bars.
+
+models:    ["Qwen/Qwen2.5-7B-Instruct"]
+gpus:      ["l4-24gb"]
+workloads:
+  - "chat-mixed"
+  - "long-prefill"
+  - "long-context-decode"
+  - "throughput-batch-8"
+layers:    ["L4"]
+component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines", "perf:attribution"]
+
+quality_gates:
+  chat-mixed:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  long-prefill:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  long-context-decode:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 2.0
+    max_mmlu_drop_from_exact: 0.1
+  throughput-batch-8:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+
+# Four cells remain below the already-approved $20 campaign envelope.  The
+# observed exact gate cost $0.1227; these hard ceilings tolerate cold hosts or
+# preemption while the session guard prevents an accidental wider fan-out.
+max_cost_per_job_usd:     2.00
+max_cost_per_session_usd: 8.00
+idle_timeout_s: 900
+max_wall_s:     3900
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+
+smid_binary_key: "artifacts/smid-binary/8e/8e6d7574b76c4836e1b7ac9e9c25732fec44939d01306fd2db1833b06f5b8439"
+smid_git_sha: "0c39110"
+smid_model_key: "artifacts/model-weights/24/24a9ddd965a1dd2d23eaa0ad648c1eb0293951849cf49de171d36b0764f3298e"
+runtime_policy_keys:
+  l4-24gb: "artifacts/runtime-policy/89/891bc0abcf94b59dd277509bc0de6c3a1c3d472179c7f96f7b091f65ccbae479"
+
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_REQUIRE_MODEL_ASSETS=1"
+  - "SMID_BF16_MATMUL=1"
+  - "SMID_BF16_MATMUL_ACTIVATIONS=1"
+  - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
+  - "SMID_MAX_HOST_WEIGHT_BYTES=2250000000"
