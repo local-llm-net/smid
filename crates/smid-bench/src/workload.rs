@@ -2,6 +2,26 @@
 
 use serde::{Deserialize, Serialize};
 
+const APPROX_CHARS_PER_TOKEN: usize = 4;
+
+/// Build a deterministic, model-independent approximation of a target token
+/// length.  Benchmark workloads are tokenized by the server under test, so
+/// this layer cannot know the exact model token count.  Four English
+/// characters per token is the conventional sizing approximation; keeping
+/// the generated prompt within one seed paragraph of that target is far more
+/// honest than labeling a short literal paragraph as a 4K/8K workload.
+fn repeat_to_approx_tokens(seed: &str, target_tokens: usize) -> String {
+    let target_chars = target_tokens.saturating_mul(APPROX_CHARS_PER_TOKEN);
+    let mut prompt = String::with_capacity(target_chars.saturating_add(seed.len() + 1));
+    while prompt.len() < target_chars {
+        if !prompt.is_empty() {
+            prompt.push(' ');
+        }
+        prompt.push_str(seed);
+    }
+    prompt
+}
+
 /// A benchmark workload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workload {
@@ -26,16 +46,30 @@ impl Workload {
 
     /// Chat-mixed workload: short prompts + medium responses.
     ///
-    /// Phase 1 default. Mix of 128-token and 512-token prompts,
-    /// 64-token expected responses, batch size 1 (latency-sensitive).
+    /// Phase 1 default. Mix of approximately 128-token and 512-token
+    /// prompts, 64-token expected responses, batch size 1
+    /// (latency-sensitive).
     pub fn chat_mixed() -> Self {
+        let short_context = repeat_to_approx_tokens(
+            "A small coastal city is replacing diesel buses with electric vehicles. \
+             Officials are comparing charging time, route length, maintenance cost, and \
+             electricity demand while residents care about cleaner air and reliable service.",
+            128,
+        );
+        let medium_context = repeat_to_approx_tokens(
+            "Quantum computers represent information with qubits and use interference to \
+             amplify useful outcomes. They are not universally faster than classical \
+             computers, but may help with selected simulation, optimization, and cryptography \
+             problems. Noise and error correction remain major engineering constraints.",
+            512,
+        );
         Self {
             name: "chat-mixed".into(),
             prompts: vec![
-                "What is the capital of France?".into(),
-                "Explain quantum computing in simple terms.".into(),
-                "Write a short poem about spring.".into(),
-                "Summarize the theory of relativity in one paragraph.".into(),
+                format!("Read this context and give one recommendation: {short_context}"),
+                format!("Summarize this context in plain language: {short_context}"),
+                format!("Explain the central tradeoffs in this context: {medium_context}"),
+                format!("Write a concise executive summary of this context: {medium_context}"),
             ],
             max_tokens: 128,
             expected_tokens: 64,
@@ -45,29 +79,24 @@ impl Workload {
 
     /// Long-context decode workload: long prompt + long response.
     ///
-    /// Phase 1 target for megakernel fusion validation.
-    /// 4K context window, 256-token response, batch size 1.
+    /// Phase 1 target for megakernel fusion validation. The prompt is sized
+    /// to approximately 4K model tokens (the exact count is tokenizer
+    /// dependent), with a 256-token response and batch size 1.
     pub fn long_context_decode() -> Self {
+        let context = repeat_to_approx_tokens(
+            "Machine learning is a subset of artificial intelligence that learns from data. \
+             Supervised learning uses labeled examples, while unsupervised learning finds \
+             structure in unlabeled observations. Reinforcement learning trains agents from \
+             rewards. Modern deep learning systems use transformers and self-attention to \
+             process text, images, audio, and other sequential data.",
+            4096,
+        );
         Self {
             name: "long-context-decode".into(),
-            prompts: vec![
-                "Given the following text about machine learning, answer the questions at the end. \
-Machine learning is a subset of artificial intelligence that focuses on building systems that learn from data. \
-It encompasses supervised learning, unsupervised learning, and reinforcement learning. \
-Supervised learning uses labeled data to train models. Unsupervised learning finds patterns in unlabeled data. \
-Reinforcement learning trains agents through rewards and penalties. \
-Deep learning, a branch of machine learning, uses neural networks with many layers. \
-These networks can process images, text, audio, and other complex data types. \
-Convolutional neural networks are commonly used for image processing. \
-Recurrent neural networks and transformers are used for sequential data. \
-The transformer architecture, introduced in 2017, revolutionized natural language processing. \
-It uses self-attention mechanisms to process entire sequences in parallel. \
-Large language models like GPT and Llama are based on the transformer architecture. \
-They are trained on vast amounts of text data using unsupervised pre-training. \
-After pre-training, they can be fine-tuned for specific tasks. \
-Question: What is the main difference between supervised and unsupervised learning?"
-                    .into(),
-            ],
+            prompts: vec![format!(
+                "Given the following background, answer the question at the end. {context} \
+                 Question: What is the main difference between supervised and unsupervised learning?"
+            )],
             max_tokens: 256,
             expected_tokens: 128,
             batch_size: 1,
@@ -76,25 +105,22 @@ Question: What is the main difference between supervised and unsupervised learni
 
     /// Prefill-heavy workload: very long prompt, short response.
     ///
-    /// Phase 1 target for prefill throughput. 8K context, 16-token response.
+    /// Phase 1 target for prefill throughput. The prompt is sized to
+    /// approximately 8K model tokens, with a 16-token expected response.
     pub fn long_prefill() -> Self {
+        let article = repeat_to_approx_tokens(
+            "The history of artificial intelligence includes symbolic reasoning, expert \
+             systems, machine learning, neural networks, and modern transformers. Research \
+             has moved through cycles of optimism and reduced funding as hardware, datasets, \
+             and algorithms changed. In recent decades practical systems have improved image \
+             recognition, language processing, scientific discovery, and software tools.",
+            8192,
+        );
         Self {
             name: "long-prefill".into(),
-            prompts: vec![
-                "Summarize the following article in one sentence. \
-The history of artificial intelligence began in antiquity, with myths, stories and rumors of artificial beings endowed with intelligence or consciousness by master craftsmen. \
-The seeds of modern AI were planted by classical philosophers who attempted to describe human thinking as a symbolic system. \
-The field of AI research was founded at a workshop held on the campus of Dartmouth College during the summer of 1956. \
-Those who attended would become the leaders of AI research for decades. \
-Many of them predicted that a machine as intelligent as a human being would exist in no more than a generation. \
-They were given millions of dollars to make this vision come true. \
-Eventually, it became obvious that they had grossly underestimated the difficulty of the project. \
-In 1973, the U.S. and British Governments stopped funding undirected research into artificial intelligence. \
-Seven years later, a visionary initiative by the Japanese Government inspired governments and industry to provide AI with billions of dollars. \
-But by the late 1980s, investors' interest in AI had declined. \
-Investment and interest in AI boomed in the first decades of the 21st century, when machine learning capabilities achieved practical success in a wide range of tasks."
-                    .into(),
-            ],
+            prompts: vec![format!(
+                "Summarize the following article in one sentence. {article}"
+            )],
             max_tokens: 32,
             expected_tokens: 16,
             batch_size: 1,
@@ -121,5 +147,56 @@ Investment and interest in AI boomed in the first decades of the 21st century, w
             expected_tokens: 64,
             batch_size: 8,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_long_workloads_have_their_approximate_context_sizes() {
+        let long_decode = Workload::long_context_decode();
+        let long_prefill = Workload::long_prefill();
+
+        let decode_chars = long_decode.prompts[0].len();
+        let prefill_chars = long_prefill.prompts[0].len();
+        assert!(decode_chars >= 4096 * APPROX_CHARS_PER_TOKEN);
+        assert!(
+            decode_chars < 18_000,
+            "unexpected 4K prompt size: {decode_chars}"
+        );
+        assert!(prefill_chars >= 8192 * APPROX_CHARS_PER_TOKEN);
+        assert!(
+            prefill_chars < 35_000,
+            "unexpected 8K prompt size: {prefill_chars}"
+        );
+    }
+
+    #[test]
+    fn chat_mixed_contains_two_short_and_two_medium_prompts() {
+        let workload = Workload::chat_mixed();
+        let lengths: Vec<usize> = workload.prompts.iter().map(String::len).collect();
+        assert_eq!(lengths.len(), 4);
+        assert!(lengths[0] >= 128 * APPROX_CHARS_PER_TOKEN);
+        assert!(lengths[1] >= 128 * APPROX_CHARS_PER_TOKEN);
+        assert!(lengths[2] >= 512 * APPROX_CHARS_PER_TOKEN);
+        assert!(lengths[3] >= 512 * APPROX_CHARS_PER_TOKEN);
+        assert!(lengths[0] < 900);
+        assert!(lengths[1] < 900);
+        assert!(lengths[2] < 2_600);
+        assert!(lengths[3] < 2_600);
+    }
+
+    #[test]
+    fn long_workload_hashes_are_deterministic_and_distinct() {
+        assert_eq!(
+            Workload::long_context_decode().hash(),
+            Workload::long_context_decode().hash()
+        );
+        assert_ne!(
+            Workload::long_context_decode().hash(),
+            Workload::long_prefill().hash()
+        );
     }
 }
