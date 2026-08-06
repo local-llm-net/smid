@@ -9,7 +9,7 @@ use anyhow::Context;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::api::ChatCompletionRequest;
 use crate::cache::PagedKvCache;
@@ -906,9 +906,15 @@ impl Scheduler {
                     continue;
                 }
             };
-            info!(
+            // Token IDs are useful only for deep request tracing. Keeping this
+            // at INFO performs synchronous formatting and log writes once per
+            // generated token, directly inside the latency-critical decode
+            // loop used by production benchmarks.
+            trace!(
                 "request {:?} step {} -> token_id={}",
-                req.id, req.tokens_generated, next_token
+                req.id,
+                req.tokens_generated,
+                next_token
             );
             req.last_token_id = next_token;
             req.tokens_generated += 1;
