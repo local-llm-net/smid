@@ -3146,10 +3146,11 @@ fn orchestrate_onstart_script(
             // are exported by the prelude below from the JobContext.
             //
             // The bounded common apt prelude installs `python3-venv`, pip,
-            // and Python headers. Current vLLM invokes TorchInductor/Triton,
-            // whose CUDA helper extension includes Python.h at first startup.
-            // The CUDA devel image already supplies the remaining compiler
-            // toolkit needed by both engines.
+            // Python headers, and Ninja. Current vLLM invokes
+            // TorchInductor/Triton, whose first startup compiles a Python.h
+            // CUDA helper and then executes `ninja` to build the generated
+            // graph. The CUDA devel image already supplies the remaining
+            // compiler toolkit needed by both engines.
             //
             // SGLang's `srt` extra pins `flashinfer==0.1.6`, which is NOT on
             // PyPI (flashinfer ships only its own wheel index). Pass
@@ -3392,7 +3393,7 @@ fi
 # `&&` chain breaks, the script exits nonzero, and the EXIT trap fires (and
 # now has a curl fallback for .FAIL even without awscli).
 timeout 600 apt-get update -qq && \
-timeout 600 apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip python3-venv python3-dev >/dev/null
+timeout 600 apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip python3-venv python3-dev ninja-build >/dev/null
 timeout 600 pip install --quiet --no-cache-dir awscli
 
 # Post-install beacon (overwrites the pre-apt one): we're past apt+pip. If we
@@ -8354,12 +8355,13 @@ mod onstart_tests {
             "benchmark JSON must upload before the success marker:\n{s}"
         );
         // The Ubuntu-22.04 cuda devel image ships python3 but not its venv,
-        // pip, or development headers. vLLM's Triton startup compiles a
-        // helper that includes Python.h, so all three are required.
+        // pip, development headers, or Ninja. vLLM's Triton startup compiles
+        // a helper that includes Python.h and then runs Ninja, so all are
+        // required.
         assert!(
             s.contains("timeout 600 apt-get install")
-                && s.contains("python3-pip python3-venv python3-dev"),
-            "missing apt-get venv/pip/dev install:\n{s}"
+                && s.contains("python3-pip python3-venv python3-dev ninja-build"),
+            "missing apt-get venv/pip/dev/ninja install:\n{s}"
         );
         assert!(
             s.contains("venv /opt/vllm-venv"),
