@@ -1,0 +1,42 @@
+name: l4-low-m-gemv-batch8-qwen7b-l4
+# Diagnostic B arm for the batch-8 projection route. Run 1b473e67 measured
+# the default padded-WMMA arm at 33.26 tok/s (vLLM 99.99, MMLU 100). This arm
+# forces the existing packed BF16 warp-GEMV for M=2..8. It can only be
+# promoted if end-to-end throughput improves without quality loss; repeated
+# weight traffic is expected to make rejection plausible.
+
+models:    ["Qwen/Qwen2.5-7B-Instruct"]
+gpus:      ["l4-24gb"]
+workloads: ["throughput-batch-8"]
+layers:    ["L4"]
+component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines", "perf:low-m-gemv"]
+quality_gates:
+  throughput-batch-8:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+
+max_cost_per_job_usd:     2.00
+max_cost_per_session_usd: 2.00
+idle_timeout_s: 900
+max_wall_s:     3900
+allow_on_demand: false
+region:          us-west-000
+bucket:          smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+
+smid_binary_key: "artifacts/smid-binary/08/08034de015ecff0abc46b9aab680be54580bbad0f999119f894e83571438eb45"
+smid_git_sha: "fee44d3"
+smid_model_key: "artifacts/model-weights/24/24a9ddd965a1dd2d23eaa0ad648c1eb0293951849cf49de171d36b0764f3298e"
+runtime_policy_keys:
+  l4-24gb: "artifacts/runtime-policy/89/891bc0abcf94b59dd277509bc0de6c3a1c3d472179c7f96f7b091f65ccbae479"
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_REQUIRE_MODEL_ASSETS=1"
+  - "SMID_BF16_MATMUL=1"
+  - "SMID_BF16_MATMUL_ACTIVATIONS=1"
+  - "SMID_BF16_GEMV_MAX_BATCH=8"
+  - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
+  - "SMID_MAX_HOST_WEIGHT_BYTES=2250000000"
