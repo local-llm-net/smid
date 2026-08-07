@@ -475,8 +475,19 @@ fn validate_bf16_cuda_arch(enabled: bool, arch: &str) -> Result<()> {
 /// With activation WMMA disabled, M≤8 remains bandwidth-bound and benefits
 /// from coalesced BF16 weight reads. With WMMA enabled, retain its validated
 /// batched path for M>1, but never pad a single-row decode to 16 rows.
+/// `SMID_BF16_GEMV_MAX_BATCH=1..8` is an explicit diagnostic override used
+/// by paired GPU experiments; it never changes the default production route.
 fn use_bf16_gemv(m: usize, activation_wmma_enabled: bool) -> bool {
-    m > 0 && m <= 8 && (!activation_wmma_enabled || m == 1)
+    let override_value = std::env::var("SMID_BF16_GEMV_MAX_BATCH").ok();
+    let max_batch = bf16_gemv_max_batch(activation_wmma_enabled, override_value.as_deref());
+    m > 0 && m <= max_batch
+}
+
+fn bf16_gemv_max_batch(activation_wmma_enabled: bool, override_value: Option<&str>) -> usize {
+    override_value
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| (1..=8).contains(&value))
+        .unwrap_or(if activation_wmma_enabled { 1 } else { 8 })
 }
 
 /// Packed BF16 GEMV is valid only when every weight-row base and K pair is
@@ -8246,6 +8257,11 @@ mod tests {
         assert!(use_packed_bf16_gemv(4_096, true));
         assert!(!use_packed_bf16_gemv(4_095, true));
         assert!(!use_packed_bf16_gemv(4_096, false));
+        assert_eq!(bf16_gemv_max_batch(true, None), 1);
+        assert_eq!(bf16_gemv_max_batch(false, None), 8);
+        assert_eq!(bf16_gemv_max_batch(true, Some("8")), 8);
+        assert_eq!(bf16_gemv_max_batch(true, Some("0")), 1);
+        assert_eq!(bf16_gemv_max_batch(true, Some("invalid")), 1);
     }
 
     #[test]
