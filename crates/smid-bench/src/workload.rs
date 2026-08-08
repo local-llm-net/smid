@@ -127,26 +127,47 @@ impl Workload {
         }
     }
 
-    /// Throughput workload: batch size 8, mixed prompts.
+    fn throughput_batch(batch_size: u32) -> Self {
+        const PROMPTS: [&str; 8] = [
+            "What is 2+2?",
+            "Explain photosynthesis.",
+            "Who wrote Romeo and Juliet?",
+            "What is the speed of light?",
+            "Define entropy.",
+            "What is DNA?",
+            "Who was Ada Lovelace?",
+            "What is blockchain?",
+        ];
+        let prompt_count = usize::try_from(batch_size)
+            .unwrap_or(usize::MAX)
+            .min(PROMPTS.len());
+        Self {
+            name: format!("throughput-batch-{batch_size}"),
+            prompts: PROMPTS[..prompt_count]
+                .iter()
+                .map(|prompt| (*prompt).to_owned())
+                .collect(),
+            max_tokens: 128,
+            expected_tokens: 64,
+            batch_size,
+        }
+    }
+
+    /// Throughput workload: two concurrent short prompts.
+    pub fn throughput_batch_2() -> Self {
+        Self::throughput_batch(2)
+    }
+
+    /// Throughput workload: four concurrent short prompts.
+    pub fn throughput_batch_4() -> Self {
+        Self::throughput_batch(4)
+    }
+
+    /// Throughput workload: eight concurrent short prompts.
     ///
     /// Phase 1 target for continuous batching validation.
     pub fn throughput_batch_8() -> Self {
-        Self {
-            name: "throughput-batch-8".into(),
-            prompts: vec![
-                "What is 2+2?".into(),
-                "Explain photosynthesis.".into(),
-                "Who wrote Romeo and Juliet?".into(),
-                "What is the speed of light?".into(),
-                "Define entropy.".into(),
-                "What is DNA?".into(),
-                "Who was Ada Lovelace?".into(),
-                "What is blockchain?".into(),
-            ],
-            max_tokens: 128,
-            expected_tokens: 64,
-            batch_size: 8,
-        }
+        Self::throughput_batch(8)
     }
 }
 
@@ -198,5 +219,18 @@ mod tests {
             Workload::long_context_decode().hash(),
             Workload::long_prefill().hash()
         );
+    }
+
+    #[test]
+    fn throughput_matrix_preserves_names_prompt_counts_and_batch_sizes() {
+        for (expected, workload) in [
+            (2, Workload::throughput_batch_2()),
+            (4, Workload::throughput_batch_4()),
+            (8, Workload::throughput_batch_8()),
+        ] {
+            assert_eq!(workload.name, format!("throughput-batch-{expected}"));
+            assert_eq!(workload.batch_size, expected);
+            assert_eq!(workload.prompts.len(), expected as usize);
+        }
     }
 }

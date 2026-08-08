@@ -141,7 +141,8 @@ enum Commands {
         /// Comma-separated baseline names (vllm,sglang,trt-llm)
         #[arg(long, default_value = "vllm,sglang")]
         baselines: String,
-        /// Workload name (chat-mixed, long-context-decode, long-prefill, throughput-batch-8)
+        /// Workload name (chat-mixed, long-context-decode, long-prefill,
+        /// throughput-batch-2, throughput-batch-4, throughput-batch-8)
         #[arg(long, default_value = "chat-mixed")]
         workload: String,
         /// Target GPU SKU for reproducibility protocol (h100-sxm-80gb,
@@ -6327,10 +6328,13 @@ fn parse_benchmark_workload(workload: &str) -> Result<smid_bench::Workload> {
         "chat-mixed" => Ok(smid_bench::Workload::chat_mixed()),
         "long-context-decode" => Ok(smid_bench::Workload::long_context_decode()),
         "long-prefill" => Ok(smid_bench::Workload::long_prefill()),
+        "throughput-batch-2" => Ok(smid_bench::Workload::throughput_batch_2()),
+        "throughput-batch-4" => Ok(smid_bench::Workload::throughput_batch_4()),
         "throughput-batch-8" => Ok(smid_bench::Workload::throughput_batch_8()),
         other => anyhow::bail!(
             "unknown benchmark workload '{other}' (supported: chat-mixed, \
-             long-context-decode, long-prefill, throughput-batch-8)"
+             long-context-decode, long-prefill, throughput-batch-2, \
+             throughput-batch-4, throughput-batch-8)"
         ),
     }
 }
@@ -8830,6 +8834,18 @@ mod bench_config_tests {
         assert_eq!(
             parse_benchmark_workload("chat-mixed").unwrap().batch_size,
             1
+        );
+        assert_eq!(
+            parse_benchmark_workload("throughput-batch-2")
+                .unwrap()
+                .batch_size,
+            2
+        );
+        assert_eq!(
+            parse_benchmark_workload("throughput-batch-4")
+                .unwrap()
+                .batch_size,
+            4
         );
         assert_eq!(
             parse_benchmark_workload("throughput-batch-8")
