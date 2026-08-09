@@ -497,12 +497,12 @@ fn use_packed_bf16_gemv(k: usize, enabled: bool) -> bool {
     enabled && k > 0 && k % 2 == 0
 }
 
-/// Diagnostic low-M Q/K/V route that loads each packed BF16 weight pair once
-/// and applies it to every active row. It is intentionally limited to the
-/// generated kernel's eight-row register/shared-memory bound and stays opt-in
-/// until paired end-to-end evidence clears the production policy gate.
-fn use_fused_parallel_multirow_gemv(m: usize, packed: bool, enabled: bool) -> bool {
-    enabled && packed && (2..=8).contains(&m)
+/// Diagnostic low-M Q/K/V route through the existing exact 32x32 tiled
+/// kernel. Unlike row-separate GEMV, its shared weight tile is reused by all
+/// active rows. Keep the bounded route opt-in until paired end-to-end evidence
+/// establishes its crossover against packed GEMV.
+fn use_fused_parallel_low_m_tiled(m: usize, enabled: bool) -> bool {
+    enabled && (2..=8).contains(&m)
 }
 
 fn bf16_gemv_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
@@ -1907,10 +1907,6 @@ impl Engine {
                 if pair_aligned_k {
                     let s = format!("smid_fused_{}_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
-                    if has_parallel_bf16_projections {
-                        let s = format!("smid_fused_{}_gemv_multirow_packed", head.0);
-                        kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
-                    }
                 }
             }
             if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group).is_some_and(
@@ -1928,8 +1924,6 @@ impl Engine {
                 }
                 if pair_aligned_k {
                     let s = format!("smid_fused_{}_qkv_gemv_packed", head.0);
-                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
-                    let s = format!("smid_fused_{}_qkv_gemv_multirow_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }
@@ -2893,13 +2887,12 @@ impl Engine {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("smid_fused_{}", projections[0].0.id.0));
         let packed_gemv = gemv && use_packed_bf16_gemv(k, self.packed_bf16_gemv_enabled());
-        let multirow_gemv = use_fused_parallel_multirow_gemv(
+        let low_m_tiled = use_fused_parallel_low_m_tiled(
             m,
-            packed_gemv,
-            boolean_env_override("SMID_FUSED_PARALLEL_MULTIROW_GEMV").unwrap_or(false),
+            boolean_env_override("SMID_FUSED_PARALLEL_LOW_M_TILED").unwrap_or(false),
         );
-        let symbol = if multirow_gemv {
-            format!("{symbol_prefix}_gemv_multirow_packed")
+        let symbol = if low_m_tiled {
+            format!("{symbol_prefix}_exact")
         } else if packed_gemv {
             format!("{symbol_prefix}_gemv_packed")
         } else if gemv {
@@ -2915,12 +2908,8 @@ impl Engine {
         let mut out0 = unsafe { self.alloc_kernel_output(dev, m * n0)? };
         let mut out1 = unsafe { self.alloc_kernel_output(dev, m * n1)? };
         let mut out2 = unsafe { self.alloc_kernel_output(dev, m * n2)? };
-        let (grid_dim, block_dim) = if gemv {
-            let (mut grid_dim, block_dim) = bf16_gemv_launch_dims(m, total_n);
-            if multirow_gemv {
-                grid_dim.1 = 1;
-            }
-            (grid_dim, block_dim)
+        let (grid_dim, block_dim) = if gemv && !low_m_tiled {
+            bf16_gemv_launch_dims(m, total_n)
         } else {
             bf16_gemm_launch_dims(m, total_n)
         };
@@ -2972,7 +2961,7 @@ impl Engine {
                 )?;
             }
         }
-        if gemv {
+        if gemv && !low_m_tiled {
             self.record_bf16_gemv_launch(k);
         }
         tracing::trace!(
@@ -3593,13 +3582,12 @@ impl Engine {
             .unwrap_or(0);
         let qkv_gemv = use_bf16_gemv(context.num_rows, false);
         let qkv_packed = qkv_gemv && use_packed_bf16_gemv(qkv_k, self.packed_bf16_gemv_enabled());
-        let qkv_multirow = use_fused_parallel_multirow_gemv(
+        let qkv_low_m_tiled = use_fused_parallel_low_m_tiled(
             context.num_rows,
-            qkv_packed,
-            boolean_env_override("SMID_FUSED_PARALLEL_MULTIROW_GEMV").unwrap_or(false),
+            boolean_env_override("SMID_FUSED_PARALLEL_LOW_M_TILED").unwrap_or(false),
         );
-        let qkv_symbol = if qkv_multirow {
-            format!("{qkv_prefix}_gemv_multirow_packed")
+        let qkv_symbol = if qkv_low_m_tiled {
+            format!("{qkv_prefix}_exact")
         } else if qkv_packed {
             format!("{qkv_prefix}_gemv_packed")
         } else if qkv_gemv {
@@ -4714,10 +4702,6 @@ impl Engine {
                 if pair_aligned_k {
                     let s = format!("smid_fused_{}_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
-                    if bf16_parallel {
-                        let s = format!("smid_fused_{}_gemv_multirow_packed", head.0);
-                        kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
-                    }
                 }
             }
             if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group).is_some_and(
@@ -4743,8 +4727,6 @@ impl Engine {
                 }
                 if pair_aligned_k {
                     let s = format!("smid_fused_{}_qkv_gemv_packed", head.0);
-                    kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
-                    let s = format!("smid_fused_{}_qkv_gemv_multirow_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
                 }
             }
@@ -8301,12 +8283,11 @@ mod tests {
         assert_eq!(bf16_gemv_max_batch(true, Some("8")), 8);
         assert_eq!(bf16_gemv_max_batch(true, Some("0")), 1);
         assert_eq!(bf16_gemv_max_batch(true, Some("invalid")), 1);
-        assert!(!use_fused_parallel_multirow_gemv(1, true, true));
-        assert!(use_fused_parallel_multirow_gemv(2, true, true));
-        assert!(use_fused_parallel_multirow_gemv(8, true, true));
-        assert!(!use_fused_parallel_multirow_gemv(9, true, true));
-        assert!(!use_fused_parallel_multirow_gemv(8, false, true));
-        assert!(!use_fused_parallel_multirow_gemv(8, true, false));
+        assert!(!use_fused_parallel_low_m_tiled(1, true));
+        assert!(use_fused_parallel_low_m_tiled(2, true));
+        assert!(use_fused_parallel_low_m_tiled(8, true));
+        assert!(!use_fused_parallel_low_m_tiled(9, true));
+        assert!(!use_fused_parallel_low_m_tiled(8, false));
     }
 
     #[test]

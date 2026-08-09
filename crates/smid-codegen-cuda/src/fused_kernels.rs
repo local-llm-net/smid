@@ -611,74 +611,6 @@ fn emit_bf16_parallel_matmuls_named(
     } else {
         String::new()
     };
-    let multirow_packed_gemv = if k % 2 == 0 {
-        let multirow_value = if biased {
-            "acc[row] + bias_ptr[local_col]"
-        } else {
-            "acc[row]"
-        };
-        format!(
-            "__global__ void {kernel_name}_gemv_multirow_packed({signature}) {{
-    constexpr uint32_t WARPS_PER_BLOCK = {warps_per_block}u;
-    constexpr uint32_t K_TILE = {gemv_k_tile}u;
-    constexpr uint32_t MAX_ROWS = 8u;
-    __shared__ float a_tile[MAX_ROWS][K_TILE];
-
-    uint32_t tid = threadIdx.x;
-    uint32_t warp = tid >> 5;
-    uint32_t lane = tid & 31u;
-    uint32_t combined_col = blockIdx.x * WARPS_PER_BLOCK + warp;
-    uint32_t total_n = {total_n};
-    bool active = combined_col < total_n;
-{gemv_select}
-    float acc[MAX_ROWS] = {{}};
-    for (uint32_t tile_k = 0; tile_k < k; tile_k += K_TILE) {{
-        uint32_t activation_k = tile_k + tid;
-        #pragma unroll
-        for (uint32_t row = 0; row < MAX_ROWS; ++row) {{
-            a_tile[row][tid] = row < m && activation_k < k
-                ? input_0[row * k + activation_k]
-                : 0.0f;
-        }}
-        __syncthreads();
-        if (active) {{
-            for (uint32_t local_pair = lane; local_pair < K_TILE / 2u;
-                 local_pair += 32u) {{
-                uint32_t local_k = local_pair * 2u;
-                uint32_t weight_k = tile_k + local_k;
-                if (weight_k + 1u < k) {{
-                    const __nv_bfloat162 packed_weight =
-                        *reinterpret_cast<const __nv_bfloat162*>(
-                            &weight_ptr[local_col * k + weight_k]);
-                    float w0 = __bfloat162float(packed_weight.x);
-                    float w1 = __bfloat162float(packed_weight.y);
-                    #pragma unroll
-                    for (uint32_t row = 0; row < MAX_ROWS; ++row) {{
-                        acc[row] = fmaf(a_tile[row][local_k], w0, acc[row]);
-                        acc[row] = fmaf(a_tile[row][local_k + 1u], w1, acc[row]);
-                    }}
-                }}
-            }}
-        }}
-        __syncthreads();
-    }}
-    #pragma unroll
-    for (uint32_t row = 0; row < MAX_ROWS; ++row) {{
-        for (int offset = 16; offset > 0; offset >>= 1) {{
-            acc[row] += __shfl_down_sync(0xFFFFFFFFu, acc[row], offset);
-        }}
-        if (active && lane == 0 && row < m) {{
-            output_ptr[row * local_n + local_col] = {multirow_value};
-        }}
-    }}
-}}\n",
-            warps_per_block = BF16_GEMV_WARPS_PER_BLOCK,
-            gemv_k_tile = BF16_GEMV_K_TILE,
-        )
-    } else {
-        String::new()
-    };
-
     let emit_tiled = |name: &str| {
         let select0 = select_projection("0", "combined_col0");
         let select1 = select_projection("1", "combined_col1");
@@ -777,9 +709,7 @@ fn emit_bf16_parallel_matmuls_named(
 
     let unsuffixed = emit_tiled(kernel_name);
     let exact = emit_tiled(&format!("{kernel_name}_exact"));
-    Some(format!(
-        "{unsuffixed}{gemv}{packed_gemv}{multirow_packed_gemv}{exact}"
-    ))
+    Some(format!("{unsuffixed}{gemv}{packed_gemv}{exact}"))
 }
 
 fn emit_parallel_weight_selection(projections: &[(&Node, &MatMul)], n_names: &[String]) -> String {
@@ -1747,7 +1677,6 @@ mod tests {
         let fallback = emit_decode_qkv_rope_attention_fallbacks(&groups[0], &module.nodes).unwrap();
         assert!(fallback.contains("__global__ void smid_fused_0_qkv_gemv("));
         assert!(fallback.contains("__global__ void smid_fused_0_qkv_gemv_packed("));
-        assert!(fallback.contains("__global__ void smid_fused_0_qkv_gemv_multirow_packed("));
         assert!(fallback.contains("__global__ void smid_fused_0_qkv_exact("));
         assert!(fallback.contains("__global__ void smid_fused_0_rope_attention("));
         assert!(fallback.contains("float* output_0"));
@@ -2064,17 +1993,13 @@ mod tests {
         let kernel = emit_fused_kernel(&groups[0], &module.nodes, &WeightMap::new());
         assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
         assert!(kernel.contains("__global__ void smid_fused_0_gemv_packed"));
-        assert!(kernel.contains("__global__ void smid_fused_0_gemv_multirow_packed"));
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));
         assert!(kernel.contains("uint32_t total_n = n_0 + n_1 + n_2"));
         assert!(kernel.contains("combined_col >= n_0 + n_1"));
         assert!(kernel.contains("weight_ptr = weight_2"));
         assert!(kernel.contains("output_ptr = output_2"));
         assert!(kernel.contains("output_ptr0[row0 * local_n0 + local_col0] = acc00"));
-        assert!(kernel.contains("__shared__ float a_tile[MAX_ROWS][K_TILE]"));
-        assert!(kernel.contains("float acc[MAX_ROWS] = {}"));
-        assert!(kernel.contains("output_ptr[row * local_n + local_col] = acc[row]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 5);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]
@@ -2107,9 +2032,7 @@ mod tests {
         );
         assert!(kernel
             .contains("output_ptr1[row1 * local_n1 + local_col1] = acc11 + bias_ptr1[local_col1]"));
-        assert!(kernel
-            .contains("output_ptr[row * local_n + local_col] = acc[row] + bias_ptr[local_col]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 5);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 name: l4-fused-qkv-multirow-batch8-qwen7b-l4
 # Paired B arm for 1b473e67's 33.26 tok/s default batch-8 route. Unlike the
 # rejected whole-model low-M GEMV arm, this changes only fused shared-input
-# Q/K/V projections: one packed BF16 weight load feeds every active row.
+# Q/K/V projections through the existing exact tile, where shared BF16 weight
+# loads feed all active rows without adding another JIT-compiled kernel.
 
 models:    ["Qwen/Qwen2.5-7B-Instruct"]
 gpus:      ["l4-24gb"]
@@ -33,7 +34,7 @@ runtime_env:
   - "SMID_REQUIRE_MODEL_ASSETS=1"
   - "SMID_BF16_MATMUL=1"
   - "SMID_BF16_MATMUL_ACTIVATIONS=1"
-  - "SMID_FUSED_PARALLEL_MULTIROW_GEMV=1"
+  - "SMID_FUSED_PARALLEL_LOW_M_TILED=1"
   - "SMID_FUSED_MATMUL=1"
   - "SMID_DEVICE_ACTIVATIONS=1"
   - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
