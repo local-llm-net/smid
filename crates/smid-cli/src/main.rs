@@ -3923,6 +3923,9 @@ async fn cmd_storage_upload_binary(
             model_id.is_none(),
             "--model-id is only valid with --kind model-weights"
         );
+        if artifact_kind == ArtifactKind::SmidBinary {
+            validate_smid_binary_portability(&binary)?;
+        }
         if artifact_kind == ArtifactKind::RuntimePolicy {
             let bytes = std::fs::read(&binary)
                 .with_context(|| format!("read runtime policy {}", binary.display()))?;
@@ -3962,6 +3965,56 @@ async fn cmd_storage_upload_binary(
 }
 
 const MULTIPART_UPLOAD_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+const CAMPAIGN_MAX_GLIBC: (u32, u32, u32) = (2, 35, 0);
+
+fn validate_smid_binary_portability(path: &std::path::Path) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.starts_with(b"\x7fELF"),
+        "smid-binary artifact {} is not an ELF executable",
+        path.display()
+    );
+    let prefix = b"GLIBC_";
+    let mut maximum = None;
+    for (start, window) in bytes.windows(prefix.len()).enumerate() {
+        if window != prefix {
+            continue;
+        }
+        let version_bytes = bytes[start + prefix.len()..]
+            .iter()
+            .copied()
+            .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+            .collect::<Vec<_>>();
+        let Ok(version) = std::str::from_utf8(&version_bytes) else {
+            continue;
+        };
+        let mut components = version
+            .split('.')
+            .filter_map(|part| part.parse::<u32>().ok());
+        let Some(major) = components.next() else {
+            continue;
+        };
+        let Some(minor) = components.next() else {
+            continue;
+        };
+        let parsed = (major, minor, components.next().unwrap_or(0));
+        maximum = Some(maximum.map_or(parsed, |current: (u32, u32, u32)| current.max(parsed)));
+    }
+    if let Some(required) = maximum {
+        anyhow::ensure!(
+            required <= CAMPAIGN_MAX_GLIBC,
+            "smid-binary {} requires GLIBC_{}.{}.{} but the standard Ubuntu 22.04 campaign image provides at most GLIBC_{}.{}.{}; rebuild with scripts/build-linux-docker.sh",
+            path.display(),
+            required.0,
+            required.1,
+            required.2,
+            CAMPAIGN_MAX_GLIBC.0,
+            CAMPAIGN_MAX_GLIBC.1,
+            CAMPAIGN_MAX_GLIBC.2,
+        );
+    }
+    Ok(())
+}
 
 fn use_multipart_upload(file_size: u64) -> bool {
     file_size > MULTIPART_UPLOAD_THRESHOLD_BYTES
@@ -4239,7 +4292,7 @@ mod compile_matrix_tests {
 mod model_manifest_tests {
     use super::{
         cmd_storage_upload_binary, inspect_model_manifest_spec, use_multipart_upload,
-        MULTIPART_UPLOAD_THRESHOLD_BYTES,
+        validate_smid_binary_portability, MULTIPART_UPLOAD_THRESHOLD_BYTES,
     };
     use smid_ir::binary::{SmidBinary, WeightEntry};
     use smid_ir::ops::DType;
@@ -4346,6 +4399,35 @@ mod model_manifest_tests {
         assert!(!use_multipart_upload(MULTIPART_UPLOAD_THRESHOLD_BYTES));
         assert!(use_multipart_upload(MULTIPART_UPLOAD_THRESHOLD_BYTES + 1));
         assert!(use_multipart_upload(15 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn smid_binary_publication_rejects_non_elf_and_newer_glibc() {
+        let mut non_elf = tempfile::NamedTempFile::new().unwrap();
+        non_elf.write_all(b"not-an-elf").unwrap();
+        let error = validate_smid_binary_portability(non_elf.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not an ELF"), "{error}");
+
+        let mut too_new = tempfile::NamedTempFile::new().unwrap();
+        too_new
+            .write_all(b"\x7fELF\0GLIBC_2.2.5\0GLIBC_2.39\0")
+            .unwrap();
+        let error = validate_smid_binary_portability(too_new.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requires GLIBC_2.39.0"), "{error}");
+        assert!(error.contains("build-linux-docker.sh"), "{error}");
+    }
+
+    #[test]
+    fn smid_binary_publication_accepts_campaign_compatible_glibc() {
+        let mut compatible = tempfile::NamedTempFile::new().unwrap();
+        compatible
+            .write_all(b"\x7fELF\0GLIBC_2.2.5\0GLIBC_2.30\0")
+            .unwrap();
+        validate_smid_binary_portability(compatible.path()).unwrap();
     }
 }
 
