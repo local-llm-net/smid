@@ -4556,11 +4556,15 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         KernelCase::fused_matmul_add_bf16w(1, 320, 320, 34),
         KernelCase::fused_matmul_add_bf16w(16, 320, 320, 35),
         // One exact multi-output launch for unbiased Q/K/V. The trailing
-        // elementwise sum makes all three projection results observable.
+        // elementwise sum makes all three projection results observable. M=8
+        // is the continuous-batch discriminator for the optional low-M tiled
+        // route; M=1 and M=16 retain decode/prefill boundary coverage.
         KernelCase::fused_qkv_bf16w(1, 320, 320, 36),
+        KernelCase::fused_qkv_bf16w(8, 320, 320, 47),
         KernelCase::fused_qkv_bf16w(16, 320, 320, 37),
         // Qwen-family learned-bias Q/K/V in one exact multi-output launch.
         KernelCase::fused_qkv_bias_bf16w(1, 320, 320, 38),
+        KernelCase::fused_qkv_bias_bf16w(8, 320, 320, 48),
         KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 39),
     ]
 }
@@ -7933,13 +7937,13 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 44);
+        assert_eq!(cases.len(), 46);
         assert_eq!(
             cases
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_NAIVE)
                 .count(),
-            13
+            15
         );
         assert_eq!(
             cases
@@ -8000,14 +8004,14 @@ mod onstart_tests {
                 .iter()
                 .filter(|case| case.op_kind == "FusedQkvBf16W")
                 .count(),
-            2
+            3
         );
         assert_eq!(
             cases
                 .iter()
                 .filter(|case| case.op_kind == "FusedQkvBiasBf16W")
                 .count(),
-            2
+            3
         );
         assert!(cases.iter().any(|case| case.op_kind == "BatchedAttention"));
         assert!(cases
