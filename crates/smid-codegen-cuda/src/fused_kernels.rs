@@ -17,8 +17,8 @@ use crate::{
     emitter::WeightMap,
     fusion::{compatible_attention_rope_scaling, decode_qkv_rope_attention_ids, FusionGroup},
     kernels::{
-        BF16_GEMM_K_TILE, BF16_GEMM_OUTPUT_TILE, BF16_GEMM_THREADS_AXIS, BF16_GEMV_K_TILE,
-        BF16_GEMV_WARPS_PER_BLOCK, BF16_WMMA_WARPS_PER_BLOCK,
+        bf16_wmma_warps_per_block, BF16_GEMM_K_TILE, BF16_GEMM_OUTPUT_TILE, BF16_GEMM_THREADS_AXIS,
+        BF16_GEMV_K_TILE, BF16_GEMV_WARPS_PER_BLOCK,
     },
 };
 
@@ -952,7 +952,7 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
         &|value, _, col| format!("{value} + {bias_name}[{col}]"),
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
-        let wmma_warps = BF16_WMMA_WARPS_PER_BLOCK;
+        let wmma_warps = bf16_wmma_warps_per_block();
         let wmma = format!(
             "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
     using namespace nvcuda::wmma;
@@ -971,15 +971,16 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
     __shared__ float output_tiles[WARPS_PER_BLOCK][16 * 16];
 
     for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
-        int idx = threadIdx.x;
-        int row = idx >> 4;
-        int col = idx & 15;
-        int a_row = tile_m * 16 + row;
-        int a_col = (int)tile_k + col;
-        float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
-            ? input_0[a_row * (int)k + a_col]
-            : 0.0f;
-        a_tile[idx] = __float2bfloat16(value);
+        for (int idx = threadIdx.x; idx < 16 * 16; idx += blockDim.x) {{
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            int a_col = (int)tile_k + col;
+            float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
+                ? input_0[a_row * (int)k + a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(value);
+        }}
         __syncthreads();
         if (active) {{
             load_matrix_sync(a_frag, a_tile, 16);
@@ -1087,7 +1088,7 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
         &epilogue,
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
-        let wmma_warps = BF16_WMMA_WARPS_PER_BLOCK;
+        let wmma_warps = bf16_wmma_warps_per_block();
         let accumulator_epilogue = if is_binary {
             String::new()
         } else {
@@ -1119,15 +1120,16 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
     __shared__ float output_tiles[WARPS_PER_BLOCK][16 * 16];
 
     for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
-        int idx = threadIdx.x;
-        int row = idx >> 4;
-        int col = idx & 15;
-        int a_row = tile_m * 16 + row;
-        int a_col = (int)tile_k + col;
-        float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
-            ? input_0[a_row * (int)k + a_col]
-            : 0.0f;
-        a_tile[idx] = __float2bfloat16(value);
+        for (int idx = threadIdx.x; idx < 16 * 16; idx += blockDim.x) {{
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            int a_col = (int)tile_k + col;
+            float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
+                ? input_0[a_row * (int)k + a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(value);
+        }}
         __syncthreads();
         if (active) {{
             load_matrix_sync(a_frag, a_tile, 16);

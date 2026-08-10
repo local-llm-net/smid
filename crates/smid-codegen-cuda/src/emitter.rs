@@ -1329,9 +1329,9 @@ mod tests {
         assert!(cu.contains("smid_fused_2"));
         assert!(cu.contains("smid_fused_4"));
         assert!(cu.contains("smid_fused_6"));
-        assert!(cu.contains("store_matrix_sync(c_tile, acc, 16, mem_row_major)"));
-        assert!(cu.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
-        assert!(cu.contains("output_tile[idx] + bias_5[output_col]"));
+        assert!(cu.contains("store_matrix_sync(c_tiles[warp], acc, 16, mem_row_major)"));
+        assert!(cu.contains("store_matrix_sync(output_tiles[warp], acc, 16, mem_row_major)"));
+        assert!(cu.contains("output_tiles[warp][idx] + bias_5[output_col]"));
         assert!(cu.contains("float reg_13 = reg_12 + bias_7[col]"));
     }
 

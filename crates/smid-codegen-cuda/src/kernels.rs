@@ -94,11 +94,31 @@ const WMMA_TILE: u32 = 16;
 pub const BF16_GEMV_WARPS_PER_BLOCK: u32 = 8;
 /// Threads in one BF16 GEMV block.
 pub const BF16_GEMV_THREADS_PER_BLOCK: u32 = BF16_GEMV_WARPS_PER_BLOCK * 32;
-/// Output-column WMMA tiles packed into one block so they reuse the converted
-/// 16x16 activation tile.
-pub const BF16_WMMA_WARPS_PER_BLOCK: u32 = 8;
-/// Threads in one packed BF16 WMMA block.
-pub const BF16_WMMA_THREADS_PER_BLOCK: u32 = BF16_WMMA_WARPS_PER_BLOCK * 32;
+/// Default output-column WMMA tiles packed into one block so they reuse the
+/// converted 16x16 activation tile.
+pub const BF16_WMMA_DEFAULT_WARPS_PER_BLOCK: u32 = 8;
+
+fn parse_bf16_wmma_warps_per_block(value: Option<&str>) -> u32 {
+    value
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|warps| matches!(warps, 1 | 2 | 4 | 8))
+        .unwrap_or(BF16_WMMA_DEFAULT_WARPS_PER_BLOCK)
+}
+
+/// Runtime-selected output-column WMMA tiles per block. Code generation and
+/// launch geometry call this same helper, so one portable binary can compile
+/// 1/2/4/8-warp occupancy candidates on the target GPU without separate
+/// artifacts. Invalid overrides retain the validated eight-warp default.
+pub fn bf16_wmma_warps_per_block() -> u32 {
+    static SELECTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SELECTED.get_or_init(|| {
+        parse_bf16_wmma_warps_per_block(
+            std::env::var("SMID_BF16_WMMA_WARPS_PER_BLOCK")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
 /// F32 activation values staged cooperatively per K iteration.
 pub const BF16_GEMV_K_TILE: u32 = BF16_GEMV_THREADS_PER_BLOCK;
 /// Output rows/columns computed by one exact-quality BF16 prefill block.
@@ -463,6 +483,7 @@ fn emit_matmul_bf16weight_gemv_kernel_impl(name: &str, packed: bool) -> String {
 /// the final output-tile store to logical rows.
 pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) -> String {
     let _ = (m, n, k);
+    let warps_per_block = bf16_wmma_warps_per_block();
     format!(
         "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t M, uint32_t N, uint32_t K) {{
     using namespace nvcuda::wmma;
@@ -483,17 +504,19 @@ pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) 
     __shared__ float c_tiles[WARPS_PER_BLOCK][16 * 16];
 
     for (uint32_t tile_k = 0; tile_k < K; tile_k += 16) {{
-        // The whole block converts A once; all eight output-column warps
-        // consume the same tile with distinct weight fragments.
-        int idx = threadIdx.x;
-        int row = idx >> 4;
-        int col = idx & 15;
-        int a_row = tile_m * 16 + row;
-        int a_col = (int)tile_k + col;
-        float v = ((uint32_t)a_row < M && (uint32_t)a_col < K)
-            ? a[a_row * (int)K + a_col]
-            : 0.0f;
-        a_tile[idx] = __float2bfloat16(v);
+        // The whole block converts A once; every selected output-column warp
+        // consumes the same tile with distinct weight fragments. Smaller
+        // blocks cooperatively cover the 256 values in multiple strides.
+        for (int idx = threadIdx.x; idx < 16 * 16; idx += blockDim.x) {{
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            int a_col = (int)tile_k + col;
+            float v = ((uint32_t)a_row < M && (uint32_t)a_col < K)
+                ? a[a_row * (int)K + a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(v);
+        }}
         __syncthreads();
         if (active) {{
             load_matrix_sync(a_frag, a_tile, 16);
@@ -524,7 +547,7 @@ pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) 
     }}
 }}\n",
         name = name,
-        warps_per_block = BF16_WMMA_WARPS_PER_BLOCK,
+        warps_per_block = warps_per_block,
     )
 }
 
@@ -2684,6 +2707,20 @@ mod tests {
     use smid_ir::ops::{DType, MatMul, RotaryPositionEmbedding};
 
     #[test]
+    fn wmma_warp_override_accepts_bounded_power_of_two_candidates() {
+        for warps in [1, 2, 4, 8] {
+            let raw = warps.to_string();
+            assert_eq!(parse_bf16_wmma_warps_per_block(Some(&raw)), warps);
+        }
+        for invalid in [None, Some("0"), Some("3"), Some("16"), Some("invalid")] {
+            assert_eq!(
+                parse_bf16_wmma_warps_per_block(invalid),
+                BF16_WMMA_DEFAULT_WARPS_PER_BLOCK
+            );
+        }
+    }
+
+    #[test]
     fn softmax_kernel_does_not_confuse_row_count_with_width() {
         let kernel = emit_softmax_kernel(&Softmax { dim: 16 }, "test_softmax");
         assert!(kernel.contains("uint32_t row = blockIdx.x;"));
@@ -3481,6 +3518,7 @@ mod tests {
         // the WMMA load; no per-step pre-conversion kernel.
         assert!(kernel.contains("__shared__ __nv_bfloat16 a_tile"));
         assert!(kernel.contains("__float2bfloat16"));
+        assert!(kernel.contains("for (int idx = threadIdx.x; idx < 16 * 16; idx += blockDim.x)"));
         assert!(kernel.contains("__syncwarp"));
         // WMMA primitives the kernel must use.
         assert!(kernel.contains("nvcuda::wmma"));

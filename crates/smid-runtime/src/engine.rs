@@ -531,7 +531,16 @@ fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
 }
 
 fn bf16_wmma_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
-    let warps = smid_codegen_cuda::kernels::BF16_WMMA_WARPS_PER_BLOCK as usize;
+    let warps = smid_codegen_cuda::kernels::bf16_wmma_warps_per_block() as usize;
+    bf16_wmma_launch_dims_for_warps(m, n, warps)
+}
+
+fn bf16_wmma_launch_dims_for_warps(
+    m: usize,
+    n: usize,
+    warps: usize,
+) -> ((u32, u32, u32), (u32, u32, u32)) {
+    debug_assert!(matches!(warps, 1 | 2 | 4 | 8));
     let output_columns_per_block = warps * 16;
     (
         (
@@ -539,11 +548,7 @@ fn bf16_wmma_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
             m.div_ceil(16) as u32,
             1,
         ),
-        (
-            smid_codegen_cuda::kernels::BF16_WMMA_THREADS_PER_BLOCK,
-            1,
-            1,
-        ),
+        ((warps * 32) as u32, 1, 1),
     )
 }
 
@@ -2265,11 +2270,12 @@ impl Engine {
                         std::sync::atomic::AtomicBool::new(false);
                     if !WMMA_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         tracing::info!(
-                            "wmma fast-path fired: node={:?} m={} n={} k={}",
+                            "wmma fast-path fired: node={:?} m={} n={} k={} warps_per_block={}",
                             node_id,
                             m,
                             n,
-                            k
+                            k,
+                            smid_codegen_cuda::kernels::bf16_wmma_warps_per_block()
                         );
                     }
                     let (grid_dim, block_dim) = bf16_wmma_launch_dims(m, n);
@@ -2640,13 +2646,14 @@ impl Engine {
             std::sync::atomic::AtomicBool::new(false);
         if !FUSED_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::info!(
-                "fused matmul+epilogue fired: node={:?} m={} n={} k={} weight={} epilogue={:?}",
+                "fused matmul+epilogue fired: node={:?} m={} n={} k={} weight={} epilogue={:?} wmma_warps_per_block={}",
                 head_node.id,
                 m,
                 n,
                 k,
                 if w_bf16.is_some() { "bf16" } else { "f32" },
-                &epi_node.op
+                &epi_node.op,
+                smid_codegen_cuda::kernels::bf16_wmma_warps_per_block()
             );
         } else {
             tracing::trace!(
@@ -8320,10 +8327,17 @@ mod tests {
     }
 
     #[test]
-    fn bf16_wmma_launch_packs_eight_output_tiles_per_block() {
-        assert_eq!(bf16_wmma_launch_dims(8, 3_584), ((28, 1, 1), (256, 1, 1)));
+    fn bf16_wmma_launch_tracks_runtime_warp_packing() {
         assert_eq!(
-            bf16_wmma_launch_dims(17, 151_936),
+            bf16_wmma_launch_dims_for_warps(8, 3_584, 8),
+            ((28, 1, 1), (256, 1, 1))
+        );
+        assert_eq!(
+            bf16_wmma_launch_dims_for_warps(8, 3_584, 4),
+            ((56, 1, 1), (128, 1, 1))
+        );
+        assert_eq!(
+            bf16_wmma_launch_dims_for_warps(17, 151_936, 8),
             ((1_187, 2, 1), (256, 1, 1))
         );
     }
