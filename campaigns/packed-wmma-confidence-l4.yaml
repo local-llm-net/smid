@@ -1,0 +1,29 @@
+name: packed-wmma-confidence-l4
+# Real-silicon correctness gate for eight output-column WMMA tiles sharing one
+# converted activation tile per block. Run the complete L1 suite so standalone,
+# fused unary/binary/bias, decode, and prefill boundaries stay covered.
+
+models: ["n/a"]
+gpus: ["l4-24gb"]
+workloads: ["component-tests-kernels"]
+layers: ["L1"]
+component_tags: ["kernel:matmul-naive", "kernel:matmul-tensorcore", "perf:packed-wmma"]
+
+max_cost_per_job_usd: 0.50
+max_cost_per_session_usd: 0.50
+idle_timeout_s: 600
+max_wall_s: 1500
+allow_on_demand: false
+region: us-west-000
+bucket: smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+
+smid_binary_key: "artifacts/smid-binary/d3/d3852b9ff3de2426942eb9b4be656533979f6254be06bec53ee537c4f2e3daf8"
+smid_git_sha: "d53ecae"
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_BF16_MATMUL=1"
+  - "SMID_BF16_MATMUL_ACTIVATIONS=1"
+  - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
