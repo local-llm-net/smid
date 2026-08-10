@@ -118,6 +118,11 @@ pub struct Campaign {
     /// means bid/spot.
     #[serde(default)]
     pub allow_on_demand: bool,
+    /// Vast marketplace offers known to be unsuitable for this campaign.
+    /// Persisting these IDs in the campaign keeps preflight and live
+    /// provisioning aligned across autonomous retries and fresh sessions.
+    #[serde(default)]
+    pub excluded_offer_ids: Vec<i64>,
     /// Object-store region tag (e.g. `fsn1`). Reported in telemetry.
     #[serde(default = "default_region")]
     pub region: String,
@@ -221,6 +226,19 @@ impl Campaign {
                 "smid_git_sha must be a 7-40 character hexadecimal git commit"
             );
         }
+        anyhow::ensure!(
+            campaign.excluded_offer_ids.iter().all(|id| *id > 0),
+            "excluded_offer_ids must contain only positive Vast offer IDs"
+        );
+        let unique_excluded = campaign
+            .excluded_offer_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        anyhow::ensure!(
+            unique_excluded.len() == campaign.excluded_offer_ids.len(),
+            "excluded_offer_ids must not contain duplicates"
+        );
         for (workload, gate) in &campaign.quality_gates {
             anyhow::ensure!(
                 campaign
@@ -379,8 +397,34 @@ workloads: ["chat-mixed"]
         assert_eq!(c.idle_timeout_s, 300);
         assert_eq!(c.region, "fsn1");
         assert!(!c.allow_on_demand);
+        assert!(c.excluded_offer_ids.is_empty());
         assert!(c.smid_git_sha.is_none());
         assert!(c.quality_gates.is_empty());
+    }
+
+    #[test]
+    fn validates_persisted_vast_offer_exclusions() {
+        let yaml = r#"
+name: quarantined-offers
+models: ["m"]
+gpus: ["l4-24gb"]
+workloads: ["w"]
+excluded_offer_ids: [46906142, 45699395]
+"#;
+        let campaign = Campaign::from_yaml(yaml).unwrap();
+        assert_eq!(campaign.excluded_offer_ids, vec![46906142, 45699395]);
+
+        for invalid in [
+            yaml.replace("46906142, 45699395", "0"),
+            yaml.replace("46906142, 45699395", "-1"),
+        ] {
+            let error = Campaign::from_yaml(&invalid).unwrap_err().to_string();
+            assert!(error.contains("only positive Vast offer IDs"), "{error}");
+        }
+
+        let duplicate = yaml.replace("46906142, 45699395", "46906142, 46906142");
+        let error = Campaign::from_yaml(&duplicate).unwrap_err().to_string();
+        assert!(error.contains("must not contain duplicates"), "{error}");
     }
 
     #[test]

@@ -2527,6 +2527,27 @@ struct OrchestrateFilters {
     excluded_offer_ids: Vec<i64>,
 }
 
+fn merge_excluded_offer_ids(
+    campaign_ids: &[i64],
+    cli_ids: impl IntoIterator<Item = i64>,
+) -> std::collections::HashSet<i64> {
+    campaign_ids.iter().copied().chain(cli_ids).collect()
+}
+
+#[cfg(test)]
+mod orchestrate_offer_exclusion_tests {
+    use super::merge_excluded_offer_ids;
+
+    #[test]
+    fn campaign_and_cli_offer_exclusions_are_unioned_and_deduplicated() {
+        let merged = merge_excluded_offer_ids(&[46906142, 45699395], [46906142, 47000000]);
+        assert_eq!(merged.len(), 3);
+        assert!(merged.contains(&46906142));
+        assert!(merged.contains(&45699395));
+        assert!(merged.contains(&47000000));
+    }
+}
+
 async fn cmd_orchestrate(
     campaign_path: PathBuf,
     dry_run: bool,
@@ -2593,8 +2614,8 @@ async fn cmd_orchestrate(
     if !only_tags.is_empty() {
         println!("- only-tags: {}", only_tags.join(", "));
     }
-    let excluded_offer_ids: std::collections::HashSet<i64> =
-        excluded_offer_ids.into_iter().collect();
+    let excluded_offer_ids =
+        merge_excluded_offer_ids(&campaign.excluded_offer_ids, excluded_offer_ids);
     if !excluded_offer_ids.is_empty() {
         let mut ids: Vec<_> = excluded_offer_ids.iter().copied().collect();
         ids.sort_unstable();
