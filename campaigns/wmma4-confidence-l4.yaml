@@ -14,7 +14,7 @@ max_cost_per_session_usd: 0.50
 idle_timeout_s: 600
 max_wall_s: 1500
 allow_on_demand: false
-excluded_offer_ids: [46906142]
+excluded_offer_ids: [36610192, 46906142]
 region: us-west-000
 bucket: smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
