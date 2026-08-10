@@ -1,8 +1,7 @@
 name: l4-fused-qkv-multirow-batch-matrix-qwen7b-l4
-# Graduation matrix for the fused shared-weight Q/K/V candidate. Launch only
-# after the single batch-8 discriminator shows a correctness-preserving gain.
-# The three cells establish the low-M crossover rather than promoting from one
-# concurrency point.
+# Retained, unlaunched graduation matrix for the fused shared-weight Q/K/V
+# candidate. Run 81626d27 was performance-neutral at batch 8, so this matrix
+# is retired unless a materially different implementation revives the lane.
 
 models: ["Qwen/Qwen2.5-7B-Instruct"]
 gpus: ["l4-24gb"]
