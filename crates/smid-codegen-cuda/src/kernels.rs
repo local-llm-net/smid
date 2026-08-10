@@ -94,6 +94,11 @@ const WMMA_TILE: u32 = 16;
 pub const BF16_GEMV_WARPS_PER_BLOCK: u32 = 8;
 /// Threads in one BF16 GEMV block.
 pub const BF16_GEMV_THREADS_PER_BLOCK: u32 = BF16_GEMV_WARPS_PER_BLOCK * 32;
+/// Output-column WMMA tiles packed into one block so they reuse the converted
+/// 16x16 activation tile.
+pub const BF16_WMMA_WARPS_PER_BLOCK: u32 = 8;
+/// Threads in one packed BF16 WMMA block.
+pub const BF16_WMMA_THREADS_PER_BLOCK: u32 = BF16_WMMA_WARPS_PER_BLOCK * 32;
 /// F32 activation values staged cooperatively per K iteration.
 pub const BF16_GEMV_K_TILE: u32 = BF16_GEMV_THREADS_PER_BLOCK;
 /// Output rows/columns computed by one exact-quality BF16 prefill block.
@@ -462,9 +467,12 @@ pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) 
         "__global__ void {name}(const float* a, const __nv_bfloat16* w, float* c, uint32_t M, uint32_t N, uint32_t K) {{
     using namespace nvcuda::wmma;
 
+    constexpr int WARPS_PER_BLOCK = {warps_per_block};
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
     int tile_m = blockIdx.y;
-    int tile_n = blockIdx.x;
-    if (tile_m * 16 >= (int)M || tile_n * 16 >= (int)N) return;
+    int tile_n = blockIdx.x * WARPS_PER_BLOCK + warp;
+    bool active = tile_m * 16 < (int)M && tile_n * 16 < (int)N;
 
     fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
     fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
@@ -472,48 +480,51 @@ pub fn emit_matmul_bf16ab_tensorcore_kernel(m: u32, n: u32, k: u32, name: &str) 
     fill_fragment(acc, 0.0f);
 
     __shared__ __nv_bfloat16 a_tile[16 * 16];
-    int lane = threadIdx.x;
+    __shared__ float c_tiles[WARPS_PER_BLOCK][16 * 16];
 
     for (uint32_t tile_k = 0; tile_k < K; tile_k += 16) {{
-        // Cooperatively load and convert the 16x16 A tile from f32
-        // to bf16 in shared memory. 32 threads × 8 elements = 256.
-        for (int i = 0; i < 8; ++i) {{
-            int idx = lane * 8 + i;
-            int row = idx >> 4;
-            int col = idx & 15;
-            int a_row = tile_m * 16 + row;
-            int a_col = (int)tile_k + col;
-            float v = ((uint32_t)a_row < M && (uint32_t)a_col < K)
-                ? a[a_row * (int)K + a_col]
-                : 0.0f;
-            a_tile[idx] = __float2bfloat16(v);
+        // The whole block converts A once; all eight output-column warps
+        // consume the same tile with distinct weight fragments.
+        int idx = threadIdx.x;
+        int row = idx >> 4;
+        int col = idx & 15;
+        int a_row = tile_m * 16 + row;
+        int a_col = (int)tile_k + col;
+        float v = ((uint32_t)a_row < M && (uint32_t)a_col < K)
+            ? a[a_row * (int)K + a_col]
+            : 0.0f;
+        a_tile[idx] = __float2bfloat16(v);
+        __syncthreads();
+        if (active) {{
+            load_matrix_sync(a_frag, a_tile, 16);
+            // W in HF (n, k) row-major; loading as col_major matrix_b
+            // yields the W^T view the GEMM needs.
+            load_matrix_sync(b_frag, w + tile_n * 16 * (int)K + (int)tile_k, K);
+            mma_sync(acc, a_frag, b_frag, acc);
         }}
-        __syncwarp();
-        load_matrix_sync(a_frag, a_tile, 16);
-        // W in HF (n, k) row-major; loading as col_major matrix_b
-        // yields the W^T view the GEMM needs.
-        load_matrix_sync(b_frag, w + tile_n * 16 * (int)K + (int)tile_k, K);
-        mma_sync(acc, a_frag, b_frag, acc);
+        __syncthreads();
     }}
 
     // WMMA stores a complete 16x16 tile. Stage it in shared memory, then
     // commit only logical rows so a decode request with M=1 can allocate
     // exactly N outputs instead of a padded 16*N buffer plus a D2D trim.
-    __shared__ float c_tile[16 * 16];
-    store_matrix_sync(c_tile, acc, 16, mem_row_major);
-    __syncwarp();
-    for (int i = 0; i < 8; ++i) {{
-        int idx = lane * 8 + i;
-        int row = idx >> 4;
-        int col = idx & 15;
-        int c_row = tile_m * 16 + row;
-        int c_col = tile_n * 16 + col;
-        if ((uint32_t)c_row < M && (uint32_t)c_col < N) {{
-            c[c_row * (int)N + c_col] = c_tile[idx];
+    if (active) {{
+        store_matrix_sync(c_tiles[warp], acc, 16, mem_row_major);
+        __syncwarp();
+        for (int i = 0; i < 8; ++i) {{
+            int idx = lane * 8 + i;
+            int row = idx >> 4;
+            int col = idx & 15;
+            int c_row = tile_m * 16 + row;
+            int c_col = tile_n * 16 + col;
+            if ((uint32_t)c_row < M && (uint32_t)c_col < N) {{
+                c[c_row * (int)N + c_col] = c_tiles[warp][idx];
+            }}
         }}
     }}
 }}\n",
-        name = name
+        name = name,
+        warps_per_block = BF16_WMMA_WARPS_PER_BLOCK,
     )
 }
 
@@ -3478,10 +3489,12 @@ mod tests {
         assert!(kernel.contains("mma_sync(acc, a_frag, b_frag, acc)"));
         // The accumulator is staged in a compact shared-memory tile so
         // partial M tiles can write directly into an exact-size output.
-        assert!(kernel.contains("__shared__ float c_tile[16 * 16]"));
-        assert!(kernel.contains("store_matrix_sync(c_tile, acc, 16, mem_row_major)"));
+        assert!(kernel.contains("constexpr int WARPS_PER_BLOCK = 8"));
+        assert!(kernel.contains("blockIdx.x * WARPS_PER_BLOCK + warp"));
+        assert!(kernel.contains("__shared__ float c_tiles[WARPS_PER_BLOCK][16 * 16]"));
+        assert!(kernel.contains("store_matrix_sync(c_tiles[warp], acc, 16, mem_row_major)"));
         assert!(kernel.contains("(uint32_t)c_row < M"));
-        assert!(kernel.contains("c[c_row * (int)N + c_col] = c_tile[idx]"));
+        assert!(kernel.contains("c[c_row * (int)N + c_col] = c_tiles[warp][idx]"));
         assert!(!kernel.contains("store_matrix_sync(c +"));
         // Accumulator must be f32 — that's what makes bf16 inputs
         // numerically safe (the accumulate-and-truncate sequence).

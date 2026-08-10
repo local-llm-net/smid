@@ -18,7 +18,7 @@ use crate::{
     fusion::{compatible_attention_rope_scaling, decode_qkv_rope_attention_ids, FusionGroup},
     kernels::{
         BF16_GEMM_K_TILE, BF16_GEMM_OUTPUT_TILE, BF16_GEMM_THREADS_AXIS, BF16_GEMV_K_TILE,
-        BF16_GEMV_WARPS_PER_BLOCK,
+        BF16_GEMV_WARPS_PER_BLOCK, BF16_WMMA_WARPS_PER_BLOCK,
     },
 };
 
@@ -952,49 +952,55 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
         &|value, _, col| format!("{value} + {bias_name}[{col}]"),
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
+        let wmma_warps = BF16_WMMA_WARPS_PER_BLOCK;
         let wmma = format!(
             "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
     using namespace nvcuda::wmma;
+    constexpr int WARPS_PER_BLOCK = {wmma_warps};
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
     int tile_m = blockIdx.y;
-    int tile_n = blockIdx.x;
-    if (tile_m * 16 >= (int)m || tile_n * 16 >= (int)n) return;
+    int tile_n = blockIdx.x * WARPS_PER_BLOCK + warp;
+    bool active = tile_m * 16 < (int)m && tile_n * 16 < (int)n;
 
     fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
     fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
     fragment<accumulator, 16, 16, 16, float> acc;
     fill_fragment(acc, 0.0f);
     __shared__ __nv_bfloat16 a_tile[16 * 16];
-    int lane = threadIdx.x;
+    __shared__ float output_tiles[WARPS_PER_BLOCK][16 * 16];
 
     for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
+        int idx = threadIdx.x;
+        int row = idx >> 4;
+        int col = idx & 15;
+        int a_row = tile_m * 16 + row;
+        int a_col = (int)tile_k + col;
+        float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
+            ? input_0[a_row * (int)k + a_col]
+            : 0.0f;
+        a_tile[idx] = __float2bfloat16(value);
+        __syncthreads();
+        if (active) {{
+            load_matrix_sync(a_frag, a_tile, 16);
+            load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
+            mma_sync(acc, a_frag, b_frag, acc);
+        }}
+        __syncthreads();
+    }}
+    if (active) {{
+        store_matrix_sync(output_tiles[warp], acc, 16, mem_row_major);
+        __syncwarp();
         for (int i = 0; i < 8; ++i) {{
             int idx = lane * 8 + i;
             int row = idx >> 4;
             int col = idx & 15;
-            int a_row = tile_m * 16 + row;
-            int a_col = (int)tile_k + col;
-            float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
-                ? input_0[a_row * (int)k + a_col]
-                : 0.0f;
-            a_tile[idx] = __float2bfloat16(value);
-        }}
-        __syncwarp();
-        load_matrix_sync(a_frag, a_tile, 16);
-        load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
-        mma_sync(acc, a_frag, b_frag, acc);
-    }}
-    __shared__ float output_tile[16 * 16];
-    store_matrix_sync(output_tile, acc, 16, mem_row_major);
-    __syncwarp();
-    for (int i = 0; i < 8; ++i) {{
-        int idx = lane * 8 + i;
-        int row = idx >> 4;
-        int col = idx & 15;
-        int output_row = tile_m * 16 + row;
-        int output_col = tile_n * 16 + col;
-        if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
-            output_0[output_row * (int)n + output_col] =
-                output_tile[idx] + {bias_name}[output_col];
+            int output_row = tile_m * 16 + row;
+            int output_col = tile_n * 16 + col;
+            if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
+                output_0[output_row * (int)n + output_col] =
+                    output_tiles[warp][idx] + {bias_name}[output_col];
+            }}
         }}
     }}
 }}\n"
@@ -1081,6 +1087,7 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
         &epilogue,
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
+        let wmma_warps = BF16_WMMA_WARPS_PER_BLOCK;
         let accumulator_epilogue = if is_binary {
             String::new()
         } else {
@@ -1090,53 +1097,58 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
             )
         };
         let store_value = if is_binary {
-            epilogue("output_tile[idx]", "output_row", "output_col")
+            epilogue("output_tiles[warp][idx]", "output_row", "output_col")
         } else {
-            "output_tile[idx]".to_string()
+            "output_tiles[warp][idx]".to_string()
         };
         let wmma = format!(
             "__global__ void {kernel_name}(const float* input_0{extra_input_arg}, float* output_0, const __nv_bfloat16* {weight_name}, uint32_t m, uint32_t k, uint32_t n) {{
     using namespace nvcuda::wmma;
+    constexpr int WARPS_PER_BLOCK = {wmma_warps};
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
     int tile_m = blockIdx.y;
-    int tile_n = blockIdx.x;
-    if (tile_m * 16 >= (int)m || tile_n * 16 >= (int)n) return;
+    int tile_n = blockIdx.x * WARPS_PER_BLOCK + warp;
+    bool active = tile_m * 16 < (int)m && tile_n * 16 < (int)n;
 
     fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
     fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
     fragment<accumulator, 16, 16, 16, float> acc;
     fill_fragment(acc, 0.0f);
     __shared__ __nv_bfloat16 a_tile[16 * 16];
-    int lane = threadIdx.x;
+    __shared__ float output_tiles[WARPS_PER_BLOCK][16 * 16];
 
     for (uint32_t tile_k = 0; tile_k < k; tile_k += 16) {{
+        int idx = threadIdx.x;
+        int row = idx >> 4;
+        int col = idx & 15;
+        int a_row = tile_m * 16 + row;
+        int a_col = (int)tile_k + col;
+        float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
+            ? input_0[a_row * (int)k + a_col]
+            : 0.0f;
+        a_tile[idx] = __float2bfloat16(value);
+        __syncthreads();
+        if (active) {{
+            load_matrix_sync(a_frag, a_tile, 16);
+            load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
+            mma_sync(acc, a_frag, b_frag, acc);
+        }}
+        __syncthreads();
+    }}
+{accumulator_epilogue}
+    if (active) {{
+        store_matrix_sync(output_tiles[warp], acc, 16, mem_row_major);
+        __syncwarp();
         for (int i = 0; i < 8; ++i) {{
             int idx = lane * 8 + i;
             int row = idx >> 4;
             int col = idx & 15;
-            int a_row = tile_m * 16 + row;
-            int a_col = (int)tile_k + col;
-            float value = ((uint32_t)a_row < m && (uint32_t)a_col < k)
-                ? input_0[a_row * (int)k + a_col]
-                : 0.0f;
-            a_tile[idx] = __float2bfloat16(value);
-        }}
-        __syncwarp();
-        load_matrix_sync(a_frag, a_tile, 16);
-        load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
-        mma_sync(acc, a_frag, b_frag, acc);
-    }}
-{accumulator_epilogue}
-    __shared__ float output_tile[16 * 16];
-    store_matrix_sync(output_tile, acc, 16, mem_row_major);
-    __syncwarp();
-    for (int i = 0; i < 8; ++i) {{
-        int idx = lane * 8 + i;
-        int row = idx >> 4;
-        int col = idx & 15;
-        int output_row = tile_m * 16 + row;
-        int output_col = tile_n * 16 + col;
-        if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
-            output_0[output_row * (int)n + output_col] = {store_value};
+            int output_row = tile_m * 16 + row;
+            int output_col = tile_n * 16 + col;
+            if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
+                output_0[output_row * (int)n + output_col] = {store_value};
+            }}
         }}
     }}
 }}\n"
@@ -1835,10 +1847,12 @@ mod tests {
         assert!(kernel.contains("fragment<matrix_a"));
         assert!(kernel.contains("mma_sync(acc"));
         assert!(kernel.contains("acc.x[i] = acc.x[i] / (1.0f + expf(-acc.x[i]))"));
-        assert!(kernel.contains("__shared__ float output_tile[16 * 16]"));
-        assert!(kernel.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
+        assert!(kernel.contains("__shared__ float output_tiles[WARPS_PER_BLOCK][16 * 16]"));
+        assert!(kernel.contains("store_matrix_sync(output_tiles[warp], acc, 16, mem_row_major)"));
         assert!(kernel.contains("(uint32_t)output_row < m"));
-        assert!(kernel.contains("output_0[output_row * (int)n + output_col] = output_tile[idx]"));
+        assert!(
+            kernel.contains("output_0[output_row * (int)n + output_col] = output_tiles[warp][idx]")
+        );
         assert!(!kernel.contains("store_matrix_sync(output_0"));
         assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
         assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
@@ -1866,7 +1880,7 @@ mod tests {
         ));
         assert!(kernel.contains("mma_sync(acc"));
         assert!(!kernel.contains("acc.x[i] ="));
-        assert!(kernel.contains("output_tile[idx] * input_1[output_row * n + output_col]"));
+        assert!(kernel.contains("output_tiles[warp][idx] * input_1[output_row * n + output_col]"));
         assert!(kernel.contains(
             "__global__ void smid_fused_0_gemv(const float* input_0, const float* input_1, float* output_0"
         ));
@@ -1890,7 +1904,7 @@ mod tests {
         ));
         assert!(kernel.contains("mma_sync(acc"));
         assert!(!kernel.contains("acc.x[i] ="));
-        assert!(kernel.contains("output_tile[idx] + input_1[output_row * n + output_col]"));
+        assert!(kernel.contains("output_tiles[warp][idx] + input_1[output_row * n + output_col]"));
         assert!(kernel.contains("output_0[row * n + col] = acc + input_1[row * n + col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + input_1[row1 * n + col1]"));
         assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
@@ -1908,8 +1922,8 @@ mod tests {
         assert!(kernel.contains("const __nv_bfloat16* weight_0"));
         assert!(kernel.contains("const float* bias_1"));
         assert!(kernel.contains("mma_sync(acc"));
-        assert!(kernel.contains("store_matrix_sync(output_tile, acc, 16, mem_row_major)"));
-        assert!(kernel.contains("output_tile[idx] + bias_1[output_col]"));
+        assert!(kernel.contains("store_matrix_sync(output_tiles[warp], acc, 16, mem_row_major)"));
+        assert!(kernel.contains("output_tiles[warp][idx] + bias_1[output_col]"));
         assert!(!kernel.contains("output_0 + tile_m"));
         assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));

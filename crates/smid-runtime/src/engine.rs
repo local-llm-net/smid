@@ -530,6 +530,23 @@ fn bf16_gemm_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32
     )
 }
 
+fn bf16_wmma_launch_dims(m: usize, n: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let warps = smid_codegen_cuda::kernels::BF16_WMMA_WARPS_PER_BLOCK as usize;
+    let output_columns_per_block = warps * 16;
+    (
+        (
+            n.div_ceil(output_columns_per_block) as u32,
+            m.div_ceil(16) as u32,
+            1,
+        ),
+        (
+            smid_codegen_cuda::kernels::BF16_WMMA_THREADS_PER_BLOCK,
+            1,
+            1,
+        ),
+    )
+}
+
 fn exact_prefill_k32_override() -> Option<bool> {
     std::env::var("SMID_BF16_GEMM_K_TILE")
         .ok()
@@ -2255,9 +2272,10 @@ impl Engine {
                             k
                         );
                     }
+                    let (grid_dim, block_dim) = bf16_wmma_launch_dims(m, n);
                     let cfg = cudarc::driver::LaunchConfig {
-                        grid_dim: ((n / 16) as u32, m.div_ceil(16) as u32, 1),
-                        block_dim: (32, 1, 1),
+                        grid_dim,
+                        block_dim,
                         shared_mem_bytes: 0,
                     };
                     unsafe {
@@ -2654,9 +2672,10 @@ impl Engine {
                     shared_mem_bytes: 0,
                 }
             } else if fused_variant == Some(Bf16FusedKernel::TensorCore) {
+                let (grid_dim, block_dim) = bf16_wmma_launch_dims(m, n);
                 cudarc::driver::LaunchConfig {
-                    grid_dim: ((n / 16) as u32, m.div_ceil(16) as u32, 1),
-                    block_dim: (32, 1, 1),
+                    grid_dim,
+                    block_dim,
                     shared_mem_bytes: 0,
                 }
             } else {
@@ -8297,6 +8316,15 @@ mod tests {
         assert_eq!(
             bf16_gemv_launch_dims(1, 151_936),
             ((18_992, 1, 1), (256, 1, 1))
+        );
+    }
+
+    #[test]
+    fn bf16_wmma_launch_packs_eight_output_tiles_per_block() {
+        assert_eq!(bf16_wmma_launch_dims(8, 3_584), ((28, 1, 1), (256, 1, 1)));
+        assert_eq!(
+            bf16_wmma_launch_dims(17, 151_936),
+            ((1_187, 2, 1), (256, 1, 1))
         );
     }
 
