@@ -38,7 +38,18 @@ const FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION: &str = "FusedDecodeQkvLlama3RopeAt
 const FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION: &str = "FusedDecodeQkvQkNormRopeAttention";
 const FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION: &str =
     "FusedDecodeQkvQkNormLinearRopeAttention";
-const FUSED_MATMUL_ADD_BF16AB_SPLIT_K: &str = "FusedMatmulAddBf16ABSplitK";
+const FUSED_MATMUL_ADD_BF16AB_SPLIT_K2: &str = "FusedMatmulAddBf16ABSplitK2";
+const FUSED_MATMUL_ADD_BF16AB_SPLIT_K4: &str = "FusedMatmulAddBf16ABSplitK4";
+const FUSED_MATMUL_ADD_BF16AB_SPLIT_K8: &str = "FusedMatmulAddBf16ABSplitK8";
+
+fn bf16ab_split_k_factor(op_kind: &str) -> Option<&'static str> {
+    match op_kind {
+        FUSED_MATMUL_ADD_BF16AB_SPLIT_K2 => Some("2"),
+        FUSED_MATMUL_ADD_BF16AB_SPLIT_K4 => Some("4"),
+        FUSED_MATMUL_ADD_BF16AB_SPLIT_K8 => Some("8"),
+        _ => None,
+    }
+}
 
 fn is_fused_decode_case(op_kind: &str) -> bool {
     matches!(
@@ -767,10 +778,22 @@ impl KernelCase {
     /// projection. Strict L1 scopes split-K on for this case and requires a
     /// physical partial-plus-reduction launch, rather than accepting the
     /// numerically equivalent single-pass WMMA fallback.
-    pub fn fused_matmul_add_bf16ab_splitk(m: usize, n: usize, k: usize, seed: u64) -> Self {
+    pub fn fused_matmul_add_bf16ab_splitk(
+        m: usize,
+        n: usize,
+        k: usize,
+        split_k: usize,
+        seed: u64,
+    ) -> Self {
         let mut case = Self::fused_matmul_add_bf16w(m, n, k, seed);
-        case.name = format!("fused-matmul-add-bf16ab-splitk-{m}x{n}x{k}-seed{seed}");
-        case.op_kind = FUSED_MATMUL_ADD_BF16AB_SPLIT_K.into();
+        case.name = format!("fused-matmul-add-bf16ab-splitk{split_k}-{m}x{n}x{k}-seed{seed}");
+        case.op_kind = match split_k {
+            2 => FUSED_MATMUL_ADD_BF16AB_SPLIT_K2,
+            4 => FUSED_MATMUL_ADD_BF16AB_SPLIT_K4,
+            8 => FUSED_MATMUL_ADD_BF16AB_SPLIT_K8,
+            _ => panic!("split-K L1 factor must be 2, 4, or 8"),
+        }
+        .into();
         case.tag = smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into();
         case.dtypes = ["bf16".into(), "bf16".into(), "f32".into()];
         case
@@ -3601,22 +3624,22 @@ pub fn run_kernel_verifier(run_id: &str, cases: Vec<KernelCase>) -> Result<Verif
 }
 
 fn is_bf16_weight_case(op_kind: &str) -> bool {
-    matches!(
-        op_kind,
-        "MatMulBf16W"
-            | "FusedMatmulSiluBf16W"
-            | "FusedMatmulMulBf16W"
-            | "FusedMatmulAddBf16W"
-            | FUSED_MATMUL_ADD_BF16AB_SPLIT_K
-            | "FusedMatmulBiasBf16W"
-            | "FusedQkvBf16W"
-            | "FusedQkvBiasBf16W"
-            | FUSED_DECODE_QKV_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
-    )
+    bf16ab_split_k_factor(op_kind).is_some()
+        || matches!(
+            op_kind,
+            "MatMulBf16W"
+                | "FusedMatmulSiluBf16W"
+                | "FusedMatmulMulBf16W"
+                | "FusedMatmulAddBf16W"
+                | "FusedMatmulBiasBf16W"
+                | "FusedQkvBf16W"
+                | "FusedQkvBiasBf16W"
+                | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
+        )
 }
 
 /// Run a single case through the engine, return `(smid_output, reference_output, compare)`.
@@ -3625,31 +3648,29 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         .lock()
         .map_err(|_| anyhow::anyhow!("L1 precision environment lock poisoned"))?;
     let is_bf16_weight = is_bf16_weight_case(&case.op_kind);
-    let is_bf16_tensorcore = matches!(
-        case.op_kind.as_str(),
-        "MatMulBf16AB"
-            | "FusedMatmulSiluBf16AB"
-            | "FusedMatmulBiasBf16AB"
-            | FUSED_MATMUL_ADD_BF16AB_SPLIT_K
-    );
-    let is_fused_case = matches!(
-        case.op_kind.as_str(),
-        "FusedMatmulSilu"
-            | "FusedMatmulSiluBf16AB"
-            | "FusedMatmulBiasBf16AB"
-            | "FusedMatmulSiluBf16W"
-            | "FusedMatmulMulBf16W"
-            | "FusedMatmulAddBf16W"
-            | FUSED_MATMUL_ADD_BF16AB_SPLIT_K
-            | "FusedMatmulBiasBf16W"
-            | "FusedQkvBf16W"
-            | "FusedQkvBiasBf16W"
-            | FUSED_DECODE_QKV_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
-            | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
-    );
+    let is_bf16_tensorcore = bf16ab_split_k_factor(&case.op_kind).is_some()
+        || matches!(
+            case.op_kind.as_str(),
+            "MatMulBf16AB" | "FusedMatmulSiluBf16AB" | "FusedMatmulBiasBf16AB"
+        );
+    let is_fused_case = bf16ab_split_k_factor(&case.op_kind).is_some()
+        || matches!(
+            case.op_kind.as_str(),
+            "FusedMatmulSilu"
+                | "FusedMatmulSiluBf16AB"
+                | "FusedMatmulBiasBf16AB"
+                | "FusedMatmulSiluBf16W"
+                | "FusedMatmulMulBf16W"
+                | "FusedMatmulAddBf16W"
+                | "FusedMatmulBiasBf16W"
+                | "FusedQkvBf16W"
+                | "FusedQkvBiasBf16W"
+                | FUSED_DECODE_QKV_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_BIAS_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_LLAMA3_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_ROPE_ATTENTION
+                | FUSED_DECODE_QKV_QK_NORM_LINEAR_ROPE_ATTENTION
+        );
     let is_bf16_case = is_bf16_weight || is_bf16_tensorcore;
     // Compilation decides whether to emit/upload bf16 resources, while
     // dispatch decides whether to use the WMMA companion. Set both before
@@ -3666,8 +3687,8 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
     } else {
         None
     };
-    let _split_k = if case.op_kind == FUSED_MATMUL_ADD_BF16AB_SPLIT_K {
-        EnvOverride::set("SMID_BF16_WMMA_SPLIT_K", "4")
+    let _split_k = if let Some(split_k) = bf16ab_split_k_factor(&case.op_kind) {
+        EnvOverride::set("SMID_BF16_WMMA_SPLIT_K", split_k)
     } else {
         EnvOverride::unset("SMID_BF16_WMMA_SPLIT_K")
     };
@@ -4074,7 +4095,7 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
             case.name
         );
     }
-    if strict && case.op_kind == FUSED_MATMUL_ADD_BF16AB_SPLIT_K {
+    if strict && bf16ab_split_k_factor(&case.op_kind).is_some() {
         anyhow::ensure!(
             engine.split_k_wmma_launch_count() > 0,
             "L1 strict mode: {} registered split-K WMMA but never launched it",
@@ -4127,15 +4148,14 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
         );
     }
     if strict
-        && matches!(
+        && (matches!(
             case.op_kind.as_str(),
             "FusedMatmulSilu"
                 | "FusedMatmulSiluBf16AB"
                 | "FusedMatmulSiluBf16W"
                 | "FusedMatmulMulBf16W"
                 | "FusedMatmulAddBf16W"
-                | FUSED_MATMUL_ADD_BF16AB_SPLIT_K
-        )
+        ) || bf16ab_split_k_factor(&case.op_kind).is_some())
     {
         anyhow::ensure!(
             engine.fused_elementwise_launch_count() > 0,
@@ -4304,13 +4324,13 @@ fn run_one_case(case: &KernelCase) -> Result<(Vec<f32>, Vec<f32>, reference::Com
                 .map(|(value, gate)| value * gate)
                 .collect()
         }
-        "FusedMatmulAddBf16W" | FUSED_MATMUL_ADD_BF16AB_SPLIT_K => {
+        kind if kind == "FusedMatmulAddBf16W" || bf16ab_split_k_factor(kind).is_some() => {
             let m = case.shape[0] as usize;
             let n = case.shape[1] as usize;
             let k = case.shape[2] as usize;
             let a = bytes_to_f32_vec(&case.input_bytes);
             let residual = bytes_to_f32_vec(&case.extra_input_bytes[0]);
-            let mm = if case.op_kind == FUSED_MATMUL_ADD_BF16AB_SPLIT_K {
+            let mm = if bf16ab_split_k_factor(&case.op_kind).is_some() {
                 reference::matmul_xwt_bf16ab_f32(&a, &weights, m, n, k)
             } else {
                 reference::matmul_xwt_bf16w_f32(&a, &weights, m, n, k)
@@ -5122,7 +5142,9 @@ mod tests {
             KernelCase::fused_decode_qkv_qk_norm_linear_rope_attention(4, 1, 256, 1152, 4, 8.0, 69),
             KernelCase::fused_matmul_silu_bf16ab(2, 320, 320, 73),
             KernelCase::fused_matmul_bias_bf16ab(2, 320, 320, 74),
-            KernelCase::fused_matmul_add_bf16ab_splitk(2, 160, 640, 87),
+            KernelCase::fused_matmul_add_bf16ab_splitk(2, 160, 640, 2, 87),
+            KernelCase::fused_matmul_add_bf16ab_splitk(2, 160, 640, 4, 88),
+            KernelCase::fused_matmul_add_bf16ab_splitk(2, 160, 640, 8, 89),
             KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 75),
             KernelCase::fused_matmul_silu_bf16w(16, 320, 320, 76),
             KernelCase::fused_matmul_bias_bf16w(1, 320, 320, 77),
@@ -5137,9 +5159,13 @@ mod tests {
             KernelCase::fused_qkv_bias_bf16w(16, 320, 320, 86),
         ];
         let report = run_kernel_verifier("rtest", cases).unwrap();
-        assert_eq!(report.total, 42);
-        assert_eq!(report.passed, 42);
-        assert_eq!(report.failed, 0);
+        assert_eq!(report.total, 44);
+        assert_eq!(
+            report.failed, 0,
+            "L1 mismatches: {:#?}",
+            report.diff_report.mismatches
+        );
+        assert_eq!(report.passed, 44);
         assert!(report.diff_report.mismatches.is_empty());
     }
 }

@@ -1,4 +1,6 @@
 name: splitk-confidence-h100-l4
+# COMPLETED in H100 run 9d6f9e46 and L4 run 91b28859: both strict suites
+# passed 47/47 with an observed physical split-K=4 launch.
 # Cross-architecture physical correctness gate for deterministic split-K WMMA.
 # The dedicated L1 case is large enough for BF16 promotion, forces split_k=4,
 # checks the ordered reduction numerically, and fails closed unless the split-K

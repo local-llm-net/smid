@@ -1,4 +1,7 @@
 name: l4-splitk-batch-matrix-qwen7b-l4
+# COMPLETED in runs 804c7db3 / 39b63ea3 / 6b9637c9. Split-K=4 preserved
+# MMLU 100 and improved batch-8 Smid throughput by 7.00% over the retained
+# eight-warp control, justifying split-factor tuning but not default promotion.
 # One bounded learning batch for the deterministic long-K Qwen down projection.
 # Batch 2/4/8 measures whether the extra split dimension and ordered reduction
 # recover L4 occupancy across decode concurrency without sacrificing MMLU.
