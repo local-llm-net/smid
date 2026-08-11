@@ -4563,6 +4563,10 @@ fn l1_kernel_cases() -> Vec<smid_component_tests::KernelCase> {
         // Qwen-family attention projection: WMMA matmul plus learned column
         // bias in the masked output store, with both named resources loaded.
         KernelCase::fused_matmul_bias_bf16ab(2, 320, 320, 26),
+        // Long-K decode down-projection discriminator. This exceeds the BF16
+        // promotion threshold and strict L1 requires the split-K partial and
+        // stable reduction kernels to launch physically.
+        KernelCase::fused_matmul_add_bf16ab_splitk(2, 160, 640, 49),
         // Exact production path: F32 activations with BF16 weights. Cover
         // both the fused decode GEMV (M=1) and tiled prefill (M=16) symbols.
         KernelCase::fused_matmul_silu_bf16w(1, 320, 320, 28),
@@ -7958,7 +7962,7 @@ mod onstart_tests {
     #[test]
     fn paid_l1_suite_contains_advertised_precision_families() {
         let cases = l1_kernel_cases();
-        assert_eq!(cases.len(), 46);
+        assert_eq!(cases.len(), 47);
         assert_eq!(
             cases
                 .iter()
@@ -7971,7 +7975,7 @@ mod onstart_tests {
                 .iter()
                 .filter(|case| case.tag == smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE)
                 .count(),
-            3
+            4
         );
         assert!(cases
             .iter()
@@ -7992,6 +7996,9 @@ mod onstart_tests {
         assert!(cases
             .iter()
             .any(|case| case.op_kind == "FusedMatmulBiasBf16AB"));
+        assert!(cases
+            .iter()
+            .any(|case| case.op_kind == "FusedMatmulAddBf16ABSplitK"));
         assert_eq!(
             cases
                 .iter()

@@ -915,6 +915,97 @@ __global__ void {kernel_name}_exact(const float* input_0{extra_input_arg}, float
     format!("{source}{packed_gemv}")
 }
 
+/// Emit the first half of a deterministic split-K WMMA projection. Each Z
+/// block owns one contiguous K partition and writes a disjoint `[split,m,n]`
+/// partial tensor. A separate ordered reduction applies the fused epilogue.
+fn emit_bf16_wmma_splitk_partial(kernel_name: &str, weight_name: &str, wmma_warps: u32) -> String {
+    format!(
+        "__global__ void {kernel_name}_splitk(const float* input_0, float* partials, const __nv_bfloat16* {weight_name}, uint32_t m, uint32_t k, uint32_t n, uint32_t split_k) {{
+    using namespace nvcuda::wmma;
+    constexpr int WARPS_PER_BLOCK = {wmma_warps};
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int tile_m = blockIdx.y;
+    int tile_n = blockIdx.x * WARPS_PER_BLOCK + warp;
+    uint32_t split = blockIdx.z;
+    uint32_t k_tiles = (k + 15u) / 16u;
+    uint32_t tiles_per_split = (k_tiles + split_k - 1u) / split_k;
+    uint32_t tile_begin = split * tiles_per_split;
+    uint32_t tile_end = min(k_tiles, tile_begin + tiles_per_split);
+    bool active = tile_m * 16 < (int)m && tile_n * 16 < (int)n;
+
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a_frag;
+    fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b_frag;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.0f);
+    __shared__ __nv_bfloat16 a_tile[16 * 16];
+    __shared__ float output_tiles[WARPS_PER_BLOCK][16 * 16];
+
+    for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {{
+        uint32_t tile_k = tile * 16u;
+        for (int idx = threadIdx.x; idx < 16 * 16; idx += blockDim.x) {{
+            int row = idx >> 4;
+            int col = idx & 15;
+            int a_row = tile_m * 16 + row;
+            uint32_t a_col = tile_k + (uint32_t)col;
+            float value = ((uint32_t)a_row < m && a_col < k)
+                ? input_0[a_row * (int)k + (int)a_col]
+                : 0.0f;
+            a_tile[idx] = __float2bfloat16(value);
+        }}
+        __syncthreads();
+        if (active) {{
+            load_matrix_sync(a_frag, a_tile, 16);
+            load_matrix_sync(b_frag, {weight_name} + tile_n * 16 * (int)k + (int)tile_k, k);
+            mma_sync(acc, a_frag, b_frag, acc);
+        }}
+        __syncthreads();
+    }}
+    if (active) {{
+        store_matrix_sync(output_tiles[warp], acc, 16, mem_row_major);
+        __syncwarp();
+        for (int i = 0; i < 8; ++i) {{
+            int idx = lane * 8 + i;
+            int row = idx >> 4;
+            int col = idx & 15;
+            int output_row = tile_m * 16 + row;
+            int output_col = tile_n * 16 + col;
+            if ((uint32_t)output_row < m && (uint32_t)output_col < n) {{
+                size_t output_idx = (size_t)output_row * n + (uint32_t)output_col;
+                partials[(size_t)split * m * n + output_idx] = output_tiles[warp][idx];
+            }}
+        }}
+    }}
+}}\n"
+    )
+}
+
+/// Reduce split-K partials in a stable split order before applying the logical
+/// fused epilogue. This avoids atomic update order changing model outputs.
+fn emit_bf16_wmma_splitk_reduction(
+    kernel_name: &str,
+    arguments: &str,
+    output_value: &str,
+) -> String {
+    format!(
+        "__global__ void {kernel_name}_splitk_reduce(const float* partials, {arguments}, uint32_t m, uint32_t n, uint32_t split_k) {{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t nelem = m * n;
+    if (idx < nelem) {{
+        float acc = partials[idx];
+        for (uint32_t split = 1; split < split_k; ++split) {{
+            acc += partials[(size_t)split * nelem + idx];
+        }}
+        uint32_t row = idx / n;
+        uint32_t col = idx % n;
+        (void)row;
+        (void)col;
+        output_0[idx] = {output_value};
+    }}
+}}\n"
+    )
+}
+
 /// Specialized `(f32 activation × bf16 weight) -> learned bias` fusion.
 ///
 /// The WMMA accumulator layout is opaque, so the aligned path stages the tile
@@ -953,6 +1044,12 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
         let wmma_warps = bf16_wmma_warps_per_block();
+        let splitk = emit_bf16_wmma_splitk_partial(&kernel_name, &weight_name, wmma_warps);
+        let splitk_reduce = emit_bf16_wmma_splitk_reduction(
+            &kernel_name,
+            &format!("float* output_0, const float* {bias_name}"),
+            &format!("acc + {bias_name}[col]"),
+        );
         let wmma = format!(
             "__global__ void {kernel_name}(const float* input_0, float* output_0, const __nv_bfloat16* {weight_name}, const float* {bias_name}, uint32_t m, uint32_t k, uint32_t n) {{
     using namespace nvcuda::wmma;
@@ -1006,7 +1103,7 @@ fn emit_bf16_matmul_bias(group: &FusionGroup, nodes: &[Node]) -> Option<String> 
     }}
 }}\n"
         );
-        return Some(format!("{wmma}{exact}"));
+        return Some(format!("{wmma}{splitk}{splitk_reduce}{exact}"));
     }
 
     let scalar = format!(
@@ -1089,6 +1186,17 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
     );
     if matmul.n % 16 == 0 && matmul.k % 16 == 0 {
         let wmma_warps = bf16_wmma_warps_per_block();
+        let splitk = emit_bf16_wmma_splitk_partial(&kernel_name, &weight_name, wmma_warps);
+        let reduction_args = if is_binary {
+            "const float* input_1, float* output_0"
+        } else {
+            "float* output_0"
+        };
+        let splitk_reduce = emit_bf16_wmma_splitk_reduction(
+            &kernel_name,
+            reduction_args,
+            &epilogue("acc", "row", "col"),
+        );
         let accumulator_epilogue = if is_binary {
             String::new()
         } else {
@@ -1155,7 +1263,7 @@ fn emit_bf16_matmul_epilogue(group: &FusionGroup, nodes: &[Node]) -> Option<Stri
     }}
 }}\n"
         );
-        return Some(format!("{wmma}{exact}"));
+        return Some(format!("{wmma}{splitk}{splitk_reduce}{exact}"));
     }
 
     let transformed = epilogue("acc", "row", "col");
@@ -1856,15 +1964,19 @@ mod tests {
             kernel.contains("output_0[output_row * (int)n + output_col] = output_tiles[warp][idx]")
         );
         assert!(!kernel.contains("store_matrix_sync(output_0"));
-        assert_eq!(kernel.matches("store_matrix_sync").count(), 1);
+        assert_eq!(kernel.matches("store_matrix_sync").count(), 2);
         assert!(kernel.contains("__global__ void smid_fused_0_gemv"));
         assert!(kernel.contains("__global__ void smid_fused_0_gemv_packed"));
         assert!(kernel.contains("const __nv_bfloat162 packed_weight"));
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));
+        assert!(kernel.contains("__global__ void smid_fused_0_splitk("));
+        assert!(kernel.contains("__global__ void smid_fused_0_splitk_reduce("));
+        assert!(kernel.contains("uint32_t tile_begin = split * tiles_per_split"));
+        assert!(kernel.contains("for (uint32_t split = 1; split < split_k; ++split)"));
         assert!(kernel.contains("constexpr uint32_t OUT_TILE = 32u"));
         assert!(kernel.contains("output_0[row * n + col] = acc / (1.0f + expf(-acc))"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 / (1.0f + expf(-acc11))"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 6);
     }
 
     #[test]
@@ -1888,7 +2000,11 @@ mod tests {
         ));
         assert!(kernel.contains("output_0[row * n + col] = acc * input_1[row * n + col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 * input_1[row1 * n + col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
+        assert!(kernel.contains(
+            "__global__ void smid_fused_0_splitk_reduce(const float* partials, const float* input_1, float* output_0"
+        ));
+        assert!(kernel.contains("output_0[idx] = acc * input_1[row * n + col]"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 6);
     }
 
     #[test]
@@ -1909,7 +2025,8 @@ mod tests {
         assert!(kernel.contains("output_tiles[warp][idx] + input_1[output_row * n + output_col]"));
         assert!(kernel.contains("output_0[row * n + col] = acc + input_1[row * n + col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + input_1[row1 * n + col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
+        assert!(kernel.contains("output_0[idx] = acc + input_1[row * n + col]"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 6);
     }
 
     #[test]
@@ -1931,7 +2048,11 @@ mod tests {
         assert!(kernel.contains("__global__ void smid_fused_0_exact"));
         assert!(kernel.contains("output_0[row * n + col] = acc + bias_1[col]"));
         assert!(kernel.contains("output_0[row1 * n + col1] = acc11 + bias_1[col1]"));
-        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 4);
+        assert!(kernel.contains(
+            "__global__ void smid_fused_0_splitk_reduce(const float* partials, float* output_0, const float* bias_1"
+        ));
+        assert!(kernel.contains("output_0[idx] = acc + bias_1[col]"));
+        assert_eq!(kernel.matches("__global__ void smid_fused_0").count(), 6);
     }
 
     #[test]

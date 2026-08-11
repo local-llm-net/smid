@@ -462,6 +462,7 @@ fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_
     let cuda_launches = state.engine.as_deref().map(|engine| {
         json!({
             "tensorcore": engine.tensorcore_launch_count(),
+            "split_k_wmma": engine.split_k_wmma_launch_count(),
             "scalar_bf16_gemv": engine.scalar_bf16_gemv_launch_count(),
             "packed_bf16_gemv": engine.packed_bf16_gemv_launch_count(),
             "fused": engine.fused_launch_count(),

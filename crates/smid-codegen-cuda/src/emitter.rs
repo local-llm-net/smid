@@ -905,6 +905,8 @@ mod tests {
         assert!(source.contains("smid_fused_0_gemv"));
         assert!(source.contains("smid_fused_0_gemv_packed"));
         assert!(source.contains("smid_fused_0_exact"));
+        assert!(source.contains("smid_fused_0_splitk"));
+        assert!(source.contains("smid_fused_0_splitk_reduce"));
         assert!(source.contains("smid_fused_2_gemv"));
         assert!(source.contains("smid_fused_2_exact"));
         assert!(source.contains("smid_fused_4_gemv"));
@@ -960,6 +962,50 @@ mod tests {
         };
         let artifacts = emit_artifacts(&module, &WeightMap::new(), "sm_90");
         let path = output_dir.join("bf16-gemv.cu");
+        std::fs::write(&path, artifacts.cu_source).unwrap();
+        println!("{}", path.display());
+    }
+
+    #[test]
+    #[ignore = "diagnostic: emit split-K CUDA source into SMID_SPLITK_CUDA_DIR"]
+    fn dump_splitk_cuda_source() {
+        let output_dir = std::env::var_os("SMID_SPLITK_CUDA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("SMID_SPLITK_CUDA_DIR must name an output directory");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let module = IrModule {
+            inputs: vec![TensorId(0), TensorId(2)],
+            outputs: vec![TensorId(3)],
+            nodes: vec![
+                Node {
+                    id: NodeId(0),
+                    op: Op::MatMul(MatMul {
+                        m: 2,
+                        n: 160,
+                        k: 640,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::Bf16,
+                        c_dtype: DType::F32,
+                        b_is_weight: true,
+                        weight_name: Some("diagnostic.down.weight".into()),
+                    }),
+                    inputs: vec![TensorId(0)],
+                    outputs: vec![TensorId(1)],
+                },
+                Node {
+                    id: NodeId(1),
+                    op: Op::Elementwise(Elementwise {
+                        expr: ElementwiseExpr::Add,
+                    }),
+                    inputs: vec![TensorId(2), TensorId(1)],
+                    outputs: vec![TensorId(3)],
+                },
+            ],
+        };
+        let artifacts = emit_artifacts(&module, &WeightMap::new(), "sm_89");
+        assert!(artifacts.cu_source.contains("smid_fused_0_splitk"));
+        assert!(artifacts.cu_source.contains("smid_fused_0_splitk_reduce"));
+        let path = output_dir.join("splitk.cu");
         std::fs::write(&path, artifacts.cu_source).unwrap();
         println!("{}", path.display());
     }

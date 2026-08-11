@@ -552,6 +552,34 @@ fn bf16_wmma_launch_dims_for_warps(
     )
 }
 
+/// Select an opt-in split-K discriminator only for the long-K, low-N decode
+/// shape that underfills an L4 with the normal output-tiled grid. The
+/// generated kernel accepts the split count dynamically, so unsupported or
+/// malformed overrides safely retain the validated single-pass path.
+fn select_bf16_wmma_split_k(
+    m: usize,
+    n: usize,
+    k: usize,
+    override_value: Option<&str>,
+) -> Option<usize> {
+    let splits = override_value?.parse::<usize>().ok()?;
+    if !matches!(splits, 2 | 4 | 8)
+        || !(2..=8).contains(&m)
+        || n > 4_096
+        || k < n.saturating_mul(4)
+        || n % 16 != 0
+        || k % 16 != 0
+    {
+        return None;
+    }
+    Some(splits)
+}
+
+fn bf16_wmma_split_k(m: usize, n: usize, k: usize) -> Option<usize> {
+    let override_value = std::env::var("SMID_BF16_WMMA_SPLIT_K").ok();
+    select_bf16_wmma_split_k(m, n, k, override_value.as_deref())
+}
+
 fn exact_prefill_k32_override() -> Option<bool> {
     std::env::var("SMID_BF16_GEMM_K_TILE")
         .ok()
@@ -1202,6 +1230,8 @@ pub struct Engine {
     device_output_reuses: std::sync::atomic::AtomicU64,
     /// Successful WMMA launches by this engine instance.
     tensorcore_launches: std::sync::atomic::AtomicU64,
+    /// Successful deterministic split-K WMMA projection launches.
+    split_k_wmma_launches: std::sync::atomic::AtomicU64,
     /// Successful scalar-load BF16 warp-GEMV launches.
     scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64,
     /// Successful pair-loaded BF16 warp-GEMV launches.
@@ -1919,6 +1949,10 @@ impl Engine {
             let pair_aligned_k = module.nodes.iter().any(|node| {
                 node.id == head && matches!(&node.op, Op::MatMul(matmul) if matmul.k % 2 == 0)
             });
+            let pair_wmma_aligned = module.nodes.iter().any(|node| {
+                node.id == head
+                    && matches!(&node.op, Op::MatMul(matmul) if matmul.n % 16 == 0 && matmul.k % 16 == 0)
+            });
             if bf16_node_ids.contains(&head)
                 && (has_pointwise_tail || has_parallel_bf16_projections)
             {
@@ -1929,6 +1963,12 @@ impl Engine {
                 if pair_aligned_k {
                     let s = format!("smid_fused_{}_gemv_packed", head.0);
                     kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                }
+                if has_pointwise_tail && pair_wmma_aligned {
+                    for suffix in ["splitk", "splitk_reduce"] {
+                        let s = format!("smid_fused_{}_{}", head.0, suffix);
+                        kernel_names.push(Box::leak(s.into_boxed_str()) as &str);
+                    }
                 }
             }
             if smid_codegen_cuda::fusion::decode_qkv_rope_attention_ids(module, group).is_some_and(
@@ -2149,6 +2189,7 @@ impl Engine {
             device_output_allocations: std::sync::atomic::AtomicU64::new(0),
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
             scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -2612,6 +2653,116 @@ impl Engine {
         let fused_variant = w_bf16
             .is_some()
             .then(|| select_bf16_fused_kernel(m, bf16_aligned, tensorcore_enabled));
+        let split_k = (fused_variant == Some(Bf16FusedKernel::TensorCore))
+            .then(|| bf16_wmma_split_k(m, n, k))
+            .flatten();
+
+        // Opt-in long-K decode projection. The first launch writes disjoint
+        // split-major partials; the second reduces them in increasing split
+        // order and only then applies the fused epilogue. This adds one small
+        // launch and bounded workspace while increasing the Qwen down-
+        // projection grid from 28 to 112 blocks at split_k=4 on L4.
+        if let (Some(weight), Some(split_k)) = (w_bf16, split_k) {
+            let partial_sym = format!("smid_fused_{}_splitk", head_node.id.0);
+            let reduce_sym = format!("smid_fused_{}_splitk_reduce", head_node.id.0);
+            if let (Some(partial_func), Some(reduce_func)) = (
+                dev.get_func("smid_module", &partial_sym),
+                dev.get_func("smid_module", &reduce_sym),
+            ) {
+                let output_len = m * n;
+                // SAFETY: the partial kernel writes every logical element for
+                // every active split, and the reduction writes every output.
+                let mut partials = unsafe { self.alloc_kernel_output(dev, output_len * split_k)? };
+                let mut out_dev = unsafe { self.alloc_kernel_output(dev, output_len)? };
+                let (base_grid, block_dim) = bf16_wmma_launch_dims(m, n);
+                let partial_cfg = cudarc::driver::LaunchConfig {
+                    grid_dim: (base_grid.0, base_grid.1, split_k as u32),
+                    block_dim,
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    partial_func.launch(
+                        partial_cfg,
+                        (
+                            a_ref,
+                            &mut partials,
+                            weight,
+                            m as u32,
+                            k as u32,
+                            n as u32,
+                            split_k as u32,
+                        ),
+                    )?;
+                }
+                let reduce_threads = 256u32;
+                let reduce_cfg = cudarc::driver::LaunchConfig {
+                    grid_dim: ((output_len as u32).div_ceil(reduce_threads), 1, 1),
+                    block_dim: (reduce_threads, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    if let Some(bias) = bias_dev {
+                        reduce_func.launch(
+                            reduce_cfg,
+                            (
+                                &partials,
+                                &mut out_dev,
+                                bias,
+                                m as u32,
+                                n as u32,
+                                split_k as u32,
+                            ),
+                        )?;
+                    } else if let Some(binary) = binary_ref {
+                        reduce_func.launch(
+                            reduce_cfg,
+                            (
+                                &partials,
+                                binary,
+                                &mut out_dev,
+                                m as u32,
+                                n as u32,
+                                split_k as u32,
+                            ),
+                        )?;
+                    } else {
+                        reduce_func.launch(
+                            reduce_cfg,
+                            (&partials, &mut out_dev, m as u32, n as u32, split_k as u32),
+                        )?;
+                    }
+                }
+                static SPLIT_K_FIRED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SPLIT_K_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        "split-K WMMA fused projection fired: node={:?} m={} n={} k={} split_k={}",
+                        head_node.id,
+                        m,
+                        n,
+                        k,
+                        split_k
+                    );
+                }
+                self.cache_device_output(partials);
+                self.tensorcore_launches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.split_k_wmma_launches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if elementwise.is_some() {
+                    self.fused_elementwise_launches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if bias.is_some() {
+                    self.fused_bias_launches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.fused_launches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let out = self.finish_dev_matmul(dev, out_dev, context.dev_act)?;
+                return Ok(Some(HashMap::from([(epi_out, out)])));
+            }
+        }
         // BF16 groups expose the historical unsuffixed WMMA kernel, scalar and
         // pair-loaded exact-quality small-M warp-GEMVs, and an exact-quality
         // tiled prefill kernel. This keeps fusion available in weight-only
@@ -4417,6 +4568,7 @@ impl Engine {
                 device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                 device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                 tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
                 scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                 packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                 fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4479,6 +4631,7 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
                     scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4519,6 +4672,7 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
                     scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4591,6 +4745,7 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
                     scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4641,6 +4796,7 @@ impl Engine {
                     device_output_allocations: std::sync::atomic::AtomicU64::new(0),
                     device_output_reuses: std::sync::atomic::AtomicU64::new(0),
                     tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+                    split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
                     scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
                     fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -4809,6 +4965,7 @@ impl Engine {
             device_output_allocations: std::sync::atomic::AtomicU64::new(0),
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
             scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -5005,6 +5162,7 @@ impl Engine {
             device_output_allocations: std::sync::atomic::AtomicU64::new(0),
             device_output_reuses: std::sync::atomic::AtomicU64::new(0),
             tensorcore_launches: std::sync::atomic::AtomicU64::new(0),
+            split_k_wmma_launches: std::sync::atomic::AtomicU64::new(0),
             scalar_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             packed_bf16_gemv_launches: std::sync::atomic::AtomicU64::new(0),
             fused_launches: std::sync::atomic::AtomicU64::new(0),
@@ -7185,6 +7343,12 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Number of successful deterministic split-K WMMA projections.
+    pub fn split_k_wmma_launch_count(&self) -> u64 {
+        self.split_k_wmma_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Number of successful scalar-load BF16 warp-GEMV launches.
     pub fn scalar_bf16_gemv_launch_count(&self) -> u64 {
         self.scalar_bf16_gemv_launches
@@ -8340,6 +8504,30 @@ mod tests {
             bf16_wmma_launch_dims_for_warps(17, 151_936, 8),
             ((1_187, 2, 1), (256, 1, 1))
         );
+    }
+
+    #[test]
+    fn split_k_wmma_targets_only_long_k_low_n_decode_projections() {
+        assert_eq!(select_bf16_wmma_split_k(2, 160, 640, Some("4")), Some(4));
+        assert_eq!(
+            select_bf16_wmma_split_k(8, 3_584, 18_944, Some("4")),
+            Some(4)
+        );
+        assert_eq!(
+            select_bf16_wmma_split_k(2, 3_584, 18_944, Some("2")),
+            Some(2)
+        );
+        assert_eq!(
+            select_bf16_wmma_split_k(8, 3_584, 18_944, Some("8")),
+            Some(8)
+        );
+        assert_eq!(select_bf16_wmma_split_k(1, 3_584, 18_944, Some("4")), None);
+        assert_eq!(select_bf16_wmma_split_k(9, 3_584, 18_944, Some("4")), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 18_944, 3_584, Some("4")), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 3_584, Some("4")), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_585, 18_944, Some("4")), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, Some("3")), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, None), None);
     }
 
     #[test]
