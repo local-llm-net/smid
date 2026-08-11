@@ -1,4 +1,7 @@
 name: l4-wmma4-batch-matrix-qwen7b-l4
+# RETIRED after runs 6fa82378 / 314b0695 / 7fc58e4d. Four-warps preserved
+# MMLU but was neutral at batch 8 and regressed TTFT versus the eight-warp
+# control. Retain this document as immutable evidence; do not rerun unchanged.
 # One artifact measures the 4-warp occupancy/reuse tradeoff at three decode
 # concurrency tiers. Batch 8 has the immutable eight-warp run 5477afb3 as its
 # direct control; batch 2/4 establish the crossover and product-relative rows.
