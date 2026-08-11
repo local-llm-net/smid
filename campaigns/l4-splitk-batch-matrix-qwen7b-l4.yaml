@@ -1,0 +1,56 @@
+name: l4-splitk-batch-matrix-qwen7b-l4
+# One bounded learning batch for the deterministic long-K Qwen down projection.
+# Batch 2/4/8 measures whether the extra split dimension and ordered reduction
+# recover L4 occupancy across decode concurrency without sacrificing MMLU.
+
+models: ["Qwen/Qwen2.5-7B-Instruct"]
+gpus: ["l4-24gb"]
+workloads:
+  - "throughput-batch-2"
+  - "throughput-batch-4"
+  - "throughput-batch-8"
+layers: ["L4"]
+component_tags:
+  - "bench:harness"
+  - "bench:mmlu"
+  - "bench:process_baselines"
+  - "perf:splitk-matrix"
+quality_gates:
+  throughput-batch-2:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  throughput-batch-4:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+  throughput-batch-8:
+    min_mmlu: 50.0
+    min_speedup_vs_baseline: 1.7
+    max_mmlu_drop_from_exact: 0.1
+
+max_cost_per_job_usd: 2.00
+max_cost_per_session_usd: 6.00
+idle_timeout_s: 900
+max_wall_s: 3900
+allow_on_demand: false
+excluded_offer_ids: [36610192, 46906142]
+region: us-west-000
+bucket: smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+
+smid_binary_key: "artifacts/smid-binary/4a/4a92a91ecdcfbbed6539b7bc5a1c096b134a30f0d8703f1f7addf59d5c31710f"
+smid_git_sha: "53dd0f5"
+smid_model_key: "artifacts/model-weights/24/24a9ddd965a1dd2d23eaa0ad648c1eb0293951849cf49de171d36b0764f3298e"
+runtime_policy_keys:
+  l4-24gb: "artifacts/runtime-policy/89/891bc0abcf94b59dd277509bc0de6c3a1c3d472179c7f96f7b091f65ccbae479"
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_REQUIRE_MODEL_ASSETS=1"
+  - "SMID_BF16_MATMUL=1"
+  - "SMID_BF16_MATMUL_ACTIVATIONS=1"
+  - "SMID_BF16_WMMA_SPLIT_K=4"
+  - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
+  - "SMID_MAX_HOST_WEIGHT_BYTES=2250000000"

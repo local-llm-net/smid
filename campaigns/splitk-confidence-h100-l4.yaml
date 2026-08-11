@@ -1,0 +1,35 @@
+name: splitk-confidence-h100-l4
+# Cross-architecture physical correctness gate for deterministic split-K WMMA.
+# The dedicated L1 case is large enough for BF16 promotion, forces split_k=4,
+# checks the ordered reduction numerically, and fails closed unless the split-K
+# launch counter grows on real silicon.
+
+models: ["n/a"]
+gpus: ["h100-sxm-80gb", "l4-24gb"]
+workloads: ["component-tests-kernels"]
+layers: ["L1"]
+component_tags:
+  - "kernel:matmul-naive"
+  - "kernel:matmul-tensorcore"
+  - "perf:splitk-confidence"
+
+max_cost_per_job_usd: 1.00
+max_cost_per_session_usd: 2.00
+idle_timeout_s: 600
+max_wall_s: 1500
+allow_on_demand: false
+excluded_offer_ids: [36610192, 46906142]
+region: us-west-000
+bucket: smid-test
+container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
+
+smid_binary_key: "artifacts/smid-binary/4a/4a92a91ecdcfbbed6539b7bc5a1c096b134a30f0d8703f1f7addf59d5c31710f"
+smid_git_sha: "53dd0f5"
+runtime_env:
+  - "SMID_REQUIRE_CUDA=1"
+  - "SMID_BF16_MATMUL=1"
+  - "SMID_BF16_MATMUL_ACTIVATIONS=1"
+  - "SMID_BF16_WMMA_SPLIT_K=4"
+  - "SMID_DEVICE_ACTIVATIONS=1"
+  - "SMID_FUSED_MATMUL=1"
+  - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
