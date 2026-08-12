@@ -18,7 +18,9 @@ max_cost_per_session_usd: 2.00
 idle_timeout_s: 900
 max_wall_s: 3900
 allow_on_demand: false
-excluded_offer_ids: [36610192, 46906142]
+# Offer 45699407 died after model startup in run 808193f8 before writing any
+# benchmark artifact. Persist its exclusion so retries cannot select it.
+excluded_offer_ids: [36610192, 45699407, 46906142]
 region: us-west-000
 bucket: smid-test
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
