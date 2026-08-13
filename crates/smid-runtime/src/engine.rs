@@ -556,13 +556,8 @@ fn bf16_wmma_launch_dims_for_warps(
 /// shape that underfills an L4 with the normal output-tiled grid. The
 /// generated kernel accepts the split count dynamically, so unsupported or
 /// malformed overrides safely retain the validated single-pass path.
-fn select_bf16_wmma_split_k(
-    m: usize,
-    n: usize,
-    k: usize,
-    override_value: Option<&str>,
-) -> Option<usize> {
-    let splits = override_value?.parse::<usize>().ok()?;
+fn select_bf16_wmma_split_k(m: usize, n: usize, k: usize, splits: Option<usize>) -> Option<usize> {
+    let splits = splits?;
     if !matches!(splits, 2 | 4 | 8)
         || !(2..=8).contains(&m)
         || n > 4_096
@@ -575,9 +570,12 @@ fn select_bf16_wmma_split_k(
     Some(splits)
 }
 
-fn bf16_wmma_split_k(m: usize, n: usize, k: usize) -> Option<usize> {
-    let override_value = std::env::var("SMID_BF16_WMMA_SPLIT_K").ok();
-    select_bf16_wmma_split_k(m, n, k, override_value.as_deref())
+fn bf16_wmma_split_k(m: usize, n: usize, k: usize, policy_factor: Option<usize>) -> Option<usize> {
+    let factor = match std::env::var("SMID_BF16_WMMA_SPLIT_K") {
+        Ok(value) => value.parse::<usize>().ok(),
+        Err(_) => policy_factor,
+    };
+    select_bf16_wmma_split_k(m, n, k, factor)
 }
 
 fn exact_prefill_k32_override() -> Option<bool> {
@@ -752,6 +750,7 @@ struct EngineRuntimePolicy {
     exact_prefill_k32: bool,
     packed_bf16_gemv: bool,
     indexed_greedy_prefill: bool,
+    split_k_wmma: std::collections::BTreeMap<usize, usize>,
 }
 
 fn load_runtime_policy(
@@ -801,10 +800,11 @@ fn load_runtime_policy(
         }
     }
     tracing::info!(
-        "runtime policy loaded: campaign={} gpu={} enabled_decode_groups={}",
+        "runtime policy loaded: campaign={} gpu={} enabled_decode_groups={} split_k_cells={}",
         policy.campaign,
         gpu_sku,
-        enabled.len()
+        enabled.len(),
+        sku_policy.split_k_wmma.len()
     );
     Ok(EngineRuntimePolicy {
         decode_megakernel: enabled,
@@ -814,6 +814,14 @@ fn load_runtime_policy(
             == crate::policy::PolicyDecision::Enable,
         indexed_greedy_prefill: sku_policy.indexed_greedy_prefill.decision
             == crate::policy::PolicyDecision::Enable,
+        split_k_wmma: sku_policy
+            .split_k_wmma
+            .iter()
+            .filter_map(|(&batch_size, split_k)| {
+                (split_k.candidate.decision == crate::policy::PolicyDecision::Enable)
+                    .then_some((batch_size as usize, split_k.factor as usize))
+            })
+            .collect(),
     })
 }
 
@@ -2654,10 +2662,10 @@ impl Engine {
             .is_some()
             .then(|| select_bf16_fused_kernel(m, bf16_aligned, tensorcore_enabled));
         let split_k = (fused_variant == Some(Bf16FusedKernel::TensorCore))
-            .then(|| bf16_wmma_split_k(m, n, k))
+            .then(|| bf16_wmma_split_k(m, n, k, self.runtime_policy.split_k_wmma.get(&m).copied()))
             .flatten();
 
-        // Opt-in long-K decode projection. The first launch writes disjoint
+        // Policy-selected long-K decode projection. The first launch writes disjoint
         // split-major partials; the second reduces them in increasing split
         // order and only then applies the fused epilogue. This adds one small
         // launch and bounded workspace while increasing the Qwen down-
@@ -8508,25 +8516,16 @@ mod tests {
 
     #[test]
     fn split_k_wmma_targets_only_long_k_low_n_decode_projections() {
-        assert_eq!(select_bf16_wmma_split_k(2, 160, 640, Some("4")), Some(4));
-        assert_eq!(
-            select_bf16_wmma_split_k(8, 3_584, 18_944, Some("4")),
-            Some(4)
-        );
-        assert_eq!(
-            select_bf16_wmma_split_k(2, 3_584, 18_944, Some("2")),
-            Some(2)
-        );
-        assert_eq!(
-            select_bf16_wmma_split_k(8, 3_584, 18_944, Some("8")),
-            Some(8)
-        );
-        assert_eq!(select_bf16_wmma_split_k(1, 3_584, 18_944, Some("4")), None);
-        assert_eq!(select_bf16_wmma_split_k(9, 3_584, 18_944, Some("4")), None);
-        assert_eq!(select_bf16_wmma_split_k(8, 18_944, 3_584, Some("4")), None);
-        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 3_584, Some("4")), None);
-        assert_eq!(select_bf16_wmma_split_k(8, 3_585, 18_944, Some("4")), None);
-        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, Some("3")), None);
+        assert_eq!(select_bf16_wmma_split_k(2, 160, 640, Some(4)), Some(4));
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, Some(4)), Some(4));
+        assert_eq!(select_bf16_wmma_split_k(2, 3_584, 18_944, Some(2)), Some(2));
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, Some(8)), Some(8));
+        assert_eq!(select_bf16_wmma_split_k(1, 3_584, 18_944, Some(4)), None);
+        assert_eq!(select_bf16_wmma_split_k(9, 3_584, 18_944, Some(4)), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 18_944, 3_584, Some(4)), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 3_584, Some(4)), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_585, 18_944, Some(4)), None);
+        assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, Some(3)), None);
         assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, None), None);
     }
 

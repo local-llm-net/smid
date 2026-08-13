@@ -61,6 +61,21 @@ pub struct GpuRuntimePolicy {
     pub packed_bf16_gemv: PolicyCandidate,
     /// Indexed terminal-row greedy prefill versus full-logits transfer.
     pub indexed_greedy_prefill: PolicyCandidate,
+    /// Live request batch size → evidence-selected long-K WMMA split.
+    ///
+    /// This field is optional in schema v1 so policies published before the
+    /// split-K kernel was introduced continue to deserialize fail-closed.
+    #[serde(default)]
+    pub split_k_wmma: BTreeMap<u32, SplitKPolicyCandidate>,
+}
+
+/// Evidence and launch factor for one split-K WMMA batch-size cell.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SplitKPolicyCandidate {
+    /// Number of deterministic K partitions. The runtime accepts 2, 4, or 8.
+    pub factor: u32,
+    /// Promotion result for this exact batch/factor pair.
+    pub candidate: PolicyCandidate,
 }
 
 /// Versioned, evidence-derived runtime dispatch policy.
@@ -132,6 +147,15 @@ impl RuntimePolicy {
             ] {
                 validate_candidate(candidate)?;
             }
+            for (&batch_size, split_k) in &policy.split_k_wmma {
+                if batch_size == 0 || !matches!(split_k.factor, 2 | 4 | 8) {
+                    return Err(format!(
+                        "runtime policy GPU {sku} has invalid split-K cell batch-{batch_size}/factor-{}",
+                        split_k.factor
+                    ));
+                }
+                validate_candidate(&split_k.candidate)?;
+            }
         }
         Ok(())
     }
@@ -184,6 +208,13 @@ mod tests {
                     exact_prefill_k32: candidate(PolicyDecision::KeepBaseline),
                     packed_bf16_gemv: candidate(PolicyDecision::Enable),
                     indexed_greedy_prefill: candidate(PolicyDecision::Enable),
+                    split_k_wmma: BTreeMap::from([(
+                        8,
+                        SplitKPolicyCandidate {
+                            factor: 8,
+                            candidate: candidate(PolicyDecision::Enable),
+                        },
+                    )]),
                 },
             )]),
         }
@@ -211,5 +242,31 @@ mod tests {
             .packed_bf16_gemv
             .relative_mad = f64::INFINITY;
         assert!(policy.validate().unwrap_err().contains("metrics"));
+    }
+
+    #[test]
+    fn policy_accepts_legacy_documents_without_split_k() {
+        let mut value = serde_json::to_value(sample_policy()).unwrap();
+        value["skus"]["l4-24gb"]
+            .as_object_mut()
+            .unwrap()
+            .remove("split_k_wmma");
+        let decoded: RuntimePolicy = serde_json::from_value(value).unwrap();
+        assert!(decoded.skus["l4-24gb"].split_k_wmma.is_empty());
+        assert_eq!(decoded.validate(), Ok(()));
+    }
+
+    #[test]
+    fn policy_rejects_invalid_split_k_factor() {
+        let mut policy = sample_policy();
+        policy
+            .skus
+            .get_mut("l4-24gb")
+            .unwrap()
+            .split_k_wmma
+            .get_mut(&8)
+            .unwrap()
+            .factor = 3;
+        assert!(policy.validate().unwrap_err().contains("split-K"));
     }
 }

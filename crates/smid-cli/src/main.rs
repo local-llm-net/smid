@@ -2138,6 +2138,7 @@ fn compile_runtime_policy(
                     .runtime_candidate(),
                 indexed_greedy_prefill: assess_greedy_prefill_document(document, min_speedup)
                     .runtime_candidate(),
+                split_k_wmma: std::collections::BTreeMap::new(),
             },
         );
     }
