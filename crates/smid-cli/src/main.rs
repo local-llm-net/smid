@@ -2645,9 +2645,10 @@ async fn cmd_orchestrate(
             .map(|gate| format!(" gates=[{}]", benchmark_acceptance_summary(gate)))
             .unwrap_or_default();
         println!(
-            "  [{:02}] layer={:?} model={} gpu={} workload={}{}{}",
+            "  [{:02}] layer={:?} sample={} model={} gpu={} workload={}{}{}",
             i + 1,
             j.layer,
+            j.sample_index + 1,
             j.model,
             j.gpu_sku,
             j.workload,
@@ -3627,8 +3628,21 @@ fn campaign_execution_spec_hash(
     // Acceptance thresholds are intentionally excluded: cached measurements
     // are re-evaluated against the current gate without paying for a rerun.
     // Cost and timeout fields likewise do not change benchmark semantics.
+    if job.sample_index == 0 {
+        let stable_spec = (
+            "smid-campaign-execution-spec-v2",
+            job.model.as_str(),
+            model_key,
+            runtime_policy_key,
+            job.workload.as_str(),
+            job.layer,
+            container_image,
+            runtime_env,
+        );
+        return Ok(blake3::hash(&serde_json::to_vec(&stable_spec)?));
+    }
     let stable_spec = (
-        "smid-campaign-execution-spec-v2",
+        "smid-campaign-execution-spec-v3",
         job.model.as_str(),
         model_key,
         runtime_policy_key,
@@ -3636,6 +3650,7 @@ fn campaign_execution_spec_hash(
         job.layer,
         container_image,
         runtime_env,
+        job.sample_index,
     );
     Ok(blake3::hash(&serde_json::to_vec(&stable_spec)?))
 }
@@ -8166,6 +8181,7 @@ mod onstart_tests {
             gpu_sku: "h100-sxm-80gb".into(),
             workload: "w".into(),
             layer: TestLayer::L4,
+            sample_index: 0,
             tags: vec![],
             acceptance: None,
             max_cost_usd: 10.0,
@@ -8186,6 +8202,7 @@ mod onstart_tests {
             gpu_sku: "h100-sxm-80gb".into(),
             workload: "chat-mixed".into(),
             layer: TestLayer::L4,
+            sample_index: 0,
             tags: vec![],
             acceptance: None,
             max_cost_usd: 10.0,
@@ -8249,6 +8266,19 @@ mod onstart_tests {
             )
             .unwrap(),
             base
+        );
+        job.sample_index = 1;
+        assert_ne!(
+            campaign_execution_spec_hash(
+                &job,
+                Some("artifacts/model-weights/aa/aa00"),
+                None,
+                "cuda:12.6",
+                &["SMID_BF16_MATMUL=1".into()],
+            )
+            .unwrap(),
+            base,
+            "independent samples must not dedup against sample zero"
         );
     }
 

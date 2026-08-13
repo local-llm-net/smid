@@ -744,6 +744,7 @@ mod tests {
             gpu_sku: "h100-sxm-80gb".into(),
             workload: "chat-mixed".into(),
             layer: crate::TestLayer::L1,
+            sample_index: 0,
             tags: vec!["bench:harness".into()],
             acceptance: None,
             max_cost_usd: 1.0,

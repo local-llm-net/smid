@@ -91,6 +91,12 @@ pub struct Campaign {
     pub gpus: Vec<String>,
     /// Workloads to test (`chat-mixed`, `long-context-decode`, …).
     pub workloads: Vec<String>,
+    /// Independent samples to execute for every matrix cell.
+    ///
+    /// Samples receive distinct dedup identities so a passing first sample
+    /// cannot collapse a confidence batch into cached results.
+    #[serde(default = "default_repetitions")]
+    pub repetitions: u32,
     /// Optional per-workload release criteria.
     ///
     /// A measured run that misses any configured threshold is persisted as a
@@ -203,6 +209,9 @@ fn default_layers() -> Vec<TestLayer> {
 fn default_max_cost_per_job_usd() -> f64 {
     1.0
 }
+fn default_repetitions() -> u32 {
+    1
+}
 fn default_max_cost_per_session_usd() -> f64 {
     20.0
 }
@@ -229,6 +238,10 @@ impl Campaign {
         anyhow::ensure!(
             campaign.excluded_offer_ids.iter().all(|id| *id > 0),
             "excluded_offer_ids must contain only positive Vast offer IDs"
+        );
+        anyhow::ensure!(
+            (1..=32).contains(&campaign.repetitions),
+            "repetitions must be in 1..=32"
         );
         let unique_excluded = campaign
             .excluded_offer_ids
@@ -302,29 +315,32 @@ impl Campaign {
     }
 
     /// Expand the matrix into individual jobs. One job per
-    /// `(model × gpu × workload × layer)` cell.
+    /// `(model × gpu × workload × layer × repetition)` cell.
     pub fn jobs(&self) -> Vec<CampaignJob> {
         let mut out = Vec::new();
         for model in &self.models {
             for gpu in &self.gpus {
                 for workload in &self.workloads {
                     for layer in &self.layers {
-                        // Cheaper layers get the smaller per-layer budget.
-                        let max_cost = self.max_cost_per_job_usd.min(layer.budget_usd());
-                        let max_wall = self.max_wall_s.min(layer.wall_s());
-                        out.push(CampaignJob {
-                            campaign: self.name.clone(),
-                            model: model.clone(),
-                            gpu_sku: gpu.clone(),
-                            workload: workload.clone(),
-                            layer: *layer,
-                            tags: self.component_tags.clone(),
-                            acceptance: self.quality_gates.get(workload).cloned(),
-                            max_cost_usd: max_cost,
-                            max_wall_s: max_wall,
-                            idle_timeout_s: self.idle_timeout_s,
-                            allow_on_demand: self.allow_on_demand,
-                        });
+                        for sample_index in 0..self.repetitions {
+                            // Cheaper layers get the smaller per-layer budget.
+                            let max_cost = self.max_cost_per_job_usd.min(layer.budget_usd());
+                            let max_wall = self.max_wall_s.min(layer.wall_s());
+                            out.push(CampaignJob {
+                                campaign: self.name.clone(),
+                                model: model.clone(),
+                                gpu_sku: gpu.clone(),
+                                workload: workload.clone(),
+                                layer: *layer,
+                                sample_index,
+                                tags: self.component_tags.clone(),
+                                acceptance: self.quality_gates.get(workload).cloned(),
+                                max_cost_usd: max_cost,
+                                max_wall_s: max_wall,
+                                idle_timeout_s: self.idle_timeout_s,
+                                allow_on_demand: self.allow_on_demand,
+                            });
+                        }
                     }
                 }
             }
@@ -354,6 +370,9 @@ pub struct CampaignJob {
     pub workload: String,
     /// Test layer (L0–L4).
     pub layer: TestLayer,
+    /// Zero-based independent sample number within the matrix cell.
+    #[serde(default)]
+    pub sample_index: u32,
     /// Component tags this job exercises. Used by `--only-tags`
     /// filtering and by the triage dashboard.
     #[serde(default)]
@@ -395,6 +414,7 @@ workloads: ["chat-mixed"]
         assert_eq!(c.max_cost_per_job_usd, 1.0);
         assert_eq!(c.max_cost_per_session_usd, 20.0);
         assert_eq!(c.idle_timeout_s, 300);
+        assert_eq!(c.repetitions, 1);
         assert_eq!(c.region, "fsn1");
         assert!(!c.allow_on_demand);
         assert!(c.excluded_offer_ids.is_empty());
@@ -593,6 +613,38 @@ max_cost_per_job_usd: 50.0
     }
 
     #[test]
+    fn repetitions_expand_each_cell_with_stable_sample_indices() {
+        let yaml = r#"
+name: confidence
+models: ["a"]
+gpus: ["l4"]
+workloads: ["decode"]
+layers: ["L4"]
+repetitions: 3
+"#;
+        let campaign = Campaign::from_yaml(yaml).unwrap();
+        let jobs = campaign.jobs();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(
+            jobs.iter().map(|job| job.sample_index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn rejects_zero_or_unbounded_repetitions() {
+        for repetitions in [0, 33] {
+            let yaml = format!(
+                "name: bad\nmodels: [m]\ngpus: [g]\nworkloads: [w]\nrepetitions: {repetitions}\n"
+            );
+            assert!(Campaign::from_yaml(&yaml)
+                .unwrap_err()
+                .to_string()
+                .contains("repetitions"));
+        }
+    }
+
+    #[test]
     fn matches_tags_filter() {
         let job = CampaignJob {
             campaign: "c".into(),
@@ -600,6 +652,7 @@ max_cost_per_job_usd: 50.0
             gpu_sku: "g".into(),
             workload: "w".into(),
             layer: TestLayer::L1,
+            sample_index: 0,
             tags: vec!["kernel:matmul-naive".into(), "engine:run_module".into()],
             acceptance: None,
             max_cost_usd: 0.5,
