@@ -449,6 +449,31 @@ enum TelemetryCmd {
         #[arg(long)]
         policy_output: Option<PathBuf>,
     },
+    /// Add a stable, physically verified split-K result to an existing
+    /// runtime policy without discarding its other GPU decisions.
+    PromoteSplitK {
+        /// Existing validated runtime policy to extend.
+        #[arg(long)]
+        base_policy: PathBuf,
+        /// Destination for the extended policy JSON.
+        #[arg(long)]
+        output: PathBuf,
+        /// Exact GPU SKU owning this decision.
+        #[arg(long)]
+        gpu: String,
+        /// Live request batch size measured by every report.
+        #[arg(long)]
+        batch_size: u32,
+        /// Split factor selected by the tuning sweep (2, 4, or 8).
+        #[arg(long)]
+        factor: u32,
+        /// Retained single-pass benchmark.json.
+        #[arg(long)]
+        baseline_report: PathBuf,
+        /// Independent candidate benchmark.json; repeat at least three times.
+        #[arg(long = "candidate-report", required = true)]
+        candidate_reports: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -824,6 +849,23 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
+            TelemetryCmd::PromoteSplitK {
+                base_policy,
+                output,
+                gpu,
+                batch_size,
+                factor,
+                baseline_report,
+                candidate_reports,
+            } => cmd_promote_split_k_policy(
+                base_policy,
+                output,
+                gpu,
+                batch_size,
+                factor,
+                baseline_report,
+                candidate_reports,
+            ),
         },
         Commands::Replay {
             reproducer,
@@ -2157,6 +2199,175 @@ fn compile_runtime_policy(
     Ok(policy)
 }
 
+fn read_smid_benchmark_row(path: &std::path::Path) -> Result<smid_bench::report::Row> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("read benchmark report {}", path.display()))?;
+    let rows: Vec<smid_bench::report::Row> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse benchmark report {}", path.display()))?;
+    rows.into_iter()
+        .find(|row| row.stack == "smid")
+        .with_context(|| {
+            format!(
+                "benchmark report {} has no measured smid row",
+                path.display()
+            )
+        })
+}
+
+fn cmd_promote_split_k_policy(
+    base_policy: PathBuf,
+    output: PathBuf,
+    gpu: String,
+    batch_size: u32,
+    factor: u32,
+    baseline_report: PathBuf,
+    candidate_reports: Vec<PathBuf>,
+) -> Result<()> {
+    anyhow::ensure!(batch_size > 0, "--batch-size must be positive");
+    anyhow::ensure!(matches!(factor, 2 | 4 | 8), "--factor must be 2, 4, or 8");
+    anyhow::ensure!(
+        candidate_reports.len() >= 3,
+        "split-K promotion requires at least three independent candidate reports"
+    );
+    let mut policy: smid_runtime::policy::RuntimePolicy = serde_json::from_slice(
+        &std::fs::read(&base_policy)
+            .with_context(|| format!("read base policy {}", base_policy.display()))?,
+    )
+    .with_context(|| format!("parse base policy {}", base_policy.display()))?;
+    policy
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("base runtime policy is invalid")?;
+    let baseline = read_smid_benchmark_row(&baseline_report)?;
+    anyhow::ensure!(
+        baseline.throughput_tok_s.is_finite() && baseline.throughput_tok_s > 0.0,
+        "baseline throughput must be finite and positive"
+    );
+    let expected_workload = format!("throughput-batch-{batch_size}");
+    let launch_marker = format!("split_k={factor}");
+    let mut throughputs = Vec::with_capacity(candidate_reports.len());
+    let mut sources = Vec::with_capacity(candidate_reports.len());
+    let mut run_ids = std::collections::BTreeSet::new();
+    for report_path in &candidate_reports {
+        let row = read_smid_benchmark_row(report_path)?;
+        anyhow::ensure!(
+            row.throughput_tok_s.is_finite() && row.throughput_tok_s > 0.0,
+            "candidate {} has invalid throughput",
+            report_path.display()
+        );
+        anyhow::ensure!(
+            row.mmlu_score + 0.1 >= baseline.mmlu_score,
+            "candidate {} exceeds the 0.1-point MMLU drop ceiling",
+            report_path.display()
+        );
+        let run_dir = report_path
+            .parent()
+            .with_context(|| format!("candidate {} has no run directory", report_path.display()))?;
+        let telemetry_path = run_dir.join("telemetry.json");
+        let telemetry: smid_storage::telemetry::TelemetryRecord = serde_json::from_slice(
+            &std::fs::read(&telemetry_path)
+                .with_context(|| format!("read {}", telemetry_path.display()))?,
+        )
+        .with_context(|| format!("parse {}", telemetry_path.display()))?;
+        anyhow::ensure!(
+            matches!(
+                telemetry.outcome,
+                smid_storage::telemetry::RunOutcome::Success
+                    | smid_storage::telemetry::RunOutcome::Failed
+            ) && !telemetry.preempted
+                && telemetry.finished_at.is_some()
+                && telemetry.acceptance_evaluated
+                && telemetry.gpu_sku == gpu
+                && telemetry.workload == expected_workload
+                && telemetry.tags.iter().any(|tag| tag == &format!("perf:splitk{factor}")),
+            "candidate run {} does not match the completed {gpu}/{expected_workload}/split-K={factor} contract",
+            telemetry.run_id
+        );
+        anyhow::ensure!(
+            run_ids.insert(telemetry.run_id.clone()),
+            "candidate run {} was supplied more than once",
+            telemetry.run_id
+        );
+        let launch_log_path = run_dir.join("logs/baselines/smid-bench-serve.stderr.log");
+        let launch_log = std::fs::read_to_string(&launch_log_path)
+            .with_context(|| format!("read launch log {}", launch_log_path.display()))?;
+        anyhow::ensure!(
+            launch_log.contains("split-K WMMA fused projection fired")
+                && launch_log.contains(&launch_marker),
+            "candidate run {} lacks a physical {launch_marker} launch",
+            telemetry.run_id
+        );
+        let captured_at = telemetry
+            .finished_at
+            .context("successful candidate telemetry has no finish timestamp")?;
+        throughputs.push(row.throughput_tok_s);
+        sources.push(smid_runtime::policy::PolicySource {
+            gpu_sku: gpu.clone(),
+            run_id: telemetry.run_id,
+            captured_at: captured_at.to_rfc3339(),
+            git_sha: telemetry.smid_git_sha,
+        });
+    }
+    let median = median_f64(&throughputs).context("candidate throughput median is invalid")?;
+    let deviations = throughputs
+        .iter()
+        .map(|sample| (sample - median).abs())
+        .collect::<Vec<_>>();
+    let relative_mad = median_f64(&deviations).context("candidate MAD is invalid")? / median;
+    let speedup = median / baseline.throughput_tok_s;
+    anyhow::ensure!(
+        relative_mad <= 0.05,
+        "split-K evidence is unstable: relative MAD {relative_mad:.4} exceeds 0.05"
+    );
+    anyhow::ensure!(
+        speedup >= policy.min_speedup,
+        "split-K median speedup {speedup:.4}x misses policy gate {:.4}x",
+        policy.min_speedup
+    );
+    let sku = policy
+        .skus
+        .get_mut(&gpu)
+        .with_context(|| format!("base policy has no GPU SKU {gpu}"))?;
+    sku.split_k_wmma.insert(
+        batch_size,
+        smid_runtime::policy::SplitKPolicyCandidate {
+            factor,
+            candidate: smid_runtime::policy::PolicyCandidate {
+                decision: smid_runtime::policy::PolicyDecision::Enable,
+                paired_median_speedup: speedup,
+                relative_mad,
+                reason: format!(
+                    "{} independent L4 samples: median {median:.4} tok/s, {speedup:.4}x retained single-pass, relative MAD {relative_mad:.4}; physical split-K={factor} launches and MMLU ceiling passed",
+                    throughputs.len()
+                ),
+            },
+        },
+    );
+    for source in sources {
+        if !policy
+            .sources
+            .iter()
+            .any(|existing| existing.run_id == source.run_id)
+        {
+            policy.sources.push(source);
+        }
+    }
+    policy.campaign = format!("{}+split-k-confidence", policy.campaign);
+    policy.generated_at = chrono::Utc::now().to_rfc3339();
+    policy
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("promoted runtime policy is invalid")?;
+    std::fs::write(&output, serde_json::to_vec_pretty(&policy)?)
+        .with_context(|| format!("write promoted policy {}", output.display()))?;
+    println!(
+        "Promoted {gpu} batch {batch_size} split-K={factor}: median={median:.4} tok/s speedup={speedup:.4}x relative_mad={relative_mad:.4} samples={}\nRuntime policy: {}",
+        throughputs.len(),
+        output.display()
+    );
+    Ok(())
+}
+
 async fn cmd_telemetry_confidence(
     last: usize,
     campaign: String,
@@ -2535,9 +2746,16 @@ fn merge_excluded_offer_ids(
     campaign_ids.iter().copied().chain(cli_ids).collect()
 }
 
+fn campaign_job_passed(outcome: smid_orchestrate::JobOutcome) -> bool {
+    matches!(
+        outcome,
+        smid_orchestrate::JobOutcome::Success | smid_orchestrate::JobOutcome::DedupHit
+    )
+}
+
 #[cfg(test)]
 mod orchestrate_offer_exclusion_tests {
-    use super::merge_excluded_offer_ids;
+    use super::{campaign_job_passed, merge_excluded_offer_ids};
 
     #[test]
     fn campaign_and_cli_offer_exclusions_are_unioned_and_deduplicated() {
@@ -2546,6 +2764,16 @@ mod orchestrate_offer_exclusion_tests {
         assert!(merged.contains(&46906142));
         assert!(merged.contains(&45699395));
         assert!(merged.contains(&47000000));
+    }
+
+    #[test]
+    fn successful_and_cached_jobs_both_pass_campaign_aggregation() {
+        assert!(campaign_job_passed(smid_orchestrate::JobOutcome::Success));
+        assert!(campaign_job_passed(smid_orchestrate::JobOutcome::DedupHit));
+        assert!(!campaign_job_passed(
+            smid_orchestrate::JobOutcome::Preempted
+        ));
+        assert!(!campaign_job_passed(smid_orchestrate::JobOutcome::Failed));
     }
 }
 
@@ -2940,7 +3168,7 @@ async fn cmd_orchestrate(
         {
             Ok(report) => {
                 total_spend += report.spend_usd;
-                if matches!(report.outcome, smid_orchestrate::JobOutcome::Success) {
+                if campaign_job_passed(report.outcome) {
                     succeeded += 1;
                 } else {
                     failed += 1;
