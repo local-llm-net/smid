@@ -61,7 +61,11 @@ pub struct GpuRuntimePolicy {
     pub packed_bf16_gemv: PolicyCandidate,
     /// Indexed terminal-row greedy prefill versus full-logits transfer.
     pub indexed_greedy_prefill: PolicyCandidate,
-    /// Live request batch size → evidence-selected long-K WMMA split.
+    /// Maximum live request batch tier → evidence-selected long-K WMMA split.
+    ///
+    /// A tier applies to eligible non-singleton batches up to its key. This
+    /// preserves the selected path while a scheduler batch drains below its
+    /// initial size.
     ///
     /// This field is optional in schema v1 so policies published before the
     /// split-K kernel was introduced continue to deserialize fail-closed.

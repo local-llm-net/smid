@@ -753,6 +753,16 @@ struct EngineRuntimePolicy {
     split_k_wmma: std::collections::BTreeMap<usize, usize>,
 }
 
+fn split_k_policy_factor(
+    policy: &std::collections::BTreeMap<usize, usize>,
+    live_batch_size: usize,
+) -> Option<usize> {
+    policy
+        .range(live_batch_size..)
+        .next()
+        .map(|(_, &factor)| factor)
+}
+
 fn load_runtime_policy(
     module: &IrModule,
     fusion_index: &FusionIndex,
@@ -2662,7 +2672,14 @@ impl Engine {
             .is_some()
             .then(|| select_bf16_fused_kernel(m, bf16_aligned, tensorcore_enabled));
         let split_k = (fused_variant == Some(Bf16FusedKernel::TensorCore))
-            .then(|| bf16_wmma_split_k(m, n, k, self.runtime_policy.split_k_wmma.get(&m).copied()))
+            .then(|| {
+                bf16_wmma_split_k(
+                    m,
+                    n,
+                    k,
+                    split_k_policy_factor(&self.runtime_policy.split_k_wmma, m),
+                )
+            })
             .flatten();
 
         // Policy-selected long-K decode projection. The first launch writes disjoint
@@ -8527,6 +8544,22 @@ mod tests {
         assert_eq!(select_bf16_wmma_split_k(8, 3_585, 18_944, Some(4)), None);
         assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, Some(3)), None);
         assert_eq!(select_bf16_wmma_split_k(8, 3_584, 18_944, None), None);
+    }
+
+    #[test]
+    fn split_k_policy_tier_stays_active_as_a_batch_drains() {
+        let policy = std::collections::BTreeMap::from([(8usize, 8usize), (16, 4)]);
+        assert_eq!(split_k_policy_factor(&policy, 2), Some(8));
+        assert_eq!(split_k_policy_factor(&policy, 4), Some(8));
+        assert_eq!(split_k_policy_factor(&policy, 8), Some(8));
+        assert_eq!(split_k_policy_factor(&policy, 9), Some(4));
+        assert_eq!(split_k_policy_factor(&policy, 16), Some(4));
+        assert_eq!(split_k_policy_factor(&policy, 17), None);
+        assert_eq!(
+            select_bf16_wmma_split_k(1, 3_584, 18_944, split_k_policy_factor(&policy, 1)),
+            None,
+            "singleton decode must retain the GEMV path"
+        );
     }
 
     #[test]
