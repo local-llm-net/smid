@@ -1,17 +1,34 @@
 # Contributing
 
-Smid is pre-alpha and there is no public contributor model yet. The detailed contributor docs land at v1.0.
+Smid is focused on one launch gate: exact Qwen2.5-7B batch-8 throughput on L4.
+Changes should either improve that outcome, make its evidence more trustworthy,
+or strengthen the bundle boundary needed by the native and vLLM adapters.
 
-In the meantime:
+Before changing code:
 
-- **If you're internal to Neul Labs**, read [docs/development/README.md](docs/development/README.md) for the development workflow, [docs/roadmap/README.md](docs/roadmap/README.md) for phase × swimlane layout, and pick a lane.
-- **If you're external** and want to follow the project, watch the repo. There is nothing to contribute to before Phase 0 ships.
-- **If you're a prospective customer** wanting to evaluate Smid for production deployment, contact Neul Labs directly.
+1. Read [NOW](docs/NOW.md), [ARCHITECTURE](docs/ARCHITECTURE.md), and the
+   relevant ADR.
+2. State the expected correctness or performance effect. For performance work,
+   include the affected wall-time share and optimistic bound.
+3. Avoid adding a provider script, alternate env contract, or documentation
+   page when the existing typed surface can be extended.
 
-## Issue / discussion
+Run the narrowest useful check during iteration and the workspace gate before
+merging:
 
-Please don't file issues yet — the design is still in flux and most issues will be premature. After Phase 0 lands and the IR contract is stable, we'll open the issue tracker for real.
+```bash
+cargo xtask dev check
+cargo xtask dev test --package <affected-package>
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
 
-## Code style and conventions
+GPU claims follow [EVALUATION](docs/EVALUATION.md). Paid work follows
+[GPU-OPERATIONS](docs/development/GPU-OPERATIONS.md) and always requires the
+explicit spend flag. Append evidence under `progress/`; never rewrite a prior
+run or iteration entry.
 
-When code starts landing, conventions live in `docs/development/local-development.md`. Until then there's nothing to be conventional about.
+Public API, archive schema, exact/approximation semantics, provider mutation,
+credential handling, cost ceilings, and benchmark protocol changes require
+explicit review.

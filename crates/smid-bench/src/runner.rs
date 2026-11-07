@@ -10,6 +10,7 @@ use futures::stream::{self, StreamExt};
 use serde::Serialize;
 
 use crate::harness::{Baseline, LaunchSpec, ReproProtocol, RunResult};
+use crate::saturation::{GpuSaturation, SaturationSampler};
 use crate::workload::Workload;
 
 // ------------------------------------------------------------------
@@ -462,7 +463,7 @@ pub async fn run_mmlu_over_http(base_url: &str, model: &str, num_questions: usiz
 ///
 /// Used to aggregate per-run TTFT / throughput across `measured_runs` passes
 /// so reported metrics are the p50 across N measured runs rather than a
-/// single-shot value (Phase-1 reproducibility protocol).
+/// single-shot value in the paired reproducibility protocol.
 fn p50(samples: &mut [f64]) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -562,7 +563,7 @@ async fn collect_performance(
     label: &str,
     workload: &Workload,
     protocol: &ReproProtocol,
-) -> Result<(f64, f64, u32, Duration)> {
+) -> Result<(f64, f64, u32, Duration, Option<GpuSaturation>)> {
     for _ in 0..protocol.warm_up_runs {
         // A short response exercises the same scheduler/batch path without
         // spending a full measured response on warm-up.
@@ -581,6 +582,7 @@ async fn collect_performance(
     let mut run_ttfts = Vec::with_capacity(measured);
     let mut run_throughputs = Vec::with_capacity(measured);
     let mut total_tokens = 0u32;
+    let saturation_sampler = SaturationSampler::start(label)?;
     let run_start = Instant::now();
 
     for pass in 0..measured {
@@ -596,11 +598,17 @@ async fn collect_performance(
             .context("benchmark token count overflow across measured passes")?;
     }
 
+    let duration = run_start.elapsed();
+    let saturation = match saturation_sampler {
+        Some(sampler) => sampler.finish()?,
+        None => None,
+    };
     Ok((
         p50(&mut run_ttfts),
         p50(&mut run_throughputs),
         total_tokens,
-        run_start.elapsed(),
+        duration,
+        saturation,
     ))
 }
 
@@ -615,7 +623,7 @@ async fn collect_performance(
 /// for `/health`, warms up, collects metrics across the workload prompts, and
 /// cleans up.
 ///
-/// **Integrity contract.** When `require_real` is `true` (the L4 / Phase-1
+/// **Integrity contract.** When `require_real` is `true` (the L4 release-gate
 /// result path via `harness::run_with_smid`), a missing Docker daemon, a
 /// container/process that won't start, or a server that never becomes healthy
 /// are all HARD errors — this function returns `Err` rather than emitting a
@@ -753,7 +761,7 @@ pub async fn run_benchmark(
 
     // Always tear down the server, including failed/timeout measurements.
     handle.stop();
-    let (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score) = measurement?;
+    let (ttft_ms, throughput_tok_s, total_tokens, duration, mmlu_score, saturation) = measurement?;
 
     Ok(RunResult {
         baseline: baseline.name.clone(),
@@ -767,21 +775,22 @@ pub async fn run_benchmark(
         tokens_generated: total_tokens,
         success: true,
         error: None,
+        saturation,
     })
 }
 
 /// Shared measurement loop: warm up, then `measured_runs` passes of per-prompt
 /// streaming requests, reporting p50 TTFT / throughput across runs, plus the
 /// MMLU score over HTTP. Returns `(ttft_ms, throughput_tok_s, total_tokens,
-/// duration, mmlu_score)`.
+/// duration, mmlu_score, saturation)`.
 async fn measure_workload(
     base_url: &str,
     model: &str,
     baseline_name: &str,
     workload: &Workload,
     protocol: &ReproProtocol,
-) -> Result<(f64, f64, u32, Duration, f64)> {
-    let (ttft_ms, throughput_tok_s, total_tokens, duration) =
+) -> Result<(f64, f64, u32, Duration, f64, Option<GpuSaturation>)> {
+    let (ttft_ms, throughput_tok_s, total_tokens, duration, saturation) =
         collect_performance(base_url, model, baseline_name, workload, protocol).await?;
 
     let mmlu_score = run_mmlu_over_http(base_url, model, 10)
@@ -794,6 +803,7 @@ async fn measure_workload(
         total_tokens,
         duration,
         mmlu_score,
+        saturation,
     ))
 }
 
@@ -815,6 +825,7 @@ fn synthetic_result(
         tokens_generated: workload.expected_tokens,
         success: true,
         error: Some("docker unavailable — synthetic result".into()),
+        saturation: None,
     }
 }
 
@@ -831,7 +842,7 @@ pub async fn run_smid_benchmark(
 ) -> Result<RunResult> {
     let base_url = format!("http://localhost:{port}");
 
-    let (ttft_ms, throughput_tok_s, total_tokens, duration) =
+    let (ttft_ms, throughput_tok_s, total_tokens, duration, saturation) =
         collect_performance(&base_url, model_name, "smid", workload, protocol).await?;
 
     let mmlu_score = run_mmlu_over_http(&base_url, model_name, 10)
@@ -850,6 +861,7 @@ pub async fn run_smid_benchmark(
         tokens_generated: total_tokens,
         success: true,
         error: None,
+        saturation,
     })
 }
 
@@ -1150,6 +1162,7 @@ mod tests {
             tokens_generated: 100,
             success: true,
             error: None,
+            saturation: None,
         };
         let smid = RunResult {
             baseline: "smid".into(),
@@ -1175,6 +1188,7 @@ mod tests {
             tokens_generated: 0,
             success: true,
             error: None,
+            saturation: None,
         };
         let smid = RunResult {
             baseline: "smid".into(),

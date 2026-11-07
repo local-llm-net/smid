@@ -17,6 +17,7 @@ members = [
     "crates/smid-bench",
     "crates/smid-eval",
     "crates/smid-cli",
+    "xtask",
 ]
 resolver = "2"
 
@@ -81,7 +82,7 @@ uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Cloud storage (R2 / S3)
+# Hetzner Object Storage (S3-compatible API)
 aws-config = "1.6"
 aws-sdk-ec2 = "1"
 aws-sdk-s3 = "1.82"
@@ -111,3 +112,22 @@ smid-component-tests = { path = "crates/smid-component-tests" }
 vastai-client = { path = "crates/vastai-client" }
 smid-bench = { path = "crates/smid-bench" }
 smid-eval = { path = "crates/smid-eval" }
+
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+
+[profile.test]
+incremental = true
+debug = "line-tables-only"
+
+# Fast enough for realistic local benchmarks while retaining an incremental
+# development loop. Published artifacts and official measurements use release.
+[profile.release-dev]
+inherits = "release"
+incremental = true
+lto = "thin"
+codegen-units = 16
+
+[profile.release]
+incremental = false

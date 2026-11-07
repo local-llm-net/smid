@@ -69,13 +69,14 @@ pub struct TelemetryRecord {
     /// Time the instance was up but doing nothing chargeable.
     pub idle_s: f64,
 
-    /// p50 GPU SM utilisation across the measured window.
+    /// p50 GPU-busy fraction across the measured window.
     pub gpu_util_p50: f32,
-    /// p99 GPU SM utilisation.
+    /// p99 GPU-busy fraction.
     pub gpu_util_p99: f32,
-    /// p50 HBM bandwidth utilisation.
+    /// p50 memory-controller active fraction. The field name is retained for
+    /// backward-compatible telemetry JSON; it is not achieved HBM bandwidth.
     pub hbm_util_p50: f32,
-    /// p99 HBM bandwidth utilisation.
+    /// p99 memory-controller active fraction.
     pub hbm_util_p99: f32,
 
     /// Throughput in tokens/sec (smid-side).
@@ -141,7 +142,7 @@ pub enum EconomicsGroupBy {
     Campaign,
 }
 
-/// Phase-1 cost target verdict for one aggregation window.
+/// Cost target verdict for one aggregation window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EconomicsVerdict {

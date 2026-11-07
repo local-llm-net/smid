@@ -1,7 +1,8 @@
 //! Object-store backend trait + generic S3-compatible implementation.
 //!
-//! Works against any S3-compatible endpoint (Backblaze B2, Hetzner,
-//! Cloudflare R2, MinIO, real AWS). A trait-based design lets the
+//! Works against any S3-compatible endpoint. Production operations use
+//! Hetzner Object Storage; tests can use an `InMemory` backend. A trait-based
+//! design lets the
 //! orchestrator tests use an `InMemory` backend so dedup, heartbeat,
 //! and ceiling logic can be exercised without any network or credentials.
 //!
@@ -55,7 +56,7 @@ pub trait ObjectStore: Send + Sync {
     /// have run) upload an object with a bare `curl -X PUT --upload-file`.
     /// This is what makes a pre-awscli `.STARTED` beacon possible: an
     /// L4 box that hangs in the apt prelude (a dead mirror) otherwise
-    /// writes nothing to B2 and is indistinguishable from "never booted"
+    /// writes nothing to object store and is indistinguishable from "never booted"
     /// (run bcb3c84a, 2026-06-26, $2.42 zero-capture). Same TTL caveat
     /// as `presigned_url`.
     fn presigned_put_url(
@@ -66,7 +67,7 @@ pub trait ObjectStore: Send + Sync {
 }
 
 /// S3-compatible backend. Works against any S3-compatible endpoint
-/// (Backblaze B2, Hetzner, Cloudflare R2, MinIO, real AWS).
+/// (Hetzner Object Storage, Hetzner, object storage, MinIO, real AWS).
 #[derive(Debug, Clone)]
 pub struct S3ObjectStore {
     client: Client,
@@ -77,11 +78,9 @@ pub struct S3ObjectStore {
 impl S3ObjectStore {
     /// Build a client from explicit endpoint + bucket + region.
     ///
-    /// The AWS SDK picks up `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
-    /// from the environment. `region` must be non-empty because it's part
-    /// of the sigv4 signature — pass the provider's actual region
-    /// (e.g. `us-west-004` for B2 Sacramento, `fsn1` for Hetzner
-    /// Falkenstein).
+    /// The AWS SDK picks up its standard credential variables from the
+    /// environment. `region` must be non-empty because it is part of the
+    /// SigV4 signature.
     pub async fn from_env(endpoint: &str, bucket: impl Into<String>, region: &str) -> Result<Self> {
         let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .endpoint_url(endpoint)
@@ -98,30 +97,46 @@ impl S3ObjectStore {
         })
     }
 
-    /// Construct from generic S3 env vars: `S3_ENDPOINT`, `S3_BUCKET`,
-    /// `S3_REGION` (region defaults to `us-east-1` if unset — fine for
-    /// most providers that ignore region but require it in the signature).
-    /// The AWS SDK reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` on
-    /// its own.
-    pub async fn from_s3_env() -> Result<Self> {
-        let endpoint =
-            std::env::var("S3_ENDPOINT").map_err(|_| anyhow::anyhow!("S3_ENDPOINT not set"))?;
-        let bucket =
-            std::env::var("S3_BUCKET").map_err(|_| anyhow::anyhow!("S3_BUCKET not set"))?;
-        let region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-        Self::from_env(&endpoint, bucket, &region).await
+    /// Construct the production store from the one canonical environment
+    /// contract. Credentials are configured explicitly so unrelated AWS
+    /// settings on an operator machine cannot silently select another
+    /// account.
+    pub async fn from_smid_env() -> Result<Self> {
+        Self::from_smid_env_with_bucket(None).await
     }
 
-    /// Hetzner-specific env var shim, kept for backward compatibility
-    /// with older operator setups. Reads `HETZNER_S3_ENDPOINT` and
-    /// `HETZNER_S3_BUCKET`; region is hard-coded to `eu-central` for
-    /// Hetzner (which ignores region content but checks the signature).
-    pub async fn from_hetzner_env() -> Result<Self> {
-        let endpoint = std::env::var("HETZNER_S3_ENDPOINT")
-            .map_err(|_| anyhow::anyhow!("HETZNER_S3_ENDPOINT not set"))?;
-        let bucket = std::env::var("HETZNER_S3_BUCKET")
-            .map_err(|_| anyhow::anyhow!("HETZNER_S3_BUCKET not set"))?;
-        Self::from_env(&endpoint, bucket, "eu-central").await
+    /// Construct from the canonical environment contract, optionally
+    /// overriding the bucket selected by a campaign.
+    pub async fn from_smid_env_with_bucket(bucket_override: Option<&str>) -> Result<Self> {
+        let endpoint = required_env("SMID_STORAGE_ENDPOINT")?;
+        let bucket = match bucket_override {
+            Some(bucket) => bucket.to_owned(),
+            None => required_env("SMID_STORAGE_BUCKET")?,
+        };
+        let region = required_env("SMID_STORAGE_REGION")?;
+        let access_key = required_env("SMID_STORAGE_ACCESS_KEY")?;
+        let secret_key = required_env("SMID_STORAGE_SECRET_KEY")?;
+        let credentials = aws_sdk_s3::config::Credentials::new(
+            access_key,
+            secret_key,
+            None,
+            None,
+            "smid-storage-env",
+        );
+        let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .endpoint_url(&endpoint)
+            .region(aws_config::Region::new(region))
+            .credentials_provider(credentials)
+            .load()
+            .await;
+        let s3_conf = aws_sdk_s3::config::Builder::from(&sdk_config)
+            .force_path_style(true)
+            .build();
+        Ok(Self {
+            client: Client::from_conf(s3_conf),
+            bucket,
+            endpoint,
+        })
     }
 
     /// Underlying bucket name (mostly for tracing).
@@ -136,10 +151,14 @@ impl S3ObjectStore {
     }
 }
 
+fn required_env(name: &str) -> Result<String> {
+    std::env::var(name).map_err(|_| anyhow::anyhow!("{name} not set"))
+}
+
 impl S3ObjectStore {
     /// Stream a file from disk to the object store via the S3
     /// multipart upload API. Required for objects larger than the
-    /// backend's single-PUT limit (5 GB on B2 and most S3 providers).
+    /// backend's single-PUT limit (5 GB on object store and most S3 providers).
     /// Parts are 100 MB; for a 14 GB Mistral-7B .smid that's ~140
     /// parts, well within the 10 000-part S3 cap.
     ///
@@ -402,15 +421,6 @@ pub fn hetzner_endpoint(region: &str) -> String {
     format!("https://{region}.your-objectstorage.com")
 }
 
-/// Default Backblaze B2 S3-compatible endpoint for a given region code.
-///
-/// Region codes follow B2's format, e.g. `us-west-004`, `eu-central-003`.
-/// Pair with `S3ObjectStore::from_env` using the same region string so
-/// the sigv4 signature matches.
-pub fn b2_endpoint(region: &str) -> String {
-    format!("https://s3.{region}.backblazeb2.com")
-}
-
 /// In-memory backend for tests. Clones share the same backing map (the
 /// inner `HashMap` lives behind an `Arc<Mutex<…>>`), so the orchestrator
 /// can hand out clones to background tasks the way it does with a real
@@ -517,18 +527,6 @@ mod tests {
         assert_eq!(
             hetzner_endpoint("fsn1"),
             "https://fsn1.your-objectstorage.com"
-        );
-    }
-
-    #[test]
-    fn b2_endpoint_format() {
-        assert_eq!(
-            b2_endpoint("us-west-004"),
-            "https://s3.us-west-004.backblazeb2.com"
-        );
-        assert_eq!(
-            b2_endpoint("eu-central-003"),
-            "https://s3.eu-central-003.backblazeb2.com"
         );
     }
 }

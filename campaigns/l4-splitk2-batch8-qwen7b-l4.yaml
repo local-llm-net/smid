@@ -21,8 +21,7 @@ allow_on_demand: false
 # Offer 45699407 died after model startup in run 808193f8 before writing any
 # benchmark artifact. Persist its exclusion so retries cannot select it.
 excluded_offer_ids: [36610192, 45699407, 46906142]
-region: us-west-000
-bucket: smid-test
+region: eu
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 
 smid_binary_key: "artifacts/smid-binary/e0/e09b9a96ac7f4be99f81ae8f52d87f583e81502fa23b7a36d3e50065edc975c5"

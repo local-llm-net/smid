@@ -97,7 +97,7 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
         record.speedup_vs_baseline
     ));
     s.push_str(&format!(
-        "- gpu_util p50/p99: {:.2}/{:.2} | hbm_util p50/p99: {:.2}/{:.2}\n",
+        "- gpu_busy p50/p99: {:.2}/{:.2} | memory_controller_active p50/p99: {:.2}/{:.2}\n",
         record.gpu_util_p50, record.gpu_util_p99, record.hbm_util_p50, record.hbm_util_p99,
     ));
 
@@ -143,8 +143,8 @@ pub fn render_run_entry(record: &TelemetryRecord) -> String {
 /// `runs/{run_id}/report.md` — the documented per-run report slot.
 ///
 /// `onstart_log` is the onstart log the orchestrator fetched **immediately
-/// on Success** (before `terminate_instance`), while it was still in B2 —
-/// the standalone marker/log keys are removed B2-side within ~minutes, so
+/// on Success** (before `terminate_instance`), while it was still in object store —
+/// the standalone marker/log keys are removed object store-side within ~minutes, so
 /// fetching at mirror time (post-terminate) would find it absent. Embedded
 /// as the durable home for the per-case `engine target=Cuda kernels_loaded=1`
 /// dispatch evidence: `report.md` is host-uploaded and persists. Pass `None`
@@ -474,7 +474,7 @@ mod tests {
     async fn mirror_report_embeds_onstart_log_when_present() {
         let storage = InMemoryObjectStore::new();
         // The orchestrator fetches the onstart log immediately on Success
-        // (before B2-side cleanup removes it) and passes it here.
+        // (before object store-side cleanup removes it) and passes it here.
         let log = b"engine target=Cuda kernels_loaded=1\nfused matmul+epilogue fired: node=NodeId(0)\npassed=12 failed=0\n";
         mirror_report(&storage, &sample_record(), Some(log))
             .await

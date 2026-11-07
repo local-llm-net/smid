@@ -18,6 +18,84 @@ use crate::ops::DType;
 /// Archive kind for `.smid` binaries.
 pub const ARCHIVE_KIND_BINARY: u32 = 2;
 
+/// Current `.smid` metadata schema. v1 adds capability / target / selection /
+/// runtime-policy sections required by the dual-adapter bundle contract.
+pub const BINARY_SCHEMA_VERSION: u32 = 1;
+
+/// Capability manifest schema identifier.
+pub const CAPABILITIES_SCHEMA: &str = "smid.capabilities.v1";
+
+/// Adapter id for the native OpenAI-compatible server.
+pub const ADAPTER_NATIVE_OPENAI: &str = "native-openai";
+
+/// Versioned adapter capability declaration embedded in every deployable
+/// `.smid` (ADR 0014). Stored as JSON bytes in [`SmidBinary::capabilities_json`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilityManifest {
+    /// Serialization contract identifier.
+    pub schema: String,
+    /// Adapters that may consume this bundle.
+    pub adapters: Vec<String>,
+    /// Named features the adapters may rely on.
+    pub features: Vec<String>,
+}
+
+impl CapabilityManifest {
+    /// Manifest for a native-only exact deployment (vLLM adapter not yet shipped).
+    pub fn native_exact() -> Self {
+        Self {
+            schema: CAPABILITIES_SCHEMA.into(),
+            adapters: vec![ADAPTER_NATIVE_OPENAI.into()],
+            features: vec![
+                "exact-inference".into(),
+                "tokenizer".into(),
+                "chat-template".into(),
+            ],
+        }
+    }
+
+    /// Serialize to canonical JSON bytes.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, ArchiveError> {
+        serde_json::to_vec(self).map_err(|e| ArchiveError::Serialize(format!("capabilities: {e}")))
+    }
+
+    /// Parse and validate a capability document.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ArchiveError> {
+        if bytes.is_empty() {
+            return Err(ArchiveError::Serialize(
+                "capability manifest is empty".into(),
+            ));
+        }
+        let manifest: Self = serde_json::from_slice(bytes).map_err(|e| {
+            ArchiveError::Serialize(format!("capability manifest parse failed: {e}"))
+        })?;
+        if manifest.schema != CAPABILITIES_SCHEMA {
+            return Err(ArchiveError::Serialize(format!(
+                "unsupported capability schema '{}'; expected '{CAPABILITIES_SCHEMA}'",
+                manifest.schema
+            )));
+        }
+        if manifest.adapters.is_empty() {
+            return Err(ArchiveError::Serialize(
+                "capability manifest declares no adapters".into(),
+            ));
+        }
+        Ok(manifest)
+    }
+
+    /// Fail closed unless `adapter` is listed.
+    pub fn require_adapter(&self, adapter: &str) -> Result<(), ArchiveError> {
+        if self.adapters.iter().any(|a| a == adapter) {
+            Ok(())
+        } else {
+            Err(ArchiveError::Serialize(format!(
+                "bundle does not declare adapter '{adapter}'; has {:?}",
+                self.adapters
+            )))
+        }
+    }
+}
+
 /// A compiled `.smid` binary metadata.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -55,6 +133,21 @@ pub struct SmidBinary {
     /// Mistral, etc.).
     #[rkyv()]
     pub tokenizer_config: Vec<u8>,
+    /// Canonical compile target SKU (e.g. `l4-24gb`).
+    pub target_sku: String,
+    /// CUDA SM for [`Self::target_sku`].
+    pub target_sm: u32,
+    /// JSON summary of per-node algorithm selection (histogram + cost).
+    #[rkyv()]
+    pub selection_summary_json: Vec<u8>,
+    /// Embedded `RuntimePolicy` JSON bytes, or empty when policy is external.
+    #[rkyv()]
+    pub runtime_policy_json: Vec<u8>,
+    /// BLAKE3 of [`Self::runtime_policy_json`] when non-empty; otherwise zeros.
+    pub runtime_policy_hash: [u8; 32],
+    /// JSON [`CapabilityManifest`] bytes. Required for schema v1+.
+    #[rkyv()]
+    pub capabilities_json: Vec<u8>,
 }
 
 /// One compiled kernel in the binary.
@@ -101,10 +194,14 @@ pub struct BorrowedWeight<'a> {
 }
 
 impl SmidBinary {
-    /// Create a new empty binary.
+    /// Create a new empty binary with the current schema and a native-exact
+    /// capability manifest.
     pub fn new(model_name: impl Into<String>) -> Self {
+        let capabilities_json = CapabilityManifest::native_exact()
+            .to_json_bytes()
+            .expect("native capability manifest serializes");
         Self {
-            schema_version: 0,
+            schema_version: BINARY_SCHEMA_VERSION,
             model_name: model_name.into(),
             kernel_entries: Vec::new(),
             weight_entries: Vec::new(),
@@ -115,7 +212,38 @@ impl SmidBinary {
             weight_data_size: 0,
             tokenizer: Vec::new(),
             tokenizer_config: Vec::new(),
+            target_sku: String::new(),
+            target_sm: 0,
+            selection_summary_json: Vec::new(),
+            runtime_policy_json: Vec::new(),
+            runtime_policy_hash: [0u8; 32],
+            capabilities_json,
         }
+    }
+
+    /// Validate schema v1+ adapter capability contract. Legacy schema 0
+    /// archives are rejected — rebuild from the checkpoint.
+    pub fn validate_capabilities(&self) -> Result<CapabilityManifest, ArchiveError> {
+        if self.schema_version != BINARY_SCHEMA_VERSION {
+            return Err(ArchiveError::Serialize(format!(
+                "unsupported .smid binary schema {}; expected {BINARY_SCHEMA_VERSION} \
+                 (rebuild the artifact)",
+                self.schema_version
+            )));
+        }
+        let manifest = CapabilityManifest::parse(&self.capabilities_json)?;
+        manifest.require_adapter(ADAPTER_NATIVE_OPENAI)?;
+        Ok(manifest)
+    }
+
+    /// Fail closed when a deployment artifact is missing its compile target.
+    pub fn require_target_identity(&self) -> Result<(), ArchiveError> {
+        if self.target_sku.is_empty() || self.target_sm == 0 {
+            return Err(ArchiveError::Serialize(
+                "bundle is missing target_sku/target_sm identity".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Serialize metadata + raw data into a single `.smid` byte vector.

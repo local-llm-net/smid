@@ -1,6 +1,6 @@
-//! Analysis-bundle CDN: R2 (S3-compatible) upload / download.
+//! Analysis-bundle S3-compatible upload / download.
 //!
-//! Large analysis bundles are stored on R2 by content hash. The dispatcher
+//! Large analysis bundles are stored by content hash. The dispatcher
 //! pulls them on demand and caches them locally via `BlobStore`.
 
 use anyhow::Result;
@@ -26,21 +26,20 @@ pub trait BundleCdn: Send + Sync {
     ) -> impl std::future::Future<Output = Result<(Vec<u8>, String)>> + Send;
 }
 
-/// R2-backed CDN client.
+/// S3-compatible bundle-store client.
 ///
 /// Configured via standard AWS environment variables:
 /// - `AWS_ACCESS_KEY_ID`
 /// - `AWS_SECRET_ACCESS_KEY`
-/// - `AWS_ENDPOINT_URL` (R2 endpoint, e.g. `https://<account>.r2.cloudflarestorage.com`)
-/// - `SMID_R2_BUCKET` (bucket name, default: `smid-bundles`)
+/// - `AWS_ENDPOINT_URL` (S3-compatible endpoint)
 #[derive(Debug, Clone)]
-pub struct R2Cdn {
+pub struct S3BundleCdn {
     client: Client,
     bucket: String,
 }
 
-impl R2Cdn {
-    /// Create an `R2Cdn` from an AWS SDK `Config`.
+impl S3BundleCdn {
+    /// Create an `S3BundleCdn` from an AWS SDK `Config`.
     pub fn new(config: &Config, bucket: impl Into<String>) -> Self {
         let client = Client::from_conf(config.clone());
         Self {
@@ -49,9 +48,9 @@ impl R2Cdn {
         }
     }
 
-    /// Build `R2Cdn` from environment with an explicit endpoint.
+    /// Build `S3BundleCdn` from environment with an explicit endpoint.
     ///
-    /// `endpoint` is the full R2 S3-compatible URL.
+    /// `endpoint` is the full S3-compatible URL.
     pub async fn from_env(endpoint: &str, bucket: impl Into<String>) -> Result<Self> {
         let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .endpoint_url(endpoint)
@@ -72,7 +71,7 @@ impl R2Cdn {
     }
 }
 
-impl BundleCdn for R2Cdn {
+impl BundleCdn for S3BundleCdn {
     async fn upload(&self, hash: [u8; 32], data: Vec<u8>) -> Result<String> {
         let key = Self::hash_to_key(&hash);
         let stream = ByteStream::from(data);
@@ -83,9 +82,9 @@ impl BundleCdn for R2Cdn {
             .body(stream)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("R2 upload failed: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("object-store upload failed: {}", e))?;
 
-        tracing::info!("uploaded bundle {} to R2 bucket {}", key, self.bucket);
+        tracing::info!("uploaded bundle {} to bucket {}", key, self.bucket);
         Ok(key)
     }
 
@@ -98,17 +97,21 @@ impl BundleCdn for R2Cdn {
             .key(&key)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("R2 download failed: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("object-store download failed: {}", e))?;
 
         let data = resp
             .body
             .collect()
             .await
-            .map_err(|e| anyhow::anyhow!("R2 body collect failed: {}", e))?
+            .map_err(|e| anyhow::anyhow!("object-store body collect failed: {}", e))?
             .into_bytes()
             .to_vec();
 
-        tracing::info!("downloaded bundle {} from R2 ({} bytes)", key, data.len());
+        tracing::info!(
+            "downloaded bundle {} from object storage ({} bytes)",
+            key,
+            data.len()
+        );
         Ok((data, key))
     }
 }
@@ -192,7 +195,7 @@ impl<C: BundleCdn, S: BlobStore> CachedBundleCdn<C, S> {
         // 2. Upload to CDN.
         let key = self.cdn.upload(hash, data).await?;
 
-        // 3. Update BlobStore to remote (so other nodes know it's on R2).
+        // 3. Update BlobStore to remote so other nodes can find it.
         let remote = BlobRef::Remote {
             url: key.clone(),
             size: cache_path.metadata()?.len(),
@@ -255,7 +258,7 @@ mod tests {
     #[test]
     fn hash_to_key_format() {
         let hash = [0xabu8; 32];
-        let key = R2Cdn::hash_to_key(&hash);
+        let key = S3BundleCdn::hash_to_key(&hash);
         assert!(key.starts_with("bundles/ab/"));
         assert_eq!(key.len(), 11 + 64); // "bundles/ab/" + 64 hex chars
     }

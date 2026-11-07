@@ -1,7 +1,7 @@
-//! One-shot vast.ai + B2 smoke run driven through the orchestrator.
+//! One-shot Vast + Hetzner Object Storage smoke run through the orchestrator.
 //!
 //! Constructs a `VastAiProvider` (from `crate::vastai_provider`) with an
-//! onstart factory that runs a single B2 round-trip, plus an
+//! onstart factory that runs a single object round-trip, plus an
 //! `OrchestrateRunner` that polls the same OK marker. The orchestrator
 //! enforces ceilings, heartbeats, telemetry, and never-touches-volume.
 
@@ -61,15 +61,15 @@ impl DeadHostChecker for VastAiProvider {
 pub struct SmokeInputs {
     /// vast.ai API key.
     pub vastai_api_key: String,
-    /// Backblaze key id (also passed to the container as `AWS_ACCESS_KEY_ID`).
-    pub b2_key_id: String,
-    /// Backblaze application key (passed as `AWS_SECRET_ACCESS_KEY`).
-    pub b2_application_key: String,
-    /// S3-compatible endpoint URL for B2 (`https://s3.<region>.backblazeb2.com`).
+    /// Bucket-scoped access key (passed to awscli in the disposable container).
+    pub storage_access_key: String,
+    /// Bucket-scoped secret key (passed to awscli in the disposable container).
+    pub storage_secret_key: String,
+    /// Hetzner S3-compatible endpoint URL.
     pub s3_endpoint: String,
-    /// Bucket name (e.g. `smid-test`).
+    /// Bucket name.
     pub s3_bucket: String,
-    /// B2 region (e.g. `us-west-000`).
+    /// Hetzner region.
     pub s3_region: String,
     /// Container image. Must have python + pip; awscli is installed at start.
     pub image: String,
@@ -91,15 +91,15 @@ pub async fn run_smoke(
     let coordinator = RunCoordinator::new();
 
     let factory = {
-        let b2_key_id = inputs.b2_key_id.clone();
-        let b2_application_key = inputs.b2_application_key.clone();
+        let storage_access_key = inputs.storage_access_key.clone();
+        let storage_secret_key = inputs.storage_secret_key.clone();
         let s3_endpoint = inputs.s3_endpoint.clone();
         let s3_bucket = inputs.s3_bucket.clone();
         let s3_region = inputs.s3_region.clone();
         Arc::new(move |ctx: &JobContext| -> Result<String> {
             let raw = smoke_onstart_script(
-                &b2_key_id,
-                &b2_application_key,
+                &storage_access_key,
+                &storage_secret_key,
                 &s3_endpoint,
                 &s3_bucket,
                 &s3_region,
@@ -133,7 +133,7 @@ pub async fn run_smoke(
         campaign: "smoke".into(),
         model: "n/a".into(),
         gpu_sku: "smoke-any-spot".into(),
-        workload: "b2-roundtrip".into(),
+        workload: "object-storage-roundtrip".into(),
         layer: TestLayer::L0,
         sample_index: 0,
         tags: vec!["smoke".into()],
@@ -148,7 +148,7 @@ pub async fn run_smoke(
     let token = uuid::Uuid::new_v4().to_string();
     let identity = JobIdentity {
         smid_binary_hash: blake3::hash(token.as_bytes()),
-        execution_spec_hash: blake3::hash(b"b2-roundtrip-smoke"),
+        execution_spec_hash: blake3::hash(b"object-storage-roundtrip-smoke"),
         smid_git_sha: token.clone(),
     };
 
@@ -178,7 +178,14 @@ pub async fn run_smoke(
         binary_url: String::new(),
         started_put_url: String::new(),
         model_key: String::new(),
+        model_url: String::new(),
         runtime_policy_key: String::new(),
+        runtime_policy_url: String::new(),
+        onstart_log_put_url: String::new(),
+        serve_log_put_url: String::new(),
+        benchmark_put_url: String::new(),
+        ok_put_url: String::new(),
+        fail_put_url: String::new(),
         ok_key: format!("_smoke/orch-{token}.OK"),
         fail_key: format!("_smoke/orch-{token}.FAIL"),
         instance_id: None,
@@ -190,8 +197,8 @@ pub async fn run_smoke(
 }
 
 fn smoke_onstart_script(
-    b2_key_id: &str,
-    b2_application_key: &str,
+    storage_access_key: &str,
+    storage_secret_key: &str,
     s3_endpoint: &str,
     s3_bucket: &str,
     s3_region: &str,
@@ -202,8 +209,8 @@ fn smoke_onstart_script(
 exec > >(tee -a /var/log/smid-smoke.log) 2>&1
 set -euo pipefail
 echo "[$(date -u +%FT%TZ)] smid orchestrate-smoke starting on $(hostname)"
-export AWS_ACCESS_KEY_ID="{b2_key_id}"
-export AWS_SECRET_ACCESS_KEY="{b2_application_key}"
+export AWS_ACCESS_KEY_ID="{storage_access_key}"
+export AWS_SECRET_ACCESS_KEY="{storage_secret_key}"
 export AWS_DEFAULT_REGION="{s3_region}"
 pip install --quiet --no-cache-dir awscli
 PAYLOAD=/tmp/smoke-payload.txt
@@ -220,7 +227,7 @@ echo "[$(date -u +%FT%TZ)] done"
 }
 
 /// JobRunner that reads the OK key from the `RunCoordinator` (which the
-/// provider populated during `provision`) and polls B2 for it.
+/// provider populated during `provision`) and polls object store for it.
 /// `progress.tick()` runs every iteration so the orchestrator keeps the
 /// heartbeat fresh and the idle watchdog satisfied.
 ///
@@ -233,7 +240,7 @@ echo "[$(date -u +%FT%TZ)] done"
 /// hit the same failure mode: the H100 went "exited" mid-bench,
 /// the onstart never wrote `.OK`/`.FAIL`, and the runner polled
 /// for 65 min wasting budget on a dead host. The `provider` is
-/// `None` for the B2-only smoke path (no real instance to check).
+/// `None` for the object store-only smoke path (no real instance to check).
 ///
 /// `provider` is the concrete `VastAiProvider` (not the generic
 /// `smid_orchestrate::Provider` trait) because the `Provider` trait
@@ -284,7 +291,7 @@ impl JobRunner for OrchestrateRunner {
         let mut startup_seen = false;
         let started_key = format!("runs/{}/.STARTED", ctx.run_id);
         // Treat transient `head` errors as "marker not present yet". A
-        // B2-side `dispatch failure` (TLS handshake, DNS hiccup, server
+        // object store-side `dispatch failure` (TLS handshake, DNS hiccup, server
         // 5xx) killed two paid runs that the box itself would have
         // finished — the box was destroyed on the host's network noise.
         // Real "broken" states surface through either the FAIL marker
@@ -293,7 +300,7 @@ impl JobRunner for OrchestrateRunner {
             progress.tick();
             // Bail-early: if the vast.ai instance has been dead for
             // longer than `dead_host_grace`, no .OK / .FAIL is coming
-            // and every additional poll wastes a B2 round-trip +
+            // and every additional poll wastes a object store round-trip +
             // 5s of sleep budget.
             if let Some(dead_host) = &self.dead_host {
                 let is_dead = dead_host.is_dead(&instance.instance_id).await;
@@ -418,7 +425,7 @@ impl OrchestrateRunner {
         parse_benchmark_output(&bytes)
     }
 
-    /// Try to pull the FailureCapture index and onstart log from B2.
+    /// Try to pull the FailureCapture index and onstart log from object store.
     /// Returns a human-readable summary the orchestrator can include in
     /// `failure_reason`. Best-effort — partial captures are useful too.
     async fn collect_failure_summary(&self, ctx: &JobContext) -> String {
@@ -462,21 +469,40 @@ fn parse_benchmark_output(bytes: &[u8]) -> Result<RunOutput> {
         .find(|row| row.stack != "smid")
         .map(|row| row.mmlu_score)
         .unwrap_or(smid.mmlu_score);
+    let (gpu_util_p50, gpu_util_p99, hbm_util_p50, hbm_util_p99) =
+        if let Some(saturation) = smid.saturation.as_ref() {
+            anyhow::ensure!(
+                saturation.stack == smid.stack,
+                "Smid row contains saturation telemetry for {:?}",
+                saturation.stack
+            );
+            saturation
+                .validate(1, 0.0)
+                .context("validate Smid saturation telemetry")?;
+            (
+                saturation.gpu_busy_p50,
+                saturation.gpu_busy_p99,
+                saturation.memory_controller_active_p50,
+                saturation.memory_controller_active_p99,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
     Ok(RunOutput {
         throughput_tok_s: smid.throughput_tok_s,
         ttft_p50_ms: smid.ttft_p50_ms,
         mmlu: smid.mmlu_score,
         mmlu_drop_from_exact: (exact_mmlu - smid.mmlu_score).max(0.0),
         speedup_vs_baseline: smid.speedup_vs_baseline,
-        gpu_util_p50: 0.0,
-        gpu_util_p99: 0.0,
-        hbm_util_p50: 0.0,
-        hbm_util_p99: 0.0,
+        gpu_util_p50,
+        gpu_util_p99,
+        hbm_util_p50,
+        hbm_util_p99,
     })
 }
 
 /// Pure formatter for the failure summary. Takes the raw byte payloads
-/// fetched from B2 (or errors), produces the one-line summary that
+/// fetched from object store (or errors), produces the one-line summary that
 /// surfaces in `JobReport::failure_reason`. Separated from IO so it
 /// can be unit-tested without a real S3 client.
 fn format_failure_summary(
@@ -562,6 +588,47 @@ mod failure_summary_tests {
         assert_eq!(output.mmlu, 0.0);
         assert_eq!(output.mmlu_drop_from_exact, 100.0);
         assert_eq!(output.speedup_vs_baseline, 0.09);
+    }
+
+    #[test]
+    fn structured_l4_result_populates_measured_window_saturation() {
+        let json = br#"[
+          {
+            "stack": "vllm",
+            "ttft_p50_ms": 10.0,
+            "throughput_tok_s": 100.0,
+            "mmlu_score": 100.0,
+            "error_budget": 0.0,
+            "speedup_vs_baseline": 1.0
+          },
+          {
+            "stack": "smid",
+            "ttft_p50_ms": 20.0,
+            "throughput_tok_s": 50.0,
+            "mmlu_score": 100.0,
+            "error_budget": 0.0,
+            "speedup_vs_baseline": 0.5,
+            "saturation": {
+              "schema": "smid.gpu-saturation.v1",
+              "source": "nvidia-smi",
+              "stack": "smid",
+              "gpu_uuid": "GPU-test",
+              "measured_window_ms": 1200.0,
+              "sample_interval_ms": 100,
+              "sample_count": 12,
+              "failed_sample_count": 0,
+              "gpu_busy_p50": 0.78,
+              "gpu_busy_p99": 0.99,
+              "memory_controller_active_p50": 0.44,
+              "memory_controller_active_p99": 0.81
+            }
+          }
+        ]"#;
+        let output = parse_benchmark_output(json).unwrap();
+        assert_eq!(output.gpu_util_p50, 0.78);
+        assert_eq!(output.gpu_util_p99, 0.99);
+        assert_eq!(output.hbm_util_p50, 0.44);
+        assert_eq!(output.hbm_util_p99, 0.81);
     }
 
     #[test]
@@ -652,7 +719,7 @@ mod failure_summary_tests {
     #[tokio::test]
     async fn runner_bails_within_grace_window_when_dead_host_reports_dead() {
         // Regression guard for the failure mode behind L4 runs #16
-        // (ccc9dc0e) and #17 (1be54141): the orchestrator polled B2
+        // (ccc9dc0e) and #17 (1be54141): the orchestrator polled object store
         // for the full 65-min `max_wait` after the H100 went
         // `exited` mid-bench. With a dead-host checker reporting
         // `true` for the instance, the runner must bail within
@@ -666,11 +733,11 @@ mod failure_summary_tests {
 
         // Construct a real S3ObjectStore. It won't be hit on a
         // healthy test path (the dead_host checker bails before
-        // any storage calls go to B2), but the runner still
+        // any storage calls go to object store), but the runner still
         // needs the field populated. If env vars are unset, skip
         // rather than fail — the test is about the bail-early
         // logic, not storage plumbing.
-        let storage = match S3ObjectStore::from_s3_env().await {
+        let storage = match S3ObjectStore::from_smid_env().await {
             Ok(s) => s,
             Err(_) => {
                 eprintln!(
@@ -691,7 +758,14 @@ mod failure_summary_tests {
             binary_url: String::new(),
             started_put_url: String::new(),
             model_key: String::new(),
+            model_url: String::new(),
             runtime_policy_key: String::new(),
+            runtime_policy_url: String::new(),
+            onstart_log_put_url: String::new(),
+            serve_log_put_url: String::new(),
+            benchmark_put_url: String::new(),
+            ok_put_url: String::new(),
+            fail_put_url: String::new(),
             ok_key: "runs/r-bail-test/.OK".into(),
             fail_key: "runs/r-bail-test/.FAIL".into(),
             instance_id: Some(424242),

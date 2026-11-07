@@ -134,7 +134,7 @@ pub struct Campaign {
     pub region: String,
     /// Optional S3-compatible bucket for campaign inputs and outputs.
     ///
-    /// The live orchestrator selects this bucket instead of `S3_BUCKET` and
+    /// The live orchestrator selects this bucket instead of `SMID_STORAGE_BUCKET` and
     /// verifies the binary/model inputs exist before calling the provider.
     #[serde(default)]
     pub bucket: Option<String>,
@@ -157,7 +157,7 @@ pub struct Campaign {
     pub component_tags: Vec<String>,
     /// Object-store key for the smid binary the onstart should curl.
     /// Produced by `smid storage upload-binary`. `None` is allowed only
-    /// for the legacy B2-roundtrip onstart used during wire-up.
+    /// for the legacy object store-roundtrip onstart used during wire-up.
     #[serde(default)]
     pub smid_binary_key: Option<String>,
     /// Git commit that produced `smid_binary_key`.

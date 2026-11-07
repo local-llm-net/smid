@@ -1658,6 +1658,23 @@ impl Engine {
     /// Extracts the IR module and weight tensors, then compiles for CPU fallback
     /// execution. GPU compilation is attempted first but falls back gracefully.
     pub fn from_binary(binary: &smid_ir::binary::SmidBinaryArchive) -> Result<Self> {
+        // Capability fail-closed is the dual-adapter boundary (ADR 0014).
+        {
+            use smid_ir::binary::{
+                CapabilityManifest, ADAPTER_NATIVE_OPENAI, BINARY_SCHEMA_VERSION,
+            };
+            let meta = binary.metadata();
+            anyhow::ensure!(
+                meta.schema_version.to_native() == BINARY_SCHEMA_VERSION,
+                "unsupported .smid binary schema {}; expected {BINARY_SCHEMA_VERSION} (rebuild)",
+                meta.schema_version.to_native()
+            );
+            let manifest = CapabilityManifest::parse(meta.capabilities_json.as_ref())
+                .context("validate .smid capability manifest")?;
+            manifest
+                .require_adapter(ADAPTER_NATIVE_OPENAI)
+                .context("validate .smid native adapter capability")?;
+        }
         let module = binary.ir_module()?;
         let raw_weights = binary
             .weight_slices_with_dtype()

@@ -3,15 +3,12 @@
 # Cross-compile the smid Linux binary for vast.ai boxes.
 #
 # Output is a single ELF x86_64-linux-gnu binary at `/smid` in the
-# `export` stage. Use with `scripts/build-linux-docker.sh` which runs
-# `docker buildx build --target export --output type=local,dest=./dist`
-# to extract the binary into `./dist/smid`.
+# `export` stage. `cargo xtask dev portable` extracts it to `./dist/smid`.
 #
 # Why this exists: smid-cli depends on the full runtime/codegen graph
 # (aws-lc-sys, ring, tokenizers, etc.). Building inside a Linux image
 # with apt-installed system deps is the most reliable cross-compile
-# path from a macOS dev box. See docs/development/cross-compilation.md
-# for the wider design.
+# path from a non-Linux or newer-glibc development box.
 
 # bullseye (Debian 11, glibc 2.31) — NOT bookworm (Debian 12, 2.36).
 # The L1 instance image is `nvidia/cuda:…-ubuntu22.04` (glibc 2.35)
@@ -45,12 +42,12 @@ COPY . .
 # dependencies remain cached and release builds stay incremental.
 RUN --mount=type=cache,id=smid-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=smid-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=smid-release-target,target=/work/target,sharing=locked \
+    --mount=type=cache,id=smid-release-target,target=/work/.cache/smid/cargo/target,sharing=locked \
     find crates -type f -exec touch {} + \
     && touch Cargo.toml Cargo.lock \
     && cargo build --release --locked -p smid-cli \
-    && strip target/release/smid \
-    && cp target/release/smid /tmp/smid
+    && strip .cache/smid/cargo/target/release/smid \
+    && cp .cache/smid/cargo/target/release/smid /tmp/smid
 
 # Final stage: just the binary, exportable via `--output type=local`.
 FROM scratch AS export

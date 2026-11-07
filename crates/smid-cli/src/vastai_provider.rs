@@ -1,7 +1,7 @@
 //! `smid_orchestrate::Provider` implementation backed by `vastai-client`,
 //! generic over the onstart-script factory the caller provides.
 //!
-//! Used by both `smid smoke` (with a B2 round-trip onstart) and
+//! Used by both `smid smoke` (with a object store round-trip onstart) and
 //! `smid orchestrate` (with a campaign-driven onstart). The provider
 //! itself is workload-agnostic; the factory closure shapes the
 //! per-job script.
@@ -65,7 +65,7 @@ pub(crate) fn compact_onstart_script(
 /// caller (cmd_orchestrate / smoke driver) populates a `JobContext`
 /// *before* invoking `orchestrator.run_job(...)`. The provider's
 /// `provision` reads it to build the onstart; the runner's `run`
-/// reads it to know which B2 key to poll and which logs to pull on
+/// reads it to know which object store key to poll and which logs to pull on
 /// failure.
 #[derive(Debug, Default)]
 pub struct RunCoordinator {
@@ -98,28 +98,36 @@ pub struct JobContext {
     /// before any L4 baseline process is launched.
     pub min_smid_mmlu: Option<f64>,
     /// Presigned GET URL for the smid binary artifact. Empty for the
-    /// pure-B2 smoke (which doesn't curl any binary).
+    /// pure-object store smoke (which doesn't curl any binary).
     pub binary_url: String,
     /// Presigned PUT URL for the `runs/<run_id>/.STARTED` beacon. The
     /// onstart writes it via raw `curl -X PUT` BEFORE installing awscli,
-    /// so a box that hangs in the apt prelude still leaves a B2 trace
+    /// so a box that hangs in the apt prelude still leaves a object store trace
     /// (otherwise a dead apt mirror yields a 3600s zero-capture hang —
     /// run bcb3c84a, $2.42). Empty for the smoke (which has no prelude).
     pub started_put_url: String,
-    /// Raw object-store key for an optional .smid model artifact. Empty
-    /// when the layer doesn't need a compiled model (L0/L1/L2 just run
-    /// component-tests synthesised in-binary). L3/L4 fetch the model via
-    /// `aws s3 cp s3://{bucket}/{model_key}` — the multipart/resumable
-    /// path. The previous presigned-URL `curl` stalled at 0 bytes on a
-    /// 15 GB transfer (single TCP connection, no range/retry); `aws s3
-    /// cp` uses the AWS creds already exported in the onstart prelude.
+    /// Content-addressed object-store key for an optional `.smid` model.
+    /// Used for persistent cache naming; fetch uses [`Self::model_url`].
     pub model_key: String,
-    /// Raw object-store key for the optional per-SKU runtime policy. Empty
-    /// keeps all evidence-gated candidates on their built-in baselines.
+    /// Presigned GET URL for the model artifact. Empty when unused.
+    pub model_url: String,
+    /// Raw object-store key for the optional per-SKU runtime policy.
     pub runtime_policy_key: String,
-    /// B2 key the onstart writes when the run succeeds.
+    /// Presigned GET URL for the runtime policy. Empty when unused.
+    pub runtime_policy_url: String,
+    /// Presigned PUT for `runs/<run_id>/logs/onstart.log`.
+    pub onstart_log_put_url: String,
+    /// Presigned PUT for `runs/<run_id>/logs/serve.log`.
+    pub serve_log_put_url: String,
+    /// Presigned PUT for `runs/<run_id>/benchmark.json`.
+    pub benchmark_put_url: String,
+    /// Presigned PUT for the success marker.
+    pub ok_put_url: String,
+    /// Presigned PUT for the failure marker.
+    pub fail_put_url: String,
+    /// object store key the onstart writes when the run succeeds.
     pub ok_key: String,
-    /// B2 key the onstart writes when the run fails (after fail_capture
+    /// object store key the onstart writes when the run fails (after fail_capture
     /// uploads logs to `runs/<run_id>/logs/...`).
     pub fail_key: String,
     /// vast.ai instance id (set by the provider after create_instance).

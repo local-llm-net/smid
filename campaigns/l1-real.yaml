@@ -3,7 +3,7 @@ name: l1-real
 # `smid component-tests kernels --upload-on-failure`. The verifier
 # compares engine output against the pure-Rust reference for a fixed
 # (MatMul, shape, dtype) suite. On a real GPU box, a divergence
-# uploads FailureCapture + KernelDiffReport + Reproducer to B2 under
+# uploads FailureCapture + KernelDiffReport + Reproducer to object storage under
 # `runs/<run_id>/`.
 #
 # Confidence batch: run the same immutable binary and complete matrix on
@@ -33,8 +33,7 @@ max_cost_per_session_usd: 1.50
 idle_timeout_s: 600
 max_wall_s:     1500
 allow_on_demand: false
-region:          us-west-000
-bucket:          smid-test
+region: eu
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 smid_binary_key: "artifacts/smid-binary/a8/a8c1680b119c0dd1380c90a8772e4eaad8b677c0204af60ab4a9c55d2403fa45"
 smid_git_sha: "77b8077dffa5fbf4bd2ca81b4327f2bcfbaf6c33"

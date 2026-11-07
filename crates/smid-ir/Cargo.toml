@@ -13,6 +13,8 @@ description = "Smid intermediate representation: typed SSA dataflow graph"
 rkyv = { workspace = true }
 thiserror = { workspace = true }
 memmap2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

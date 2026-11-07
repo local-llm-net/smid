@@ -3,6 +3,10 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::saturation::GpuSaturation;
+
+const NORTH_STAR_SPEEDUP: f64 = 1.7;
+
 /// A single row in the report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Row {
@@ -16,8 +20,11 @@ pub struct Row {
     pub mmlu_score: f64,
     /// Error budget used for this run (0.0 = exact).
     pub error_budget: f64,
-    /// Speedup vs the first baseline (1.0 = same, 3.0 = 3x).
+    /// Speedup vs the first baseline (1.0 = same, 1.7 = current launch gate).
     pub speedup_vs_baseline: f64,
+    /// Coarse GPU-busy and memory-controller telemetry for measured passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<GpuSaturation>,
 }
 
 /// Benchmark report.
@@ -46,11 +53,18 @@ pub fn generate(rows: &[Row], workload_hash: &str) -> Result<Report> {
     md.push_str(
         "|-------|---------------|---------------------|------|--------------|---------|\n",
     );
+    let baseline_quality = rows.first().map(|row| row.mmlu_score);
     for row in rows {
-        let claim = if row.speedup_vs_baseline >= 3.0 && row.mmlu_score >= 68.0 {
-            "✅ **3× claim**"
-        } else if row.speedup_vs_baseline >= 3.0 {
-            "⚠️ fast but quality drop"
+        let quality_matched = baseline_quality
+            .map(|baseline| (baseline - row.mmlu_score).max(0.0) <= 0.1)
+            .unwrap_or(false);
+        let claim = if row.stack == "smid"
+            && row.speedup_vs_baseline >= NORTH_STAR_SPEEDUP
+            && quality_matched
+        {
+            "✅ **launch gate met**"
+        } else if row.stack == "smid" && row.speedup_vs_baseline >= NORTH_STAR_SPEEDUP {
+            "⚠️ speed met; quality unmatched"
         } else {
             ""
         };
@@ -66,6 +80,35 @@ pub fn generate(rows: &[Row], workload_hash: &str) -> Result<Report> {
         ));
     }
     md.push('\n');
+
+    if rows.iter().any(|row| row.saturation.is_some()) {
+        md.push_str("## Measured-Window GPU Saturation\n\n");
+        md.push_str("`GPU busy` is kernel-active time from `nvidia-smi`; it is not achieved SM occupancy. `Memory active` is memory-controller activity, not achieved HBM bandwidth.\n\n");
+        md.push_str(
+            "| Stack | Samples | GPU busy p50/p99 | Memory active p50/p99 | Power p50/p99 (W) |\n",
+        );
+        md.push_str("|-------|---------|------------------|-----------------------|---------------------|\n");
+        for row in rows {
+            let Some(saturation) = row.saturation.as_ref() else {
+                continue;
+            };
+            let power = match (saturation.power_draw_w_p50, saturation.power_draw_w_p99) {
+                (Some(p50), Some(p99)) => format!("{p50:.1}/{p99:.1}"),
+                _ => "n/a".into(),
+            };
+            md.push_str(&format!(
+                "| {} | {} | {:.0}%/{:.0}% | {:.0}%/{:.0}% | {} |\n",
+                row.stack,
+                saturation.sample_count,
+                saturation.gpu_busy_p50 * 100.0,
+                saturation.gpu_busy_p99 * 100.0,
+                saturation.memory_controller_active_p50 * 100.0,
+                saturation.memory_controller_active_p99 * 100.0,
+                power,
+            ));
+        }
+        md.push('\n');
+    }
 
     // Dose–response curve section.
     md.push_str("## Dose–Response Curve\n\n");
@@ -85,12 +128,16 @@ pub fn generate(rows: &[Row], workload_hash: &str) -> Result<Report> {
     }
     md.push('\n');
 
-    // Claim summary. Only fires for a real measured smid row.
+    // Claim summary. Only fires for a real measured Smid row with matched
+    // quality against the first baseline.
     if let Some(smid) = rows.iter().find(|r| r.stack == "smid") {
-        if smid.speedup_vs_baseline >= 3.0 && smid.mmlu_score >= 68.0 {
+        let quality_matched = baseline_quality
+            .map(|baseline| (baseline - smid.mmlu_score).max(0.0) <= 0.1)
+            .unwrap_or(false);
+        if smid.speedup_vs_baseline >= NORTH_STAR_SPEEDUP && quality_matched {
             md.push_str(&format!(
-                "**Claim:** Smid achieves **{:.1}× speedup** over baseline at **{:.2} MMLU** \
-                 (<1% drop from exact).\n",
+                "**Gate result:** Smid reaches **{:.2}×** the primary baseline at matched \
+                 benchmark-sentinel quality (**{:.2} MMLU**).\n",
                 smid.speedup_vs_baseline, smid.mmlu_score
             ));
         }

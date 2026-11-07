@@ -82,8 +82,14 @@ impl Algorithm for ApproxPqMatmul {
     fn name(&self) -> &str {
         "approx-pq-matmul"
     }
-    fn applicability(&self, op: &Op, _ctx: &Context) -> Applicability {
+    fn applicability(&self, op: &Op, ctx: &Context) -> Applicability {
         use smid_ir::ops::Op;
+        if !ctx.allow_unvalidated_approx {
+            return Applicability {
+                can_apply: false,
+                reason: Some("approx-pq-matmul requires --experimental-approx".into()),
+            };
+        }
         if let Op::MatMul(m) = op {
             // PQ is best for small M (decode, batch=1).
             if m.m <= 4 {
@@ -232,10 +238,17 @@ impl Algorithm for ApproxTopkMisraGries {
     fn name(&self) -> &str {
         "approx-topk-misra-gries"
     }
-    fn applicability(&self, _op: &Op, _ctx: &Context) -> Applicability {
-        Applicability {
-            can_apply: true,
-            reason: None,
+    fn applicability(&self, _op: &Op, ctx: &Context) -> Applicability {
+        if ctx.allow_unvalidated_approx {
+            Applicability {
+                can_apply: true,
+                reason: None,
+            }
+        } else {
+            Applicability {
+                can_apply: false,
+                reason: Some("approx-topk-misra-gries requires --experimental-approx".into()),
+            }
         }
     }
     fn cost_model(&self, _op: &Op, _target: &Target) -> CostEstimate {
@@ -270,8 +283,14 @@ impl Algorithm for ApproxInverseSqrt {
     fn name(&self) -> &str {
         "approx-inverse-sqrt"
     }
-    fn applicability(&self, op: &Op, _ctx: &Context) -> Applicability {
+    fn applicability(&self, op: &Op, ctx: &Context) -> Applicability {
         use smid_ir::ops::Op;
+        if !ctx.allow_unvalidated_approx {
+            return Applicability {
+                can_apply: false,
+                reason: Some("approx-inverse-sqrt requires --experimental-approx".into()),
+            };
+        }
         if let Op::Elementwise(e) = op {
             if matches!(e.expr, smid_ir::ops::ElementwiseExpr::Rsqrt) {
                 return Applicability {
@@ -363,7 +382,9 @@ mod tests {
             b_is_weight: true,
             weight_name: None,
         });
-        let ctx = Context::default();
+        let mut ctx = Context::default();
+        assert!(!algo.applicability(&op, &ctx).can_apply);
+        ctx.allow_unvalidated_approx = true;
         assert!(algo.applicability(&op, &ctx).can_apply);
 
         let op_large = smid_ir::ops::Op::MatMul(smid_ir::ops::MatMul {

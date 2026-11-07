@@ -63,7 +63,7 @@ pub fn run_report_key(run_id: &str) -> String {
 /// (`/var/log/smid-onstart.log` → `runs/{run_id}/logs/onstart.log`) and
 /// mirrored into `report.md` by [`mirror_report`] so the per-case
 /// `engine target=Cuda kernels_loaded=1` dispatch evidence survives the
-/// B2-side cleanup that removes the standalone marker/log keys.
+/// object store-side cleanup that removes the standalone marker/log keys.
 pub fn onstart_log_key(run_id: &str) -> String {
     format!("runs/{run_id}/logs/onstart.log")
 }

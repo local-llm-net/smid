@@ -14,7 +14,7 @@ name: l4-bench
 #
 # Purpose: smid vs vLLM on an H100 SXM 80GB, on the `chat-mixed` and
 # `long-context-decode` workloads. This measures the vLLM portion of the Phase-1
-# exit bar (see docs/roadmap/phase-1-exact-spec.md): throughput >= 1.7x vLLM on
+# exit bar (see docs/EVALUATION.md): throughput >= 1.7x vLLM on
 # `chat-mixed` and >= 2x on `long-context-decode`, at exact quality
 # (MMLU drop < 0.1%). It does not establish SGLang or TensorRT-LLM ratios.
 #
@@ -97,8 +97,7 @@ max_cost_per_session_usd: 20.00
 idle_timeout_s: 600
 max_wall_s:     3600
 allow_on_demand: true
-region:          us-west-000
-bucket:          smid-test
+region: eu
 # Optional existing Vast.ai volume id. When set, the orchestrator first
 # resolves the volume's physical machine, restricts offer search to that
 # machine, and links (never creates or deletes) the volume at /workspace.

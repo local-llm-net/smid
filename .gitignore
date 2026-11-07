@@ -1,5 +1,6 @@
 # Rust
 target/
+.cache/smid/
 Cargo.lock.bak
 **/*.rs.bk
 *.pdb
@@ -51,10 +52,9 @@ secrets/
 *.pem
 *.key
 
-# vast.ai / R2 / AWS scratch
+# Provider scratch
 .vastai/
 .aws-credentials.local
-.r2-credentials.local
 
 # Profiling artifacts
 *.svg
@@ -78,9 +78,6 @@ dist/
 *.bak
 .scratch/
 
-# Local model compile outputs (scripts/compile-model-docker.sh):
-# downloaded HF checkpoint cache + the built model.smid (content-addressed
-# in B2 via upload-binary, like dist/). Never commit — up to ~15 GB for a
-# 7B model. Covers build/ and per-model dirs like build-qwen/, build-llama/.
-.hf-cache/
+# Legacy local build directories remain ignored while active tooling uses
+# `.cache/smid/` exclusively.
 build*/

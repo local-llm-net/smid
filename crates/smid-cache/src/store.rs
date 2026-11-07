@@ -28,7 +28,7 @@ pub enum BlobRef {
         /// Last modification time.
         mtime: SystemTime,
     },
-    /// Cold tier: R2 (or other object store).
+    /// Cold tier: object storage (or other object store).
     Remote {
         /// Presigned URL or s3-style path.
         url: String,

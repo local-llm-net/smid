@@ -233,8 +233,7 @@ enum Commands {
         #[arg(long = "exclude-offer-id")]
         excluded_offer_ids: Vec<i64>,
     },
-    /// S3-compatible object-storage operations (Backblaze B2 by default;
-    /// Hetzner also supported via `from_hetzner_env`).
+    /// Hetzner Object Storage operations through `SMID_STORAGE_*`.
     Storage {
         #[command(subcommand)]
         cmd: StorageCmd,
@@ -244,9 +243,9 @@ enum Commands {
         #[command(subcommand)]
         cmd: TelemetryCmd,
     },
-    /// One-shot vast.ai + B2 smoke run through the orchestrator. Spins
+    /// One-shot Vast + Hetzner storage smoke run through the orchestrator. Spins
     /// up the cheapest spot box, the container round-trips a single
-    /// object against B2, the orchestrator enforces the cost ceiling
+    /// object against the configured bucket, the orchestrator enforces the cost ceiling
     /// and heartbeat, then destroys the instance. Not a campaign run.
     Smoke {
         /// Per-job spend ceiling in USD. Defaults to $0.50.
@@ -312,6 +311,19 @@ enum StorageCmd {
         #[arg(long, default_value = "")]
         prefix: String,
     },
+    /// Download one exact object key to a local file. Existing files are
+    /// preserved unless `--overwrite` is explicit.
+    Get {
+        /// Exact object key, for example `runs/<run-id>/benchmark.json`.
+        #[arg(long)]
+        key: String,
+        /// Local destination path.
+        #[arg(long)]
+        output: PathBuf,
+        /// Replace an existing destination file.
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
     /// List instance heartbeats, optionally only stale ones
     Heartbeats {
         /// Treat heartbeats older than this many seconds as orphans
@@ -356,13 +368,16 @@ enum StorageCmd {
         json: bool,
     },
     /// List smid-labelled vast.ai instances in any non-destroyed state
-    /// (running, loading, stopped). With `--destroy`, issue DELETE on
-    /// each (only labels starting with `smid-` are eligible — your
-    /// other tenants are never touched).
+    /// (running, loading, stopped). With `--destroy --confirm-destroy`,
+    /// issue DELETE on each (only labels starting with `smid-` are
+    /// eligible — your other tenants are never touched).
     VastaiOrphans {
         /// Destroy the listed instances after printing them.
         #[arg(long, default_value_t = false)]
         destroy: bool,
+        /// Second guard required with `--destroy`.
+        #[arg(long, default_value_t = false, requires = "destroy")]
+        confirm_destroy: bool,
     },
     /// Walk /persistent, write an inventory record, upload to Hetzner.
     /// Run on the vast.ai instance after attach + after teardown.
@@ -783,6 +798,11 @@ async fn main() -> Result<()> {
                 cmd_storage_presign(key, ttl_s, fetch).await
             }
             StorageCmd::List { prefix } => cmd_storage_list(prefix).await,
+            StorageCmd::Get {
+                key,
+                output,
+                overwrite,
+            } => cmd_storage_get(key, output, overwrite).await,
             StorageCmd::Heartbeats {
                 orphan_after_s,
                 orphans_only,
@@ -798,7 +818,10 @@ async fn main() -> Result<()> {
                 verify_remote,
                 json,
             } => cmd_storage_model_manifest(models, verify_remote, json).await,
-            StorageCmd::VastaiOrphans { destroy } => cmd_storage_vastai_orphans(destroy).await,
+            StorageCmd::VastaiOrphans {
+                destroy,
+                confirm_destroy,
+            } => cmd_storage_vastai_orphans(destroy, confirm_destroy).await,
             StorageCmd::VolumeInventory {
                 root,
                 volume_id,
@@ -891,15 +914,14 @@ async fn cmd_smoke(
     let storage = open_storage().await?;
     let inputs = orchestrate_smoke::SmokeInputs {
         vastai_api_key: std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?,
-        b2_key_id: std::env::var("B2_KEY_ID")
-            .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
-            .context("B2_KEY_ID (or AWS_ACCESS_KEY_ID) not set")?,
-        b2_application_key: std::env::var("B2_APPLICATION_KEY")
-            .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
-            .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?,
-        s3_endpoint: std::env::var("S3_ENDPOINT").context("S3_ENDPOINT not set")?,
-        s3_bucket: std::env::var("S3_BUCKET").context("S3_BUCKET not set")?,
-        s3_region: std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
+        storage_access_key: std::env::var("SMID_STORAGE_ACCESS_KEY")
+            .context("SMID_STORAGE_ACCESS_KEY not set")?,
+        storage_secret_key: std::env::var("SMID_STORAGE_SECRET_KEY")
+            .context("SMID_STORAGE_SECRET_KEY not set")?,
+        s3_endpoint: std::env::var("SMID_STORAGE_ENDPOINT")
+            .context("SMID_STORAGE_ENDPOINT not set")?,
+        s3_bucket: std::env::var("SMID_STORAGE_BUCKET").context("SMID_STORAGE_BUCKET not set")?,
+        s3_region: std::env::var("SMID_STORAGE_REGION").context("SMID_STORAGE_REGION not set")?,
         image,
         max_dollars_per_hour,
         max_wait_s,
@@ -2899,17 +2921,20 @@ async fn cmd_orchestrate(
     // --- live provisioning path -------------------------------------
     use vastai_client::VastAiClient;
     let vastai_key = std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?;
-    let s3_endpoint = std::env::var("S3_ENDPOINT").context("S3_ENDPOINT not set")?;
-    let env_s3_bucket = std::env::var("S3_BUCKET").context("S3_BUCKET not set")?;
+    // Endpoint/region are consumed by `S3ObjectStore::from_smid_env_with_bucket`
+    // via process env; fail fast here so missing vars never reach provision.
+    let _s3_endpoint =
+        std::env::var("SMID_STORAGE_ENDPOINT").context("SMID_STORAGE_ENDPOINT not set")?;
+    let env_s3_bucket =
+        std::env::var("SMID_STORAGE_BUCKET").context("SMID_STORAGE_BUCKET not set")?;
     let s3_bucket = campaign.bucket.clone().unwrap_or(env_s3_bucket);
-    let s3_region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let _s3_region = std::env::var("SMID_STORAGE_REGION").context("SMID_STORAGE_REGION not set")?;
 
     // `campaign.bucket` is an actual storage selector, not a telemetry-only
     // label. Construct the client against that bucket so a credential copied
     // from another project cannot silently send run markers to the wrong
     // namespace.
-    let storage =
-        smid_storage::S3ObjectStore::from_env(&s3_endpoint, &s3_bucket, &s3_region).await?;
+    let storage = smid_storage::S3ObjectStore::from_smid_env_with_bucket(Some(&s3_bucket)).await?;
     let coordinator = vastai_provider::RunCoordinator::new();
 
     let smid_binary_key = binary_key_override
@@ -2987,12 +3012,6 @@ async fn cmd_orchestrate(
         return Ok(());
     }
 
-    let b2_key_id = std::env::var("B2_KEY_ID")
-        .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
-        .context("B2_KEY_ID (or AWS_ACCESS_KEY_ID) not set")?;
-    let b2_application_key = std::env::var("B2_APPLICATION_KEY")
-        .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
-        .context("B2_APPLICATION_KEY (or AWS_SECRET_ACCESS_KEY) not set")?;
     let smid_git_sha = campaign
         .smid_git_sha
         .clone()
@@ -3003,25 +3022,13 @@ async fn cmd_orchestrate(
         execution_runtime_env.push(format!("SMID_ONLY_TAGS={}", requested_tags.join(",")));
     }
     let factory = {
-        let b2_key_id = b2_key_id.clone();
-        let b2_application_key = b2_application_key.clone();
-        let s3_endpoint = s3_endpoint.clone();
-        let s3_bucket = s3_bucket.clone();
-        let s3_region = s3_region.clone();
         let campaign_name = campaign.name.clone();
         let runtime_env = runtime_env_with_git_sha(&execution_runtime_env, &smid_git_sha);
         let requested_tags = requested_tags.clone();
         let persistent = campaign.volume_id.is_some();
         std::sync::Arc::new(move |ctx: &vastai_provider::JobContext| -> Result<String> {
             let raw = orchestrate_onstart_script(
-                OnstartStorage {
-                    b2_key_id: &b2_key_id,
-                    b2_application_key: &b2_application_key,
-                    s3_endpoint: &s3_endpoint,
-                    s3_bucket: &s3_bucket,
-                    s3_region: &s3_region,
-                    persistent,
-                },
+                OnstartStorage { persistent },
                 &campaign_name,
                 &runtime_env,
                 &requested_tags,
@@ -3068,10 +3075,6 @@ async fn cmd_orchestrate(
             .presigned_url(&smid_binary_key, std::time::Duration::from_secs(1800))
             .await
             .with_context(|| format!("presign {smid_binary_key}"))?;
-        // The model is fetched on the box via `aws s3 cp` (multipart,
-        // resumable) — not a presigned URL — because the curl path stalled
-        // at 0 bytes on a 15 GB transfer (2026-06-25 L4 runs). The onstart
-        // prelude already exports the AWS creds, so the raw key is enough.
         let model_key = campaign
             .model_key_for(&job.model)
             .unwrap_or_default()
@@ -3080,14 +3083,24 @@ async fn cmd_orchestrate(
             .runtime_policy_key_for(&job.gpu_sku)
             .unwrap_or_default()
             .to_owned();
+        // Large model GETs need a long TTL; resume retries may span the warm-up.
+        let model_url = if model_key.is_empty() {
+            String::new()
+        } else {
+            storage
+                .presigned_url(&model_key, std::time::Duration::from_secs(7200))
+                .await
+                .with_context(|| format!("presign model {model_key}"))?
+        };
+        let runtime_policy_url = if runtime_policy_key.is_empty() {
+            String::new()
+        } else {
+            storage
+                .presigned_url(&runtime_policy_key, std::time::Duration::from_secs(1800))
+                .await
+                .with_context(|| format!("presign policy {runtime_policy_key}"))?
+        };
 
-        // Presigned PUT URL for the `.STARTED` beacon, written by raw `curl
-        // -X PUT` BEFORE `apt-get`/`pip install awscli` run — so a box that
-        // hangs in the apt prelude (a dead mirror) is provably distinct from
-        // one that never booted. Run bcb3c84a (2026-06-26, $2.42) hung the
-        // full 3600s with ZERO B2 capture (no .STARTED, no onstart.log)
-        // because every upload path depended on awscli, which the hung apt
-        // step never installed. 30-min TTL matches binary_url.
         let started_put_url = storage
             .presigned_put_url(
                 &format!("runs/{run_id}/.STARTED"),
@@ -3095,6 +3108,37 @@ async fn cmd_orchestrate(
             )
             .await
             .with_context(|| format!("presign-put .STARTED for {run_id}"))?;
+        let onstart_log_put_url = storage
+            .presigned_put_url(
+                &format!("runs/{run_id}/logs/onstart.log"),
+                std::time::Duration::from_secs(7200),
+            )
+            .await
+            .with_context(|| format!("presign-put onstart.log for {run_id}"))?;
+        let serve_log_put_url = storage
+            .presigned_put_url(
+                &format!("runs/{run_id}/logs/serve.log"),
+                std::time::Duration::from_secs(7200),
+            )
+            .await
+            .with_context(|| format!("presign-put serve.log for {run_id}"))?;
+        let benchmark_put_url = storage
+            .presigned_put_url(
+                &format!("runs/{run_id}/benchmark.json"),
+                std::time::Duration::from_secs(7200),
+            )
+            .await
+            .with_context(|| format!("presign-put benchmark.json for {run_id}"))?;
+        let ok_key = format!("runs/{run_id}/.OK");
+        let fail_key = format!("runs/{run_id}/.FAIL");
+        let ok_put_url = storage
+            .presigned_put_url(&ok_key, std::time::Duration::from_secs(7200))
+            .await
+            .with_context(|| format!("presign-put .OK for {run_id}"))?;
+        let fail_put_url = storage
+            .presigned_put_url(&fail_key, std::time::Duration::from_secs(7200))
+            .await
+            .with_context(|| format!("presign-put .FAIL for {run_id}"))?;
 
         coordinator.begin(vastai_provider::JobContext {
             run_id: run_id.clone(),
@@ -3109,9 +3153,16 @@ async fn cmd_orchestrate(
             binary_url,
             started_put_url,
             model_key: model_key.clone(),
+            model_url,
             runtime_policy_key: runtime_policy_key.clone(),
-            ok_key: format!("runs/{run_id}/.OK"),
-            fail_key: format!("runs/{run_id}/.FAIL"),
+            runtime_policy_url,
+            onstart_log_put_url,
+            serve_log_put_url,
+            benchmark_put_url,
+            ok_put_url,
+            fail_put_url,
+            ok_key,
+            fail_key,
             instance_id: None,
         });
 
@@ -3151,7 +3202,7 @@ async fn cmd_orchestrate(
             // `cur_state` and bail early if vast.ai reports the host
             // as `offline`/`exited`/`stopped` for >30s. Without this,
             // a dead host wastes the full `max_wait` (65 min for L4)
-            // on B2 polls for .OK/.FAIL that will never come — the
+            // on object store polls for .OK/.FAIL that will never come — the
             // failure mode behind L4 runs #16 (ccc9dc0e) and #17
             // (1be54141) on 2026-06-29.
             dead_host: Some(provider.clone()),
@@ -3216,31 +3267,19 @@ async fn cmd_orchestrate(
 /// per-layer test command, write `runs/<run_id>/.OK` on success or
 /// `runs/<run_id>/.FAIL` (with `runs/<run_id>/logs/onstart.log`) on
 /// failure. The host-side `OrchestrateRunner` polls both keys.
-struct OnstartStorage<'a> {
-    b2_key_id: &'a str,
-    b2_application_key: &'a str,
-    s3_endpoint: &'a str,
-    s3_bucket: &'a str,
-    s3_region: &'a str,
+struct OnstartStorage {
     persistent: bool,
 }
 
 fn orchestrate_onstart_script(
-    storage: OnstartStorage<'_>,
+    storage: OnstartStorage,
     campaign: &str,
     runtime_env: &[String],
     only_tags: &[String],
     ctx: &vastai_provider::JobContext,
 ) -> String {
     use smid_orchestrate::TestLayer;
-    let OnstartStorage {
-        b2_key_id,
-        b2_application_key,
-        s3_endpoint,
-        s3_bucket,
-        s3_region,
-        persistent,
-    } = storage;
+    let OnstartStorage { persistent } = storage;
     let cache_key = blake3::hash(ctx.model_key.as_bytes()).to_hex();
     let model_path = if persistent {
         format!("/workspace/persistent/smid_cache/models/{cache_key}.smid")
@@ -3253,13 +3292,14 @@ fn orchestrate_onstart_script(
         "/opt/vllm-venv"
     };
     let runtime_policy_path = "/tmp/smid-runtime-policy.json";
-    let runtime_policy_fetch = if ctx.runtime_policy_key.is_empty() {
+    let runtime_policy_fetch = if ctx.runtime_policy_url.is_empty() {
         String::new()
     } else {
         format!(
             "echo \"[$(date -u +%FT%TZ)] fetching runtime policy for {}\"\n\
              rm -f {runtime_policy_path}.partial\n\
-             if ! timeout --signal=KILL 120 aws --endpoint-url \"{s3_endpoint}\" s3 cp \\\n               \"s3://{s3_bucket}/{}\" {runtime_policy_path}.partial; then\n\
+             if ! curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 --max-time 120 \
+               -o {runtime_policy_path}.partial \"{}\"; then\n\
                echo \"[FATAL] runtime policy fetch failed for {}\" >&2\n\
                exit 73\n\
              fi\n\
@@ -3268,10 +3308,10 @@ fn orchestrate_onstart_script(
                exit 74\n\
              fi\n\
              mv {runtime_policy_path}.partial {runtime_policy_path}\n",
-            ctx.gpu_sku, ctx.runtime_policy_key, ctx.runtime_policy_key,
+            ctx.gpu_sku, ctx.runtime_policy_url, ctx.runtime_policy_key,
         )
     };
-    let runtime_policy_exports = if ctx.runtime_policy_key.is_empty() {
+    let runtime_policy_exports = if ctx.runtime_policy_url.is_empty() {
         String::new()
     } else {
         format!(
@@ -3531,13 +3571,8 @@ mkdir -p /var/log
 exec > >(tee -a /var/log/smid-onstart.log) 2>&1
 set -uo pipefail
 
-# Env the smid binary uses for its --upload-on-failure path.
-export AWS_ACCESS_KEY_ID="{b2_key_id}"
-export AWS_SECRET_ACCESS_KEY="{b2_application_key}"
-export AWS_DEFAULT_REGION="{s3_region}"
-export S3_ENDPOINT="{s3_endpoint}"
-export S3_BUCKET="{s3_bucket}"
-export S3_REGION="{s3_region}"
+# Presigned fixed-object transfers only — no long-lived bucket credentials
+# are exported into the rented container (Wave C / NOW.md ops exit).
 export SMID_RUN_ID="{run_id}"
 export SMID_CAMPAIGN="{campaign}"
 export SMID_LAYER="{layer_label}"
@@ -3545,6 +3580,11 @@ export SMID_WORKLOAD="{workload}"
 export SMID_TARGET="{gpu_sku}"
 export SMID_MODEL_ID="{model_id}"
 export SMID_VLLM_VENV="{vllm_venv}"
+export SMID_ONSTART_LOG_PUT_URL="{onstart_log_put_url}"
+export SMID_SERVE_LOG_PUT_URL="{serve_log_put_url}"
+export SMID_BENCHMARK_PUT_URL="{benchmark_put_url}"
+export SMID_OK_PUT_URL="{ok_put_url}"
+export SMID_FAIL_PUT_URL="{fail_put_url}"
 {persistent_prelude}
 # Surface smid's tracing lines (engine target, kernel_count, L2 fp
 # stats) in the onstart log so post-run diagnostics don't require
@@ -3581,107 +3621,47 @@ fail_capture() {{
   # status, which is the real failing code when we `exit "$rc"`.
   local rc="${{1:-$?}}"
   echo "[$(date -u +%FT%TZ)] fail_capture rc=$rc ok_marker_already_written=${{_smid_uploaded_ok}}" >&2
-  # If we already wrote the OK marker, the operator is fine — we're
-  # in the post-success teardown. Just upload the log and exit.
-  if ! command -v aws >/dev/null 2>&1; then
-    pip install --quiet --no-cache-dir awscli || true
-  fi
-  if command -v aws >/dev/null 2>&1; then
-    aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
-      "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
-    # L3 starts `smid serve` with its stdout/stderr redirected away from the
-    # onstart log. Preserve that log on every exit so cold-JIT timeouts and
-    # early server crashes remain diagnosable instead of surfacing only rc=2.
-    if [ -s /var/log/smid-serve.log ]; then
-      aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-serve.log \
-        "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/serve.log" || true
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 60 -X PUT --upload-file /var/log/smid-onstart.log \
+      "$SMID_ONSTART_LOG_PUT_URL" >/dev/null 2>&1 || true
+    if [ -s /var/log/smid-serve.log ] && [ -n "$SMID_SERVE_LOG_PUT_URL" ]; then
+      curl -fsS --max-time 60 -X PUT --upload-file /var/log/smid-serve.log \
+        "$SMID_SERVE_LOG_PUT_URL" >/dev/null 2>&1 || true
     fi
-    # Gobble the per-baseline process logs (`smid bench` writes
-    # /tmp/smid-bench-<name>.log per baseline — vLLM/SGLang stdout/stderr).
-    # Without these a baseline health-timeout tells the operator NOTHING
-    # about why (slow HF download? CUDA OOM? wrong /health path? port
-    # conflict?) — only the runner's "timed out after Ns" line reaches B2.
-    # This closed the diagnosis gap for the 2026-06-25 L4 vLLM hang.
-    for _f in /tmp/smid-bench-*.log; do
-      [ -e "$_f" ] || continue
-      aws --endpoint-url "{s3_endpoint}" s3 cp "$_f" \
-        "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/baselines/$(basename "$_f")" || true
-    done
-    if [ "${{_smid_uploaded_ok}}" != "1" ] && [ "$rc" -ne 0 ]; then
-      echo "rc=$rc on $(hostname) at $(date -u +%FT%TZ)" | \
-        aws --endpoint-url "{s3_endpoint}" s3 cp - \
-        "s3://{s3_bucket}/{fail_key}" || true
+    if [ "${{_smid_uploaded_ok}}" != "1" ] && [ "$rc" -ne 0 ] && [ -n "$SMID_FAIL_PUT_URL" ]; then
+      printf 'rc=%s on %s at %s\n' "$rc" "$(hostname)" "$(date -u +%FT%TZ)" | \
+        curl -fsS --max-time 60 -X PUT --upload-file - "$SMID_FAIL_PUT_URL" >/dev/null 2>&1 || true
     fi
   fi
   if [ -n "${{SERVE_PID:-}}" ]; then
     kill -TERM "$SERVE_PID" 2>/dev/null || true
   fi
 }}
-# EXIT trap catches both errored exits (incl. explicit `exit N`) AND
-# normal returns. ERR alone misses explicit non-zero exits when
-# `set -e` is not in effect, which is how we leaked the previous
-# L3 hang into "no marker at all" land.
 trap fail_capture EXIT
 
-# Pre-apt beacon: write `.STARTED` via a raw `curl -X PUT` to a host-minted
-# presigned-PUT URL, BEFORE `apt-get`/`pip install awscli` run. This is the
-# ONLY trace that survives an apt-prelude hang: run bcb3c84a (2026-06-26,
-# $2.42) hung the full 3600s with ZERO B2 capture because every upload path
-# (the .STARTED beacon, onstart.log, fail_capture) depended on awscli, which
-# the hung `apt-get` never installed. Now "no .STARTED at all" provably means
-# "never reached the prelude / curl absent", and ".STARTED present but no
-# onstart.log" means "hung in apt/pip" — a real diagnosis instead of a blind
-# wall. `curl` ships in the nvidia/cuda devel images; `|| true` so a missing
-# curl doesn't abort the run (we just lose this one beacon).
+# Pre-apt beacon via host-minted presigned PUT (no credentials on box).
 if command -v curl >/dev/null 2>&1; then
   printf 'started %s on %s\n' "$(date -u +%FT%TZ)" "$(hostname)" | \
     curl -fsS --max-time 60 -X PUT --upload-file - "{started_put_url}" >/dev/null 2>&1 || true
 fi
 
-# Tooling: awscli (for any inline log uploads) + curl (for binary fetch).
-# Bound apt/pip with `timeout`: a dead/slow apt mirror otherwise hangs
-# indefinitely with no SIGTERM escape, burning the full wall (the bcb3c84a
-# failure mode). 600s is generous for these few packages; on timeout the
-# `&&` chain breaks, the script exits nonzero, and the EXIT trap fires (and
-# now has a curl fallback for .FAIL even without awscli).
 timeout 600 apt-get update -qq && \
 timeout 600 apt-get install -y -qq --no-install-recommends curl ca-certificates python3-pip python3-venv python3-dev ninja-build >/dev/null
-timeout 600 pip install --quiet --no-cache-dir awscli
 
-# Post-install beacon (overwrites the pre-apt one): we're past apt+pip. If we
-# hang now, we hang in fetch / serve / bench — and onstart.log will show it.
-echo "started $(date -u +%FT%TZ) (post-apt)" | aws --endpoint-url "{s3_endpoint}" s3 cp - \
-  "s3://{s3_bucket}/runs/$SMID_RUN_ID/.STARTED" || true
+printf 'started %s (post-apt)\n' "$(date -u +%FT%TZ)" | \
+  curl -fsS --max-time 60 -X PUT --upload-file - "{started_put_url}" >/dev/null 2>&1 || true
 
-# Background periodic log uploader — started IMMEDIATELY after awscli is
-# available (before the binary/model fetch) so a hang anywhere downstream
-# (binary fetch, --version glibc check, 15 GB model curl, the layer_cmd pip
-# install / bench) still surfaces the onstart log to B2 every 30s. A hung
-# process never reaches the EXIT trap, so without this the operator gets
-# "onstart.log: absent" with zero clue where it stuck (the 2026-06-25 L4
-# runs hung 60 min at the wall with no log because this uploader was placed
-# AFTER the model fetch). Killed after the layer_cmd.
 ( while true; do
-    aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
-      "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" >/dev/null 2>&1 || true
+    curl -fsS --max-time 60 -X PUT --upload-file /var/log/smid-onstart.log \
+      "$SMID_ONSTART_LOG_PUT_URL" >/dev/null 2>&1 || true
     sleep 30
   done ) &
 _smid_log_tail_pid=$!
 
 echo "[$(date -u +%FT%TZ)] fetching smid binary via presigned URL"
-# --max-time bounds a stalled connection so a dead binary fetch errors out
-# → fail_capture → .FAIL + uploaded log, instead of hanging to the 60-min
-# wall. --retry covers a transient B2 hiccup. The binary is small (~30 MB),
-# 120s is generous.
 curl -fsSL --max-time 120 --retry 3 --retry-delay 5 "{binary_url}" -o /usr/local/bin/smid
 chmod +x /usr/local/bin/smid
 echo "[$(date -u +%FT%TZ)] smid --version: $(/usr/local/bin/smid --version 2>&1 || true)"
-# Binary health check: if smid can't even print --version, the host's
-# glibc/arch is older than the binary was built against (the classic
-# "GLIBC_2.x not found" loader error). Previously this was masked by
-# `|| true` and the run then "succeeded" with zero smid code executed.
-# Fail loudly instead — exit nonzero so the EXIT trap writes `.FAIL`
-# and the orchestrator reports the real outcome.
 if ! /usr/local/bin/smid --version >/dev/null 2>&1; then
   echo "[FATAL] smid binary will not execute on this host — likely a glibc/arch mismatch. diag:" >&2
   /usr/local/bin/smid --version 2>&1 | head -20 >&2
@@ -3692,33 +3672,31 @@ if ! /usr/local/bin/smid --version >/dev/null 2>&1; then
   fail_capture 71
   exit 71
 fi
-if [ -n "{model_key}" ]; then
-  # Idempotent: a vast.ai container RESTART re-runs the whole onstart. On
-  # run b03f2b1f (2026-06-25) the box restarted mid `pip install vllm`
-  # (~11 min in), then re-ran the onstart and each re-fetch of the 15 GB
-  # model STALLED at 2.8 GiB (the box was degraded post-restart) → no
-  # .FAIL, full 3600s hang, $1.76. Downloads now land at `.partial` and
-  # become visible via atomic rename only after `aws s3 cp` succeeds.
-  # Because artifact keys are content-addressed and immutable, any existing
-  # final path is safe to reuse without a model-specific size threshold.
+if [ -n "{model_url}" ]; then
   if [ -s "{model_path}" ]; then
     echo "[$(date -u +%FT%TZ)] content-addressed model already present ($(wc -c < "{model_path}") bytes), skipping fetch"
   else
     mkdir -p "$(dirname "{model_path}")"
     rm -f "{model_path}.partial"
-    echo "[$(date -u +%FT%TZ)] fetching .smid model via aws s3 cp (multipart, resumable)"
-    # The model is ~15 GB. The previous presigned-URL `curl` stalled at 0
-    # bytes on the 2026-06-25 L4 runs (single TCP connection, no range/retry
-    # on a large object) → 60-min blind hangs. `aws s3 cp` uses the AWS
-    # creds already exported above, does multipart transfer with per-part
-    # retry, and prints real byte progress to the log so the periodic
-    # uploader surfaces where it stalled. `--signal=KILL` (not the default
-    # SIGTERM): botocore can hang in a C-level socket read that never
-    # returns to Python's signal handler, so SIGTERM is ignored and the
-    # process hangs to the 3600s wall (exactly the b03f2b1f failure). SIGKILL
-    # is uncatchable → the stall dies at 1500s → fail_capture → .FAIL + log.
-    timeout --signal=KILL 1500 aws --endpoint-url "{s3_endpoint}" s3 cp \
-      "s3://{s3_bucket}/{model_key}" "{model_path}.partial"
+    echo "[$(date -u +%FT%TZ)] fetching .smid model via resumed presigned GET"
+    # Resume with curl -C - across attempts. Long wall + retries replace the
+    # previous long-lived AWS credential multipart path.
+    _model_ok=0
+    for _attempt in 1 2 3 4 5; do
+      if timeout --signal=KILL 1500 curl -fL --retry 3 --retry-delay 5 \
+           -C - --connect-timeout 30 --max-time 1500 \
+           -o "{model_path}.partial" "{model_url}"; then
+        _model_ok=1
+        break
+      fi
+      echo "[$(date -u +%FT%TZ)] model fetch attempt $_attempt failed; retrying" >&2
+      sleep 5
+    done
+    if [ "$_model_ok" != "1" ] || [ ! -s "{model_path}.partial" ]; then
+      echo "[FATAL] model fetch failed for {model_key}" >&2
+      fail_capture 75
+      exit 75
+    fi
     mv "{model_path}.partial" "{model_path}"
     echo "[$(date -u +%FT%TZ)] model size: $(wc -c < "{model_path}") bytes"
   fi
@@ -3732,40 +3710,25 @@ kill "$_smid_log_tail_pid" 2>/dev/null || true
 
 if [ "$rc" -eq 0 ] && [ "$SMID_LAYER" = "L4" ]; then
   echo "[$(date -u +%FT%TZ)] uploading structured benchmark result"
-  if ! aws --endpoint-url "$S3_ENDPOINT" s3 cp /tmp/smid-bench-report.json \
-      "s3://$S3_BUCKET/runs/$SMID_RUN_ID/benchmark.json"; then
+  if ! curl -fsS --max-time 120 -X PUT --upload-file /tmp/smid-bench-report.json \
+      "$SMID_BENCHMARK_PUT_URL"; then
     echo "[FATAL] benchmark succeeded but benchmark.json upload failed" >&2
     rc=72
   fi
 fi
 
 if [ "$rc" -ne 0 ]; then
-  # Exit with the real rc so the EXIT trap (fail_capture) writes `.FAIL`
-  # under the real code. Previously there was no `exit` here, so a
-  # crashed layer command fell through to the `.OK` marker below and
-  # the orchestrator reported Success — masking every binary/crash
-  # failure as a green run.
   echo "[$(date -u +%FT%TZ)] layer command FAILED rc=$rc — aborting before .OK" >&2
   fail_capture "$rc"
   exit "$rc"
 fi
 
-# Upload the onstart log on success too — small (~few KB), useful
-# for confirming the engine target (CUDA vs CPU) the box actually
-# took. Cheap diagnostic insurance.
-aws --endpoint-url "{s3_endpoint}" s3 cp /var/log/smid-onstart.log \
-  "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/onstart.log" || true
-# And the per-baseline process logs (same glob as fail_capture) so a
-# clean run still surfaces vLLM/SGLang startup confirmation.
-for _f in /tmp/smid-bench-*.log; do
-  [ -e "$_f" ] || continue
-  aws --endpoint-url "{s3_endpoint}" s3 cp "$_f" \
-    "s3://{s3_bucket}/runs/$SMID_RUN_ID/logs/baselines/$(basename "$_f")" || true
-done
+curl -fsS --max-time 60 -X PUT --upload-file /var/log/smid-onstart.log \
+  "$SMID_ONSTART_LOG_PUT_URL" || true
 
 echo "[$(date -u +%FT%TZ)] writing OK marker"
-echo "ok $(date -u +%FT%TZ)" | \
-  aws --endpoint-url "{s3_endpoint}" s3 cp - "s3://{s3_bucket}/{ok_key}"
+printf 'ok %s\n' "$(date -u +%FT%TZ)" | \
+  curl -fsS --max-time 60 -X PUT --upload-file - "$SMID_OK_PUT_URL"
 _smid_uploaded_ok=1
 echo "[$(date -u +%FT%TZ)] done"
 "#,
@@ -3773,8 +3736,12 @@ echo "[$(date -u +%FT%TZ)] done"
         binary_url = ctx.binary_url,
         started_put_url = ctx.started_put_url,
         model_key = ctx.model_key,
-        ok_key = ctx.ok_key,
-        fail_key = ctx.fail_key,
+        model_url = ctx.model_url,
+        onstart_log_put_url = ctx.onstart_log_put_url,
+        serve_log_put_url = ctx.serve_log_put_url,
+        benchmark_put_url = ctx.benchmark_put_url,
+        ok_put_url = ctx.ok_put_url,
+        fail_put_url = ctx.fail_put_url,
         workload = ctx.workload,
         gpu_sku = ctx.gpu_sku,
         model_id = ctx.model_id,
@@ -4031,13 +3998,7 @@ fn projected_job_cost(job: &smid_orchestrate::CampaignJob, dollars_per_hour: f64
 }
 
 async fn open_storage() -> Result<smid_storage::S3ObjectStore> {
-    // Prefer the generic `S3_*` env vars; fall back to `HETZNER_S3_*` so
-    // existing operator setups keep working without an env-var rename.
-    if std::env::var("S3_ENDPOINT").is_ok() {
-        smid_storage::S3ObjectStore::from_s3_env().await
-    } else {
-        smid_storage::S3ObjectStore::from_hetzner_env().await
-    }
+    smid_storage::S3ObjectStore::from_smid_env().await
 }
 
 async fn cmd_storage_ping(prefix: String) -> Result<()> {
@@ -4131,6 +4092,45 @@ async fn cmd_storage_list(prefix: String) -> Result<()> {
     for k in keys {
         println!("  {k}");
     }
+    Ok(())
+}
+
+async fn cmd_storage_get(key: String, output: PathBuf, overwrite: bool) -> Result<()> {
+    use std::io::Write;
+
+    use smid_storage::backend::ObjectStore;
+    anyhow::ensure!(!key.trim().is_empty(), "--key must not be empty");
+    let storage = open_storage().await?;
+    let bytes = storage
+        .get(&key)
+        .await?
+        .with_context(|| format!("object key {key:?} does not exist"))?;
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create destination directory {}", parent.display()))?;
+    }
+    if overwrite {
+        std::fs::write(&output, &bytes)
+            .with_context(|| format!("write downloaded object {}", output.display()))?;
+    } else {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output)
+            .with_context(|| {
+                format!(
+                    "create downloaded object {}; pass --overwrite to replace it",
+                    output.display()
+                )
+            })?;
+        file.write_all(&bytes)
+            .with_context(|| format!("write downloaded object {}", output.display()))?;
+    }
+    println!(
+        "downloaded {key} -> {} ({} bytes)",
+        output.display(),
+        bytes.len()
+    );
     Ok(())
 }
 
@@ -4268,7 +4268,7 @@ fn validate_smid_binary_portability(path: &std::path::Path) -> Result<()> {
     if let Some(required) = maximum {
         anyhow::ensure!(
             required <= CAMPAIGN_MAX_GLIBC,
-            "smid-binary {} requires GLIBC_{}.{}.{} but the standard Ubuntu 22.04 campaign image provides at most GLIBC_{}.{}.{}; rebuild with scripts/build-linux-docker.sh",
+            "smid-binary {} requires GLIBC_{}.{}.{} but the standard Ubuntu 22.04 campaign image provides at most GLIBC_{}.{}.{}; rebuild with `cargo xtask dev portable`",
             path.display(),
             required.0,
             required.1,
@@ -4683,7 +4683,7 @@ mod model_manifest_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("requires GLIBC_2.39.0"), "{error}");
-        assert!(error.contains("build-linux-docker.sh"), "{error}");
+        assert!(error.contains("cargo xtask dev portable"), "{error}");
     }
 
     #[test]
@@ -5280,32 +5280,20 @@ async fn cmd_component_tests_confidence(
     Ok(())
 }
 
-async fn cmd_storage_vastai_orphans(destroy: bool) -> Result<()> {
+async fn cmd_storage_vastai_orphans(destroy: bool, confirm_destroy: bool) -> Result<()> {
     // We only touch instances whose label starts with `smid-`. This is a
     // hard rule so the operator can't accidentally clobber other tenants
     // on the same vast.ai account (e.g. the user's `rullur-builder`).
-    let key = std::env::var("VASTAI_API_KEY").context("VASTAI_API_KEY not set")?;
-    let url = format!("https://console.vast.ai/api/v0/instances/?api_key={key}&owner=me");
-    let resp = reqwest::get(&url).await.context("vast.ai list instances")?;
-    if !resp.status().is_success() {
-        anyhow::bail!("vast.ai list returned {}", resp.status());
-    }
-    let body: serde_json::Value = resp.json().await.context("parse vast.ai list response")?;
-    let instances = body["instances"].as_array().cloned().unwrap_or_default();
+    let client = vastai_client::VastAiClient::from_env()?;
+    let instances = client.list_instances().await?;
 
     let mut smid_orphans: Vec<(i64, String, String, f64)> = Vec::new();
     let mut other_kept: usize = 0;
     for inst in instances {
-        let id = inst["id"].as_i64();
-        let cur_state = inst["cur_state"].as_str().unwrap_or("").to_string();
-        let label = inst["label"].as_str().unwrap_or("").to_string();
-        let dph = inst["dph_total"].as_f64().unwrap_or(0.0);
-        if let Some(id) = id {
-            if label.starts_with("smid-") {
-                smid_orphans.push((id, cur_state, label, dph));
-            } else if !label.is_empty() {
-                other_kept += 1;
-            }
+        if inst.label.starts_with("smid-") {
+            smid_orphans.push((inst.id, inst.state().to_owned(), inst.label, inst.dph_total));
+        } else if !inst.label.is_empty() {
+            other_kept += 1;
         }
     }
 
@@ -5323,20 +5311,16 @@ async fn cmd_storage_vastai_orphans(destroy: bool) -> Result<()> {
         }
         return Ok(());
     }
+    anyhow::ensure!(
+        confirm_destroy,
+        "--destroy requires --confirm-destroy after reviewing the printed inventory"
+    );
     println!("\ndestroying {} instance(s):", smid_orphans.len());
     for (id, _, label, _) in &smid_orphans {
         print!("  id={id} label={label} ... ");
-        let url = format!("https://console.vast.ai/api/v0/instances/{id}/?api_key={key}");
-        let resp = reqwest::Client::new()
-            .delete(&url)
-            .header("Content-Type", "application/json")
-            .body("{}")
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status().is_success() => println!("ok"),
-            Ok(r) => println!("HTTP {}", r.status()),
-            Err(e) => println!("err {e:#}"),
+        match client.destroy_instance(*id).await {
+            Ok(()) => println!("ok"),
+            Err(error) => println!("err {error:#}"),
         }
     }
     Ok(())
@@ -6237,7 +6221,7 @@ async fn cmd_compile(
     let cuda_target = smid_codegen_cuda::CudaTarget::from_sku(&target).ok_or_else(|| {
         anyhow::anyhow!(
             "unsupported CUDA target `{target}`; expected h100-sxm-80gb, h200-sxm-141gb, \
-             a100-sxm-40gb, a100-sxm-80gb, l40s, or an sm_80/sm_89/sm_90 alias"
+             a100-sxm-40gb, a100-sxm-80gb, l4-24gb, l40s, or an sm_80/sm_89/sm_90 alias"
         )
     })?;
 
@@ -6359,6 +6343,29 @@ async fn cmd_compile(
     });
     let mut smid_binary = smid_ir::binary::SmidBinary::new(model_name);
     smid_binary.fingerprint = fingerprint_json;
+    smid_binary.target_sku = cuda_target.name.clone();
+    smid_binary.target_sm = cuda_target.sm;
+    smid_binary.selection_summary_json = serde_json::to_vec(&serde_json::json!({
+        "schema": "smid.selection-summary.v1",
+        "target_sku": cuda_target.name,
+        "target_sm": cuda_target.sm,
+        "total_cost": selection.total_cost(),
+        "algorithm_histogram": selection_histogram,
+        "choice_count": selection.choices.len(),
+    }))?;
+    // Runtime policy remains optional at compile time; campaigns may still
+    // pin an external policy artifact. Empty bytes → zero hash.
+    smid_binary.runtime_policy_json = Vec::new();
+    smid_binary.runtime_policy_hash = [0u8; 32];
+    smid_binary.capabilities_json = smid_ir::binary::CapabilityManifest::native_exact()
+        .to_json_bytes()
+        .map_err(|e| anyhow::anyhow!("serialize capability manifest: {e:?}"))?;
+    smid_binary
+        .validate_capabilities()
+        .map_err(|e| anyhow::anyhow!("capability manifest invalid: {e:?}"))?;
+    smid_binary
+        .require_target_identity()
+        .map_err(|e| anyhow::anyhow!("target identity missing: {e:?}"))?;
 
     // Embed tokenizer.json if present alongside the checkpoint. Without this
     // the server falls back to stringifying raw token IDs.
@@ -6418,11 +6425,9 @@ async fn cmd_compile(
     //   [32+payload_len..]      raw_data: IR + weights + kernels
     let ir_bytes = smid_ir::archive::serialize(&module)?;
     let ir_size = ir_bytes.len() as u64;
-    // First pass (no I/O): walk the canonical weight plan and fill in every
-    // WeightEntry / KernelEntry with its raw_data-relative offset
-    // and size (plus each kernel file size).
-    // Once these are populated, the rkyv payload size is fixed —
-    // we don't need to know the weight bytes to encode the metadata.
+    // First pass: walk the weight plan, load each tensor once to compute a
+    // blake3 content hash (required for CAS honesty), and fix offsets/sizes
+    // so the rkyv metadata payload length is known before streaming.
     smid_binary.ir_offset = 0;
     smid_binary.ir_size = ir_size;
     let mut weight_offset = ir_size;
@@ -6433,13 +6438,31 @@ async fn cmd_compile(
     // bf16 matmul kernel consumes bf16 weights directly anyway, so
     // there's no precision drop vs the previous f32 pipeline (the
     // f32 form was already being rounded to bf16 at GPU upload time).
+    tracing::info!(
+        "hashing {} packed weight tensors for content identity",
+        packed_weights.len()
+    );
     for weight in &packed_weights {
         let byte_size = weight.bf16_byte_size()?;
+        let bytes = ckpt_cache
+            .load_tensor_bf16_bytes(&weight.name)
+            .with_context(|| format!("hash checkpoint tensor '{}'", weight.name))?;
+        let expected_bytes = usize::try_from(byte_size)
+            .with_context(|| format!("weight {} is too large for this host", weight.name))?;
+        if bytes.len() != expected_bytes {
+            anyhow::bail!(
+                "checkpoint tensor '{}' produced {} bf16 bytes, expected {}; refusing to emit a corrupt model",
+                weight.name,
+                bytes.len(),
+                expected_bytes
+            );
+        }
+        let digest = blake3::hash(&bytes);
         smid_binary
             .weight_entries
             .push(smid_ir::binary::WeightEntry {
                 name: weight.name.clone(),
-                hash: [0u8; 32],
+                hash: *digest.as_bytes(),
                 shape: weight.shape.clone(),
                 dtype: smid_ir::ops::DType::Bf16,
                 offset: weight_offset,
@@ -6527,6 +6550,18 @@ async fn cmd_compile(
                 weight.name,
                 bytes.len(),
                 expected_bytes
+            );
+        }
+        let digest = blake3::hash(&bytes);
+        if let Some(entry) = smid_binary
+            .weight_entries
+            .iter()
+            .find(|entry| entry.name == weight.name)
+        {
+            anyhow::ensure!(
+                entry.hash == *digest.as_bytes(),
+                "weight '{}' content changed between hash pass and write pass",
+                weight.name
             );
         }
         w.write_all(&bytes)?;
@@ -7982,30 +8017,9 @@ mod eval_response_tests {
 }
 
 async fn cmd_lora() -> Result<()> {
-    println!("LoRA Adapter Management");
-    println!("=======================");
-    println!();
-    println!("Status: Phase 4 — LoRA adapter loading and compilation is planned but");
-    println!("not yet implemented. The LoRA pipeline will support:");
-    println!();
-    println!("  • Loading PEFT-format adapters (peft_config.json + adapter_model.safetensors)");
-    println!("  • Merging LoRA weights into the base model at compile time");
-    println!("  • Batched multi-adapter serving with shared base model KV cache");
-    println!("  • Adapter hot-swap without server restart");
-    println!();
-    println!("Supported adapter formats (planned):");
-    println!("  • peft (HuggingFace PEFT)");
-    println!("  • LoRA (rank-decomposition matrices A @ B)");
-    println!("  • QLoRA (4-bit quantized base + 16-bit adapters)");
-    println!();
-    println!("Expected CLI usage (Phase 4):");
-    println!("  smid lora merge --base ./model.smid --adapter ./lora --out ./merged.smid");
-    println!("  smid lora list --binary ./merged.smid");
-    println!("  smid lora hot-swap --server http://localhost:3000 --adapter ./new-lora");
-    println!();
-    println!("See docs/roadmap/phase-4-lora-prod.md for the implementation plan.");
-
-    Ok(())
+    anyhow::bail!(
+        "LoRA management is not implemented and is outside the public-preview scope; see docs/STRATEGY.md"
+    )
 }
 
 #[cfg(test)]
@@ -8540,7 +8554,14 @@ mod onstart_tests {
             binary_url: "http://example/binary".into(),
             started_put_url: "http://example/started-put".into(),
             model_key: "artifacts/model-weights/example".into(),
+            model_url: "http://example/model".into(),
             runtime_policy_key: String::new(),
+            runtime_policy_url: String::new(),
+            onstart_log_put_url: "http://example/onstart-put".into(),
+            serve_log_put_url: "http://example/serve-put".into(),
+            benchmark_put_url: "http://example/bench-put".into(),
+            ok_put_url: "http://example/ok-put".into(),
+            fail_put_url: "http://example/fail-put".into(),
             ok_key: "runs/test-run/.OK".into(),
             fail_key: "runs/test-run/.FAIL".into(),
             instance_id: None,
@@ -8558,14 +8579,7 @@ mod onstart_tests {
         persistent: bool,
     ) -> String {
         orchestrate_onstart_script(
-            OnstartStorage {
-                b2_key_id: "keyid",
-                b2_application_key: "secret",
-                s3_endpoint: "https://s3.example",
-                s3_bucket: "smid-test",
-                s3_region: "us-west-000",
-                persistent,
-            },
+            OnstartStorage { persistent },
             "l4-bench",
             &["SMID_BF16_MATMUL=1".to_string()],
             &[],
@@ -8577,16 +8591,14 @@ mod onstart_tests {
         let mut context = ctx(TestLayer::L4, "chat-mixed", "h100-sxm-80gb");
         context.min_smid_mmlu = Some(floor);
         orchestrate_onstart_script(
-            OnstartStorage {
-                b2_key_id: "keyid",
-                b2_application_key: "secret",
-                s3_endpoint: "https://s3.example",
-                s3_bucket: "smid-test",
-                s3_region: "us-west-000",
-                persistent: false,
-            },
+            OnstartStorage { persistent: false },
             "l4-bench",
-            &["SMID_BF16_MATMUL=1".to_string()],
+            &[
+                "SMID_BF16_MATMUL=1".to_string(),
+                "SMID_REQUIRE_SATURATION=1".to_string(),
+                "SMID_SATURATION_INTERVAL_MS=100".to_string(),
+                "SMID_SATURATION_MIN_SAMPLES=10".to_string(),
+            ],
             &[],
             &context,
         )
@@ -8596,14 +8608,7 @@ mod onstart_tests {
     fn l1_onstart_propagates_quoted_component_tags() {
         let tags = vec!["kernel:attention".to_string(), "tag'with-quote".to_string()];
         let s = orchestrate_onstart_script(
-            OnstartStorage {
-                b2_key_id: "keyid",
-                b2_application_key: "secret",
-                s3_endpoint: "https://s3.example",
-                s3_bucket: "smid-test",
-                s3_region: "us-west-000",
-                persistent: false,
-            },
+            OnstartStorage { persistent: false },
             "l1-real",
             &[],
             &tags,
@@ -8639,31 +8644,21 @@ mod onstart_tests {
         context.runtime_policy_key =
             "artifacts/runtime-policy/89/891bc0abcf94b59dd277509bc0de6c3a1c3d472179c7f96f7b091f65ccbae479"
                 .into();
+        context.runtime_policy_url = "http://example/runtime-policy".into();
         let s = orchestrate_onstart_script(
-            OnstartStorage {
-                b2_key_id: "keyid",
-                b2_application_key: "secret",
-                s3_endpoint: "https://s3.example",
-                s3_bucket: "smid-test",
-                s3_region: "us-west-000",
-                persistent: false,
-            },
+            OnstartStorage { persistent: false },
             "l3-policy-smoke",
             &["SMID_RUNTIME_POLICY=/tmp/untrusted.json".into()],
             &[],
             &context,
         );
-        assert!(s.contains("s3://smid-test/artifacts/runtime-policy/89/"));
+        assert!(s.contains("http://example/runtime-policy"));
         assert!(
-            s.contains("if ! timeout --signal=KILL 120 aws")
+            s.contains("curl -fL --retry 5")
                 && s.contains("[FATAL] runtime policy fetch failed")
                 && s.contains("exit 73")
                 && s.contains("exit 74"),
             "runtime policy fetch is not fail-fast and bounded:\n{s}"
-        );
-        assert!(
-            !s.contains("\n+               \"s3://"),
-            "runtime policy fetch contains a stray shell argument:\n{s}"
         );
         assert!(
             s.contains("mv /tmp/smid-runtime-policy.json.partial /tmp/smid-runtime-policy.json")
@@ -8671,6 +8666,10 @@ mod onstart_tests {
         assert!(s.contains("export SMID_RUNTIME_POLICY=/tmp/smid-runtime-policy.json"));
         assert!(s.contains("export SMID_GPU_SKU='l4-24gb'"));
         assert!(!s.contains("export SMID_RUNTIME_POLICY=/tmp/untrusted.json"));
+        assert!(
+            !s.contains("AWS_ACCESS_KEY_ID="),
+            "onstart must not export long-lived storage credentials:\n{s}"
+        );
     }
 
     #[test]
@@ -8694,10 +8693,8 @@ mod onstart_tests {
             "L4 fell through to the defensive stub:\n{s}"
         );
         assert!(s.contains("smid bench"), "missing `smid bench`:\n{s}");
-        // vLLM-only for now (2026-06-27): vLLM is the primary Phase-1 baseline;
-        // TRT-LLM deferred under pivot A; SGLang temporarily dropped after its
-        // outlines/pyairports packaging blocked 4 paid runs. smid+vLLM measure
-        // cleanly — this run yields the smid-vs-vLLM headline number.
+        // The launch gate intentionally compares only Smid and the pinned vLLM
+        // baseline. Additional runtimes would broaden and slow the paired cell.
         assert!(
             s.contains("--baselines vllm"),
             "missing vllm baseline:\n{s}"
@@ -8729,13 +8726,23 @@ mod onstart_tests {
             "missing structured benchmark output:\n{s}"
         );
         assert!(
+            s.contains("export SMID_REQUIRE_SATURATION=1;")
+                && s.contains("export SMID_SATURATION_INTERVAL_MS=100;")
+                && s.contains("export SMID_SATURATION_MIN_SAMPLES=10;"),
+            "missing fail-closed saturation environment:\n{s}"
+        );
+        assert!(
             s.contains("--min-smid-mmlu 50"),
             "missing fail-fast Smid quality floor:\n{s}"
         );
         assert!(
-            s.contains("runs/$SMID_RUN_ID/benchmark.json")
+            s.contains("$SMID_BENCHMARK_PUT_URL")
                 && s.contains("benchmark succeeded but benchmark.json upload failed"),
-            "benchmark JSON must upload before the success marker:\n{s}"
+            "benchmark JSON must upload via presigned PUT before the success marker:\n{s}"
+        );
+        assert!(
+            !s.contains("AWS_ACCESS_KEY_ID=") && !s.contains("aws --endpoint-url"),
+            "L4 onstart must not export or use long-lived storage credentials:\n{s}"
         );
         // The Ubuntu-22.04 cuda devel image ships python3 but not its venv,
         // pip, development headers, or Ninja. vLLM's Triton startup compiles
@@ -8809,34 +8816,34 @@ mod onstart_tests {
             beacon_at < apt_at,
             "the curl-PUT beacon must precede apt-get:\n{s}"
         );
-        // apt/pip are timeout-bounded so a dead mirror aborts to the EXIT
-        // trap instead of burning the full wall.
+        // apt is timeout-bounded so a dead mirror aborts to the EXIT trap
+        // instead of burning the full wall. awscli is no longer installed —
+        // campaign transfers are presigned curl only.
         assert!(
             s.contains("timeout 600 apt-get update"),
             "apt-get not timeout-bounded:\n{s}"
         );
         assert!(
-            s.contains("timeout 600 pip install"),
-            "pip not timeout-bounded:\n{s}"
+            !s.contains("pip install --quiet --no-cache-dir awscli"),
+            "campaign onstart must not install awscli for credentialed uploads:\n{s}"
         );
         // Background periodic log uploader — a hung layer_cmd never reaches
-        // the EXIT trap, so this tails /var/log/smid-onstart.log to B2 every
+        // the EXIT trap, so this tails /var/log/smid-onstart.log to object store every
         // 30s for live diagnosis (presign + curl from the host).
         assert!(
             s.contains("_smid_log_tail_pid"),
             "missing periodic log uploader:\n{s}"
         );
-        // The ~15 GB model is fetched via `aws s3 cp` (multipart, resumable)
-        // — NOT a presigned-URL curl, which stalled at 0 bytes on the
-        // 2026-06-25 L4 runs. The raw model key is threaded; the creds are
-        // already exported in the prelude. `timeout 1500` bounds a stall.
+        // The ~15 GB model is fetched via resumed presigned GET (`curl -C -`),
+        // not long-lived AWS credentials. `timeout 1500` bounds a stall.
         assert!(
-            s.contains("aws --endpoint-url")
-                && s.contains("s3 cp")
-                && s.contains("/tmp/model.smid"),
-            "missing aws s3 cp model fetch:\n{s}"
+            s.contains("curl -fL --retry 3")
+                && s.contains("-C -")
+                && s.contains("/tmp/model.smid")
+                && s.contains("http://example/model"),
+            "missing resumed presigned model fetch:\n{s}"
         );
-        assert!(s.contains("timeout --signal=KILL 1500"), "missing SIGKILL model-fetch timeout bound (SIGTERM is ignored by a stalled botocore socket read → 3600s hang):\n{s}");
+        assert!(s.contains("timeout --signal=KILL 1500"), "missing SIGKILL model-fetch timeout bound:\n{s}");
         // Idempotent fetch: a container restart re-runs the onstart; if the
         // 15 GB model already downloaded, skip the re-fetch (run b03f2b1f
         // restarted then re-stalled at 2.8 GiB on every re-fetch).
@@ -8853,13 +8860,12 @@ mod onstart_tests {
             !s.contains("--quiet --no-cache-dir vllm"),
             "vllm pip install still --quiet (hides the install phase from diagnostics):\n{s}"
         );
-        // Per-baseline process logs (/tmp/smid-bench-<name>.log) are
-        // uploaded to B2 in fail_capture AND on success — without them a
-        // baseline health-timeout tells the operator nothing about WHY
-        // (slow HF download? CUDA OOM? wrong /health path?).
+        // Fixed-object log/marker uploads use host-minted presigned PUTs.
         assert!(
-            s.contains("/tmp/smid-bench-*.log") && s.contains("logs/baselines/"),
-            "missing per-baseline log capture in fail_capture:\n{s}"
+            s.contains("$SMID_ONSTART_LOG_PUT_URL")
+                && s.contains("$SMID_OK_PUT_URL")
+                && s.contains("$SMID_FAIL_PUT_URL"),
+            "missing presigned log/marker PUT URLs:\n{s}"
         );
     }
 
@@ -9151,6 +9157,7 @@ mod bench_config_tests {
             tokens_generated: 128,
             success: true,
             error: None,
+            saturation: None,
         };
         let error = validate_smid_measurement(&measured, Some(50.0))
             .unwrap_err()

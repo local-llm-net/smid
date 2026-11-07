@@ -20,8 +20,7 @@ idle_timeout_s: 900
 max_wall_s: 3900
 allow_on_demand: false
 excluded_offer_ids: [46906142]
-region: us-west-000
-bucket: smid-test
+region: eu
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 
 smid_binary_key: "artifacts/smid-binary/d3/d3852b9ff3de2426942eb9b4be656533979f6254be06bec53ee537c4f2e3daf8"

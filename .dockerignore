@@ -1,5 +1,6 @@
 # Keep the build context tiny — only source + manifests.
 target/
+.cache/
 dist/
 .env*
 .git/
@@ -14,12 +15,10 @@ dist/
 # context transfer limit.
 .scratch/
 hf-reference/
-.hf-cache/
 build*/
 
 # Local secrets & smoke artefacts
 .aws-credentials.local
-.r2-credentials.local
 .vastai/
 
 # Build outputs that aren't needed for the cross-compile

@@ -1,10 +1,9 @@
 //! S3-compatible object-storage client for smid.
 //!
-//! The default deployment uses Backblaze B2 (region `us-west-000`,
-//! bucket `smid-test` for the smoke phase). The crate is provider-
-//! agnostic — any S3-compatible endpoint works via
-//! `S3ObjectStore::from_env(endpoint, bucket, region)`. Hetzner is
-//! still supported via `from_hetzner_env()` for backward compatibility.
+//! The production deployment uses Hetzner Object Storage through the
+//! canonical `SMID_STORAGE_*` environment contract. The implementation
+//! remains S3-compatible so tests and explicit callers can supply another
+//! endpoint with `S3ObjectStore::from_env`.
 //!
 //! # Key layout
 //!
@@ -21,8 +20,8 @@
 //! heartbeats/{instance_id}.json        — InstanceHeartbeat written every 30 s
 //! ```
 //!
-//! All deletions go through `delete_object`. There is no automatic TTL —
-//! cleanup is explicit via the CLI (`smid storage gc-remote`).
+//! There is no automatic TTL. Remote deletion is deliberately kept out of
+//! unattended workflows; operators inventory first and delete explicitly.
 
 #![warn(missing_docs)]
 
@@ -33,7 +32,7 @@ pub mod heartbeat;
 pub mod paths;
 pub mod telemetry;
 
-pub use backend::{b2_endpoint, hetzner_endpoint, ObjectStore, S3ObjectStore};
+pub use backend::{hetzner_endpoint, ObjectStore, S3ObjectStore};
 pub use dedup::{DedupEntry, DedupIndex};
 pub use failure::{
     FailureCapture, FailureStore, KernelDiffReport, KernelMismatch, MismatchSample, Reproducer,

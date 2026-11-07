@@ -101,7 +101,7 @@ impl VastAiClient {
         let request = self
             .client
             .post(&url)
-            .query(&[("api_key", &self.api_key)])
+            .bearer_auth(&self.api_key)
             .json(&body);
         let resp = self.send_read(request, "search_offers").await?;
 
@@ -134,7 +134,7 @@ impl VastAiClient {
         let resp = self
             .client
             .put(&url)
-            .query(&[("api_key", &self.api_key)])
+            .bearer_auth(&self.api_key)
             .json(&body)
             .send()
             .await
@@ -172,7 +172,8 @@ impl VastAiClient {
         let request = self
             .client
             .get(&url)
-            .query(&[("api_key", self.api_key.as_str()), ("owner", "me")]);
+            .bearer_auth(&self.api_key)
+            .query(&[("owner", "me")]);
         let resp = self.send_read(request, "get_instance").await?;
 
         let status = resp.status();
@@ -241,7 +242,7 @@ impl VastAiClient {
         let resp = self
             .client
             .delete(&url)
-            .query(&[("api_key", &self.api_key)])
+            .bearer_auth(&self.api_key)
             .json(&json!({}))
             .send()
             .await

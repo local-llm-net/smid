@@ -101,6 +101,11 @@ impl Context {
         Self::cuda(89, true)
     }
 
+    /// Context for the launch L4 24 GB target.
+    pub fn l4() -> Self {
+        Self::cuda(89, true)
+    }
+
     /// Context for a CPU target (no GPU capabilities).
     pub fn cpu() -> Self {
         Self {

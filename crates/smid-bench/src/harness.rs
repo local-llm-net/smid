@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::report::{Report, Row};
+use crate::saturation::GpuSaturation;
 use crate::workload::Workload;
 
 /// How a baseline is launched.
@@ -56,7 +57,7 @@ pub struct Baseline {
     pub launch: LaunchSpec,
 }
 
-/// Predefined Phase 1 baselines with pinned tags.
+/// Pinned comparison runtimes.
 impl Baseline {
     /// vLLM baseline, pip-installed into `SMID_VLLM_VENV` or
     /// `/opt/vllm-venv` when the variable is unset.
@@ -202,16 +203,18 @@ pub struct RunResult {
     pub success: bool,
     /// Error message if failed.
     pub error: Option<String>,
+    /// Coarse GPU telemetry captured only during measured passes.
+    pub saturation: Option<GpuSaturation>,
 }
 
-/// Reproducibility protocol for Phase 1.
+/// Reproducibility protocol for paired benchmarks.
 ///
 /// 1. **Pinned tags**: Baseline Docker images use immutable version tags.
 /// 2. **Warm-up**: 2 warm-up runs before collecting metrics (to warm GPU caches).
 /// 3. **Metric collection**: TTFT measured per-request; throughput measured as
 ///    total_output_tokens / total_wall_time.
-/// 4. **Environment lock**: CUDA 12.6, driver 560+, H100 SXM 80GB.
-/// 5. **Model lock**: Llama-3.1-8B-Instruct (HuggingFace `meta-llama/Llama-3.1-8B-Instruct`).
+/// 4. **Environment lock**: exact GPU SKU, CUDA, and driver are recorded.
+/// 5. **Model lock**: campaign input and derived bundle are content-addressed.
 #[derive(Debug, Clone)]
 pub struct ReproProtocol {
     /// Number of warm-up runs before measurement.
@@ -261,7 +264,7 @@ impl ReproProtocol {
     ///
     /// L4 is an Ada inference SKU rather than an H100 compatibility alias.
     /// Keeping its exact label in reports prevents cross-SKU performance
-    /// evidence from being mistaken for the Phase-1 Hopper exit bar.
+    /// evidence from being mistaken for the dedicated L4 launch gate.
     pub fn l4_24gb() -> Self {
         Self::nvidia_gpu("l4-24gb")
     }
@@ -421,12 +424,27 @@ pub async fn run_with_smid(
             mmlu_score: result.mmlu_score,
             error_budget: result.error_budget,
             speedup_vs_baseline: result.speedup,
+            saturation: result.saturation.clone(),
         });
     }
 
     let primary_baseline = baseline_results.first();
 
     if let Some(smid) = smid_pre_measured {
+        if let (Some(baseline_saturation), Some(smid_saturation)) = (
+            primary_baseline.and_then(|baseline| baseline.saturation.as_ref()),
+            smid.saturation.as_ref(),
+        ) {
+            anyhow::ensure!(
+                smid_saturation.gpu_uuid == baseline_saturation.gpu_uuid,
+                "paired benchmark changed GPU: Smid used {} but {} used {}",
+                smid_saturation.gpu_uuid,
+                primary_baseline
+                    .map(|baseline| baseline.baseline.as_str())
+                    .unwrap_or("baseline"),
+                baseline_saturation.gpu_uuid
+            );
+        }
         let speedup = primary_baseline
             .map(|b| crate::runner::compute_speedup(&smid, b))
             .unwrap_or(1.0);
@@ -437,6 +455,7 @@ pub async fn run_with_smid(
             mmlu_score: smid.mmlu_score,
             error_budget: 0.0,
             speedup_vs_baseline: speedup,
+            saturation: smid.saturation,
         });
         return crate::report::generate(&rows, &workload.hash());
     }
@@ -463,6 +482,7 @@ pub async fn run_with_smid(
             mmlu_score: mmlu,
             error_budget: budget,
             speedup_vs_baseline: speedup,
+            saturation: None,
         });
     }
 
@@ -491,6 +511,7 @@ pub async fn run_cpu(
             mmlu_score: result.mmlu_score,
             error_budget: result.error_budget,
             speedup_vs_baseline: result.speedup,
+            saturation: result.saturation,
         });
     }
 
@@ -514,6 +535,7 @@ pub async fn run_cpu(
             mmlu_score: mmlu,
             error_budget: budget,
             speedup_vs_baseline: speedup,
+            saturation: None,
         });
     }
 

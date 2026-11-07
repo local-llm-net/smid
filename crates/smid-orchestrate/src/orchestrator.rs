@@ -79,13 +79,13 @@ pub struct RunOutput {
     pub mmlu_drop_from_exact: f64,
     /// Speedup versus the primary baseline.
     pub speedup_vs_baseline: f64,
-    /// p50 GPU SM utilisation observed during measurement.
+    /// p50 GPU-busy fraction observed during measurement.
     pub gpu_util_p50: f32,
-    /// p99 GPU SM utilisation.
+    /// p99 GPU-busy fraction.
     pub gpu_util_p99: f32,
-    /// p50 HBM bandwidth utilisation.
+    /// p50 memory-controller active fraction (legacy field name downstream).
     pub hbm_util_p50: f32,
-    /// p99 HBM bandwidth utilisation.
+    /// p99 memory-controller active fraction.
     pub hbm_util_p99: f32,
 }
 
@@ -404,7 +404,7 @@ where
         refresh_handle.abort();
 
         // On Success, fetch the onstart log IMMEDIATELY — before
-        // `terminate_instance` below — while it's still in B2. B2-side
+        // `terminate_instance` below — while it's still in object store. object store-side
         // lifecycle removes the marker/log keys (`runs/{id}/.OK`,
         // `logs/onstart.log`) within ~minutes of upload, so fetching at
         // mirror time (post-terminate) would find it absent (confirmed

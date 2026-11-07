@@ -10,6 +10,7 @@ component_tags: ["bench:harness", "bench:mmlu", "bench:process_baselines", "perf
 quality_gates:
   throughput-batch-8:
     min_throughput_tok_s: 34.0
+    min_speedup_vs_baseline: 1.7
     max_ttft_p50_ms: 1250.0
     min_mmlu: 50.0
     max_mmlu_drop_from_exact: 0.1
@@ -20,8 +21,7 @@ idle_timeout_s: 900
 max_wall_s: 3900
 allow_on_demand: false
 excluded_offer_ids: [36610192, 45699407, 45699409, 46906142]
-region: us-west-000
-bucket: smid-test
+region: eu
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 
 smid_binary_key: "artifacts/smid-binary/65/6596b64a4693d40136bdf2a009630e61ea1d826bdb62b7a7835be5611c40aaca"
@@ -38,3 +38,6 @@ runtime_env:
   - "SMID_DEVICE_ACTIVATIONS=1"
   - "SMID_DEVICE_OUTPUT_POOL_BYTES=268435456"
   - "SMID_MAX_HOST_WEIGHT_BYTES=2250000000"
+  - "SMID_REQUIRE_SATURATION=1"
+  - "SMID_SATURATION_INTERVAL_MS=100"
+  - "SMID_SATURATION_MIN_SAMPLES=10"

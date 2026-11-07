@@ -6,10 +6,10 @@ name: l0-real
 # layer command.
 #
 # Operator workflow:
-#   bash scripts/build-linux-docker.sh
-#   smid storage upload-binary --binary dist/smid
+#   cargo xtask dev portable
+#   cargo xtask storage publish --env-file .env.local --file dist/smid
 #   # paste the printed `artifacts/smid-binary/...` key below
-#   smid orchestrate --campaign campaigns/l0-real.yaml --confirm-spend
+#   cargo run -p smid-cli -- orchestrate --campaign campaigns/l0-real.yaml --confirm-spend
 
 models:    ["n/a"]
 gpus:      ["smoke-any-spot"]
@@ -20,7 +20,6 @@ max_cost_per_session_usd: 0.15
 idle_timeout_s: 180
 max_wall_s:     600
 allow_on_demand: false
-region:          us-west-000
-bucket:          smid-test
+region: eu
 container_image: python:3.11-slim
 smid_binary_key: "REPLACE_WITH_OUTPUT_OF_upload-binary"

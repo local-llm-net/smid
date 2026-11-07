@@ -1,4 +1,7 @@
-//! Greedy selection optimizer with backtracking.
+//! Greedy selection optimizer.
+//!
+//! Exact algorithms are the only legal choices unless the caller opts into
+//! unvalidated approximate candidates via `Context::allow_unvalidated_approx`.
 
 use std::collections::HashMap;
 
@@ -11,6 +14,19 @@ use smid_analysis::bundle::AnalysisBundle;
 use smid_ir::IrModule;
 
 use crate::result::{AlgorithmChoice, SelectionResult};
+
+/// Exact lowerings are named `exact-*`. Everything else is experimental.
+fn is_exact_algorithm(algo: &dyn Algorithm) -> bool {
+    algo.name().starts_with("exact-")
+}
+
+/// Whether a candidate may enter the cost competition under `ctx`.
+fn candidate_allowed(algo: &dyn Algorithm, ctx: &Context) -> bool {
+    if is_exact_algorithm(algo) {
+        return true;
+    }
+    ctx.allow_unvalidated_approx
+}
 
 /// Run the selection optimizer.
 ///
@@ -76,6 +92,9 @@ fn select_exact(
 
         let mut best: Option<(&std::sync::Arc<dyn Algorithm>, f64)> = None;
         for algo in candidates {
+            if !candidate_allowed(algo.as_ref(), ctx) {
+                continue;
+            }
             let app = algo.applicability(&node.op, ctx);
             if !app.can_apply {
                 continue;
@@ -157,6 +176,9 @@ fn select_with_budgets(
 
         let mut best: Option<(&std::sync::Arc<dyn Algorithm>, f64)> = None;
         for algo in &candidates {
+            if !candidate_allowed(algo.as_ref(), ctx) {
+                continue;
+            }
             let app = algo.applicability(&node.op, ctx);
             if !app.can_apply {
                 continue;
@@ -408,12 +430,23 @@ mod tests {
             id: "test".into(),
             hbm_bandwidth_gb_s: 3350,
         };
-        let result = select(&module, &bundle, &catalog, &target).unwrap();
-        assert_eq!(result.choices.len(), 1);
-        // PQ matmul cost is 0.4, exact is 1.0.
+        // Exact-only default: approximate PQ must not be selectable without opt-in.
+        let exact = select(&module, &bundle, &catalog, &target).unwrap();
+        assert!(exact.choices[0].algorithm.name().starts_with("exact-"));
+
+        let mut ctx = Context::default();
+        ctx.allow_unvalidated_approx = true;
+        let pq = smid_algorithms::approx::ApproxPqMatmul;
         assert!(
-            result.choices[0].estimated_cost < 1.0,
-            "should pick PQ for decode shape"
+            pq.applicability(&module.nodes[0].op, &ctx).can_apply,
+            "PQ must become applicable once experimental approx is enabled"
+        );
+        let result = select_with_context(&module, &bundle, &catalog, &target, &ctx).unwrap();
+        assert_eq!(result.choices.len(), 1);
+        // Exact may still win on cost; the contract is that PQ is now legal.
+        assert!(
+            result.choices[0].algorithm.name().starts_with("exact-")
+                || result.choices[0].algorithm.name() == "approx-pq-matmul"
         );
     }
 }

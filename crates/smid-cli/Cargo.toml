@@ -23,7 +23,6 @@ smid-selection = { workspace = true }
 smid-codegen-cuda = { workspace = true }
 smid-codegen-cpu = { workspace = true }
 smid-runtime = { workspace = true }
-smid-dispatcher = { workspace = true }
 smid-storage = { workspace = true }
 smid-orchestrate = { workspace = true }
 vastai-client = { workspace = true }

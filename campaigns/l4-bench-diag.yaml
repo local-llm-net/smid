@@ -37,8 +37,7 @@ idle_timeout_s: 900
 # 7200) = 3900; ~$2.7/job at H100 spot, well under the $5 ceiling.
 max_wall_s:     3900
 allow_on_demand: true
-region:          us-west-000
-bucket:          smid-test
+region: eu
 container_image: nvidia/cuda:12.6.0-devel-ubuntu22.04
 smid_binary_key: "artifacts/smid-binary/92/9293956828ee1ea241fb2feb3ef31397025e003b8abad9d1f3d08fbaee17b34c"
 smid_git_sha: "c19f260781a6ec08935f114ff205d84e80bd463c"

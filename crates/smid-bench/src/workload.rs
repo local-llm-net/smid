@@ -46,9 +46,8 @@ impl Workload {
 
     /// Chat-mixed workload: short prompts + medium responses.
     ///
-    /// Phase 1 default. Mix of approximately 128-token and 512-token
-    /// prompts, 64-token expected responses, batch size 1
-    /// (latency-sensitive).
+    /// Diagnostic mix of approximately 128-token and 512-token prompts,
+    /// 64-token expected responses, and latency-sensitive batch size 1.
     pub fn chat_mixed() -> Self {
         let short_context = repeat_to_approx_tokens(
             "A small coastal city is replacing diesel buses with electric vehicles. \
@@ -79,9 +78,8 @@ impl Workload {
 
     /// Long-context decode workload: long prompt + long response.
     ///
-    /// Phase 1 target for megakernel fusion validation. The prompt is sized
-    /// to approximately 4K model tokens (the exact count is tokenizer
-    /// dependent), with a 256-token response and batch size 1.
+    /// Decode diagnostic for approximately 4K model tokens (the exact count is
+    /// tokenizer dependent), a 256-token response, and batch size 1.
     pub fn long_context_decode() -> Self {
         let context = repeat_to_approx_tokens(
             "Machine learning is a subset of artificial intelligence that learns from data. \
@@ -105,8 +103,8 @@ impl Workload {
 
     /// Prefill-heavy workload: very long prompt, short response.
     ///
-    /// Phase 1 target for prefill throughput. The prompt is sized to
-    /// approximately 8K model tokens, with a 16-token expected response.
+    /// Prefill diagnostic sized to approximately 8K model tokens, with a
+    /// 16-token expected response.
     pub fn long_prefill() -> Self {
         let article = repeat_to_approx_tokens(
             "The history of artificial intelligence includes symbolic reasoning, expert \
@@ -165,7 +163,7 @@ impl Workload {
 
     /// Throughput workload: eight concurrent short prompts.
     ///
-    /// Phase 1 target for continuous batching validation.
+    /// North-star continuous-batching workload.
     pub fn throughput_batch_8() -> Self {
         Self::throughput_batch(8)
     }

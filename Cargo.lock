@@ -3975,7 +3975,6 @@ dependencies = [
  "smid-codegen-cpu",
  "smid-codegen-cuda",
  "smid-component-tests",
- "smid-dispatcher",
  "smid-eval",
  "smid-ingest",
  "smid-ir",
@@ -4097,7 +4096,6 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
- "smid-cache",
  "smid-ir",
  "thiserror 1.0.69",
  "tokenizers",
@@ -4110,6 +4108,8 @@ dependencies = [
  "memmap2",
  "proptest",
  "rkyv",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 
@@ -5292,6 +5292,18 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "serde",
+ "serde_json",
+ "smid-bench",
+]
 
 [[package]]
 name = "yoke"

@@ -377,7 +377,7 @@ fn emit_group_node_kernels(
 ///
 /// Used by the L1 failure-capture path: when a kernel-verifier case
 /// diverges from the reference, the operator-side runner calls this
-/// against the failing case's module so the bundle stored in B2
+/// against the failing case's module so the bundle stored in object store
 /// contains `kernel_emit.cu`, `kernel_emit.ptx` (when nvcc ran), and
 /// `compile.log`. Without those, the kernel diff alone is hard to act
 /// on offline.
