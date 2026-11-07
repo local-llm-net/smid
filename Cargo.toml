@@ -9,7 +9,6 @@ members = [
     "crates/smid-codegen-cuda",
     "crates/smid-codegen-cpu",
     "crates/smid-runtime",
-    "crates/smid-dispatcher",
     "crates/smid-storage",
     "crates/smid-orchestrate",
     "crates/smid-component-tests",
@@ -105,7 +104,6 @@ smid-selection = { path = "crates/smid-selection" }
 smid-codegen-cuda = { path = "crates/smid-codegen-cuda" }
 smid-codegen-cpu = { path = "crates/smid-codegen-cpu" }
 smid-runtime = { path = "crates/smid-runtime" }
-smid-dispatcher = { path = "crates/smid-dispatcher" }
 smid-storage = { path = "crates/smid-storage" }
 smid-orchestrate = { path = "crates/smid-orchestrate" }
 smid-component-tests = { path = "crates/smid-component-tests" }

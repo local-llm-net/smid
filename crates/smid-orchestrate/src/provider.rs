@@ -2,8 +2,7 @@
 //!
 //! Kept deliberately narrow so the orchestrator test suite can use the
 //! `StubProvider` in-process without networking, and so the real
-//! `VastAiProvider` (in `smid-dispatcher`) can drop in via composition
-//! when the vast.ai API surface is ready.
+//! `VastAiProvider` in `smid-cli` can drop in via composition.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};

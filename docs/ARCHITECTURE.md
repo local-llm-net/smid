@@ -50,10 +50,9 @@ dual adapter,” not imply vLLM compatibility today.
 | proof | `smid-component-tests`, `smid-bench`, `smid-eval` | layer checks, paired benchmarks, quality |
 | operations | `smid-storage`, `smid-orchestrate`, `vastai-client`, `smid-cli`, `xtask` | artifacts, campaigns, provider safety, operator UX |
 
-`smid-dispatcher` is a legacy CI provider/cost substrate. It is not on the
-paid L4 orchestrate path (that uses `smid-orchestrate` plus the Vast provider
-in `smid-cli`) and must not be documented as the execution layer. Prefer
-retiring or facading it over extending a second Provider model.
+`crates/smid-dispatcher` remains in the tree as an archived legacy CI
+substrate but is removed from the Cargo workspace and is not built. The paid
+L4 path uses `smid-orchestrate` plus the Vast provider in `smid-cli` only.
 
 The CPU crate remains a test/reference surface; it is not a launch target.
 

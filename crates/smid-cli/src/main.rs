@@ -83,6 +83,15 @@ enum Commands {
         /// (Maddness, Performer, Polynomial attention)
         #[arg(long, default_value_t = false)]
         experimental_approx: bool,
+        /// Optional evidence-derived runtime policy JSON to embed in the `.smid`.
+        /// Prefer this over a campaign sidecar when the policy is stable.
+        #[arg(long)]
+        runtime_policy: Option<PathBuf>,
+    },
+    /// Inspect adapter capabilities declared by a `.smid` bundle
+    Adapter {
+        #[command(subcommand)]
+        command: AdapterCommands,
     },
     /// Compile a bounded batch of model families and emit one artifact manifest
     CompileMatrix {
@@ -257,8 +266,9 @@ enum Commands {
         /// Maximum wall-clock seconds to wait for the OK marker.
         #[arg(long, default_value = "600")]
         max_wait_s: u64,
-        /// Container image. Must have python+pip; awscli is installed at start.
-        #[arg(long, default_value = "python:3.11-slim")]
+        /// Container image. Needs `curl` only; host mints presigned URLs
+        /// so no storage credentials are exported into the box.
+        #[arg(long, default_value = "curlimages/curl:8.10.1")]
         image: String,
     },
     /// Replay a failing reproducer.json offline against the CPU reference
@@ -275,6 +285,23 @@ enum Commands {
         /// Relative tolerance
         #[arg(long, default_value = "1e-3")]
         rtol: f64,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdapterCommands {
+    /// Fail-closed check that a `.smid` declares the requested adapter.
+    ///
+    /// `native-openai` is required for serve today. `vllm` validates the
+    /// dual-adapter contract once a bundle declares it; the consumer itself
+    /// is still roadmap work (ADR 0014).
+    Validate {
+        /// Path to a compiled `.smid` binary.
+        #[arg(long)]
+        binary: PathBuf,
+        /// Adapter id to require (`native-openai` or `vllm`).
+        #[arg(long, default_value = "native-openai")]
+        adapter: String,
     },
 }
 
@@ -658,7 +685,23 @@ async fn main() -> Result<()> {
             out,
             name,
             experimental_approx,
-        } => cmd_compile(checkpoint, target, out, name, experimental_approx).await,
+            runtime_policy,
+        } => {
+            cmd_compile(
+                checkpoint,
+                target,
+                out,
+                name,
+                experimental_approx,
+                runtime_policy,
+            )
+            .await
+        }
+        Commands::Adapter { command } => match command {
+            AdapterCommands::Validate { binary, adapter } => {
+                cmd_adapter_validate(binary, adapter).await
+            }
+        },
         Commands::CompileMatrix {
             models,
             target,
@@ -6141,12 +6184,84 @@ fn should_analyze_weight_structure(rows: usize, cols: usize, experimental_approx
     experimental_approx && rows.saturating_mul(cols) < 1_000_000
 }
 
+async fn cmd_adapter_validate(binary: PathBuf, adapter: String) -> Result<()> {
+    use smid_ir::binary::{
+        CapabilityManifest, ADAPTER_NATIVE_OPENAI, ADAPTER_VLLM, BINARY_SCHEMA_VERSION,
+    };
+    let archive = smid_ir::binary::SmidBinaryArchive::open(&binary)
+        .with_context(|| format!("open {}", binary.display()))?;
+    let meta = archive.metadata();
+    anyhow::ensure!(
+        meta.schema_version.to_native() == BINARY_SCHEMA_VERSION,
+        "unsupported .smid binary schema {}; expected {BINARY_SCHEMA_VERSION}",
+        meta.schema_version.to_native()
+    );
+    let manifest = CapabilityManifest::parse(meta.capabilities_json.as_ref())
+        .map_err(|e| anyhow::anyhow!("capability manifest: {e:?}"))?;
+    match adapter.as_str() {
+        ADAPTER_NATIVE_OPENAI => {
+            manifest
+                .require_adapter(ADAPTER_NATIVE_OPENAI)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            println!(
+                "ok: {} declares adapter `{ADAPTER_NATIVE_OPENAI}` (features={:?})",
+                binary.display(),
+                manifest.features
+            );
+        }
+        ADAPTER_VLLM => {
+            if let Err(err) = manifest.require_adapter(ADAPTER_VLLM) {
+                anyhow::bail!(
+                    "{err:?}\n\
+                     The shared capability manifest exists, but this bundle does not yet \
+                     declare `{ADAPTER_VLLM}`. The vLLM adapter consumer is still roadmap \
+                     work (ADR 0014); do not claim dual-adapter compatibility."
+                );
+            }
+            println!(
+                "ok: {} declares adapter `{ADAPTER_VLLM}` (features={:?})",
+                binary.display(),
+                manifest.features
+            );
+            println!(
+                "note: capability declared, but no in-tree vLLM consumer is shipped yet"
+            );
+        }
+        other => anyhow::bail!(
+            "unknown adapter `{other}`; expected `{ADAPTER_NATIVE_OPENAI}` or `{ADAPTER_VLLM}`"
+        ),
+    }
+    if !meta.target_sku.is_empty() {
+        println!(
+            "target: {} (sm_{})",
+            meta.target_sku.as_str(),
+            meta.target_sm.to_native()
+        );
+    }
+    if !meta.selection_summary_json.is_empty() {
+        println!(
+            "selection_summary: {} bytes",
+            meta.selection_summary_json.len()
+        );
+    }
+    if !meta.runtime_policy_json.is_empty() {
+        println!(
+            "runtime_policy: embedded ({} bytes)",
+            meta.runtime_policy_json.len()
+        );
+    } else {
+        println!("runtime_policy: not embedded (env/campaign sidecar may still apply)");
+    }
+    Ok(())
+}
+
 async fn cmd_compile(
     checkpoint: PathBuf,
     target: String,
     out: PathBuf,
     name: Option<String>,
     experimental_approx: bool,
+    runtime_policy: Option<PathBuf>,
 ) -> Result<()> {
     tracing::info!(
         "compiling checkpoint: {} for target: {} into {}",
@@ -6345,6 +6460,18 @@ async fn cmd_compile(
     smid_binary.fingerprint = fingerprint_json;
     smid_binary.target_sku = cuda_target.name.clone();
     smid_binary.target_sm = cuda_target.sm;
+    let selection_choices: Vec<serde_json::Value> = selection
+        .choices
+        .iter()
+        .map(|choice| {
+            serde_json::json!({
+                "node_id": choice.node_id.0,
+                "op_kind": format!("{:?}", choice.op_kind),
+                "algorithm": choice.algorithm.name(),
+                "estimated_cost": choice.estimated_cost,
+            })
+        })
+        .collect();
     smid_binary.selection_summary_json = serde_json::to_vec(&serde_json::json!({
         "schema": "smid.selection-summary.v1",
         "target_sku": cuda_target.name,
@@ -6352,11 +6479,35 @@ async fn cmd_compile(
         "total_cost": selection.total_cost(),
         "algorithm_histogram": selection_histogram,
         "choice_count": selection.choices.len(),
+        "choices": selection_choices,
     }))?;
-    // Runtime policy remains optional at compile time; campaigns may still
-    // pin an external policy artifact. Empty bytes → zero hash.
-    smid_binary.runtime_policy_json = Vec::new();
-    smid_binary.runtime_policy_hash = [0u8; 32];
+    if let Some(policy_path) = runtime_policy.as_ref() {
+        let bytes = std::fs::read(policy_path).with_context(|| {
+            format!("read --runtime-policy {}", policy_path.display())
+        })?;
+        let policy: smid_runtime::policy::RuntimePolicy = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse --runtime-policy {}", policy_path.display()))?;
+        policy
+            .validate()
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("validate --runtime-policy {}", policy_path.display()))?;
+        anyhow::ensure!(
+            policy.skus.contains_key(&cuda_target.name),
+            "--runtime-policy has no entry for compile target {}",
+            cuda_target.name
+        );
+        smid_binary.runtime_policy_hash = *blake3::hash(&bytes).as_bytes();
+        smid_binary.runtime_policy_json = bytes;
+        tracing::info!(
+            "embedded runtime policy from {} ({} bytes, hash={})",
+            policy_path.display(),
+            smid_binary.runtime_policy_json.len(),
+            blake3::Hash::from(smid_binary.runtime_policy_hash).to_hex()
+        );
+    } else {
+        smid_binary.runtime_policy_json = Vec::new();
+        smid_binary.runtime_policy_hash = [0u8; 32];
+    }
     smid_binary.capabilities_json = smid_ir::binary::CapabilityManifest::native_exact()
         .to_json_bytes()
         .map_err(|e| anyhow::anyhow!("serialize capability manifest: {e:?}"))?;

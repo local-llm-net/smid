@@ -28,6 +28,12 @@ pub const CAPABILITIES_SCHEMA: &str = "smid.capabilities.v1";
 /// Adapter id for the native OpenAI-compatible server.
 pub const ADAPTER_NATIVE_OPENAI: &str = "native-openai";
 
+/// Adapter id for the planned vLLM consumer of the same `.smid` bundle.
+///
+/// Declared here so capability checks and `smid adapter validate` share one
+/// spelling. Bundles do not list this adapter until a real consumer exists.
+pub const ADAPTER_VLLM: &str = "vllm";
+
 /// Versioned adapter capability declaration embedded in every deployable
 /// `.smid` (ADR 0014). Stored as JSON bytes in [`SmidBinary::capabilities_json`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

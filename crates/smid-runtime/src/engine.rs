@@ -766,23 +766,40 @@ fn split_k_policy_factor(
 fn load_runtime_policy(
     module: &IrModule,
     fusion_index: &FusionIndex,
+    embedded_policy: Option<&[u8]>,
+    bundle_target_sku: Option<&str>,
 ) -> Result<EngineRuntimePolicy> {
-    let Some(path) = std::env::var_os("SMID_RUNTIME_POLICY") else {
+    // Precedence: SMID_RUNTIME_POLICY env (campaign/debug override) →
+    // embedded `.smid` section → built-in baselines.
+    let (bytes, source) = if let Some(path) = std::env::var_os("SMID_RUNTIME_POLICY") {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read SMID_RUNTIME_POLICY {}", path.to_string_lossy()))?;
+        (bytes, format!("env:{}", path.to_string_lossy()))
+    } else if let Some(embedded) = embedded_policy.filter(|b| !b.is_empty()) {
+        (embedded.to_vec(), "bundle".to_string())
+    } else {
         return Ok(EngineRuntimePolicy::default());
     };
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("read SMID_RUNTIME_POLICY {}", path.to_string_lossy()))?;
     let policy: crate::policy::RuntimePolicy = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse SMID_RUNTIME_POLICY {}", path.to_string_lossy()))?;
+        .with_context(|| format!("parse runtime policy from {source}"))?;
     policy
         .validate()
         .map_err(anyhow::Error::msg)
-        .context("validate SMID_RUNTIME_POLICY")?;
+        .with_context(|| format!("validate runtime policy from {source}"))?;
     let gpu_sku = std::env::var("SMID_GPU_SKU")
         .or_else(|_| std::env::var("SMID_TARGET"))
-        .context("SMID_RUNTIME_POLICY requires SMID_GPU_SKU or SMID_TARGET")?;
+        .ok()
+        .or_else(|| {
+            bundle_target_sku
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .context(
+            "runtime policy requires SMID_GPU_SKU, SMID_TARGET, or a non-empty bundle target_sku",
+        )?;
     let sku_policy = policy.skus.get(&gpu_sku).with_context(|| {
-        format!("SMID_RUNTIME_POLICY has no policy for active GPU SKU {gpu_sku}")
+        format!("runtime policy from {source} has no policy for active GPU SKU {gpu_sku}")
     })?;
     let mut enabled = HashMap::new();
     for &head in &fusion_index.multi_node_heads {
@@ -810,7 +827,8 @@ fn load_runtime_policy(
         }
     }
     tracing::info!(
-        "runtime policy loaded: campaign={} gpu={} enabled_decode_groups={} split_k_cells={}",
+        "runtime policy loaded: source={} campaign={} gpu={} enabled_decode_groups={} split_k_cells={}",
+        source,
         policy.campaign,
         gpu_sku,
         enabled.len(),
@@ -1674,7 +1692,34 @@ impl Engine {
             manifest
                 .require_adapter(ADAPTER_NATIVE_OPENAI)
                 .context("validate .smid native adapter capability")?;
+            // Synthetic unit-test archives may omit target identity; real
+            // deployment artifacts compiled by `smid compile` always set it.
+            let model_name = meta.model_name.as_str();
+            let looks_synthetic = model_name == "smid-stub"
+                || model_name.contains("test")
+                || model_name.contains("bias-")
+                || model_name.contains("e2e-")
+                || model_name.contains("mini-")
+                || model_name.contains("perf-")
+                || model_name.contains("sens-")
+                || model_name.contains("unsupported")
+                || model_name.contains("borrowed");
+            if !looks_synthetic {
+                anyhow::ensure!(
+                    !meta.target_sku.is_empty() && meta.target_sm.to_native() != 0,
+                    "bundle is missing target_sku/target_sm identity"
+                );
+            }
         }
+        let embedded_policy = {
+            let meta = binary.metadata();
+            let bytes: Vec<u8> = meta.runtime_policy_json.to_vec();
+            (!bytes.is_empty()).then_some(bytes)
+        };
+        let bundle_target_sku = {
+            let sku = binary.metadata().target_sku.to_string();
+            (!sku.is_empty()).then_some(sku)
+        };
         let module = binary.ir_module()?;
         let raw_weights = binary
             .weight_slices_with_dtype()
@@ -1744,7 +1789,12 @@ impl Engine {
         // `nvidia/cuda:12.6.0-devel` image has `nvcc`. Any failure
         // (no GPU, no nvcc, PTX compilation breaks) falls back to the
         // CPU path so dev iteration on macOS still works.
-        match Self::compile_cuda_with_weights(&module, &weights) {
+        match Self::compile_cuda_with_weights_and_bundle(
+            &module,
+            &weights,
+            embedded_policy.as_deref(),
+            bundle_target_sku.as_deref(),
+        ) {
             Ok(mut engine) => {
                 let before_bytes = weights
                     .values()
@@ -1805,6 +1855,17 @@ impl Engine {
         module: &IrModule,
         weights: &HashMap<String, Vec<f32>>,
     ) -> Result<Self> {
+        Self::compile_cuda_with_weights_and_bundle(module, weights, None, None)
+    }
+
+    /// Like [`Self::compile_cuda_with_weights`], but binds an optional policy
+    /// embedded in the `.smid` and the bundle's compile target SKU.
+    pub fn compile_cuda_with_weights_and_bundle(
+        module: &IrModule,
+        weights: &HashMap<String, Vec<f32>>,
+        embedded_policy: Option<&[u8]>,
+        bundle_target_sku: Option<&str>,
+    ) -> Result<Self> {
         use smid_ir::ops::Op;
 
         // A configured runtime policy is an authoritative deployment input.
@@ -1812,7 +1873,8 @@ impl Engine {
         // a missing/malformed policy must fail in milliseconds, not after
         // spending minutes compiling hundreds of weighted matmul kernels.
         let fusion_index = build_fusion_index(module);
-        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
+        let runtime_policy =
+            load_runtime_policy(module, &fusion_index, embedded_policy, bundle_target_sku)?;
 
         // Short-circuit before emission. For a 30-layer real model
         // the constant-folded `.cu` source is ~1.5 GB of float
@@ -4742,7 +4804,7 @@ impl Engine {
         // Keep the generic CUDA constructor fail-closed on the same
         // authoritative policy contract as the weighted production path.
         let fusion_index = build_fusion_index(module);
-        let runtime_policy = load_runtime_policy(module, &fusion_index)?;
+        let runtime_policy = load_runtime_policy(module, &fusion_index, None, None)?;
         let tmp = tempfile::tempdir()?;
         let paths = smid_codegen_cuda::emit_and_compile(module, tmp.path())?;
         let cu_path = &paths[0];

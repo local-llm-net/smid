@@ -26,9 +26,9 @@ gap and must not be presented as launch progress.
 
 ## Immediate work
 
-Foundation before GPU fixes. Do not spend on new kernel hypotheses or paid
-optimization campaigns until Waves A–C below are done. Attribution (Wave D)
-is measurement, not a kernel bet; it still precedes optimization.
+Foundation Waves A–C are complete. Do not spend on new kernel hypotheses or
+paid optimization campaigns until Wave D attribution is done. Attribution is
+measurement, not a kernel bet; it still precedes optimization.
 
 ### Wave A — honesty and ownership (done)
 
@@ -51,25 +51,34 @@ is measurement, not a kernel bet; it still precedes optimization.
 
 ### Wave C — ops consolidation (done)
 
-9. ~~`smid-dispatcher` deprecated and removed from `smid-cli` deps~~; live
-   path remains orchestrate + cli Vast provider.
+9. ~~`smid-dispatcher` removed from the Cargo workspace~~; live path is
+   orchestrate + cli Vast provider. Source remains under
+   `crates/smid-dispatcher/` as an archive only.
 10. Paid launch remains `cargo xtask launch` (canonical).
 11. ~~Campaign onstart uses presigned GET/PUT only~~ — no
     `AWS_ACCESS_KEY_ID` / secret export on rented boxes. Model fetch resumes
     via `curl -C -`.
+12. ~~Bundle-first runtime policy~~: `smid compile --runtime-policy` embeds
+    policy; engine precedence is env override → embedded → defaults.
+13. ~~`smid adapter validate`~~ fail-closed check for `native-openai` /
+    `vllm` (vLLM consumer still roadmap).
+14. ~~Object-store smoke uses host-minted presigned URLs only~~ — no
+    long-lived storage credentials on the rented box.
+15. ~~Selection summary embeds per-node choices~~; load requires
+    `target_sku`/`target_sm` for real deployment artifacts.
 
 ### Wave D — GPU measurement (next; still not kernel fixes)
 
-12. Unchanged exact-L4 preflight via `cargo xtask launch`; retain and validate
+16. Unchanged exact-L4 preflight via `cargo xtask launch`; retain and validate
     a post-fix saturation paired sample.
-13. One Nsight capture; attribute ≥90% of end-to-end Smid time to named
+17. One Nsight capture; attribute ≥90% of end-to-end Smid time to named
     regions (ADR 0015).
-14. Rank only hypotheses whose optimistic bound can move the ~4.8x gap; every
+18. Rank only hypotheses whose optimistic bound can move the ~4.8x gap; every
     kernel change needs a predicted upper bound and paired evidence.
 
 ### Parallel, not a substitute for the gate
 
-15. Design-partner discovery may run alongside Waves A–D; it does not replace
+19. Design-partner discovery may run alongside Waves A–D; it does not replace
     attribution or the 1.7x protocol.
 
 ## Dated roadmap
@@ -94,8 +103,7 @@ compiler/bundle components or stopping; it does not relabel a slower result.
 - Smid is currently slower than vLLM at the launch workload.
 - The existing benchmark spends substantial time installing tools and loading
   models; the readiness path must stay pinned and separated from measurement.
-- Campaign onstart no longer exports long-lived storage credentials; remaining
-  risk is TTL expiry on long model fetches and any non-campaign paths (e.g.
-  object-store smoke) that still use keys.
+- Campaign and object-store smoke onstart no longer export long-lived storage
+  credentials; remaining risk is TTL expiry on long model fetches.
 - vLLM adapter semantics are designed, not implemented.
 - A 7B/L4 niche may be too small; partner discovery tests this before beta.

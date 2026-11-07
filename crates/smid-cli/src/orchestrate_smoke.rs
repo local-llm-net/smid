@@ -1,7 +1,8 @@
 //! One-shot Vast + Hetzner Object Storage smoke run through the orchestrator.
 //!
 //! Constructs a `VastAiProvider` (from `crate::vastai_provider`) with an
-//! onstart factory that runs a single object round-trip, plus an
+//! onstart factory that runs a single object round-trip via host-minted
+//! presigned URLs (no long-lived storage credentials on the box), plus an
 //! `OrchestrateRunner` that polls the same OK marker. The orchestrator
 //! enforces ceilings, heartbeats, telemetry, and never-touches-volume.
 
@@ -61,9 +62,9 @@ impl DeadHostChecker for VastAiProvider {
 pub struct SmokeInputs {
     /// vast.ai API key.
     pub vastai_api_key: String,
-    /// Bucket-scoped access key (passed to awscli in the disposable container).
+    /// Bucket-scoped access key (host-side only; mints presigned URLs).
     pub storage_access_key: String,
-    /// Bucket-scoped secret key (passed to awscli in the disposable container).
+    /// Bucket-scoped secret key (host-side only; mints presigned URLs).
     pub storage_secret_key: String,
     /// Hetzner S3-compatible endpoint URL.
     pub s3_endpoint: String,
@@ -71,7 +72,8 @@ pub struct SmokeInputs {
     pub s3_bucket: String,
     /// Hetzner region.
     pub s3_region: String,
-    /// Container image. Must have python + pip; awscli is installed at start.
+    /// Container image. Needs `curl`; no long-lived storage credentials
+    /// are exported into the rented box.
     pub image: String,
     /// Maximum dollars/hour we'll bid for a spot offer.
     pub max_dollars_per_hour: f64,
@@ -88,26 +90,29 @@ pub async fn run_smoke(
     storage: S3ObjectStore,
     inputs: SmokeInputs,
 ) -> Result<smid_orchestrate::JobReport> {
+    let _ = (
+        &inputs.storage_access_key,
+        &inputs.storage_secret_key,
+        &inputs.s3_endpoint,
+        &inputs.s3_bucket,
+        &inputs.s3_region,
+    );
     let coordinator = RunCoordinator::new();
 
-    let factory = {
-        let storage_access_key = inputs.storage_access_key.clone();
-        let storage_secret_key = inputs.storage_secret_key.clone();
-        let s3_endpoint = inputs.s3_endpoint.clone();
-        let s3_bucket = inputs.s3_bucket.clone();
-        let s3_region = inputs.s3_region.clone();
-        Arc::new(move |ctx: &JobContext| -> Result<String> {
-            let raw = smoke_onstart_script(
-                &storage_access_key,
-                &storage_secret_key,
-                &s3_endpoint,
-                &s3_bucket,
-                &s3_region,
-                &ctx.ok_key,
-            );
-            Ok(raw)
-        })
-    };
+    let factory = Arc::new(move |ctx: &JobContext| -> Result<String> {
+        anyhow::ensure!(
+            !ctx.ok_put_url.is_empty()
+                && !ctx.model_url.is_empty()
+                && !ctx.benchmark_put_url.is_empty(),
+            "smoke JobContext missing presigned payload/OK URLs"
+        );
+        // Field reuse: benchmark_put_url = payload PUT, model_url = payload GET.
+        Ok(smoke_onstart_script(
+            &ctx.benchmark_put_url,
+            &ctx.model_url,
+            &ctx.ok_put_url,
+        ))
+    });
 
     let provider = Arc::new(VastAiProvider::new(
         VastAiClient::new(inputs.vastai_api_key.clone()),
@@ -153,7 +158,7 @@ pub async fn run_smoke(
     };
 
     let runner = OrchestrateRunner {
-        storage,
+        storage: storage.clone(),
         coordinator: coordinator.clone(),
         poll_interval: Duration::from_secs(5),
         max_wait: Duration::from_secs(inputs.max_wait_s),
@@ -166,8 +171,22 @@ pub async fn run_smoke(
         startup_grace: None,
     };
 
-    // Populate JobContext for this job. Smoke has no smid binary;
-    // binary_url is empty and the factory ignores it.
+    let ok_key = format!("_smoke/orch-{token}.OK");
+    let fail_key = format!("_smoke/orch-{token}.FAIL");
+    let payload_key = format!("_smoke/payload-{token}");
+    let payload_put_url = storage
+        .presigned_put_url(&payload_key, Duration::from_secs(1800))
+        .await
+        .context("presign-put smoke payload")?;
+    let payload_get_url = storage
+        .presigned_url(&payload_key, Duration::from_secs(1800))
+        .await
+        .context("presign-get smoke payload")?;
+    let ok_put_url = storage
+        .presigned_put_url(&ok_key, Duration::from_secs(1800))
+        .await
+        .context("presign-put smoke .OK")?;
+
     coordinator.begin(JobContext {
         run_id: token.clone(),
         layer: TestLayer::L0,
@@ -177,17 +196,17 @@ pub async fn run_smoke(
         min_smid_mmlu: None,
         binary_url: String::new(),
         started_put_url: String::new(),
-        model_key: String::new(),
-        model_url: String::new(),
+        model_key: payload_key,
+        model_url: payload_get_url,
         runtime_policy_key: String::new(),
         runtime_policy_url: String::new(),
         onstart_log_put_url: String::new(),
         serve_log_put_url: String::new(),
-        benchmark_put_url: String::new(),
-        ok_put_url: String::new(),
+        benchmark_put_url: payload_put_url,
+        ok_put_url,
         fail_put_url: String::new(),
-        ok_key: format!("_smoke/orch-{token}.OK"),
-        fail_key: format!("_smoke/orch-{token}.FAIL"),
+        ok_key,
+        fail_key,
         instance_id: None,
     });
 
@@ -196,33 +215,26 @@ pub async fn run_smoke(
         .await
 }
 
-fn smoke_onstart_script(
-    storage_access_key: &str,
-    storage_secret_key: &str,
-    s3_endpoint: &str,
-    s3_bucket: &str,
-    s3_region: &str,
-    ok_key: &str,
-) -> String {
+fn smoke_onstart_script(payload_put_url: &str, payload_get_url: &str, ok_put_url: &str) -> String {
     format!(
         r#"#!/bin/bash
 exec > >(tee -a /var/log/smid-smoke.log) 2>&1
 set -euo pipefail
 echo "[$(date -u +%FT%TZ)] smid orchestrate-smoke starting on $(hostname)"
-export AWS_ACCESS_KEY_ID="{storage_access_key}"
-export AWS_SECRET_ACCESS_KEY="{storage_secret_key}"
-export AWS_DEFAULT_REGION="{s3_region}"
-pip install --quiet --no-cache-dir awscli
+# Presigned fixed-object transfers only — no bucket credentials on the box.
 PAYLOAD=/tmp/smoke-payload.txt
 echo "smid-orch-smoke $(date -u +%FT%TZ) $(hostname)" > "$PAYLOAD"
-aws --endpoint-url "{s3_endpoint}" s3 cp "$PAYLOAD" "s3://{s3_bucket}/_smoke/payload-$$"
-aws --endpoint-url "{s3_endpoint}" s3 cp "s3://{s3_bucket}/_smoke/payload-$$" /tmp/got.txt
+curl -fsS --max-time 60 -X PUT --upload-file "$PAYLOAD" "{payload_put_url}"
+curl -fsS --max-time 60 -o /tmp/got.txt "{payload_get_url}"
 cmp -s "$PAYLOAD" /tmp/got.txt
-aws --endpoint-url "{s3_endpoint}" s3 rm "s3://{s3_bucket}/_smoke/payload-$$"
 echo "[$(date -u +%FT%TZ)] writing OK marker"
-echo "smoke-ok $(date -u +%FT%TZ)" | aws --endpoint-url "{s3_endpoint}" s3 cp - "s3://{s3_bucket}/{ok_key}"
+printf 'smoke-ok %s\n' "$(date -u +%FT%TZ)" | \
+  curl -fsS --max-time 60 -X PUT --upload-file - "{ok_put_url}"
 echo "[$(date -u +%FT%TZ)] done"
 "#,
+        payload_put_url = payload_put_url,
+        payload_get_url = payload_get_url,
+        ok_put_url = ok_put_url,
     )
 }
 
@@ -560,6 +572,29 @@ mod failure_summary_tests {
             ptx_key: None,
             smid_git_sha: "abc".into(),
         }
+    }
+
+    #[test]
+    fn smoke_onstart_uses_presigned_curl_only() {
+        let script = super::smoke_onstart_script(
+            "https://example.test/put-payload",
+            "https://example.test/get-payload",
+            "https://example.test/put-ok",
+        );
+        assert!(script.contains("curl -fsS"), "expected curl transfers: {script}");
+        assert!(
+            script.contains("https://example.test/put-payload")
+                && script.contains("https://example.test/get-payload")
+                && script.contains("https://example.test/put-ok"),
+            "presigned URLs must appear verbatim: {script}"
+        );
+        assert!(
+            !script.contains("AWS_ACCESS_KEY_ID")
+                && !script.contains("AWS_SECRET_ACCESS_KEY")
+                && !script.contains("awscli")
+                && !script.contains("aws --endpoint-url"),
+            "smoke must not export storage credentials or call awscli: {script}"
+        );
     }
 
     #[test]
