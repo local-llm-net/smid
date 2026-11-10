@@ -1,7 +1,8 @@
 # Security
 
-Smid is an experimental research prototype. Treat it as untrusted code for
-production serving until you have audited it yourself.
+Smid’s default surface is research libraries for offline specialization and
+exactness tooling. Treat the runtime and especially the optional `ops/` lab
+harness as **untrusted for production** until you have audited them yourself.
 
 ## Reporting
 
@@ -12,15 +13,15 @@ Please report security issues privately to **hello@neul-labs.com** with:
 - minimal reproduction if available
 
 Do not open a public GitHub issue for credential leaks, remote code execution,
-or provider-account takeover paths until we confirm a fix or disclosure plan.
+or provider-account takeover paths until a fix or disclosure plan exists.
 
-## Operational notes
+## Notes
 
 - Never commit `.env`, keys, or provider credentials. Use `.env.example` as the
-  shape only and pass `--env-file` explicitly.
-- Paid GPU workflows require `--confirm-spend`. Destructive provider cleanup
-  requires `--destroy --confirm-destroy`.
+  shape only; lab tools take `--env-file` explicitly.
+- Paid GPU workflows (`ops/`) require `--confirm-spend`. Destructive provider
+  cleanup requires `--destroy --confirm-destroy`.
 - Prefer typed clients over hand-built provider URLs. Do not put secrets in
   query strings.
-- Campaign and smoke onstart paths are designed to use short-lived presigned
-  object URLs rather than long-lived storage keys on rented machines.
+- Campaign onstart paths are designed for short-lived presigned object URLs
+  rather than long-lived storage keys on rented machines.

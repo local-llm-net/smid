@@ -1,9 +1,9 @@
-# Development (research libraries)
+# Development
 
-The root workspace is library-only. `ops/` has its own Cargo workspace for the
-optional lab harness.
+Default builds are **research libraries only**. Provider automation lives under
+`ops/` as opt-in packages ([ECOSYSTEM](../ECOSYSTEM.md)).
 
-## Local loop
+## Library loop
 
 ```bash
 cargo check
@@ -11,20 +11,31 @@ cargo test
 cargo test -p smid-runtime
 cargo test -p smid-eval
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
-## Lab harness
+`cargo check` / `cargo test` without `-p` use `default-members` (libraries).
+`cargo clippy --workspace` also covers `ops/` packages; use that when changing
+lab code.
+
+## Lab harness (optional)
 
 ```bash
 cargo check -p smid-lab -p xtask
 cargo run -p smid-lab -- --help
+cargo run -p xtask -- doctor
 ```
 
-See [ops/README.md](../../ops/README.md) and `ops/GPU-OPERATIONS.md` for
-credentials and spend controls.
+Credentials and spend controls: [ops/README](../../ops/README.md) and
+[ops/GPU-OPERATIONS.md](../../ops/GPU-OPERATIONS.md).
 
-## Cache policy
+## Cache and artifacts
 
-Prefer keeping build artifacts and HF inputs under `.cache/smid/` when using
-the lab xtask. Do not check large binaries or `.smid` files into git.
+Prefer `.cache/smid/` for build outputs and HF inputs when using lab xtask.
+Do not check large binaries or `.smid` files into git.
+
+## Evidence
+
+Tests prove contracts. Headline retained numbers live in
+[STATUS](../STATUS.md). Older paid-run journals are in Git history
+([progress/README](../../progress/README.md)).

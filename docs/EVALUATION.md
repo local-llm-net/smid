@@ -1,11 +1,16 @@
 # Evaluation contract
 
-Smid earns a performance claim only through a same-host, paired, quality-gated
-measurement. Microbenchmarks diagnose; they do not publish claims.
+Performance claims require a **same-host, paired, quality-gated** measurement.
+Microbenchmarks diagnose; they do not publish claims.
 
-The historical research target was Smid / vLLM ≥ 1.70 on this protocol. That
-gate was **not met** (best retained ≈0.356×). The protocol remains the
-testbed’s reproduction contract, not a product release bar.
+This contract is part of Smid’s ecosystem offer: a reusable way to say whether
+an exact specialized deployment beat a pinned general baseline — or failed
+honestly. Positioning: [ECOSYSTEM](ECOSYSTEM.md).
+
+The historical research target was Smid / vLLM ≥ 1.70 on the protocol below.
+That target was **not met** (best retained ≈0.356×). The protocol remains for
+reproduction and attribution, not as a product release bar
+([STATUS](STATUS.md)).
 
 ## Paired protocol
 
@@ -15,18 +20,22 @@ testbed’s reproduction contract, not a product release bar.
 | target | one NVIDIA L4 24 GB, exact host recorded |
 | workload | `throughput-batch-8` |
 | candidate | Smid native exact execution |
-| baseline | pinned tuned vLLM, currently 0.25.1 in the campaign image |
+| baseline | pinned tuned vLLM (campaign image pins the version) |
 | primary metric | successful generated tokens / measured batch wall time |
-| historical target | Smid / vLLM throughput ≥ 1.70 (falsified) |
+| historical target | Smid / vLLM throughput ≥ 1.70 (**falsified**) |
 | quality | identical evaluation inputs and matched exact acceptance score |
 | samples | at least three valid paired samples |
 
-The campaign is `campaigns/l4-splitk8-policy-qwen7b-l4.yaml`; `cargo xtask
-launch` is its canonical entry point.
+Lab entry point (optional packages):
+
+```text
+ops/campaigns/l4-splitk8-policy-qwen7b-l4.yaml
+cargo run -p xtask -- launch   # dry-run unless spend flags are set
+```
 
 ## Saturation evidence
 
-The north-star campaign requires `nvidia-smi` samples every 100 ms during the
+The paired campaign requires `nvidia-smi` samples every 100 ms during the
 measured passes for both Smid and vLLM. Warm-up, model load, and the MMLU
 sentinel are outside the sampling window. Each benchmark row embeds a
 `smid.gpu-saturation.v1` object with the GPU UUID, covered wall time, valid and
@@ -43,7 +52,7 @@ required for the 90%-attributed performance ledger.
 Validate a retained report before using it for optimization decisions:
 
 ```bash
-cargo xtask saturation validate \
+cargo run -p xtask -- saturation validate \
   --report .cache/smid/artifacts/<run-id>/benchmark.json
 ```
 
@@ -92,7 +101,9 @@ maximum quality delta; their numbers never replace the exact row.
 
 ## Claim format
 
-Every public number must name model revision, hardware, workload, batch/
-concurrency, engine versions, quality result, sample count/dispersion, and a
-link or artifact identifier for raw results. Until the gate passes, the honest
-statement is: “Smid is slower than vLLM on its launch workload.”
+Every public number must name model revision, hardware, workload, batch /
+concurrency, engine versions, quality result, sample count / dispersion, and a
+link or artifact identifier for raw results.
+
+Until evidence changes, the honest statement is: **Smid is slower than vLLM on
+this protocol** (best retained ≈0.356×).

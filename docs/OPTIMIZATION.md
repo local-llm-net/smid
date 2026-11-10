@@ -1,34 +1,42 @@
 # Optimization methodology
 
-The slow progress was not caused by a shortage of kernel ideas. It was caused
-by optimizing small regions before the end-to-end time distribution was known.
-Smid now uses an attribution-first loop.
+Smid’s methodology opinion: **do not invent kernels before the end-to-end time
+distribution is known.** Attribution is part of the ecosystem offer, not an
+internal process footnote ([ECOSYSTEM](ECOSYSTEM.md)).
+
+The commercial 1.7× gate is retired. Any further performance work is research
+against a measured ledger and the remaining ~4.8× gap to that historical
+target ([STATUS](STATUS.md)).
 
 ## 1. Freeze the protocol
 
-The pinned model revision, bundle hash, policy hash, L4 host, vLLM version,
-workload, request set, token limits, quality check, and acceptance rules must be
-identical before and after a candidate. A protocol change starts a new baseline.
+The pinned model revision, bundle hash, policy hash, host, baseline engine
+version, workload, request set, token limits, quality check, and acceptance
+rules must be identical before and after a candidate. A protocol change starts
+a new baseline. See [EVALUATION](EVALUATION.md).
 
 ## 2. Screen saturation, then attribute end-to-end time
 
 Every paired run first captures the same measured-window GPU-busy and
-memory-controller-active counters for Smid and vLLM. This cheaply separates an
-idle/launch-bound candidate from one that keeps the device busy, and prevents a
-paid profiler run from targeting the wrong workload. Use `cargo xtask
-saturation validate --report <benchmark.json>`; missing telemetry fails closed.
+memory-controller-active counters for Smid and the baseline. This cheaply
+separates an idle / launch-bound candidate from one that keeps the device busy,
+and prevents a paid profiler run from targeting the wrong workload.
 
-The screen does not satisfy the attribution gate. `nvidia-smi` GPU busy is not
-SM occupancy, and memory activity is not achieved HBM bandwidth.
+```bash
+cargo run -p xtask -- saturation validate --report <benchmark.json>
+```
 
-Before another optimization batch, assign at least 90% of measured Smid time to
-named regions. Capture CPU launch gaps, host/device synchronization, kernel
-duration, achieved occupancy, memory throughput, bytes moved, and launch count.
-[Nsight Compute's profiling guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)
-defines the roofline and workload-analysis concepts used here. vLLM's own
-[profiling guide](https://docs.vllm.ai/en/stable/contributing/profiling/)
-is the reference for measuring the baseline without attributing its warm-up to
-steady-state throughput.
+Missing telemetry fails closed. The screen does **not** satisfy the attribution
+gate: `nvidia-smi` GPU busy is not SM occupancy, and memory activity is not
+achieved HBM bandwidth.
+
+Before another optimization batch, assign at least **90%** of measured Smid
+time to named regions. Capture CPU launch gaps, host/device synchronization,
+kernel duration, achieved occupancy, memory throughput, bytes moved, and launch
+count. Useful references:
+
+- [Nsight Compute profiling guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)
+- [vLLM profiling guide](https://docs.vllm.ai/en/stable/contributing/profiling/)
 
 The attribution artifact belongs beside the paired benchmark result and must
 identify source revision and commands. A screenshot without raw export is not
@@ -46,20 +54,17 @@ For every major region record:
 | arithmetic | useful operations and tensor-core eligibility |
 | limiter | bandwidth, compute, occupancy, launch, or synchronization |
 | lower bound | best plausible time if the proposed waste disappears |
-| owner | code path and person/issue responsible |
+| owner | code path and person / issue responsible |
 
-A candidate enters implementation only if its optimistic bound materially
-moves the remaining ~4.8× gap to the historical research target. Ten 1% wins
-do not close that gap.
-
-Interpret the saturation screen before choosing the profiler capture:
+A candidate enters implementation only if its optimistic bound materially moves
+the remaining gap. Ten 1% wins do not close a ~4.8× hole.
 
 | Observation | First hypothesis to test |
 |---|---|
 | low GPU busy, low memory activity | host launch gaps, synchronization, scheduler starvation |
-| high GPU busy, high memory activity | traffic, layout, KV/activation movement, bandwidth ceiling |
+| high GPU busy, high memory activity | traffic, layout, KV / activation movement, bandwidth ceiling |
 | high GPU busy, low memory activity | compute efficiency, tiny kernels, occupancy, instruction mix |
-| Smid far below vLLM on both | batching and device-residency architecture before kernel tuning |
+| Smid far below baseline on both | batching and device-residency architecture before kernel tuning |
 
 ## 4. Optimize exact execution in order
 
@@ -67,27 +72,25 @@ Interpret the saturation screen before choosing the profiler capture:
 2. Keep weights, KV state, activations, logits boundaries, and sampling state on
    device for their full useful lifetime.
 3. Reduce launch count through evidence-backed graph fusion and persistent work.
-4. Match matrix/vector algorithms to live batch tiers and verify physical
+4. Match matrix / vector algorithms to live batch tiers and verify physical
    dispatch, not just policy selection.
 5. Revisit layout and weight packing only when the ledger proves traffic or
    transaction shape is limiting.
-6. Tune overlap only after dependencies are correct. TensorRT-LLM's
-   [overlap scheduler description](https://nvidia.github.io/TensorRT-LLM/latest/torch/features/overlap_scheduler.html)
-   is useful background, not proof that overlap helps Smid.
+6. Tune overlap only after dependencies are correct.
 
-Approximation, quantization, and pruning are separate product modes. They may
-not be used to pass the exact gate.
+Approximation, quantization, and pruning are separate modes. They may not be
+used to satisfy an exact-quality claim.
 
 ## 5. Use paired gates
 
 Each candidate passes local correctness, component GPU validation, a focused
-A/B, then the complete exact-L4 protocol. Keep negative results. Promote only
+A/B, then the complete paired protocol. Keep negative results. Promote only
 from repeated samples with physical-path telemetry and matched quality.
 
-## How this helps the testbed
+## Why this method is public
 
 - one paired protocol replaces competing benchmark targets;
 - a measured ledger prevents attractive but immaterial experiments;
-- `xtask` removes hand-built provider/HF/storage setup from each iteration;
-- persistent HF/tool caches remove repeated downloads and builds;
-- explicit kill criteria stop unbounded refinement of a losing hypothesis.
+- explicit kill criteria stop unbounded refinement of a losing hypothesis;
+- the same discipline is what library consumers should demand of any
+  “specialized” deployment story.

@@ -1,30 +1,46 @@
 # Contributing
 
-Read [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) and [docs/GOALS.md](docs/GOALS.md)
-first. Prefer changes that sharpen an opinion or a library boundary over new
-product surface.
+Smid is positioned as **opinionated research libraries**, not a commercial
+serving product. Read [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) and
+[docs/GOALS.md](docs/GOALS.md) before changing code.
 
-## Root workspace (default)
+Prefer work that:
+
+- sharpens a defended opinion, or
+- clarifies a library boundary others can depend on, or
+- improves measurement honesty
+
+over new product surface, provider sprawl, or unmeasured speed claims.
+
+## Libraries (default)
 
 ```bash
 cargo check
 cargo test
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
-## Ops packages (optional)
+## Lab packages (optional)
 
 ```bash
 cargo check -p smid-lab -p smid-storage -p smid-orchestrate -p vastai-client -p xtask
 cargo test -p smid-storage -p smid-orchestrate
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Paid provider work requires `--confirm-spend` and follows
-`ops/GPU-OPERATIONS.md`.
+[ops/GPU-OPERATIONS.md](ops/GPU-OPERATIONS.md).
 
 ## Review bar
 
-Archive schema, exact/approx semantics, and evaluation protocol changes need
-explicit review. New approximate algorithms require a declared quality budget.
-Do not move lab/provider code back into the root workspace without an ADR.
+These need explicit review:
+
+- `.smid` archive schema or capability manifests
+- exact / approximation semantics
+- evaluation protocol changes
+- moving lab / provider code into default members (requires an ADR)
+
+New approximate algorithms require a declared quality budget. Do not claim
+Smid is faster than a baseline without retained paired evidence
+([EVALUATION](docs/EVALUATION.md)).

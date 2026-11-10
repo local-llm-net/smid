@@ -2,10 +2,16 @@
 
 Updated 2026-11-10.
 
-Smid is an Apache-2.0 **research testbed**. The commercial throughput thesis is
-retired. Do not claim Smid is faster than vLLM.
+Smid is an Apache-2.0 **research library project** with an optional lab harness.
+The commercial throughput thesis is **retired**. Do not claim Smid is faster
+than vLLM.
+
+Positioning: [ECOSYSTEM](ECOSYSTEM.md).
 
 ## Retained paired evidence (Qwen2.5-7B / L4)
+
+Same-host, exact-quality protocol. Primary historical target was ≥1.7× tuned
+vLLM on `throughput-batch-8`.
 
 | Measurement | Smid | vLLM | Ratio | Quality |
 |---|---:|---:|---:|---:|
@@ -14,17 +20,24 @@ retired. Do not claim Smid is faster than vLLM.
 | batch 8 split-K=8 median | 36.09 tok/s | ~101.4 tok/s | **0.356×** | 100 / 100 |
 | policy run (`187a…`) | 33.57 tok/s | 101.47 tok/s | 0.331× | 100 / 100 |
 
-Raw run/iteration markdown was removed from the working tree in the research
-restructure; recover detail from Git history (`progress/runs/`,
-`progress/iterations/`).
+Headline: best retained batch-8 ratio is **0.356×**. The product gap from that
+row to the old 1.7× gate is about **4.8×**.
 
-## Surface that remains
+Detailed `progress/runs` and `progress/iterations` journals were removed from
+the working tree; recover them from Git history
+([progress/README](../progress/README.md)).
 
-- **Libraries (default build):** ingest → IR → analysis → exact selection → CUDA → `.smid` → runtime/eval/bench
-- **Lab (`ops/`, opt-in):** layer campaigns, paired L4 protocol, attribution, cost-capped orchestrate
+## What ships in-tree
+
+| Surface | Contents |
+|---|---|
+| **Libraries (default build)** | ingest → IR → analysis → exact selection → CUDA → `.smid` → runtime / eval / bench |
+| **Lab (`ops/`, opt-in)** | campaigns, storage, orchestrate, Vast, `smid-lab`, xtask |
 
 ## Open research questions
 
 1. Where does the remaining ~4.8× gap go under Nsight attribution?
-2. Is the exact-bf16 L4 batch-8 gate above the memory-bandwidth floor?
-3. Which bundle/IR boundaries are worth extracting as standalone libraries?
+2. Is the exact-bf16 L4 batch-8 target above the memory-bandwidth floor for
+   this protocol?
+3. Which IR / bundle / eval boundaries are worth publishing as standalone
+   crates for other projects?

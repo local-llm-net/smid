@@ -1,8 +1,8 @@
 # Architecture
 
 Smid separates portable model understanding from target-specific execution.
-The **root workspace** is the reusable surface; **`ops/`** is optional lab
-automation ([ECOSYSTEM](ECOSYSTEM.md)).
+**Default packages** are the reusable ecosystem surface; **`ops/`** packages
+are optional lab automation ([ECOSYSTEM](ECOSYSTEM.md)).
 
 ```text
 pinned HF checkpoint + workload contract
@@ -11,7 +11,7 @@ pinned HF checkpoint + workload contract
        ingest → typed normalized IR
                  │
                  ▼
-      analysis → exact candidates/evidence
+      analysis → exact candidates / evidence
                  │
                  ▼
       selection → schedules + capabilities
@@ -21,19 +21,25 @@ pinned HF checkpoint + workload contract
                  │
                  ▼
  content-addressed `.smid` bundle
-            ┌────┴────┐
-            ▼         ▼
-      Smid runtime   (planned adapters)
+                 │
+                 ▼
+           Smid runtime
+        (planned adapters)
 ```
 
 ## Bundle contract
 
-The `.smid` archive is the deployment boundary: metadata, tokenizer/chat
+The `.smid` archive is the deployment boundary: metadata, tokenizer / chat
 assets, graph and weights, selected schedules, target code, optional runtime
 policy, content hashes, and capability manifests. Readers fail closed on
 unsupported schema or missing capabilities. A changed byte is a new artifact.
 
-## Crate ownership (root workspace)
+The native runtime consumes the archive and requires a schema-v1 capability
+manifest that declares `native-openai`. A shared manifest shape for a vLLM
+adapter exists; the adapter consumer is unfinished research. Say “planned
+dual adapter,” not “vLLM-compatible today.”
+
+## Crate ownership (default members)
 
 | Layer | Crates | Responsibility |
 |---|---|---|
@@ -43,18 +49,21 @@ unsupported schema or missing capabilities. A changed byte is a new artifact.
 | execution | `smid-runtime` | load, schedule, serve |
 | proof | `smid-eval`, `smid-bench`, `smid-component-tests` | tags, evidence, paired checks |
 
-## Lab ownership (`ops/` workspace)
+CPU codegen is a reference / test surface, not a product target.
 
-| Crates | Responsibility |
+## Lab packages (`ops/`, opt-in)
+
+| Packages | Responsibility |
 |---|---|
 | `smid-storage`, `smid-orchestrate`, `vastai-client`, `smid-lab`, `xtask` | object store, campaigns, providers, paid reproduction CLI |
 
-Do not document lab crates as the ecosystem API.
+These remain Cargo workspace members but are **not** `default-members`. Do not
+document them as the ecosystem API ([ADR 0019](adr/0019-library-ops-split.md)).
 
 ## Invariants
 
 - Selected algorithms need an executable lowering; no silent fallback.
 - Approximate candidates stay off unless an error budget is declared.
-- Target identity includes SKU, workload, model revision, bundle/policy hashes,
-  and source revision.
-- Optional paid jobs keep per-job/session ceilings and explicit confirmation.
+- Target identity includes SKU, workload, model revision, bundle / policy
+  hashes, and source revision.
+- Optional paid jobs keep per-job / session ceilings and explicit confirmation.

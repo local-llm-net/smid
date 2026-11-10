@@ -1,49 +1,108 @@
 # Smid
 
-**Research libraries** for ahead-of-time, exact-quality LLM deployment
-compilation — plus an optional paid lab harness under `ops/`.
+**Opinionated research libraries** for compiling a *known* LLM deployment —
+pinned checkpoint, workload envelope, and GPU target — into an immutable
+`.smid` bundle under an **exact-quality** contract.
 
-Smid is not a commercial inference product. The strongest retained same-host
-result for Qwen2.5-7B / NVIDIA L4 / `throughput-batch-8` is **≈0.356×** pinned
-tuned vLLM. That falsifies the old product gate; it does not delete the useful
-opinions or code.
+Smid is **not** a commercial inference engine and **not** a drop-in vLLM
+replacement. General runtimes already own serving. What this repository
+offers the ecosystem is a set of **defensible opinions** and the crates that
+embody them.
 
-> **Code is cheap. Opinions are not.**  
-> Start with [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) and [docs/GOALS.md](docs/GOALS.md).
+> Best retained same-host result (Qwen2.5-7B / NVIDIA L4 /
+> `throughput-batch-8`): **≈0.356×** pinned tuned vLLM, matched exact quality.  
+> That falsifies the old “≥1.7× product gate.” It does not erase the
+> measurement discipline or the library boundaries.
 
-## Libraries vs lab
+**Code is cheap. Opinions are not.**  
+→ [Why this exists](docs/ECOSYSTEM.md) · [Research goals](docs/GOALS.md) ·
+[Evidence](docs/STATUS.md)
 
-| Path | What it is |
+## Positioning
+
+| Smid is | Smid is not |
 |---|---|
-| **`crates/`** (default members) | Ecosystem libraries: IR, ingest, selection, CUDA codegen, runtime, eval, bench |
-| **`ops/`** (opt-in packages) | Lab harness: `smid-lab`, storage, orchestrate, Vast, campaigns, xtask |
+| Libraries for AOT specialization of *stable* deployments | A faster general-purpose serving stack |
+| Exact-by-default selection and fail-closed archives | A quantization / approx product |
+| Paired, same-host evaluation contracts | Microbenchmark marketing |
+| A public negative result on one narrow gate | A stealth commercial relaunch |
+| Optional `ops/` lab for paid reproduction | Managed inference or vendor lock-in theater |
+
+If you want max tokens per dollar on a changing model zoo, use vLLM, SGLang,
+TensorRT-LLM, or a platform. If you want inspectable offline specialization
+with exactness and auditability as first-class constraints, these crates are
+the surface.
+
+## Opinions
+
+1. **Exactness is an axis, not a vibe.** Changing tokens is a different claim;
+   approximation needs an explicit budget.
+2. **Specialize offline when the deployment is known.** Fixed weights, shapes,
+   and a GPU SKU justify analysis and codegen ahead of serve time.
+3. **Artifacts must be auditable.** Content-addressed `.smid` bundles and
+   fail-closed capability manifests beat mutable directories.
+4. **Attribute before inventing kernels.** Name ≥90% of end-to-end time; refuse
+   work whose optimistic bound cannot move the gap.
+5. **Negative results are part of the API.** Retained ratios stay public.
+
+Full write-up: [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md).
+
+## Crates (default build)
+
+```text
+checkpoint ──► smid-ingest ──► smid-ir
+                                  │
+                    smid-analysis ┤
+                  smid-algorithms ┼──► smid-selection ──► smid-codegen-cuda
+                                  │                           │
+                                  └───────────────────────────┴──► .smid
+                                                                      │
+                                              smid-runtime ◄──────────┘
+                                              smid-eval / smid-bench
+```
+
+| Crate | Role |
+|---|---|
+| `smid-ir` | Typed IR and immutable `.smid` archive schema |
+| `smid-ingest` | Safetensors → normalized IR |
+| `smid-analysis` / `smid-algorithms` / `smid-selection` | Evidence and exact-only selection |
+| `smid-codegen-cuda` / `smid-codegen-cpu` | Target payloads |
+| `smid-runtime` | Load, schedule, OpenAI-compatible serve |
+| `smid-eval` | Quality checks, component tags, replayable mismatch evidence |
+| `smid-bench` | Paired throughput / quality harness pieces |
+| `smid-component-tests` | Layer verifiers against a CPU reference |
 
 ```bash
-# Research libraries (default)
-cargo check
+cargo check    # libraries only (default-members)
 cargo test
+```
 
-# Optional lab harness
+## Optional lab (`ops/`)
+
+Paid GPU campaigns, object storage, and provider clients live under `ops/` so
+they do **not** define the ecosystem API. They remain workspace members but
+are excluded from `default-members`.
+
+```bash
 cargo check -p smid-lab
 cargo run -p smid-lab -- --help
 ```
 
-## Opinions (short)
+Details: [ops/README.md](ops/README.md).
 
-1. Exact tokens by default; approx needs a budget.
-2. Specialize offline for one known model + GPU + workload.
-3. Ship content-addressed, fail-closed `.smid` artifacts.
-4. Attribute end-to-end time before writing kernels.
-5. Publish negative results.
+## Documentation
 
-## Layout
-
-- `crates/` — reusable research libraries (root workspace)
-- `docs/` — goals, ecosystem utility, evaluation, ADRs
-- `ops/` — paid reproduction harness (separate workspace)
-- `progress/` — pointer to Git-archived run journals
+| Doc | Contents |
+|---|---|
+| [ECOSYSTEM](docs/ECOSYSTEM.md) | Positioning and reusable surface |
+| [GOALS](docs/GOALS.md) | Research questions and non-goals |
+| [STATUS](docs/STATUS.md) | Retained evidence and open questions |
+| [ARCHITECTURE](docs/ARCHITECTURE.md) | Pipeline and crate ownership |
+| [EVALUATION](docs/EVALUATION.md) | Paired exact measurement contract |
+| [OPTIMIZATION](docs/OPTIMIZATION.md) | Attribution-first method |
+| [docs/README](docs/README.md) | Full index |
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE), [CONTRIBUTING](CONTRIBUTING.md),
-[SECURITY](SECURITY.md).
+Apache License 2.0. See [LICENSE](LICENSE), [CONTRIBUTING](CONTRIBUTING.md),
+and [SECURITY](SECURITY.md).
