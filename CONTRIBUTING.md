@@ -1,20 +1,17 @@
 # Contributing
 
-Smid is an experimental open-source research prototype. Contributions should
-improve correctness, measurement honesty, documentation clarity, or reusable
-compiler/bundle components. Do not add marketing claims or performance numbers
-that lack retained paired evidence.
+Smid is a research testbed. Read [docs/GOALS.md](docs/GOALS.md) first.
+
+Useful contributions improve measurement honesty, shrink surface area, clarify
+boundaries, or make a reusable compiler/bundle piece easier to extract.
+Marketing claims and unmeasured “speedups” are out of scope.
 
 Before changing code:
 
-1. Read [NOW](docs/NOW.md), [ARCHITECTURE](docs/ARCHITECTURE.md), and the
-   relevant ADR.
+1. Read [GOALS](docs/GOALS.md), [STATUS](docs/STATUS.md), [ARCHITECTURE](docs/ARCHITECTURE.md), and any relevant ADR.
 2. State the expected correctness or measurement effect. For performance work,
-   include the affected wall-time share and an optimistic bound.
-3. Prefer extending an existing typed surface over adding a new provider script,
-   env contract, or parallel document.
-
-## Local checks
+   include wall-time share and an optimistic bound ([OPTIMIZATION](docs/OPTIMIZATION.md)).
+3. Prefer extending an existing typed surface over adding parallel scripts or docs.
 
 ```bash
 cargo xtask doctor
@@ -26,12 +23,5 @@ cargo test --workspace
 ```
 
 GPU claims follow [EVALUATION](docs/EVALUATION.md). Optional paid work follows
-[GPU-OPERATIONS](docs/development/GPU-OPERATIONS.md) and always requires the
-explicit spend flag. Append evidence under `progress/`; never rewrite a prior
-run or iteration entry.
-
-## Review bar
-
-Public API, archive schema, exact/approximation semantics, provider mutation,
-credential handling, cost ceilings, and benchmark protocol changes need
-explicit review. New approximate algorithms require a declared quality budget.
+[GPU-OPERATIONS](docs/development/GPU-OPERATIONS.md) and requires
+`--confirm-spend`.

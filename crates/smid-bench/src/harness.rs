@@ -264,7 +264,7 @@ impl ReproProtocol {
     ///
     /// L4 is an Ada inference SKU rather than an H100 compatibility alias.
     /// Keeping its exact label in reports prevents cross-SKU performance
-    /// evidence from being mistaken for the dedicated L4 launch gate.
+    /// evidence from being mistaken for the dedicated L4 research protocol.
     pub fn l4_24gb() -> Self {
         Self::nvidia_gpu("l4-24gb")
     }

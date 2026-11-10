@@ -49,7 +49,8 @@ For every major region record:
 | owner | code path and person/issue responsible |
 
 A candidate enters implementation only if its optimistic bound materially
-changes the 1.7x result. Ten 1% wins do not close a 4.8x gap.
+moves the remaining ~4.8× gap to the historical research target. Ten 1% wins
+do not close that gap.
 
 Interpret the saturation screen before choosing the profiler capture:
 
@@ -83,11 +84,10 @@ Each candidate passes local correctness, component GPU validation, a focused
 A/B, then the complete exact-L4 protocol. Keep negative results. Promote only
 from repeated samples with physical-path telemetry and matched quality.
 
-## How this accelerates work
+## How this helps the testbed
 
-- one north-star campaign replaces competing benchmark targets;
+- one paired protocol replaces competing benchmark targets;
 - a measured ledger prevents attractive but immaterial experiments;
 - `xtask` removes hand-built provider/HF/storage setup from each iteration;
 - persistent HF/tool caches remove repeated downloads and builds;
-- explicit kill criteria stop unbounded refinement of a losing hypothesis;
-- design-partner discovery runs concurrently with technical work.
+- explicit kill criteria stop unbounded refinement of a losing hypothesis.

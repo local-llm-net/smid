@@ -3615,7 +3615,7 @@ exec > >(tee -a /var/log/smid-onstart.log) 2>&1
 set -uo pipefail
 
 # Presigned fixed-object transfers only — no long-lived bucket credentials
-# are exported into the rented container (Wave C / NOW.md ops exit).
+# are exported into the rented container (presigned campaign path).
 export SMID_RUN_ID="{run_id}"
 export SMID_CAMPAIGN="{campaign}"
 export SMID_LAYER="{layer_label}"
@@ -8169,7 +8169,7 @@ mod eval_response_tests {
 
 async fn cmd_lora() -> Result<()> {
     anyhow::bail!(
-        "LoRA management is not implemented and is outside the public-preview scope; see docs/STRATEGY.md"
+        "LoRA management is not implemented; see docs/GOALS.md non-goals"
     )
 }
 
@@ -8844,7 +8844,7 @@ mod onstart_tests {
             "L4 fell through to the defensive stub:\n{s}"
         );
         assert!(s.contains("smid bench"), "missing `smid bench`:\n{s}");
-        // The launch gate intentionally compares only Smid and the pinned vLLM
+        // The paired protocol intentionally compares only Smid and the pinned vLLM
         // baseline. Additional runtimes would broaden and slow the paired cell.
         assert!(
             s.contains("--baselines vllm"),

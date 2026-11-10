@@ -1,9 +1,13 @@
 # Evaluation contract
 
 Smid earns a performance claim only through a same-host, paired, quality-gated
-measurement. Microbenchmarks diagnose; they do not ship claims.
+measurement. Microbenchmarks diagnose; they do not publish claims.
 
-## North-star protocol
+The historical research target was Smid / vLLM ≥ 1.70 on this protocol. That
+gate was **not met** (best retained ≈0.356×). The protocol remains the
+testbed’s reproduction contract, not a product release bar.
+
+## Paired protocol
 
 | Field | Value |
 |---|---|
@@ -13,7 +17,7 @@ measurement. Microbenchmarks diagnose; they do not ship claims.
 | candidate | Smid native exact execution |
 | baseline | pinned tuned vLLM, currently 0.25.1 in the campaign image |
 | primary metric | successful generated tokens / measured batch wall time |
-| release gate | Smid / vLLM throughput >= 1.70 |
+| historical target | Smid / vLLM throughput ≥ 1.70 (falsified) |
 | quality | identical evaluation inputs and matched exact acceptance score |
 | samples | at least three valid paired samples |
 
@@ -67,22 +71,22 @@ direct work toward launch, synchronization, or scheduler gaps.
 - Retain valid measured-window saturation for both engines; never replace
   missing telemetry with an inferred value.
 
-## Stability and promotion
+## Stability
 
 Use paired ratios per host, then report median and relative median absolute
-deviation. The release requires all three retained pairs to meet the 1.7x gate
-and relative MAD <= 3%. A preempted, restarted, thermally abnormal, incomplete,
-or quality-failing row is retained as failure evidence but excluded from the
-performance estimate with a stated reason.
+deviation. A claim that the historical 1.7× research target is met still needs
+three retained pairs and relative MAD ≤ 3%. A preempted, restarted, thermally
+abnormal, incomplete, or quality-failing row is retained as failure evidence
+but excluded from the performance estimate with a stated reason.
 
-Runtime policy promotion additionally requires physical dispatch logs proving
-the selected implementation actually ran across the intended live-batch tiers.
+Runtime policy changes additionally require physical dispatch logs proving the
+selected implementation actually ran across the intended live-batch tiers.
 
 ## Quality
 
 The current small MMLU slice is a regression sentinel, not a comprehensive
-product-quality evaluation. Before design-partner alpha, add deterministic
-logit/token agreement over a pinned prompt corpus and partner-task checks.
+quality evaluation. Deterministic logit/token agreement over a pinned prompt
+corpus remains the preferred exactness check for deeper studies.
 Approximate modes, if introduced, require a separate artifact and declared
 maximum quality delta; their numbers never replace the exact row.
 

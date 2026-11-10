@@ -57,9 +57,10 @@ documents revision and local/cache controls.
 
 ## Evidence
 
-Tests prove contracts; `progress/iterations/` records why a change matters;
-paid runs are written to `progress/runs/`. Keep source changes and evidence
-separate so a failed experiment remains useful.
+Tests prove contracts. Headline retained numbers live in
+[STATUS](../STATUS.md). Older paid-run journals are in Git history
+([progress/README](../../progress/README.md)). Keep source changes and
+evidence separate so a failed experiment remains useful.
 
 Remote workflows, credentials, and spend controls are in
 [GPU-OPERATIONS](GPU-OPERATIONS.md).

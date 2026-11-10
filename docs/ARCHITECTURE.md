@@ -1,7 +1,7 @@
 # Architecture
 
-Smid separates portable model understanding from target-specific execution and
-runtime integration.
+Smid is a research testbed ([GOALS](GOALS.md)). It separates portable model
+understanding from target-specific execution and runtime integration.
 
 ```text
 pinned HF checkpoint + workload contract

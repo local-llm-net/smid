@@ -20,7 +20,7 @@ pub struct Row {
     pub mmlu_score: f64,
     /// Error budget used for this run (0.0 = exact).
     pub error_budget: f64,
-    /// Speedup vs the first baseline (1.0 = same, 1.7 = current launch gate).
+    /// Speedup vs the first baseline (1.0 = same, 1.7 = historical research target).
     pub speedup_vs_baseline: f64,
     /// Coarse GPU-busy and memory-controller telemetry for measured passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,7 +62,7 @@ pub fn generate(rows: &[Row], workload_hash: &str) -> Result<Report> {
             && row.speedup_vs_baseline >= NORTH_STAR_SPEEDUP
             && quality_matched
         {
-            "✅ **launch gate met**"
+            "✅ **research target met**"
         } else if row.stack == "smid" && row.speedup_vs_baseline >= NORTH_STAR_SPEEDUP {
             "⚠️ speed met; quality unmatched"
         } else {

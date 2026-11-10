@@ -1,21 +1,22 @@
 # Smid agent briefing
 
-Read `README.md`, `docs/NOW.md`, and `docs/ARCHITECTURE.md` before acting.
+Read `README.md`, `docs/GOALS.md`, and `docs/ARCHITECTURE.md` before acting.
 
 ## Objective
 
-Smid is an **experimental Apache-2.0 research prototype**, not a commercial
-inference product. The original ≥1.7× exact Qwen2.5-7B/L4 vs tuned vLLM gate
-was **not met** (best retained ≈0.356×). Never claim Smid is faster than vLLM.
+Smid is an **experimental research testbed** (Apache-2.0), not a commercial
+inference product. The historical ≥1.7× exact Qwen2.5-7B/L4 vs tuned vLLM
+target was **not met** (best retained ≈0.356×). Never claim Smid is faster
+than vLLM.
 
-Prefer honest measurement, negative-result retention, and reusable
-compiler/bundle components over new kernel bets or product framing.
+Prefer honest measurement, smaller surface area, and reusable
+compiler/bundle boundaries over new kernel bets or product framing.
 
 ## Current priority
 
-Keep the tree buildable and honestly documented. Optional attribution work
-(Wave D) may still precede any optimization hypothesis. Do not restart paid
-optimization campaigns as if a commercial launch were in progress.
+Keep the tree buildable and goal-focused. Optional attribution work may still
+precede any optimization hypothesis. Do not treat paid optimization campaigns
+as an active product launch.
 
 ## Commands
 
@@ -38,8 +39,6 @@ provider APIs or put credentials in URLs.
 - same-host paired benchmarks with raw evidence;
 - per-job and per-session spend ceilings;
 - preserve unrelated user changes;
-- progress runs/iterations are append-only; Git history archives deleted docs.
+- Git history archives deleted docs and old progress journals.
 
-The maintained docs index is `docs/README.md`. Operational detail is in
-`docs/development/GPU-OPERATIONS.md`. Historical commercial narratives are not
-active requirements.
+Docs index: `docs/README.md`. Optional paid ops: `docs/development/GPU-OPERATIONS.md`.
