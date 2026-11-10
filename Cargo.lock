@@ -3929,43 +3929,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "smid-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "base64 0.22.1",
- "blake3",
- "chrono",
- "clap",
- "flate2",
- "predicates",
- "reqwest",
- "serde",
- "serde_json",
- "smid-algorithms",
- "smid-analysis",
- "smid-bench",
- "smid-cache",
- "smid-codegen-cpu",
- "smid-codegen-cuda",
- "smid-component-tests",
- "smid-eval",
- "smid-ingest",
- "smid-ir",
- "smid-orchestrate",
- "smid-runtime",
- "smid-selection",
- "smid-storage",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "vastai-client",
-]
-
-[[package]]
 name = "smid-codegen-cpu"
 version = "0.1.0"
 dependencies = [
@@ -4012,9 +3975,7 @@ dependencies = [
  "smid-codegen-cuda",
  "smid-eval",
  "smid-ir",
- "smid-orchestrate",
  "smid-runtime",
- "smid-storage",
  "tempfile",
  "tracing",
 ]
@@ -4025,6 +3986,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "chrono",
  "half",
  "proptest",
  "serde",
@@ -4064,6 +4026,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "smid-lab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "clap",
+ "flate2",
+ "predicates",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "smid-algorithms",
+ "smid-analysis",
+ "smid-bench",
+ "smid-cache",
+ "smid-codegen-cpu",
+ "smid-codegen-cuda",
+ "smid-component-tests",
+ "smid-eval",
+ "smid-ingest",
+ "smid-ir",
+ "smid-orchestrate",
+ "smid-runtime",
+ "smid-selection",
+ "smid-storage",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "vastai-client",
+]
+
+[[package]]
 name = "smid-orchestrate"
 version = "0.1.0"
 dependencies = [
@@ -4073,6 +4072,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "smid-eval",
  "smid-storage",
  "tempfile",
  "thiserror 1.0.69",
@@ -4141,6 +4141,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "smid-eval",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

@@ -18,12 +18,10 @@ Raw run/iteration markdown was removed from the working tree in the research
 restructure; recover detail from Git history (`progress/runs/`,
 `progress/iterations/`).
 
-## Testbed surface that remains
+## Surface that remains
 
-- Compiler pipeline: ingest → IR → analysis → exact selection → CUDA → `.smid`
-- Native serve path + unfinished vLLM capability hook
-- Layer campaigns L0–L3, one paired L4 protocol, one attribution campaign
-- Cost-capped orchestrate path for optional reproduction
+- **Libraries (default build):** ingest → IR → analysis → exact selection → CUDA → `.smid` → runtime/eval/bench
+- **Lab (`ops/`, opt-in):** layer campaigns, paired L4 protocol, attribution, cost-capped orchestrate
 
 ## Open research questions
 

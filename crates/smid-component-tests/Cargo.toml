@@ -12,8 +12,6 @@ description = "L0/L1 component verifiers — smoke + per-kernel correctness agai
 [dependencies]
 smid-ir = { workspace = true }
 smid-runtime = { workspace = true }
-smid-storage = { workspace = true }
-smid-orchestrate = { workspace = true }
 smid-eval = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }

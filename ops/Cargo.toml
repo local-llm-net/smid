@@ -1,0 +1,9 @@
+# Ops crates are members of the repository-root workspace.
+# They are excluded from `default-members`, so plain `cargo check` / `cargo test`
+# build only the research libraries.
+#
+#   cargo check                  # libraries
+#   cargo check -p smid-lab      # lab harness
+#   cargo check --workspace      # everything
+#
+# See README.md in this directory.

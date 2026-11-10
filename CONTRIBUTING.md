@@ -1,27 +1,30 @@
 # Contributing
 
-Smid is a research testbed. Read [docs/GOALS.md](docs/GOALS.md) first.
+Read [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) and [docs/GOALS.md](docs/GOALS.md)
+first. Prefer changes that sharpen an opinion or a library boundary over new
+product surface.
 
-Useful contributions improve measurement honesty, shrink surface area, clarify
-boundaries, or make a reusable compiler/bundle piece easier to extract.
-Marketing claims and unmeasured “speedups” are out of scope.
-
-Before changing code:
-
-1. Read [GOALS](docs/GOALS.md), [STATUS](docs/STATUS.md), [ARCHITECTURE](docs/ARCHITECTURE.md), and any relevant ADR.
-2. State the expected correctness or measurement effect. For performance work,
-   include wall-time share and an optimistic bound ([OPTIMIZATION](docs/OPTIMIZATION.md)).
-3. Prefer extending an existing typed surface over adding parallel scripts or docs.
+## Root workspace (default)
 
 ```bash
-cargo xtask doctor
-cargo xtask dev check
-cargo xtask dev test --package <affected-package>
+cargo check
+cargo test
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
 ```
 
-GPU claims follow [EVALUATION](docs/EVALUATION.md). Optional paid work follows
-[GPU-OPERATIONS](docs/development/GPU-OPERATIONS.md) and requires
-`--confirm-spend`.
+## Ops packages (optional)
+
+```bash
+cargo check -p smid-lab -p smid-storage -p smid-orchestrate -p vastai-client -p xtask
+cargo test -p smid-storage -p smid-orchestrate
+```
+
+Paid provider work requires `--confirm-spend` and follows
+`ops/GPU-OPERATIONS.md`.
+
+## Review bar
+
+Archive schema, exact/approx semantics, and evaluation protocol changes need
+explicit review. New approximate algorithms require a declared quality budget.
+Do not move lab/provider code back into the root workspace without an ADR.

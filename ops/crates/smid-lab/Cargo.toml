@@ -1,5 +1,5 @@
 [package]
-name = "smid-cli"
+name = "smid-lab"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,10 +7,10 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
-description = "Smid command-line interface: ingest, analyze, select, compile, serve"
+description = "Optional lab harness for paid campaigns, storage, and providers"
 
 [[bin]]
-name = "smid"
+name = "smid-lab"
 path = "src/main.rs"
 
 [dependencies]

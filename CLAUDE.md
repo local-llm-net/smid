@@ -1,44 +1,28 @@
 # Smid agent briefing
 
-Read `README.md`, `docs/GOALS.md`, and `docs/ARCHITECTURE.md` before acting.
+Read `README.md`, `docs/ECOSYSTEM.md`, and `docs/GOALS.md` before acting.
 
 ## Objective
 
-Smid is an **experimental research testbed** (Apache-2.0), not a commercial
-inference product. The historical ≥1.7× exact Qwen2.5-7B/L4 vs tuned vLLM
-target was **not met** (best retained ≈0.356×). Never claim Smid is faster
-than vLLM.
+Smid’s durable contribution is **opinionated research libraries**, not a
+throughput product. Best retained L4/batch-8 result ≈0.356× vLLM. Never claim
+Smid is faster than vLLM. Code is cheap; do not dilute the opinions.
 
-Prefer honest measurement, smaller surface area, and reusable
-compiler/bundle boundaries over new kernel bets or product framing.
+## Workspaces
 
-## Current priority
-
-Keep the tree buildable and goal-focused. Optional attribution work may still
-precede any optimization hypothesis. Do not treat paid optimization campaigns
-as an active product launch.
-
-## Commands
+- **Root:** `smid-ir` … `smid-bench` / `smid-eval` — ecosystem surface
+- **`ops/`:** `smid-lab`, storage, orchestrate, Vast — optional paid lab
 
 ```bash
-cargo xtask doctor
-cargo xtask dev check
-cargo xtask launch
-cargo xtask launch --env-file .env.local --preflight
+cargo check
+cargo test
+cargo check -p smid-lab
 ```
-
-Use `cargo xtask` for HF, Hetzner, Vast, launch, and cache operations. Env files
-are explicit. Paid runs require `--confirm-spend`; destructive orphan cleanup
-requires `--destroy --confirm-destroy`. Never create direct curl scripts for
-provider APIs or put credentials in URLs.
 
 ## Invariants
 
-- exact algorithms by default; no silent lowering fallback;
-- content-addressed immutable bundles and pinned external revisions;
-- same-host paired benchmarks with raw evidence;
-- per-job and per-session spend ceilings;
-- preserve unrelated user changes;
-- Git history archives deleted docs and old progress journals.
-
-Docs index: `docs/README.md`. Optional paid ops: `docs/development/GPU-OPERATIONS.md`.
+- exact by default; no silent lowering;
+- content-addressed `.smid` bundles;
+- paired evidence for performance claims;
+- keep provider/spend automation inside `ops/`;
+- Git history archives deleted docs and journals.

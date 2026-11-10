@@ -20,7 +20,7 @@ use smid_ir::{
     IrModule, TensorId,
 };
 use smid_runtime::engine::{Engine, RequestKvCache};
-use smid_storage::{KernelDiffReport, KernelMismatch, Reproducer};
+use smid_eval::{KernelDiffReport, KernelMismatch, Reproducer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::Mutex;
@@ -186,7 +186,7 @@ impl KernelCase {
         Self {
             name: format!("matmul-f32-{m}x{n}x{k}-seed{seed}"),
             op_kind: "MatMul".into(),
-            tag: smid_orchestrate::tag::KERNEL_MATMUL_CONST_FOLDED.into(),
+            tag: smid_eval::tags::KERNEL_MATMUL_CONST_FOLDED.into(),
             shape: vec![m as u32, n as u32, k as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -240,7 +240,7 @@ impl KernelCase {
         Self {
             name: format!("matmul-bf16w-{m}x{n}x{k}-seed{seed}"),
             op_kind: "MatMulBf16W".into(),
-            tag: smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into(),
+            tag: smid_eval::tags::KERNEL_MATMUL_NAIVE.into(),
             shape: vec![m as u32, n as u32, k as u32],
             dtypes: ["f32".into(), "bf16".into(), "f32".into()],
             module,
@@ -292,7 +292,7 @@ impl KernelCase {
         Self {
             name: format!("matmul-bf16ab-tc-{m}x{n}x{k}-seed{seed}"),
             op_kind: "MatMulBf16AB".into(),
-            tag: smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into(),
+            tag: smid_eval::tags::KERNEL_MATMUL_TENSORCORE.into(),
             shape: vec![m as u32, n as u32, k as u32],
             dtypes: ["bf16".into(), "bf16".into(), "f32".into()],
             module,
@@ -359,7 +359,7 @@ impl KernelCase {
                 if with_gamma { "gamma" } else { "nogamma" }
             ),
             op_kind: "RMSNorm".into(),
-            tag: smid_orchestrate::tag::KERNEL_NORM.into(),
+            tag: smid_eval::tags::KERNEL_NORM.into(),
             shape: vec![rows as u32, norm_size as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -426,7 +426,7 @@ impl KernelCase {
                 "rope-{num_heads}h{head_dim}d-pos{position}-theta{rope_theta}-seed{seed}"
             ),
             op_kind: "RoPE".into(),
-            tag: smid_orchestrate::tag::KERNEL_ROPE.into(),
+            tag: smid_eval::tags::KERNEL_ROPE.into(),
             shape: vec![num_heads as u32, head_dim as u32, position],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -507,7 +507,7 @@ impl KernelCase {
                 head_dim
             ),
             op_kind: "BatchedRoPE".into(),
-            tag: smid_orchestrate::tag::KERNEL_ROPE.into(),
+            tag: smid_eval::tags::KERNEL_ROPE.into(),
             shape,
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -558,7 +558,7 @@ impl KernelCase {
         Self {
             name: format!("elementwise-{expr_label}-n{n}-seed{seed}"),
             op_kind: "Elementwise".into(),
-            tag: smid_orchestrate::tag::KERNEL_ELEMENTWISE.into(),
+            tag: smid_eval::tags::KERNEL_ELEMENTWISE.into(),
             shape: vec![n as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -596,7 +596,7 @@ impl KernelCase {
         Self {
             name: format!("elementwise-{expr_label}-n{n}-seed{seed}"),
             op_kind: "Elementwise".into(),
-            tag: smid_orchestrate::tag::KERNEL_ELEMENTWISE.into(),
+            tag: smid_eval::tags::KERNEL_ELEMENTWISE.into(),
             shape: vec![n as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -681,7 +681,7 @@ impl KernelCase {
         Self {
             name: format!("fused-matmul-silu-{m}x{n}x{k}-seed{seed}"),
             op_kind: "FusedMatmulSilu".into(),
-            tag: smid_orchestrate::tag::KERNEL_MATMUL_CONST_FOLDED.into(),
+            tag: smid_eval::tags::KERNEL_MATMUL_CONST_FOLDED.into(),
             shape: vec![m as u32, n as u32, k as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -710,7 +710,7 @@ impl KernelCase {
         matmul.b_dtype = DType::Bf16;
         case.name = format!("fused-matmul-silu-bf16ab-{m}x{n}x{k}-seed{seed}");
         case.op_kind = "FusedMatmulSiluBf16AB".into();
-        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into();
+        case.tag = smid_eval::tags::KERNEL_MATMUL_TENSORCORE.into();
         case.dtypes = ["bf16".into(), "bf16".into(), "f32".into()];
         case.atol = 1e-3;
         case.rtol = 1e-2;
@@ -723,7 +723,7 @@ impl KernelCase {
         let mut case = Self::fused_matmul_silu_bf16ab(m, n, k, seed);
         case.name = format!("fused-matmul-silu-bf16w-{m}x{n}x{k}-seed{seed}");
         case.op_kind = "FusedMatmulSiluBf16W".into();
-        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into();
+        case.tag = smid_eval::tags::KERNEL_MATMUL_NAIVE.into();
         case.dtypes = ["f32".into(), "bf16".into(), "f32".into()];
         case
     }
@@ -794,7 +794,7 @@ impl KernelCase {
             _ => panic!("split-K L1 factor must be 2, 4, or 8"),
         }
         .into();
-        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into();
+        case.tag = smid_eval::tags::KERNEL_MATMUL_TENSORCORE.into();
         case.dtypes = ["bf16".into(), "bf16".into(), "f32".into()];
         case
     }
@@ -851,7 +851,7 @@ impl KernelCase {
         Self {
             name: format!("fused-qkv-bf16w-{m}x{n}x{k}-seed{seed}"),
             op_kind: "FusedQkvBf16W".into(),
-            tag: smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into(),
+            tag: smid_eval::tags::KERNEL_MATMUL_NAIVE.into(),
             shape: vec![m as u32, n as u32, k as u32],
             dtypes: ["f32".into(), "bf16".into(), "f32".into()],
             module,
@@ -979,7 +979,7 @@ impl KernelCase {
         Self {
             name: format!("fused-matmul-bias-bf16ab-{m}x{n}x{k}-seed{seed}"),
             op_kind: "FusedMatmulBiasBf16AB".into(),
-            tag: smid_orchestrate::tag::KERNEL_MATMUL_TENSORCORE.into(),
+            tag: smid_eval::tags::KERNEL_MATMUL_TENSORCORE.into(),
             shape: vec![m as u32, n as u32, k as u32],
             dtypes: ["bf16".into(), "bf16".into(), "f32".into()],
             module,
@@ -1000,7 +1000,7 @@ impl KernelCase {
         let mut case = Self::fused_matmul_bias_bf16ab(m, n, k, seed);
         case.name = format!("fused-matmul-bias-bf16w-{m}x{n}x{k}-seed{seed}");
         case.op_kind = "FusedMatmulBiasBf16W".into();
-        case.tag = smid_orchestrate::tag::KERNEL_MATMUL_NAIVE.into();
+        case.tag = smid_eval::tags::KERNEL_MATMUL_NAIVE.into();
         case.dtypes = ["f32".into(), "bf16".into(), "f32".into()];
         case
     }
@@ -1032,7 +1032,7 @@ impl KernelCase {
         Self {
             name: format!("softmax-{rows}x{dim}-seed{seed}"),
             op_kind: "Softmax".into(),
-            tag: smid_orchestrate::tag::KERNEL_SOFTMAX.into(),
+            tag: smid_eval::tags::KERNEL_SOFTMAX.into(),
             shape: vec![rows as u32, dim as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -1091,7 +1091,7 @@ impl KernelCase {
         Self {
             name: format!("argmax-{rows}x{dim}-seed{seed}"),
             op_kind: "Argmax".into(),
-            tag: smid_orchestrate::tag::KERNEL_REDUCE.into(),
+            tag: smid_eval::tags::KERNEL_REDUCE.into(),
             shape: vec![rows as u32, dim as u32],
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -1200,7 +1200,7 @@ impl KernelCase {
                 head_dim
             ),
             op_kind: "Attention".into(),
-            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            tag: smid_eval::tags::KERNEL_ATTENTION.into(),
             shape: vec![
                 num_heads as u32,
                 num_kv_heads as u32,
@@ -1394,7 +1394,7 @@ impl KernelCase {
                 "fused-decode-qkv-rope-attention-{num_heads}h{num_kv_heads}kvh{head_dim}d-hidden{hidden_size}-steps{num_steps}-seed{seed}"
             ),
             op_kind: "FusedDecodeQkvRopeAttention".into(),
-            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            tag: smid_eval::tags::KERNEL_ATTENTION.into(),
             shape: vec![
                 num_heads as u32,
                 num_kv_heads as u32,
@@ -1774,7 +1774,7 @@ impl KernelCase {
                 batch_size, num_heads, num_kv_heads, head_dim
             ),
             op_kind: "BatchedAttention".into(),
-            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            tag: smid_eval::tags::KERNEL_ATTENTION.into(),
             shape: vec![
                 batch_size as u32,
                 num_heads as u32,
@@ -1864,7 +1864,7 @@ impl KernelCase {
                 num_heads, num_kv_heads, head_dim
             ),
             op_kind: "RaggedPrefillAttention".into(),
-            tag: smid_orchestrate::tag::KERNEL_ATTENTION.into(),
+            tag: smid_eval::tags::KERNEL_ATTENTION.into(),
             shape,
             dtypes: ["f32".into(), "f32".into(), "f32".into()],
             module,
@@ -5067,15 +5067,15 @@ mod tests {
     fn kernel_cases_use_specific_component_tags() {
         assert_eq!(
             KernelCase::attention_mha(2, 8, 1, 1).tag,
-            smid_orchestrate::tag::KERNEL_ATTENTION
+            smid_eval::tags::KERNEL_ATTENTION
         );
         assert_eq!(
             KernelCase::elementwise_silu(8, 2).tag,
-            smid_orchestrate::tag::KERNEL_ELEMENTWISE
+            smid_eval::tags::KERNEL_ELEMENTWISE
         );
         assert_eq!(
             KernelCase::rms_norm(1, 8, false, 3).tag,
-            smid_orchestrate::tag::KERNEL_NORM
+            smid_eval::tags::KERNEL_NORM
         );
     }
 

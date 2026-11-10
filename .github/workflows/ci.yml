@@ -10,7 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  libraries:
+    name: research libraries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,26 +20,20 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
-        run: cargo fmt -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Check compilation
-        run: cargo check --workspace
+        run: cargo fmt --all -- --check
+      - name: Clippy (default members)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (default members)
+        run: cargo test
 
-  test:
+  lab:
+    name: optional ops lab
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
-      - name: Run tests
-        run: cargo test --workspace
-
-  e2e:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-      - name: Run E2E integration test
-        run: cargo test -p smid-cli --test e2e
+      - name: Check lab packages
+        run: cargo check -p smid-lab -p smid-storage -p smid-orchestrate -p vastai-client -p xtask
+      - name: Test lab packages
+        run: cargo test -p smid-storage -p smid-orchestrate -p vastai-client

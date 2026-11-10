@@ -411,7 +411,7 @@ pub fn compare(smid: &[f32], reference: &[f32], rtol: f64, atol: f64) -> Compare
     let mut max_abs = 0.0f64;
     let mut max_rel = 0.0f64;
     let mut max_idx = 0usize;
-    let mut samples: Vec<smid_storage::MismatchSample> = Vec::new();
+    let mut samples: Vec<smid_eval::MismatchSample> = Vec::new();
     let eps = atol.max(1e-12);
     for i in 0..n {
         let s = smid[i] as f64;
@@ -426,7 +426,7 @@ pub fn compare(smid: &[f32], reference: &[f32], rtol: f64, atol: f64) -> Compare
             max_rel = rel;
         }
         if abs > atol + rtol * r.abs() && samples.len() < 32 {
-            samples.push(smid_storage::MismatchSample {
+            samples.push(smid_eval::MismatchSample {
                 index: i,
                 smid: s,
                 reference: r,
@@ -460,7 +460,7 @@ pub struct CompareResult {
     /// Index at which `max_abs_error` occurred.
     pub max_abs_index: usize,
     /// Sampled mismatches, up to 32.
-    pub mismatched_samples: Vec<smid_storage::MismatchSample>,
+    pub mismatched_samples: Vec<smid_eval::MismatchSample>,
     /// True iff every element fits within tolerance.
     pub passed: bool,
 }
