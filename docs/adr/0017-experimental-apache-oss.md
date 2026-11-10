@@ -22,8 +22,9 @@ attribution discipline) without competing as an inference product.
 ## Consequences
 
 - `LICENSE` is Apache-2.0; crate metadata uses `license = "Apache-2.0"`.
-- README, STRATEGY, and NOW describe research status and forbid faster-than-vLLM
-  claims.
+- README, `docs/GOALS.md`, and `docs/STATUS.md` describe research status and
+  forbid faster-than-vLLM claims; `docs/ECOSYSTEM.md` states reusable opinions.
+- Default workspace members are libraries; `ops/` is the opt-in lab.
 - `smid-dispatcher` is removed from the tree (history remains the archive).
 - Commercial design-partner recruitment is not an active goal.
 - Optional paid GPU reproduction remains ceiling-gated for research evidence.
