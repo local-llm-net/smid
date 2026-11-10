@@ -74,6 +74,10 @@ dist/
 # Local agent state (Claude Code).
 .claude/
 
+# Scratch research working sets (published summaries live under docs/research/).
+research_notes/
+reports/
+
 # Editor backup files.
 *.bak
 .scratch/

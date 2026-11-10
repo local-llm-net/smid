@@ -1,106 +1,83 @@
 # Smid
 
-Smid compiles a dedicated Qwen2.5 fine-tune into an immutable deployment
-bundle specialized for one NVIDIA GPU SKU. The first product target is
-Qwen2.5-7B on L4: exact output quality and one bundle that will feed both an
-OpenAI-compatible native runtime and a vLLM-compatible adapter.
+**Experimental open-source research prototype.** Smid explores ahead-of-time
+compilation of a stable LLM deployment into an immutable, content-addressed
+`.smid` bundle for a known GPU target.
 
-Smid is an active prototype, not a finished inference platform. The release
-gate is deliberately narrow and falsifiable:
+It is **not** a commercial inference product and makes **no performance claim**
+against production runtimes. The strongest retained same-host measurement for
+the original Qwen2.5-7B / NVIDIA L4 / `throughput-batch-8` protocol is about
+**0.356×** pinned tuned vLLM at matched exact quality. That result falsifies
+the original commercial throughput thesis for this niche.
 
-> Sustain at least **1.7x vLLM throughput** for the pinned batch-8 protocol on
-> the same L4 host, with matched exact quality and complete run evidence.
+## Why it still exists
 
-The best retained exact batch-8 Smid row is 36.09 tok/s versus roughly 101.4
-tok/s for vLLM (0.356x). That is useful progress over Smid's prior 33.54 tok/s,
-but it is far from the product gate. Smid currently makes no performance claim.
+General engines (vLLM, SGLang, TensorRT-LLM, and platform compilers) already
+own serving. Smid is published as a research artifact for people who want to
+inspect or extend:
 
-## Why this niche
+- typed IR ingestion from Safetensors checkpoints
+- exact-only algorithm selection with evidence-carrying archives
+- CUDA codegen and a native OpenAI-compatible serve path
+- cost-capped, same-host paired benchmark workflows
+- a versioned capability manifest intended for dual adapters (native today;
+  vLLM consumer still unfinished)
 
-General runtimes must accept many models, shapes, adapters, and devices at run
-time. Dedicated deployments know the checkpoint, fine-tune, workload envelope,
-and hardware in advance. Smid spends offline time to normalize the graph,
-analyze immutable weights, select exact implementations, generate kernels, and
-package the result. The deployment surface stays small.
+See the [commercial relevance survey](docs/research/commercial-relevance-survey.md)
+for the literature and market reasoning behind the open-source pivot.
 
-Smid is not trying to become a cross-hardware framework or a general model
-compressor. Modularity lives behind a stable bundle boundary: the compiler can
-gain model and GPU targets later without broadening the first launch promise.
-See [strategy](docs/STRATEGY.md) for the researched positioning.
+## Status
 
-## Current state
+| Item | State |
+|---|---|
+| License | Apache-2.0 |
+| Maturity | experimental / research |
+| Exact L4 gate (≥1.7× vLLM) | **not met** (best retained ≈0.356×) |
+| vLLM adapter | roadmap / incomplete |
+| Multi-backend / non-CUDA | out of scope for this tree |
+| Paid GPU campaigns | optional reproduction only |
 
-- Safetensors ingestion, typed IR, analysis, selection, CUDA codegen, archive
-  loading, serving, and cost-capped GPU campaigns are implemented.
-- Exact L0–L3 validation has run on rented GPUs.
-- A same-host Qwen2.5-7B/L4/vLLM L4 protocol exists and retains raw evidence.
-- Split-K=8 improved Smid batch-8 throughput by about 7.6% over its retained
-  single-pass row while preserving the measured quality score.
-- Measured-window GPU-busy telemetry and fail-closed validation are implemented
-  for Smid and vLLM. No retained paid run contains it yet, and Nsight time
-  attribution is still the immediate blocker.
-- The vLLM bundle adapter and design-partner packaging are launch milestones,
-  not completed features.
+Active work, if any, should prefer honest measurement (attribution) and
+reusable compiler/bundle components over product claims.
 
-[NOW](docs/NOW.md) contains the evidence table, open risks, and dated roadmap.
+## Quick start
 
-## Start here
-
-Rust 1.97.1 is pinned in `rust-toolchain.toml`. CUDA is optional for local
-checks and required for real GPU execution.
+Rust is pinned in `rust-toolchain.toml`. CUDA is optional for local checks and
+required for real GPU execution.
 
 ```bash
 cargo xtask doctor
 cargo xtask dev check
 cargo xtask dev test --package smid-runtime
-cargo xtask cache status
 ```
 
-Operator commands accept an env file explicitly; nothing auto-sources secrets:
+Optional remote workflows need an explicit env file (never auto-sourced):
 
 ```bash
 cp .env.example .env.local
 cargo xtask doctor --env-file .env.local --online
-cargo xtask storage ping --env-file .env.local
-cargo xtask vast status --env-file .env.local
 cargo xtask launch                         # dry-run only
-cargo xtask launch --env-file .env.local --preflight
 ```
 
-After a run, `cargo xtask storage fetch` retrieves its exact benchmark object
-and `cargo xtask saturation validate --report <path>` rejects missing or sparse
-GPU evidence.
-
-A paid run additionally requires `--confirm-spend`. The campaign's hard cost
-ceiling remains authoritative.
+Paid provider runs require `--confirm-spend` and follow
+[GPU operations](docs/development/GPU-OPERATIONS.md).
 
 ## Repository map
 
-- `crates/` — compiler, runtime, storage, evaluation, and orchestration crates
-- `xtask/` — canonical local and remote workflows
-- `campaigns/` — immutable benchmark plans and acceptance gates
-- `docs/` — maintained strategy, architecture, methodology, and operations
-- `progress/runs/` — append-only paid-run evidence
-- `progress/iterations/` — append-only engineering decisions and outcomes
+- `crates/` — compiler, runtime, storage, evaluation, orchestration
+- `xtask/` — local and remote operator workflows
+- `campaigns/` — immutable benchmark plans
+- `docs/` — strategy, architecture, evaluation, research notes
+- `progress/` — append-only run and iteration evidence (including negatives)
 
-The maintained documentation index is [docs/README.md](docs/README.md).
-Historical plans were deleted from the working tree; Git history is the archive.
-
-## Scope boundaries
-
-Before the public preview, Smid does not promise AMD/CPU support, arbitrary
-architectures, training, multi-tenant scheduling, speculative decoding,
-unvalidated approximate algorithms, or broad OpenAI API parity. Those may be
-future modules only after the L4 hypothesis survives its exact benchmark.
+Maintained docs index: [docs/README.md](docs/README.md).
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md). Performance changes require the
-measurement discipline in [EVALUATION](docs/EVALUATION.md); paid experiments
-require the safety workflow in
-[GPU-OPERATIONS](docs/development/GPU-OPERATIONS.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md). Performance claims require
+[EVALUATION](docs/EVALUATION.md). Security reports: [SECURITY.md](SECURITY.md).
 
 ## License
 
-The final license has not been selected. Until it is, all rights are reserved;
-see [LICENSE](LICENSE).
+Copyright Neul Labs contributors. Licensed under the
+[Apache License, Version 2.0](LICENSE).

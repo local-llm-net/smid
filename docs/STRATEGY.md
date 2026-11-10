@@ -1,79 +1,44 @@
 # Strategy
 
-## Product thesis
+## Product thesis (retired)
 
-Smid is a deployment compiler for teams serving a stable, dedicated
-Qwen2.5-7B fine-tune on NVIDIA L4. It turns one pinned checkpoint, workload
-envelope, and GPU target into a content-addressed bundle. The bundle can feed
-Smid's native OpenAI-compatible server or a vLLM adapter without repeating the
-analysis and packaging work.
+Smid began as a deployment compiler for teams serving a stable dedicated
+Qwen2.5-7B fine-tune on NVIDIA L4, with a falsifiable gate of ≥1.7× pinned
+tuned vLLM throughput at exact quality. The best retained measurement is
+about 0.356×. A 2026 commercial and literature survey concluded that this
+niche does not support a standalone commercial product against free runtimes
+and platform compilers. See
+[commercial-relevance-survey](research/commercial-relevance-survey.md).
 
-The first customer is not “anyone running an LLM.” It is a team with a
-high-volume 7B endpoint, stable weights, predictable request shapes, and enough
-GPU spend for a measured throughput improvement to matter. Dedicated support
-and compile time are acceptable; runtime uncertainty is not.
+## Current framing
 
-## Positioning after research
+Smid is an **experimental open-source research prototype** under Apache-2.0.
+The goal is to keep a clean, honest codebase that others can read, reproduce,
+and fork — not to sell inference capacity or compete with vLLM/SGLang as a
+serving product.
 
-[ZML v2](https://zml.ai/posts/zml-v2/) is a composable inference stack whose
-stated scope includes hardware platforms, memory, I/O, sharding, and attention.
-That breadth is valuable, but it is not Smid's wedge. Smid fixes one model
-family, one initial GPU, and one exact workload gate so it can exploit stable
-weights and shapes more aggressively.
+Useful research surfaces that remain:
 
-[vLLM](https://docs.vllm.ai/) is the pinned runtime baseline and one planned
-bundle consumer, not an enemy format. Its LLM Compressor already exposes
-calibration and multiple compression algorithms through maintained workflows
-([algorithm guide](https://docs.vllm.ai/projects/llm-compressor/en/stable/steps/choosing-algo/)).
-Smid therefore does not differentiate through generic quantization menus.
+- immutable, content-addressed `.smid` bundles with capability manifests
+- exact-output discipline and paired same-host evaluation
+- attribution-before-optimization methodology
+- typed IR → selection → CUDA codegen pipeline for a narrow model/GPU pair
 
-Smid differentiates through this combination:
+## Explicit non-goals (unchanged unless revived with evidence)
 
-- whole-deployment ahead-of-time specialization for immutable weights;
-- an exact-output performance gate before any approximation claim;
-- evidence-carrying, content-addressed bundles rather than mutable directories;
-- native and vLLM adapters from the same analyzed artifact; and
-- a deliberately narrow, reproducible L4 workload with cost telemetry.
+- commercial throughput claims without retained paired evidence
+- general cross-hardware compilation as a product promise
+- a training or fine-tuning service
+- a generic quantization/compression toolkit
+- arbitrary Hugging Face architectures
+- multi-tenant or multi-node serving
+- approximate algorithms without a declared quality budget
 
-## Narrow promise, modular internals
+## What success looks like now
 
-Narrow product scope and modular engineering are compatible. The compiler
-front end normalizes model inputs into a typed IR. Analysis and selection emit
-portable decisions. Target codegen packages hardware-specific payloads. A
-versioned bundle exposes capabilities to runtime adapters. Adding a model,
-target, or adapter should extend one boundary, not fork the pipeline.
-
-The launch promise remains Qwen2.5-7B/L4 until the exact gate passes. L40S is
-the next target because it tests target parameterization without pretending to
-be a universal hardware layer. Broader model families remain experiments.
-
-## Falsifiable goal
-
-The north-star gate is at least 1.7x the pinned, tuned vLLM throughput on the
-same L4 host for `throughput-batch-8`, with identical prompts, token limits,
-tokenizer, successful-request accounting, and matched exact quality. Three
-valid paired samples must meet the stability policy in [EVALUATION](EVALUATION.md).
-
-If attribution shows the remaining 4.8x improvement over today's best Smid row
-cannot be reached without changing the quality contract or workload, we will
-record that result and narrow or stop the native-runtime bet. We will not
-replace the gate with an easier retrospective metric.
-
-## Explicit non-goals for preview
-
-- general cross-hardware compilation;
-- a training or fine-tuning service;
-- a generic quantization/compression toolkit;
-- arbitrary Hugging Face architectures;
-- multi-tenant or multi-node serving;
-- performance claims based on microbenchmarks alone;
-- approximate algorithms without a separate declared quality budget.
-
-## Commercial validation
-
-Engineering and discovery run in parallel. Before private beta, recruit three
-design partners that already operate a stable 7B endpoint. Capture their model
-revision, request distribution, L4/L40S spend, required API subset, acceptable
-compile time, deployment constraints, and switching threshold. A partner does
-not count if the workload cannot be replayed or if a runtime change has no
-economic value.
+1. The repository builds, documents its limits, and retains negative results.
+2. Contributors can reproduce local checks without paid GPUs.
+3. Optional paid runs remain ceiling-gated and evidence-backed.
+4. Any future performance work starts from time attribution, not kernel hunches.
+5. If components prove reusable, they can be extracted; Smid itself stays a
+   research tree, not a stealth product relaunch.

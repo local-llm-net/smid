@@ -36,8 +36,9 @@ key.
 
 The native runtime consumes the archive and fails closed on missing schema-v1
 capability manifests. The shared manifest now exists in `.smid`; the vLLM
-adapter that reads it is still roadmap work. Documentation must say “planned
-dual adapter,” not imply vLLM compatibility today.
+adapter that reads it is still unfinished research. Documentation must say
+“planned dual adapter,” not imply vLLM compatibility today. Smid itself is an
+experimental open-source prototype, not a finished serving product.
 
 ## Crate ownership
 
@@ -50,9 +51,9 @@ dual adapter,” not imply vLLM compatibility today.
 | proof | `smid-component-tests`, `smid-bench`, `smid-eval` | layer checks, paired benchmarks, quality |
 | operations | `smid-storage`, `smid-orchestrate`, `vastai-client`, `smid-cli`, `xtask` | artifacts, campaigns, provider safety, operator UX |
 
-`crates/smid-dispatcher` remains in the tree as an archived legacy CI
-substrate but is removed from the Cargo workspace and is not built. The paid
-L4 path uses `smid-orchestrate` plus the Vast provider in `smid-cli` only.
+The retired `smid-dispatcher` crate was removed from the tree; Git history is
+the archive. Optional paid L4 reproduction uses `smid-orchestrate` plus the
+Vast provider in `smid-cli`.
 
 The CPU crate remains a test/reference surface; it is not a launch target.
 

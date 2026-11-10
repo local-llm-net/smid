@@ -1,6 +1,6 @@
 # ADR 0013 — Dedicated Qwen2.5-7B on L4 as the launch niche
 
-- Status: accepted
+- Status: superseded for commercial framing by ADR 0017 (research niche retained)
 - Date: 2026-08-26
 
 ## Decision

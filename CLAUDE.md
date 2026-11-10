@@ -4,17 +4,18 @@ Read `README.md`, `docs/NOW.md`, and `docs/ARCHITECTURE.md` before acting.
 
 ## Objective
 
-Prove or falsify >=1.7x exact throughput over pinned tuned vLLM for
-Qwen2.5-7B `throughput-batch-8` on one L4, with matched quality and three
-stable paired samples. The best retained Smid ratio is 0.356x. Do not describe
-Smid as faster today.
+Smid is an **experimental Apache-2.0 research prototype**, not a commercial
+inference product. The original ≥1.7× exact Qwen2.5-7B/L4 vs tuned vLLM gate
+was **not met** (best retained ≈0.356×). Never claim Smid is faster than vLLM.
+
+Prefer honest measurement, negative-result retention, and reusable
+compiler/bundle components over new kernel bets or product framing.
 
 ## Current priority
 
-Attribute >=90% of end-to-end Smid time, then implement only changes whose
-optimistic bound materially closes the roughly 4.8x gap. Retain negative
-results. The native runtime exists; the shared bundle capability manifest and
-vLLM adapter are incomplete.
+Keep the tree buildable and honestly documented. Optional attribution work
+(Wave D) may still precede any optimization hypothesis. Do not restart paid
+optimization campaigns as if a commercial launch were in progress.
 
 ## Commands
 
@@ -37,9 +38,8 @@ provider APIs or put credentials in URLs.
 - same-host paired benchmarks with raw evidence;
 - per-job and per-session spend ceilings;
 - preserve unrelated user changes;
-- use `apply_patch` for edits;
 - progress runs/iterations are append-only; Git history archives deleted docs.
 
 The maintained docs index is `docs/README.md`. Operational detail is in
-`docs/development/GPU-OPERATIONS.md`. Historical narratives are not active
-requirements.
+`docs/development/GPU-OPERATIONS.md`. Historical commercial narratives are not
+active requirements.
