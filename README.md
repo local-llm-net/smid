@@ -5,7 +5,7 @@ pinned checkpoint, workload envelope, and GPU target — into an immutable
 `.smid` bundle under an **exact-quality** contract.
 
 Smid is **not** a commercial inference engine and **not** a drop-in vLLM
-replacement. General runtimes already own serving. What this repository
+replacement. Project pages: **[smid.local-llm.net](https://smid.local-llm.net)**. General runtimes already own serving. What this repository
 offers the ecosystem is a set of **defensible opinions** and the crates that
 embody them.
 
@@ -106,3 +106,15 @@ Details: [ops/README.md](ops/README.md).
 
 Apache License 2.0. See [LICENSE](LICENSE), [CONTRIBUTING](CONTRIBUTING.md),
 and [SECURITY](SECURITY.md).
+## The local-llm.net stack
+
+- [**mullama**](https://github.com/local-llm-net/mullama) — local LLM server + library, 6 native language bindings
+- [**unillm**](https://github.com/local-llm-net/unillm) — modular Rust inference runtime, 47 architectures
+- [**rullur**](https://github.com/local-llm-net/rullur) — transparent inference engine, inspectable micro-ops
+- [**clowd**](https://github.com/local-llm-net/clowd) — CPU-first desktop AI assistant
+- [**llmdot**](https://github.com/local-llm-net/llmdot) — local GGUF inference for .NET
+- [**llamafu**](https://github.com/local-llm-net/llamafu) — on-device LLMs for Flutter
+- [**cllm**](https://github.com/local-llm-net/cllm) — bare-metal C unikernel
+- [**zigllm**](https://github.com/local-llm-net/zigllm) — learn LLMs by building one in Zig
+
+Guides, tool directory and calculators: [local-llm.net](https://local-llm.net).
