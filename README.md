@@ -1,11 +1,14 @@
 # Smid
 
+**Website:** [smid.local-llm.net](https://smid.local-llm.net) ·
+**GitHub:** [local-llm-net/smid](https://github.com/local-llm-net/smid)
+
 **Opinionated research libraries** for compiling a *known* LLM deployment —
 pinned checkpoint, workload envelope, and GPU target — into an immutable
 `.smid` bundle under an **exact-quality** contract.
 
 Smid is **not** a commercial inference engine and **not** a drop-in vLLM
-replacement. Project pages: **[smid.local-llm.net](https://smid.local-llm.net)**. General runtimes already own serving. What this repository
+replacement. General runtimes already own serving. What this repository
 offers the ecosystem is a set of **defensible opinions** and the crates that
 embody them.
 
@@ -13,6 +16,15 @@ embody them.
 > `throughput-batch-8`): **≈0.356×** pinned tuned vLLM, matched exact quality.  
 > That falsifies the old “≥1.7× product gate.” It does not erase the
 > measurement discipline or the library boundaries.
+
+Retained paired evidence (from [docs/STATUS.md](docs/STATUS.md); same host,
+exact-quality protocol):
+
+| Measurement | Smid | vLLM | Ratio | Quality |
+|---|---:|---:|---:|---:|
+| batch 1 exact | 15.93 tok/s | 17.43 tok/s | 0.914× | matched |
+| batch 8 split-K=8 median | 36.09 tok/s | ~101.4 tok/s | **0.356×** | 100 / 100 |
+| policy run | 33.57 tok/s | 101.47 tok/s | 0.331× | 100 / 100 |
 
 **Code is cheap. Opinions are not.**  
 → [Why this exists](docs/ECOSYSTEM.md) · [Research goals](docs/GOALS.md) ·
@@ -65,6 +77,7 @@ checkpoint ──► smid-ingest ──► smid-ir
 |---|---|
 | `smid-ir` | Typed IR and immutable `.smid` archive schema |
 | `smid-ingest` | Safetensors → normalized IR |
+| `smid-cache` | Content-addressed cache (sled index + `BlobStore` trait) |
 | `smid-analysis` / `smid-algorithms` / `smid-selection` | Evidence and exact-only selection |
 | `smid-codegen-cuda` / `smid-codegen-cpu` | Target payloads |
 | `smid-runtime` | Load, schedule, OpenAI-compatible serve |
@@ -77,6 +90,11 @@ cargo check    # libraries only (default-members)
 cargo test
 ```
 
+The default-member unit tests run on CPU; no GPU is required (seven
+diagnostic CUDA-source emitters are `#[ignore]`d). Output from a local run:
+
+![cargo test output: unit tests for all twelve default-member crates passing on CPU](docs/images/cargo-test.png)
+
 ## Optional lab (`ops/`)
 
 Paid GPU campaigns, object storage, and provider clients live under `ops/` so
@@ -87,6 +105,8 @@ are excluded from `default-members`.
 cargo check -p smid-lab
 cargo run -p smid-lab -- --help
 ```
+
+![smid-lab --help output listing the ingest, analyze, select, compile, serve, bench, eval and orchestrate subcommands](docs/images/smid-lab-help.png)
 
 Details: [ops/README.md](ops/README.md).
 
@@ -106,15 +126,16 @@ Details: [ops/README.md](ops/README.md).
 
 Apache License 2.0. See [LICENSE](LICENSE), [CONTRIBUTING](CONTRIBUTING.md),
 and [SECURITY](SECURITY.md).
+
 ## The local-llm.net stack
 
 - [**mullama**](https://github.com/local-llm-net/mullama) — local LLM server + library, 6 native language bindings
 - [**unillm**](https://github.com/local-llm-net/unillm) — modular Rust inference runtime, 47 architectures
-- [**rullur**](https://github.com/local-llm-net/rullur) — transparent inference engine, inspectable micro-ops
+- [**rullur**](https://rullur.local-llm.net) — transparent inference engine, inspectable micro-ops
 - [**clowd**](https://github.com/local-llm-net/clowd) — CPU-first desktop AI assistant
 - [**llmdot**](https://github.com/local-llm-net/llmdot) — local GGUF inference for .NET
 - [**llamafu**](https://github.com/local-llm-net/llamafu) — on-device LLMs for Flutter
 - [**cllm**](https://github.com/local-llm-net/cllm) — bare-metal C unikernel
 - [**zigllm**](https://github.com/local-llm-net/zigllm) — learn LLMs by building one in Zig
 
-Guides, tool directory and calculators: [local-llm.net](https://local-llm.net).
+Guides, tool directory and calculators: [local-llm.net](https://www.local-llm.net).
