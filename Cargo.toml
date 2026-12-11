@@ -42,7 +42,7 @@ edition = "2021"
 rust-version = "1.79"
 authors = ["Neul Labs <hello@neul-labs.com>"]
 license = "Apache-2.0"
-repository = "https://github.com/Skelf-Research/smid"
+repository = "https://github.com/local-llm-net/smid"
 
 [workspace.dependencies]
 rkyv = { version = "0.8", features = ["bytecheck", "std"] }
