@@ -131,7 +131,7 @@ and [SECURITY](SECURITY.md).
 
 - [**mullama**](https://github.com/local-llm-net/mullama) — local LLM server + library, 6 native language bindings
 - [**unillm**](https://github.com/local-llm-net/unillm) — modular Rust inference runtime, 47 architectures
-- [**rullur**](https://rullur.local-llm.net) — transparent inference engine, inspectable micro-ops
+- [**rullur**](https://github.com/local-llm-net/rullur) — transparent inference engine, inspectable micro-ops
 - [**clowd**](https://github.com/local-llm-net/clowd) — CPU-first desktop AI assistant
 - [**llmdot**](https://github.com/local-llm-net/llmdot) — local GGUF inference for .NET
 - [**llamafu**](https://github.com/local-llm-net/llamafu) — on-device LLMs for Flutter
