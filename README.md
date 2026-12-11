@@ -30,6 +30,10 @@ exact-quality protocol):
 → [Why this exists](docs/ECOSYSTEM.md) · [Research goals](docs/GOALS.md) ·
 [Evidence](docs/STATUS.md)
 
+![cargo test --lib on CPU: unit tests for all twelve default-member crates pass, 432 passed, 0 failed, 7 ignored](docs/images/cargo-test.png)
+
+<sub>Real `cargo test --lib` output from a local CPU run, filtered with the `grep`/`sed` shown in the prompt; the second command sums the per-crate results of another run. No GPU required.</sub>
+
 ## Positioning
 
 | Smid is | Smid is not |
@@ -91,9 +95,8 @@ cargo test
 ```
 
 The default-member unit tests run on CPU; no GPU is required (seven
-diagnostic CUDA-source emitters are `#[ignore]`d). Output from a local run:
-
-![cargo test output: unit tests for all twelve default-member crates passing on CPU](docs/images/cargo-test.png)
+diagnostic CUDA-source emitters are `#[ignore]`d). The screenshot at the top
+of this README is a local run: 432 passed, 0 failed, 7 ignored.
 
 ## Optional lab (`ops/`)
 
@@ -106,7 +109,7 @@ cargo check -p smid-lab
 cargo run -p smid-lab -- --help
 ```
 
-![smid-lab --help output listing the ingest, analyze, select, compile, serve, bench, eval and orchestrate subcommands](docs/images/smid-lab-help.png)
+![smid-lab --help output listing its subcommands, including ingest, analyze, select, compile, serve, bench, eval, orchestrate and replay](docs/images/smid-lab-help.png)
 
 Details: [ops/README.md](ops/README.md).
 
