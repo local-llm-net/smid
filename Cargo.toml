@@ -61,7 +61,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics = "0.23"
 metrics-exporter-prometheus = "0.15"
 
-safetensors = "0.4"
+safetensors = "0.8"
 tokenizers = "0.20"
 hf-hub = { version = "0.3", default-features = false, features = ["tokio"] }
 minijinja = { version = "2", default-features = false, features = ["builtins", "serde"] }
