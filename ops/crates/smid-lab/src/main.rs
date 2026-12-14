@@ -6223,9 +6223,7 @@ async fn cmd_adapter_validate(binary: PathBuf, adapter: String) -> Result<()> {
                 binary.display(),
                 manifest.features
             );
-            println!(
-                "note: capability declared, but no in-tree vLLM consumer is shipped yet"
-            );
+            println!("note: capability declared, but no in-tree vLLM consumer is shipped yet");
         }
         other => anyhow::bail!(
             "unknown adapter `{other}`; expected `{ADAPTER_NATIVE_OPENAI}` or `{ADAPTER_VLLM}`"
@@ -6482,9 +6480,8 @@ async fn cmd_compile(
         "choices": selection_choices,
     }))?;
     if let Some(policy_path) = runtime_policy.as_ref() {
-        let bytes = std::fs::read(policy_path).with_context(|| {
-            format!("read --runtime-policy {}", policy_path.display())
-        })?;
+        let bytes = std::fs::read(policy_path)
+            .with_context(|| format!("read --runtime-policy {}", policy_path.display()))?;
         let policy: smid_runtime::policy::RuntimePolicy = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse --runtime-policy {}", policy_path.display()))?;
         policy
@@ -8168,9 +8165,7 @@ mod eval_response_tests {
 }
 
 async fn cmd_lora() -> Result<()> {
-    anyhow::bail!(
-        "LoRA management is not implemented; see docs/GOALS.md non-goals"
-    )
+    anyhow::bail!("LoRA management is not implemented; see docs/GOALS.md non-goals")
 }
 
 #[cfg(test)]
@@ -8994,7 +8989,10 @@ mod onstart_tests {
                 && s.contains("http://example/model"),
             "missing resumed presigned model fetch:\n{s}"
         );
-        assert!(s.contains("timeout --signal=KILL 1500"), "missing SIGKILL model-fetch timeout bound:\n{s}");
+        assert!(
+            s.contains("timeout --signal=KILL 1500"),
+            "missing SIGKILL model-fetch timeout bound:\n{s}"
+        );
         // Idempotent fetch: a container restart re-runs the onstart; if the
         // 15 GB model already downloaded, skip the re-fetch (run b03f2b1f
         // restarted then re-stalled at 2.8 GiB on every re-fetch).

@@ -44,3 +44,7 @@ These need explicit review:
 New approximate algorithms require a declared quality budget. Do not claim
 Smid is faster than a baseline without retained paired evidence
 ([EVALUATION](docs/EVALUATION.md)).
+
+## Security
+
+Please don't report security vulnerabilities in a public issue. Use this repository's **Security** tab and choose **Report a vulnerability** to send a private report. [SECURITY.md](SECURITY.md) lists what to include.

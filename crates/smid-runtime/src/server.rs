@@ -1,7 +1,7 @@
 //! axum server and routing.
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex as StdMutex,
 };
 
@@ -182,14 +182,14 @@ fn encode_rendered_prompt(
 /// enclosing server future exits or is cancelled.
 struct SchedulerLoopGuard {
     running: Arc<AtomicBool>,
-    wake: Arc<SchedulerWake>,
+    pacing: Arc<dyn SchedulerPacing>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for SchedulerLoopGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
-        self.wake.notify();
+        self.pacing.notify();
         // A started blocking task cannot be force-aborted, but the flag makes
         // it exit after its current inference step. `abort` still prevents a
         // task that has not started from entering the loop.
@@ -197,13 +197,38 @@ impl Drop for SchedulerLoopGuard {
     }
 }
 
-#[derive(Default)]
+/// Longest an idle scheduler loop parks before re-checking its queue.
+/// Enqueue and shutdown wake it immediately through [`SchedulerWake::notify`];
+/// the heartbeat only bounds the damage of a missed notification.
+const SCHEDULER_IDLE_HEARTBEAT: Duration = Duration::from_secs(1);
+
 struct SchedulerWake {
     epoch: StdMutex<u64>,
     changed: Condvar,
+    heartbeat: Duration,
+    /// Number of times the scheduler loop has blocked waiting for work.
+    /// Incremented under `epoch` immediately before blocking, so an observer
+    /// that sees the count advance and then calls `notify` is guaranteed the
+    /// loop is already waiting on `changed`.
+    parks: AtomicU64,
+}
+
+impl Default for SchedulerWake {
+    fn default() -> Self {
+        Self::with_heartbeat(SCHEDULER_IDLE_HEARTBEAT)
+    }
 }
 
 impl SchedulerWake {
+    fn with_heartbeat(heartbeat: Duration) -> Self {
+        Self {
+            epoch: StdMutex::new(0),
+            changed: Condvar::new(),
+            heartbeat,
+            parks: AtomicU64::new(0),
+        }
+    }
+
     fn snapshot(&self) -> u64 {
         *self
             .epoch
@@ -220,6 +245,12 @@ impl SchedulerWake {
         self.changed.notify_one();
     }
 
+    /// Times the scheduler loop has parked waiting for work.
+    #[cfg(test)]
+    fn parks(&self) -> u64 {
+        self.parks.load(Ordering::Acquire)
+    }
+
     fn wait_for_change(&self, observed: u64, running: &AtomicBool) {
         let epoch = self
             .epoch
@@ -228,29 +259,73 @@ impl SchedulerWake {
         if *epoch != observed || !running.load(Ordering::Acquire) {
             return;
         }
+        self.parks.fetch_add(1, Ordering::AcqRel);
         // The timeout is a defensive heartbeat; normal work and shutdown
         // wake immediately through `notify`.
         let _ = self
             .changed
-            .wait_timeout(epoch, Duration::from_secs(1))
+            .wait_timeout(epoch, self.heartbeat)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// How the scheduler loop paces itself between iterations.
+///
+/// Apart from taking the scheduler lock, the loop body never sleeps or
+/// waits on its own: every pause goes through this trait. Production uses
+/// [`SchedulerWake`]; tests wrap it in a recorder so loop cadence is asserted
+/// by counting calls instead of racing wall-clock deadlines on a shared
+/// machine.
+trait SchedulerPacing: Send + Sync + 'static {
+    /// Wake generation, read before the queue is inspected so an enqueue
+    /// that races with an empty step is not lost.
+    fn wake_epoch(&self) -> u64;
+    /// Called after a step that ran a batch. Must not delay: active batches
+    /// decode back-to-back.
+    fn after_batch(&self);
+    /// Called after a step that found no work. Blocks until the wake epoch
+    /// moves past `observed`, `running` is cleared, or a heartbeat elapses.
+    fn park(&self, observed: u64, running: &AtomicBool);
+    /// Wake a parked loop after an enqueue or on shutdown.
+    fn notify(&self);
+}
+
+impl SchedulerPacing for SchedulerWake {
+    fn wake_epoch(&self) -> u64 {
+        self.snapshot()
+    }
+
+    fn after_batch(&self) {
+        // Do not impose a fixed inter-token delay. The mutex is fair, so
+        // queued HTTP handlers get the next lock acquisition; an OS yield
+        // avoids monopolising a core when inference itself is extremely
+        // cheap (for example, stub-mode tests).
+        std::thread::yield_now();
+    }
+
+    fn park(&self, observed: u64, running: &AtomicBool) {
+        self.wait_for_change(observed, running);
+    }
+
+    fn notify(&self) {
+        SchedulerWake::notify(self);
     }
 }
 
 fn start_scheduler_loop(
     scheduler: SchedulerHandle,
     engine: Option<Arc<Engine>>,
-    wake: Arc<SchedulerWake>,
+    pacing: Arc<dyn SchedulerPacing>,
 ) -> SchedulerLoopGuard {
     let running = Arc::new(AtomicBool::new(true));
     let running_in_task = running.clone();
-    let wake_in_task = wake.clone();
+    let pacing_in_task = pacing.clone();
     let task = tokio::task::spawn_blocking(move || {
         while running_in_task.load(Ordering::Acquire) {
             // Snapshot before inspecting the queue. If enqueue happens after
             // the inspection but before the wait, its increment prevents a
             // lost wakeup.
-            let observed_wake = wake_in_task.snapshot();
+            let observed_wake = pacing_in_task.wake_epoch();
             let did_work = {
                 let mut sched = scheduler.blocking_lock();
                 if !running_in_task.load(Ordering::Acquire) {
@@ -265,19 +340,15 @@ fn start_scheduler_loop(
                 }
             };
             if did_work {
-                // Do not impose a fixed inter-token delay. The mutex is fair,
-                // so queued HTTP handlers get the next lock acquisition; an
-                // OS yield avoids monopolising a core when inference itself
-                // is extremely cheap (for example, stub-mode tests).
-                std::thread::yield_now();
+                pacing_in_task.after_batch();
             } else {
-                wake_in_task.wait_for_change(observed_wake, &running_in_task);
+                pacing_in_task.park(observed_wake, &running_in_task);
             }
         }
     });
     SchedulerLoopGuard {
         running,
-        wake,
+        pacing,
         task,
     }
 }
@@ -1256,147 +1327,259 @@ mod tests {
     #[tokio::test]
     async fn dropped_response_guard_cancels_queued_request() {
         let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
-        let request = ChatCompletionRequest {
-            model: "test-model".into(),
-            messages: vec![Message {
-                role: "user".into(),
-                content: "hello".into(),
-            }],
-            stream: false,
-            max_tokens: Some(4),
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            seed: None,
-            stop: None,
-        };
-        let id = scheduler.lock().await.enqueue(request).0;
+        let id = scheduler.lock().await.enqueue(stub_request(4)).0;
         let cleanup = StreamDrainGuard::new(id, scheduler.clone());
         drop(cleanup);
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if scheduler.lock().await.is_idle() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+        wait_until("drop cleanup to cancel the queued request", || async {
+            scheduler.lock().await.is_idle()
         })
-        .await
-        .expect("drop cleanup should cancel the queued request");
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scheduler_loop_runs_off_runtime_and_stops_with_server_guard() {
         let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
-        let request = || ChatCompletionRequest {
-            model: "test-model".into(),
-            messages: vec![Message {
-                role: "user".into(),
-                content: "hello".into(),
-            }],
-            stream: false,
-            max_tokens: Some(1),
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            seed: None,
-            stop: None,
-        };
-        let first = scheduler.lock().await.enqueue(request()).0;
+        let first = scheduler.lock().await.enqueue(stub_request(1)).0;
         let guard =
             start_scheduler_loop(scheduler.clone(), None, Arc::new(SchedulerWake::default()));
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if scheduler.lock().await.is_finished(first) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("blocking scheduler loop should generate the request");
+        wait_until(
+            "the blocking scheduler loop to generate the request",
+            || async { scheduler.lock().await.is_finished(first) },
+        )
+        .await;
 
         let running = guard.running.clone();
         drop(guard);
         assert!(!running.load(Ordering::Acquire));
 
-        let second = scheduler.lock().await.enqueue(request()).0;
+        let second = scheduler.lock().await.enqueue(stub_request(1)).0;
         tokio::time::sleep(Duration::from_millis(30)).await;
         let sched = scheduler.lock().await;
         assert_eq!(sched.queue_depth(), 1);
         assert!(!sched.running_requests().contains(&second));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn active_scheduler_batches_have_no_fixed_inter_token_sleep() {
-        let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
-        let request = ChatCompletionRequest {
+    /// Generous bound for scheduler-loop liveness checks: long enough that a
+    /// slow, shared CI runner never trips it, since healthy runs finish in
+    /// milliseconds.
+    const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Idle heartbeat for loops under test. It exceeds every wait in these
+    /// tests, so a parked loop can only make progress in time if `notify`
+    /// woke it; it stays finite so that, should a regression lose the
+    /// shutdown notification, runtime teardown (which joins the blocking
+    /// loop) still ends and the test fails instead of hanging CI.
+    const TEST_HEARTBEAT: Duration = Duration::from_secs(30);
+
+    fn stub_request(max_tokens: u32) -> ChatCompletionRequest {
+        ChatCompletionRequest {
             model: "test-model".into(),
             messages: vec![Message {
                 role: "user".into(),
                 content: "hello".into(),
             }],
             stream: false,
-            max_tokens: Some(50),
+            max_tokens: Some(max_tokens),
             temperature: None,
             top_p: None,
             top_k: None,
             seed: None,
             stop: None,
-        };
-        let id = scheduler.lock().await.enqueue(request).0;
-        let guard =
-            start_scheduler_loop(scheduler.clone(), None, Arc::new(SchedulerWake::default()));
+        }
+    }
 
-        tokio::time::timeout(Duration::from_millis(200), async {
-            loop {
-                if scheduler.lock().await.is_finished(id) {
-                    break;
-                }
-                tokio::task::yield_now().await;
+    /// Poll `done` until it holds, panicking with `what` after
+    /// [`LIVENESS_TIMEOUT`].
+    async fn wait_until<F, Fut>(what: &str, done: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        wait_until_within(LIVENESS_TIMEOUT, what, done).await;
+    }
+
+    /// Poll `done` until it holds, panicking with `what` after `limit`.
+    /// Polls with a short async sleep rather than a hot `yield_now` loop so
+    /// the observer does not contend for the scheduler mutex on every
+    /// decode step.
+    async fn wait_until_within<F, Fut>(limit: Duration, what: &str, mut done: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        tokio::time::timeout(limit, async {
+            while !done().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .expect("50 cheap decode steps should not include a 10 ms sleep per token");
+        .unwrap_or_else(|_| panic!("timed out after {limit:?} waiting for {what}"));
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PaceEvent {
+        AfterBatch,
+        Park,
+    }
+
+    /// Voluntary context switches of the calling thread so far: times it
+    /// blocked or slept. Preemption by competing load is counted separately
+    /// (as non-voluntary), so this tells a delay the loop imposes on itself
+    /// apart from a busy machine, which wall-clock time cannot.
+    #[cfg(target_os = "linux")]
+    fn voluntary_context_switches() -> Option<u64> {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn voluntary_context_switches() -> Option<u64> {
+        None
+    }
+
+    /// Production pacing with every call recorded, together with the loop
+    /// thread's voluntary context-switch count at that point, so tests can
+    /// assert the loop's cadence by counting rather than by timing it.
+    struct RecordingPacing {
+        inner: SchedulerWake,
+        events: StdMutex<Vec<(PaceEvent, Option<u64>)>>,
+        /// Set on the first park; lets an observer wait without taking a
+        /// lock the loop thread also uses.
+        parked: AtomicBool,
+    }
+
+    impl RecordingPacing {
+        fn new(heartbeat: Duration) -> Self {
+            Self {
+                inner: SchedulerWake::with_heartbeat(heartbeat),
+                events: StdMutex::new(Vec::new()),
+                parked: AtomicBool::new(false),
+            }
+        }
+
+        fn events(&self) -> Vec<(PaceEvent, Option<u64>)> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn record(&self, event: PaceEvent) {
+            let switches = voluntary_context_switches();
+            self.events.lock().unwrap().push((event, switches));
+        }
+    }
+
+    impl SchedulerPacing for RecordingPacing {
+        fn wake_epoch(&self) -> u64 {
+            self.inner.wake_epoch()
+        }
+
+        fn after_batch(&self) {
+            self.record(PaceEvent::AfterBatch);
+            self.inner.after_batch();
+        }
+
+        fn park(&self, observed: u64, running: &AtomicBool) {
+            self.record(PaceEvent::Park);
+            self.parked.store(true, Ordering::Release);
+            self.inner.park(observed, running);
+        }
+
+        fn notify(&self) {
+            SchedulerPacing::notify(&self.inner);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_scheduler_batches_have_no_fixed_inter_token_sleep() {
+        // The regression this guards against paced the loop with a fixed
+        // sleep after every decode step. Wall-clock deadlines cannot catch
+        // that reliably: on a saturated runner each `yield_now` can cost a
+        // full timeslice, as much as the sleep did. Instead count what the
+        // loop does between decode steps.
+        const TOKENS: u32 = 50;
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
+        let id = scheduler.lock().await.enqueue(stub_request(TOKENS)).0;
+        // Nothing calls `notify` and the heartbeat outlasts the liveness
+        // wait, so a loop that parked while the batch was active would stall
+        // and fail the wait below.
+        let pacing = Arc::new(RecordingPacing::new(TEST_HEARTBEAT));
+        let guard = start_scheduler_loop(scheduler.clone(), None, pacing.clone());
+
+        // The loop parks only once it has run out of work. Polling an atomic
+        // (not the scheduler or event mutex) keeps the observer from
+        // contending with decode steps.
+        wait_until(
+            "the scheduler loop to finish the batch and go idle",
+            || async { pacing.parked.load(Ordering::Acquire) },
+        )
+        .await;
         drop(guard);
+        assert!(scheduler.lock().await.is_finished(id));
+
+        // One non-delaying `after_batch` per decode step and no park until
+        // the work ran out.
+        let events = pacing.events();
+        let first_park = events
+            .iter()
+            .position(|(event, _)| *event == PaceEvent::Park)
+            .expect("waited for a park");
+        let active = &events[..first_park];
+        assert!(
+            active.len() == TOKENS as usize
+                && active
+                    .iter()
+                    .all(|(event, _)| *event == PaceEvent::AfterBatch),
+            "each of the {TOKENS} decode steps should be followed directly by the next \
+             with no park while the batch was active; got {:?}",
+            events.iter().map(|(event, _)| event).collect::<Vec<_>>()
+        );
+
+        // Between the first and last decode step the loop thread must not
+        // have blocked: a sleep or wait per token would add at least one
+        // voluntary context switch per step. Competing load only causes
+        // preemption, which is not counted. Leave slack for an incidental
+        // block (for example allocator lock contention with other tests).
+        if let (Some((_, Some(first))), Some((_, Some(last)))) = (active.first(), active.last()) {
+            let blocked = last - first;
+            assert!(
+                blocked < u64::from(TOKENS) / 2,
+                "scheduler loop blocked {blocked} times across {TOKENS} decode steps; \
+                 it appears to sleep or wait between tokens"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn enqueue_notification_wakes_an_idle_scheduler() {
         let scheduler = Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default())));
-        let wake = Arc::new(SchedulerWake::default());
+        // The heartbeat outlasts LIVENESS_TIMEOUT, so the parked loop can only
+        // reach the request in time if `notify` wakes it.
+        let wake = Arc::new(SchedulerWake::with_heartbeat(TEST_HEARTBEAT));
         let guard = start_scheduler_loop(scheduler.clone(), None, wake.clone());
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let request = ChatCompletionRequest {
-            model: "test-model".into(),
-            messages: vec![Message {
-                role: "user".into(),
-                content: "hello".into(),
-            }],
-            stream: false,
-            max_tokens: Some(1),
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            seed: None,
-            stop: None,
-        };
-        let id = scheduler.lock().await.enqueue(request).0;
+        // Wait until the loop has found no work and blocked on the condvar.
+        // `parks` is bumped under the wake mutex right before blocking, so
+        // once it is observed the `notify` below cannot race ahead of the
+        // wait. A loop that polled with a sleep instead of parking would
+        // never get past this point.
+        wait_until("the idle scheduler loop to park", || async {
+            wake.parks() >= 1
+        })
+        .await;
+
+        let id = scheduler.lock().await.enqueue(stub_request(1)).0;
         wake.notify();
 
-        tokio::time::timeout(Duration::from_millis(100), async {
-            loop {
-                if scheduler.lock().await.is_finished(id) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+        wait_until("the woken scheduler to finish the request", || async {
+            scheduler.lock().await.is_finished(id)
         })
-        .await
-        .expect("enqueue should wake the idle scheduler immediately");
+        .await;
         drop(guard);
     }
 

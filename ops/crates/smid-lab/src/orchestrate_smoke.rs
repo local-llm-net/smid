@@ -581,7 +581,10 @@ mod failure_summary_tests {
             "https://example.test/get-payload",
             "https://example.test/put-ok",
         );
-        assert!(script.contains("curl -fsS"), "expected curl transfers: {script}");
+        assert!(
+            script.contains("curl -fsS"),
+            "expected curl transfers: {script}"
+        );
         assert!(
             script.contains("https://example.test/put-payload")
                 && script.contains("https://example.test/get-payload")

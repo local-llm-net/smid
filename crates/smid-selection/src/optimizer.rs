@@ -434,8 +434,10 @@ mod tests {
         let exact = select(&module, &bundle, &catalog, &target).unwrap();
         assert!(exact.choices[0].algorithm.name().starts_with("exact-"));
 
-        let mut ctx = Context::default();
-        ctx.allow_unvalidated_approx = true;
+        let ctx = Context {
+            allow_unvalidated_approx: true,
+            ..Context::default()
+        };
         let pq = smid_algorithms::approx::ApproxPqMatmul;
         assert!(
             pq.applicability(&module.nodes[0].op, &ctx).can_apply,

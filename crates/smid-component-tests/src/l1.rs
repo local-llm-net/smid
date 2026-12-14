@@ -11,6 +11,7 @@
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use smid_eval::{KernelDiffReport, KernelMismatch, Reproducer};
 use smid_ir::{
     ir::{Node, NodeId},
     ops::{
@@ -20,7 +21,6 @@ use smid_ir::{
     IrModule, TensorId,
 };
 use smid_runtime::engine::{Engine, RequestKvCache};
-use smid_eval::{KernelDiffReport, KernelMismatch, Reproducer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::Mutex;

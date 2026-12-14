@@ -10734,8 +10734,11 @@ mod tests {
     /// Real engine throughput benchmark.
     ///
     /// Measures actual wall-clock time for a 128×128×128 MatMul through the
-    /// CPU engine and computes GFLOP/s. This proves the engine does real
-    /// floating-point work (not zero-cost pass-through).
+    /// CPU engine and computes GFLOP/s. The output is checked against a naive
+    /// reference, which is what proves the engine does real floating-point
+    /// work (not zero-cost pass-through). No throughput floor is asserted:
+    /// wall-clock speed depends on how loaded the machine is, and a
+    /// pass-through regression would make it faster, not slower.
     #[test]
     fn engine_throughput_is_nonzero() {
         use smid_ir::{
@@ -10803,8 +10806,23 @@ mod tests {
         let mut inputs = HashMap::new();
         inputs.insert(TensorId(0), input);
 
-        // Warm-up.
-        let _ = engine.run_module(&inputs).unwrap();
+        // Warm-up, checked against a naive reference. Named projection
+        // weights use the HuggingFace `(n, k)` layout (`x @ W^T`).
+        let output = engine.run_module(&inputs).unwrap();
+        let input = &inputs[&TensorId(0)];
+        assert_eq!(output.len(), (m * n) as usize);
+        for row in 0..m as usize {
+            for col in 0..n as usize {
+                let expected: f32 = (0..k as usize)
+                    .map(|p| input[row * k as usize + p] * weight[col * k as usize + p])
+                    .sum();
+                let actual = output[row * n as usize + col];
+                assert!(
+                    (actual - expected).abs() <= 1e-3 * expected.abs().max(1.0),
+                    "matmul output [{row}, {col}] = {actual}, expected {expected}"
+                );
+            }
+        }
 
         // Timed runs.
         let runs = 10u32;
@@ -10819,9 +10837,8 @@ mod tests {
         let gflops = total_gflop / elapsed.as_secs_f64();
 
         assert!(
-            gflops > 0.01,
-            "engine throughput must be > 0.01 GFLOP/s, got {:.3}",
-            gflops
+            gflops.is_finite() && gflops > 0.0,
+            "engine throughput must be measurable, got {gflops:.3} GFLOP/s"
         );
         assert!(
             elapsed.as_secs_f64() > 0.0,
