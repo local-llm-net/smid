@@ -1,0 +1,92 @@
+name: Test report
+description: Tell us how smid ran on your hardware, OS or model (works or not).
+title: "[Test report]: <OS> / <CPU or GPU> / <model>"
+labels: ["test-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing smid! Reports from real machines are how we find what works.
+        What to run is in the testing guide (docs/testing.md), and the community test matrix is https://github.com/local-llm-net/smid/issues/22.
+        Reports of things that work are just as useful as failures. Fill in what you can; "n/a" is fine.
+  - type: input
+    id: os
+    attributes:
+      label: "OS and version"
+      placeholder: "Windows 11 24H2 / macOS 15.2 / Ubuntu 24.04 / Android 15 / iOS 18"
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: "CPU"
+      description: "Model and core count; architecture if not obvious"
+      placeholder: "Ryzen 7 7840U (8 cores) / Apple M2 Pro / Snapdragon 8 Gen 3 / Raspberry Pi 5"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: "GPU and driver"
+      description: "Or \"none\" for CPU-only"
+      placeholder: "RTX 4070 Laptop, driver 560.94, CUDA 12.6 / none"
+  - type: input
+    id: ram
+    attributes:
+      label: "RAM"
+      placeholder: "16 GB"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "smid version"
+      description: "Version, or the commit you built from"
+      placeholder: "commit hash"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: "Model and quantization"
+      placeholder: "n/a (or the checkpoint you used)"
+  - type: textarea
+    id: command
+    attributes:
+      label: "Command(s) or steps"
+      placeholder: "cargo test --lib"
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: speed
+    attributes:
+      label: "Tokens/s"
+      description: "Prompt and generation speed, if shown"
+      placeholder: "prompt 120 tok/s, generation 18 tok/s"
+  - type: input
+    id: memory
+    attributes:
+      label: "Peak RAM / VRAM and load time"
+      placeholder: "2.1 GB RAM, loaded in 3.4 s"
+  - type: dropdown
+    id: result
+    attributes:
+      label: "Result"
+      options:
+        - "Works"
+        - "Partly works"
+        - "Fails"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: "What happened"
+      description: "Anything surprising, slow or broken, and any friction getting it running"
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Logs"
+      description: "Error output or logs; this is rendered as code, so paste as-is"
+      render: shell
