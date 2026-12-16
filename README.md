@@ -1,7 +1,8 @@
 # Smid
 
-**Website:** [smid.local-llm.net](https://smid.local-llm.net) ·
-**GitHub:** [local-llm-net/smid](https://github.com/local-llm-net/smid)
+**Docs:** [docs/](https://github.com/local-llm-net/smid/tree/main/docs) ·
+**GitHub:** [local-llm-net/smid](https://github.com/local-llm-net/smid) ·
+**Website:** [local-llm.net](https://www.local-llm.net) (project site coming soon)
 
 **Opinionated research libraries** for compiling a *known* LLM deployment —
 pinned checkpoint, workload envelope, and GPU target — into an immutable
@@ -130,15 +131,36 @@ Details: [ops/README.md](ops/README.md).
 Apache License 2.0. See [LICENSE](LICENSE), [CONTRIBUTING](CONTRIBUTING.md),
 and [SECURITY](SECURITY.md).
 
-## The local-llm.net stack
+## Which local-llm.net project should I use?
 
-- [**mullama**](https://github.com/local-llm-net/mullama) — local LLM server + library, 6 native language bindings
-- [**unillm**](https://github.com/local-llm-net/unillm) — modular Rust inference runtime, 47 architectures
-- [**rullur**](https://github.com/local-llm-net/rullur) — transparent inference engine, inspectable micro-ops
-- [**clowd**](https://github.com/local-llm-net/clowd) — CPU-first desktop AI assistant
-- [**llmdot**](https://github.com/local-llm-net/llmdot) — local GGUF inference for .NET
-- [**llamafu**](https://github.com/local-llm-net/llamafu) — on-device LLMs for Flutter
-- [**cllm**](https://github.com/local-llm-net/cllm) — bare-metal C unikernel
-- [**zigllm**](https://github.com/local-llm-net/zigllm) — learn LLMs by building one in Zig
+| If you want to... | Use |
+|---|---|
+| Run local models today: a production server and in-process bindings, backed by llama.cpp | [mullama](https://github.com/local-llm-net/mullama) |
+| Run many model architectures in pure Rust | [unillm](https://github.com/local-llm-net/unillm) |
+| Understand GPU serving, with every inference step an inspectable micro-op | [rullur](https://github.com/local-llm-net/rullur) |
+| Measure honestly: evaluation methodology and AOT-compiled deployment bundles | [smid](https://github.com/local-llm-net/smid) |
+| Run GGUF models from .NET | [llmdot](https://github.com/local-llm-net/llmdot) |
+| Run models on-device in a Flutter / mobile app | [llamafu](https://github.com/local-llm-net/llamafu) |
+| Use a desktop app to chat with local models and your documents | [clowd](https://github.com/local-llm-net/clowd) |
+| Explore an experiment: LLM inference in a bare-metal unikernel | [cllm](https://github.com/local-llm-net/cllm) |
+| Learn how LLMs work by building one | [zigllm](https://github.com/local-llm-net/zigllm) |
 
-Guides, tool directory and calculators: [local-llm.net](https://www.local-llm.net).
+---
+
+## Part of the local-llm.net stack
+
+**[local-llm.net](https://www.local-llm.net)** builds open-source LLM inference for every language and every device — *LLM inference, everywhere.* This project is one of nine:
+
+| Project | Language | What it does |
+|---|---|---|
+| [mullama](https://github.com/local-llm-net/mullama) | Python · Node · Go · PHP · Rust · C | Local LLM runtime & server, drop-in Ollama alternative |
+| [unillm](https://github.com/local-llm-net/unillm) | Rust | Modular pure-Rust inference runtime, 47 architectures implemented (LLaMA validated with real weights) |
+| [llamafu](https://github.com/local-llm-net/llamafu) | Dart / Flutter | On-device inference for mobile apps |
+| [llmdot](https://github.com/local-llm-net/llmdot) | C# / .NET | Local GGUF inference for the .NET ecosystem |
+| [cllm](https://github.com/local-llm-net/cllm) | C | Bare-metal unikernel — boots and serves HTTP; linking inference in is in progress |
+| [zigllm](https://github.com/local-llm-net/zigllm) | Zig | Learn LLMs by building one, from tensors to text |
+| [clowd](https://github.com/local-llm-net/clowd) | Rust / Tauri | CPU-first desktop AI assistant with document RAG and MCP tools |
+| [rullur](https://github.com/local-llm-net/rullur) | Rust | Transparent inference engine, every step an inspectable micro-op |
+| smid **(this project)** | Rust | Compile a known LLM deployment into an immutable .smid bundle |
+
+[www.local-llm.net](https://www.local-llm.net) · docs.local-llm.net (coming soon) · [github.com/local-llm-net](https://github.com/local-llm-net)
