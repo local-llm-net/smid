@@ -152,6 +152,14 @@ Claiming issues, becoming a member of the Contributors team, mentorship,
 design discussions and the code of conduct are covered in the
 [org-wide contributing guide](https://github.com/local-llm-net/.github/blob/main/CONTRIBUTING.md).
 
+## Releasing
+
+1. Add the changes under a new `## [X.Y.Z] - YYYY-MM-DD` heading in
+   [CHANGELOG.md](CHANGELOG.md) (move them out of `[Unreleased]`).
+2. Tag the commit `vX.Y.Z` and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The release workflow creates the GitHub Release with that changelog section
+   as its notes. It fails if the section is missing.
+
 ## Security
 
 Please don't report security vulnerabilities in a public issue. Use this repository's **Security** tab and choose **Report a vulnerability** to send a private report. [SECURITY.md](SECURITY.md) lists what to include.

@@ -1,5 +1,8 @@
 # Smid
 
+[![CI](https://github.com/local-llm-net/smid/actions/workflows/ci.yml/badge.svg)](https://github.com/local-llm-net/smid/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/local-llm-net/smid)](LICENSE)
+
 **Docs:** [docs/](https://github.com/local-llm-net/smid/tree/main/docs) ·
 **GitHub:** [local-llm-net/smid](https://github.com/local-llm-net/smid) ·
 **Website:** [local-llm.net](https://www.local-llm.net) (project site coming soon)

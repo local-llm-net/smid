@@ -6,7 +6,10 @@ harness as **untrusted for production** until you have audited them yourself.
 
 ## Reporting
 
-Please report security issues privately to **hello@neul-labs.com** with:
+Please report security issues privately through GitHub:
+**[Report a vulnerability](https://github.com/local-llm-net/smid/security/advisories/new)**
+(Security tab → "Report a vulnerability"). You can also write to
+**hello@neul-labs.com**. Include:
 
 - affected revision (git SHA)
 - impact description
