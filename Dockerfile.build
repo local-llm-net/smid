@@ -17,7 +17,7 @@
 # ("GLIBC_2.36 not found"), and the orchestrator's onstart used to mask
 # that loader failure as a false Success. bullseye's 2.31 is ≤ both, so
 # the published binary runs on every target image.
-FROM rust:1.97.1-bullseye@sha256:33e0cd779c556a248ac05acabb695c1da0cffaccc1796da507451482ac94d277 AS build
+FROM rust:1.98.0-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9 AS build
 
 # pkg-config + libssl-dev cover ring/openssl; cmake is needed by
 # aws-lc-sys's build script.
