@@ -64,7 +64,7 @@ metrics-exporter-prometheus = "0.15"
 safetensors = "0.4"
 tokenizers = "0.20"
 hf-hub = { version = "0.3", default-features = false, features = ["tokio"] }
-minijinja = { version = "2", default-features = false, features = ["builtins", "serde"] }
+minijinja = { version = "3", default-features = false, features = ["builtins", "serde"] }
 
 regex = "1"
 ndarray = "0.15"
