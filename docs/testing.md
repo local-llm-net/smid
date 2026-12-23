@@ -13,8 +13,8 @@ Write down the tokens/s, peak memory and load time if they're shown, plus every 
 
 ## How to report
 
-- **Open a [Test report](https://github.com/local-llm-net/smid/issues/new?template=test-report.yml)** issue. The form asks for OS, CPU, GPU, RAM, version, model, command, tokens/s, result and logs, and labels it `test-report`.
-- Or comment on the **[community test matrix](https://github.com/local-llm-net/smid/issues/22)** with the same details; it tracks which platforms have been tested.
+- **Open a [Test report](https://github.com/skelf-labs/smid/issues/new?template=test-report.yml)** issue. The form asks for OS, CPU, GPU, RAM, version, model, command, tokens/s, result and logs, and labels it `test-report`.
+- Or comment on the **[community test matrix](https://github.com/skelf-labs/smid/issues/22)** with the same details; it tracks which platforms have been tested.
 - If something is clearly a bug (a crash, wrong output, an error message), a bug report with the logs is even better.
 
 Reports that say "it works" are as valuable as failures.
@@ -26,4 +26,4 @@ Reports that say "it works" are as valuable as failures.
 - Low-memory machines (8 GB RAM or less)
 - Install friction on a clean machine
 
-Issues labelled [`testing`](https://github.com/local-llm-net/smid/labels/testing) list specific things to try, and some of them are about writing tests if you'd rather code.
+Issues labelled [`testing`](https://github.com/skelf-labs/smid/labels/testing) list specific things to try, and some of them are about writing tests if you'd rather code.

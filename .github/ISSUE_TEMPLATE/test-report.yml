@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thanks for testing smid! Reports from real machines are how we find what works.
-        What to run is in the testing guide (docs/testing.md), and the community test matrix is https://github.com/local-llm-net/smid/issues/22.
+        What to run is in the testing guide (docs/testing.md), and the community test matrix is https://github.com/skelf-labs/smid/issues/22.
         Reports of things that work are just as useful as failures. Fill in what you can; "n/a" is fine.
   - type: input
     id: os
