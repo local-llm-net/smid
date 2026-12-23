@@ -20,7 +20,7 @@ serde_json = { workspace = true }
 blake3 = { workspace = true }
 fastrand = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
-base64 = "0.22"
+base64 = "0.23"
 smid-codegen-cuda = { workspace = true }
 
 [dev-dependencies]
