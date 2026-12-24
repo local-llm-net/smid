@@ -1,0 +1,10 @@
+# OpenAI conformance suite (tests/openai_conformance). Compile the lock with:
+#   uv pip compile tests/openai_conformance/requirements.in --python-version 3.12 \
+#     -o tests/openai_conformance/requirements.txt
+openai==3.76.1
+jsonschema==4.26.0
+pytest==9.2.0
+# scripts/gen-tiny-llama.py
+numpy==2.5.5
+safetensors==0.8.0
+tokenizers==0.23.3

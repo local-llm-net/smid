@@ -47,3 +47,28 @@ jobs:
         run: cargo check -p smid-lab -p smid-storage -p smid-orchestrate -p vastai-client -p xtask
       - name: Test lab packages
         run: cargo test -p smid-storage -p smid-orchestrate -p vastai-client
+
+  openai-conformance:
+    name: openai conformance (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@da2b554c362a8fbda0a607a8a294b84449b1f5a4 # 1.97.1
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> .cache/smid/cargo/target"
+      - name: Build smid-lab
+        run: cargo build -p smid-lab
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the suite's pinned dependencies
+        run: pip install -r tests/openai_conformance/requirements.txt
+      - name: The official openai client against smid-runtime on CPU
+        env:
+          SMID_OPENAI_CONFORMANCE_REQUIRE: "1"
+        run: pytest tests/openai_conformance -v -rxX

@@ -1,0 +1,8 @@
+# Direct dependencies of the MkDocs site in documentation/. Exact, hashed
+# versions are in requirements-lock.txt, which CI
+# (.github/workflows/docs.yml) installs with
+#   pip install --require-hashes -r documentation/requirements-lock.txt
+# Regenerate it with
+#   uv pip compile documentation/requirements.txt -o documentation/requirements-lock.txt --python-version 3.12 --generate-hashes
+mkdocs>=1.6
+mkdocs-material>=9.8.2

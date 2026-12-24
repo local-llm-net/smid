@@ -9,7 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Ingest rejects `num_key_value_heads` values that are zero or don't divide `num_attention_heads`, and a `num_hidden_layers` that doesn't match the checkpoint (#49)
+- smid-runtime: chat choices carry `"logprobs": null` and stream deltas omit a null role, as the OpenAI schema requires ([#74](https://github.com/skelf-labs/smid/issues/74); [#75](https://github.com/skelf-labs/smid/pull/75), thanks @vashisht-k).
+- Ingest rejects `num_key_value_heads` values that are zero, larger than `num_attention_heads` or don't divide it, and a `num_hidden_layers` that doesn't match the checkpoint ([#49](https://github.com/skelf-labs/smid/issues/49); [#76](https://github.com/skelf-labs/smid/pull/76), thanks @atirupati7).
+
+## [0.1.2] - 2026-12-24
+
+### Added
+
+- OpenAI conformance tests: the official openai client against smid-runtime serving a tiny model on CPU, in CI (#70). `tests/openai_conformance` compiles and serves the tiny synthetic Llama with `smid-lab`, checks client behaviour (models, chat with and without streaming, `max_tokens`, `stop`, `seed`, usage, errors) and validates every response body against OpenAI's OpenAPI schema (pinned commit `28ff5a9`). Known gaps are strict xfails: #55, #67, #68, #69 and the new #74. Guide: `docs/development/openai-conformance.md`.
+- Documentation site at https://skelf-labs.github.io/smid/, built from `docs/` with MkDocs by `.github/workflows/docs.yml` (`mkdocs build --strict` on every pull request, deployed from `main`; MkDocs and Material hash-pinned in `documentation/requirements-lock.txt`). `documentation/hooks/repo_pages.py` publishes the README as the home page plus `CLAIMS.md`, `CHANGELOG.md` and `CONTRIBUTING.md`, and turns links to repository files outside `docs/` into GitHub links. New page `docs/API.md` explains how to build the Rust API docs with `cargo doc`.
+- `CITATION.cff` has `date-released` for v0.1.1 and the documentation site as `url`; the README has a docs badge, links to the site and a "More from Skelf Labs" section, and links the integrations and the contributor track near the top.
 
 ## [0.1.1] - 2026-12-24
 
@@ -61,6 +70,7 @@ crates.io; use a git dependency
 - Dependabot now sends grouped monthly updates for Cargo, Docker and GitHub
   Actions.
 
-[Unreleased]: https://github.com/skelf-labs/smid/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/skelf-labs/smid/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/skelf-labs/smid/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/skelf-labs/smid/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/skelf-labs/smid/releases/tag/v0.1.0
