@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- OpenAI conformance tests: the official openai client against smid-runtime serving a tiny model on CPU, in CI (#70). `tests/openai_conformance` compiles and serves the tiny synthetic Llama with `smid-lab`, checks client behaviour (models, chat with and without streaming, `max_tokens`, `stop`, `seed`, usage, errors) and validates every response body against OpenAI's OpenAPI schema (pinned commit `28ff5a9`). Known gaps are strict xfails: #55, #67, #68, #69 and the new #74. Guide: `docs/development/openai-conformance.md`.
 - Documentation site at https://skelf-labs.github.io/smid/, built from `docs/` with MkDocs by `.github/workflows/docs.yml` (`mkdocs build --strict` on every pull request, deployed from `main`; MkDocs and Material hash-pinned in `documentation/requirements-lock.txt`). `documentation/hooks/repo_pages.py` publishes the README as the home page plus `CLAIMS.md`, `CHANGELOG.md` and `CONTRIBUTING.md`, and turns links to repository files outside `docs/` into GitHub links. New page `docs/API.md` explains how to build the Rust API docs with `cargo doc`.
 - `CITATION.cff` has `date-released` for v0.1.1 and the documentation site as `url`; the README has a docs badge, links to the site and a "More from Skelf Labs" section.
 

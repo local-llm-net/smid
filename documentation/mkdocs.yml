@@ -62,7 +62,9 @@ nav:
   - Evaluation contract: EVALUATION.md
   - Optimization method: OPTIMIZATION.md
   - Rust API: API.md
-  - Development: development/README.md
+  - Development:
+    - development/README.md
+    - OpenAI conformance tests: development/openai-conformance.md
   - How to help test: testing.md
   - Research:
     - research/README.md
