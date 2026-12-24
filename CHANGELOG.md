@@ -7,9 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
 ### Fixed
 
-- `SmidBinaryArchive::ir_module` returns an error instead of panicking when the IR offset and size overflow ([#45](https://github.com/skelf-labs/smid/issues/45))
+- `SmidBinaryArchive::ir_module` returns an error instead of panicking when the IR offset and size overflow ([#45](https://github.com/skelf-labs/smid/issues/45); [#57](https://github.com/skelf-labs/smid/pull/57), thanks @jay23606).
+
+### Changed
+
+- Dependencies updated: `minijinja` 2.24.0 → 3.1.0 (#44), and `tokio`, `tracing`, `tracing-subscriber`, `cc`, `aws-config`, `aws-sdk-s3`, `aws-smithy-types` and `chrono` to their latest patch or minor releases (#43). CI uses `actions/checkout` 7.0.1 (#42).
+- A "Test report" issue form and a guide to helping test smid on real hardware (#23).
 
 ## [0.1.0] - 2026-12-23
 
@@ -50,5 +57,6 @@ crates.io; use a git dependency
 - Dependabot now sends grouped monthly updates for Cargo, Docker and GitHub
   Actions.
 
-[Unreleased]: https://github.com/skelf-labs/smid/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/skelf-labs/smid/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/skelf-labs/smid/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/skelf-labs/smid/releases/tag/v0.1.0

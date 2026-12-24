@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/skelf-labs/smid/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/skelf-labs/smid/ci.yml?branch=main&style=flat-square&logo=github" alt="CI"></a>
+  <a href="https://github.com/skelf-labs/smid/releases/latest"><img src="https://img.shields.io/github/v/release/skelf-labs/smid?style=flat-square" alt="Latest release"></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/skelf-labs/smid"><img src="https://img.shields.io/ossf-scorecard/github.com/skelf-labs/smid?style=flat-square&label=scorecard" alt="OpenSSF Scorecard"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
