@@ -7,7 +7,10 @@
 //! markers). We parse the config bytes, pull out the relevant fields,
 //! and render via `minijinja`.
 
-use minijinja::{value::Value, Environment};
+use minijinja::{
+    value::{Serde, Value},
+    Environment,
+};
 use serde::Deserialize;
 use tracing::warn;
 
@@ -82,10 +85,10 @@ impl ChatFormat {
         let messages_val: Vec<Value> = messages
             .iter()
             .map(|m| {
-                Value::from_serialize(serde_json::json!({
+                Value::from(Serde(serde_json::json!({
                     "role": m.role,
                     "content": m.content,
-                }))
+                })))
             })
             .collect();
         let ctx = minijinja::context! {
