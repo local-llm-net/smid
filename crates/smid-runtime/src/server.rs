@@ -854,6 +854,7 @@ async fn blocking_response(
                 role: "assistant".into(),
                 content,
             },
+            logprobs: None,
             finish_reason: Some(finish),
         }],
         usage: Usage {

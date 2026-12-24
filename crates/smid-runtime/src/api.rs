@@ -168,6 +168,8 @@ pub struct Choice {
     pub index: u32,
     /// Generated assistant message.
     pub message: Message,
+    /// Log probabilities (always `null` as smid does not return them).
+    pub logprobs: Option<serde_json::Value>,
     /// Why generation stopped.
     pub finish_reason: Option<String>,
 }
@@ -203,6 +205,7 @@ pub struct ChunkChoice {
 #[derive(Debug, Serialize)]
 pub struct DeltaMessage {
     /// Assistant role, normally present only in the first chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Newly generated text fragment.
     pub content: Option<String>,
@@ -314,5 +317,39 @@ mod tests {
                 serde_json::from_value(request_json(serde_json::json!({"stop": stop}))).unwrap();
             assert!(request.validate().is_err());
         }
+    }
+
+    #[test]
+    fn choice_serializes_logprobs_null() {
+        let choice = Choice {
+            index: 0,
+            message: Message {
+                role: "assistant".into(),
+                content: "hi".into(),
+            },
+            logprobs: None,
+            finish_reason: Some("stop".into()),
+        };
+        let value = serde_json::to_value(&choice).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(obj.contains_key("logprobs"));
+        assert!(obj["logprobs"].is_null());
+    }
+
+    #[test]
+    fn delta_message_omits_none_role() {
+        let first = serde_json::to_value(&DeltaMessage {
+            role: Some("assistant".into()),
+            content: Some("hi".into()),
+        })
+        .unwrap();
+        assert_eq!(first["role"], "assistant");
+
+        let later = serde_json::to_value(&DeltaMessage {
+            role: None,
+            content: Some("!".into()),
+        })
+        .unwrap();
+        assert!(!later.as_object().unwrap().contains_key("role"));
     }
 }

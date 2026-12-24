@@ -43,11 +43,8 @@ PROMPT = [{"role": "user", "content": "hello there"}]
 KNOWN_GAPS = [
     ("'created' is a required property", "#67"),
     ("'owned_by' is a required property", "#67"),
-    ("'logprobs' is a required property", "#74"),
-    ("delta/role: None is not", "#74"),
 ]
 ISSUE_67 = "#67: responses omit `created` (and `owned_by` on models)"
-ISSUE_74 = "#74: chat choices omit `logprobs`; stream chunks send `delta.role: null`"
 ISSUE_55 = (
     "#55: request errors before the handler are axum plain-text 422s, not OpenAI 400s"
 )
@@ -131,7 +128,7 @@ def test_chat_schema_apart_from_known_gaps(chat_body):
     )
 
 
-@pytest.mark.xfail(reason=f"{ISSUE_67}; {ISSUE_74}", strict=True)
+@pytest.mark.xfail(reason=ISSUE_67, strict=True)
 def test_chat_schema(chat_body):
     assert schema_errors("CreateChatCompletionResponse", chat_body) == []
 
@@ -144,7 +141,7 @@ def test_chunk_schema_apart_from_known_gaps(chunk_bodies):
         )
 
 
-@pytest.mark.xfail(reason=f"{ISSUE_67}; {ISSUE_74}", strict=True)
+@pytest.mark.xfail(reason=ISSUE_67, strict=True)
 def test_chunk_schema(chunk_bodies):
     for chunk in chunk_bodies:
         assert schema_errors("CreateChatCompletionStreamResponse", chunk) == []

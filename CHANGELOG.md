@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- smid-runtime: chat choices carry `"logprobs": null` and stream deltas omit a null role, as the OpenAI schema requires (#74)
+
 ## [0.1.2] - 2026-12-24
 
 ### Added
