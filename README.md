@@ -24,6 +24,8 @@
   <a href="https://github.com/skelf-labs">Skelf Labs</a>
 </p>
 
+**Integrations:** Safetensors checkpoints in · OpenAI-compatible serving out · measured against pinned, tuned vLLM; GGUF ingest is open as [#72](https://github.com/skelf-labs/smid/issues/72). **Contribute:** [LLM inference engineer track](https://github.com/orgs/skelf-labs/discussions/19) · [good first issues](https://github.com/skelf-labs/smid/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [all tracks](https://github.com/orgs/skelf-labs/discussions/26)
+
 ---
 
 ## Headline result
