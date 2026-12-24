@@ -36,7 +36,6 @@ fails the run until the mark is removed:
 | Issue | Gap |
 |---|---|
 | [#67](https://github.com/skelf-labs/smid/issues/67) | no `created` on any object, no `owned_by` on models |
-| [#74](https://github.com/skelf-labs/smid/issues/74) | chat choices omit `logprobs`; stream chunks send `delta.role: null` |
 | [#55](https://github.com/skelf-labs/smid/issues/55) | a malformed body (for example `content` as a list of parts) gets axum's plain-text 422, not an OpenAI-style 400 |
 | [#68](https://github.com/skelf-labs/smid/issues/68) | unsupported parameters (`n`, `tools`, ...) are silently ignored |
 | [#69](https://github.com/skelf-labs/smid/issues/69) | no `POST /v1/completions` |
