@@ -486,6 +486,19 @@ impl ModelConfig {
             .unwrap_or(0)
             + 1;
 
+        if let Some(declared_layers) = config_json
+            .and_then(|config| config.get("num_hidden_layers"))
+            .and_then(|value| value.as_u64())
+        {
+            if declared_layers != u64::from(num_layers) {
+                return Err(ModelConfigError::UnsupportedConfig {
+                    feature: format!(
+                        "num_hidden_layers ({declared_layers}) does not match checkpoint layer count ({num_layers})"
+                    ),
+                });
+            }
+        }
+
         let q_proj = metas
             .iter()
             .find(|m| {
@@ -514,17 +527,26 @@ impl ModelConfig {
             32
         };
 
-        let num_kv_heads = config_json
-            .and_then(|c| c.get("num_key_value_heads"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-            .unwrap_or(num_heads);
-
         if num_heads == 0 {
             return Err(ModelConfigError::UnsupportedConfig {
                 feature: "num_attention_heads must be greater than zero".into(),
             });
         }
+        let num_kv_heads = config_json
+            .and_then(|c| c.get("num_key_value_heads"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::from(num_heads));
+        if num_kv_heads == 0
+            || num_kv_heads > u64::from(num_heads)
+            || u64::from(num_heads) % num_kv_heads != 0
+        {
+            return Err(ModelConfigError::UnsupportedConfig {
+                feature:
+                    "num_key_value_heads must be greater than zero and divide num_attention_heads"
+                        .into(),
+            });
+        }
+        let num_kv_heads = num_kv_heads as u32;
         let head_dim = config_json
             .and_then(|c| c.get("head_dim"))
             .and_then(|v| v.as_u64())
@@ -1840,6 +1862,81 @@ mod tests {
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 2);
         assert_eq!(config.num_heads, 1); // 4096 / 4096 = 1
+    }
+
+    fn head_validation_metas() -> Vec<TensorMeta> {
+        vec![
+            mock_meta("model.embed_tokens.weight", vec![100, 96]),
+            mock_meta("model.layers.0.self_attn.q_proj.weight", vec![96, 96]),
+            mock_meta("model.layers.1.self_attn.q_proj.weight", vec![96, 96]),
+        ]
+    }
+
+    #[test]
+    fn rejects_zero_kv_heads() {
+        let config = serde_json::json!({"model_type": "llama", "num_attention_heads": 12, "num_key_value_heads": 0});
+        assert!(matches!(
+            ModelConfig::from_meta(&head_validation_metas(), Some(&config)),
+            Err(ModelConfigError::UnsupportedConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_non_divisor_kv_heads() {
+        let config = serde_json::json!({"model_type": "llama", "num_attention_heads": 12, "num_key_value_heads": 5});
+        assert!(matches!(
+            ModelConfig::from_meta(&head_validation_metas(), Some(&config)),
+            Err(ModelConfigError::UnsupportedConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_kv_heads_larger_than_attention_heads() {
+        for kv_heads in [24, u64::from(u32::MAX) + 3] {
+            let config = serde_json::json!({"model_type": "llama", "num_attention_heads": 12, "num_key_value_heads": kv_heads});
+            assert!(matches!(
+                ModelConfig::from_meta(&head_validation_metas(), Some(&config)),
+                Err(ModelConfigError::UnsupportedConfig { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_num_hidden_layers_mismatch() {
+        for declared_layers in [0, 1, 3, u64::from(u32::MAX) + 3] {
+            let config = serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": 12,
+                "num_hidden_layers": declared_layers,
+            });
+            assert!(
+                matches!(
+                    ModelConfig::from_meta(&head_validation_metas(), Some(&config)),
+                    Err(ModelConfigError::UnsupportedConfig { .. })
+                ),
+                "accepted num_hidden_layers={declared_layers}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_matching_layers_and_valid_head_counts() {
+        for (heads, kv_heads) in [(12, 12), (12, 1), (32, 8), (8, 2)] {
+            let config = serde_json::json!({
+                "model_type": "llama",
+                "num_attention_heads": heads,
+                "num_key_value_heads": kv_heads,
+                "num_hidden_layers": 2,
+            });
+            let inferred = ModelConfig::from_meta(&head_validation_metas(), Some(&config)).unwrap();
+            assert_eq!(inferred.num_heads, heads);
+            assert_eq!(inferred.num_kv_heads, kv_heads);
+            assert_eq!(inferred.num_layers, 2);
+        }
+        let config = serde_json::json!({"model_type": "llama", "num_attention_heads": 12});
+        let inferred = ModelConfig::from_meta(&head_validation_metas(), Some(&config)).unwrap();
+        assert_eq!(inferred.num_kv_heads, 12);
+        assert_eq!(inferred.num_layers, 2);
     }
 
     #[test]
