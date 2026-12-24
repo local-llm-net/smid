@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Ingest rejects `num_key_value_heads` values that are zero or don't divide `num_attention_heads`, and a `num_hidden_layers` that doesn't match the checkpoint (#49)
+
 ## [0.1.1] - 2026-12-24
 
 ### Fixed
