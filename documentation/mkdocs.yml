@@ -1,0 +1,89 @@
+site_name: smid
+site_description: Compile one known LLM deployment into a sealed, checkable bundle, and measure it honestly against vLLM.
+site_url: https://skelf-labs.github.io/smid/
+
+repo_name: skelf-labs/smid
+repo_url: https://github.com/skelf-labs/smid
+edit_uri: edit/main/docs/
+
+# The pages are the repository's docs/ directory. hooks/repo_pages.py adds the
+# repository README (home page), CLAIMS.md, CHANGELOG.md and CONTRIBUTING.md,
+# and rewrites links to repository files outside docs/ as GitHub URLs.
+docs_dir: ../docs
+
+hooks:
+  - hooks/repo_pages.py
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - tables
+  - toc:
+      permalink: true
+
+copyright: A Skelf Labs project · Scotland, UK
+
+nav:
+  - Home: index.md
+  - Documentation index: contents.md
+  - Positioning: ECOSYSTEM.md
+  - Research goals: GOALS.md
+  - Status and evidence: STATUS.md
+  - Architecture: ARCHITECTURE.md
+  - Evaluation contract: EVALUATION.md
+  - Optimization method: OPTIMIZATION.md
+  - Rust API: API.md
+  - Development: development/README.md
+  - How to help test: testing.md
+  - Research:
+    - research/README.md
+    - Commercial relevance survey: research/commercial-relevance-survey.md
+  - Decisions (ADRs):
+    - "0001 Custom typed IR": adr/0001-custom-typed-ir.md
+    - "0002 Rust stack": adr/0002-rust-stack.md
+    - "0003 rkyv archives": adr/0003-rkyv-archives.md
+    - "0004 Local cache index": adr/0004-local-cache-index.md
+    - "0006 Target parameterization": adr/0006-target-parameterization.md
+    - "0007 Content-addressed artifacts": adr/0007-content-addressed-artifacts.md
+    - "0009 cudarc runtime": adr/0009-cudarc-runtime.md
+    - "0012 Exact paired benchmark": adr/0012-exact-paired-benchmark.md
+    - "0013 Qwen2.5-7B on L4 niche": adr/0013-dedicated-qwen-l4-niche.md
+    - "0014 One bundle, two adapters": adr/0014-one-bundle-two-adapters.md
+    - "0015 Attribution before optimization": adr/0015-attribution-before-optimization.md
+    - "0016 Git is the document archive": adr/0016-git-is-document-archive.md
+    - "0017 Experimental Apache-2.0 launch": adr/0017-experimental-apache-oss.md
+    - "0018 Research testbed restructure": adr/0018-research-testbed-restructure.md
+    - "0019 Library / ops split": adr/0019-library-ops-split.md
+  - Project:
+    - Claims: project/claims.md
+    - Changelog: project/changelog.md
+    - Contributing: project/contributing.md

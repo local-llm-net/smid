@@ -10,14 +10,15 @@
 
 <p align="center">
   <a href="https://github.com/skelf-labs/smid/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/skelf-labs/smid/ci.yml?branch=main&style=flat-square&logo=github" alt="CI"></a>
+  <a href="https://skelf-labs.github.io/smid/"><img src="https://github.com/skelf-labs/smid/actions/workflows/docs.yml/badge.svg" alt="docs"></a>
   <a href="https://github.com/skelf-labs/smid/releases/latest"><img src="https://img.shields.io/github/v/release/skelf-labs/smid?style=flat-square" alt="Latest release"></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/skelf-labs/smid"><img src="https://img.shields.io/ossf-scorecard/github.com/skelf-labs/smid?style=flat-square&label=scorecard" alt="OpenSSF Scorecard"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
 
 <p align="center">
-  <a href="docs/README.md"><b>Docs</b></a> •
-  <a href="docs/STATUS.md">Evidence</a> •
+  <a href="https://skelf-labs.github.io/smid/"><b>Docs</b></a> •
+  <a href="https://skelf-labs.github.io/smid/STATUS/">Evidence</a> •
   <a href="CLAIMS.md">Claims</a> •
   <a href="https://github.com/skelf-labs/smid/issues">Issues</a> •
   <a href="https://github.com/skelf-labs/smid/discussions">Discussions</a> •
@@ -200,6 +201,10 @@ the screenshot above; the 7 ignored tests need CUDA.
 
 ## Documentation
 
+The documentation site is **[skelf-labs.github.io/smid](https://skelf-labs.github.io/smid/)**,
+built from [`docs/`](docs) with MkDocs (configuration in
+[`documentation/`](documentation)). The same pages, in the repository:
+
 | Doc | Contents |
 |---|---|
 | [ECOSYSTEM](docs/ECOSYSTEM.md) | Positioning and reusable surface |
@@ -219,6 +224,14 @@ Security reports: [SECURITY.md](SECURITY.md).
 ## Citing
 
 If you use smid in research, please cite it with [CITATION.cff](CITATION.cff).
+
+## More from Skelf Labs
+
+- [gpuabi](https://github.com/skelf-labs/gpuabi) ([docs](https://skelf-labs.github.io/gpuabi/)): a small, versioned C++ interface between LLM serving front-ends and a GPU-resident inference loop (pre-alpha).
+- [gpuemu](https://github.com/skelf-labs/gpuemu) ([docs](https://skelf-labs.github.io/gpuemu/)): a GPU-less correctness oracle that catches silently-wrong deep-learning kernels before production.
+- [obuka](https://github.com/skelf-labs/obuka) ([docs](https://skelf-labs.github.io/obuka/)): a communication and precision layer for large-scale training: topology-aware collectives, gradient overlap, unified FP8.
+- [numaperf](https://github.com/skelf-labs/numaperf) ([docs](https://skelf-labs.github.io/numaperf/)): a NUMA-first runtime for latency-critical Rust applications.
+- Questions, ideas and show-and-tell: [Skelf Labs discussions](https://github.com/orgs/skelf-labs/discussions)
 
 ---
 

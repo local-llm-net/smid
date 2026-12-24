@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Documentation site at https://skelf-labs.github.io/smid/, built from `docs/` with MkDocs by `.github/workflows/docs.yml` (`mkdocs build --strict` on every pull request, deployed from `main`; MkDocs and Material hash-pinned in `documentation/requirements-lock.txt`). `documentation/hooks/repo_pages.py` publishes the README as the home page plus `CLAIMS.md`, `CHANGELOG.md` and `CONTRIBUTING.md`, and turns links to repository files outside `docs/` into GitHub links. New page `docs/API.md` explains how to build the Rust API docs with `cargo doc`.
+- `CITATION.cff` has `date-released` for v0.1.1 and the documentation site as `url`; the README has a docs badge, links to the site and a "More from Skelf Labs" section.
+
 ## [0.1.1] - 2026-12-24
 
 ### Fixed
