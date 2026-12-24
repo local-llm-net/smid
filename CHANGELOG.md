@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `SmidBinaryArchive::ir_module` returns an error instead of panicking when the IR offset and size overflow ([#45](https://github.com/skelf-labs/smid/issues/45))
+
 ## [0.1.0] - 2026-12-23
 
 First tagged release, as a GitHub release only. Nothing is published to

@@ -502,13 +502,18 @@ impl SmidBinaryArchive {
             ));
         }
         let raw = self.raw_data.as_slice();
-        if ir_start + ir_len > raw.len() {
+        let ir_end = ir_start.checked_add(ir_len).ok_or_else(|| {
+            ArchiveError::Deserialize(format!(
+                "IR byte range overflows: offset={ir_start} size={ir_len}"
+            ))
+        })?;
+        if ir_end > raw.len() {
             return Err(ArchiveError::Deserialize(format!(
                 "IR data out of bounds: offset={ir_start} size={ir_len} raw_data_len={}",
                 raw.len()
             )));
         }
-        let ir_bytes = &raw[ir_start..ir_start + ir_len];
+        let ir_bytes = &raw[ir_start..ir_end];
         // Re-parse through the standard IrArchive path.
         let archive = crate::archive::IrArchive::parse(ir_bytes)?;
         // Deserialize archived IR to owned module.
@@ -726,5 +731,16 @@ mod tests {
         let archive = SmidBinaryArchive::parse(&bytes).unwrap();
         let error = archive.weight_map().unwrap_err().to_string();
         assert!(error.contains("duplicate weight entry 'w'"));
+    }
+
+    #[test]
+    fn ir_module_rejects_overflowing_offset() {
+        let mut binary = SmidBinary::new("overflowing-ir");
+        binary.ir_offset = u64::MAX;
+        binary.ir_size = 2;
+        let bytes = serialize_binary(&binary, &[0u8; 4]).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let error = archive.ir_module().unwrap_err().to_string();
+        assert!(error.contains("IR byte range overflows"));
     }
 }
