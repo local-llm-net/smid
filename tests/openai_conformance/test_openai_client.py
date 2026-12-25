@@ -40,11 +40,7 @@ _REGISTRY = referencing.Registry().with_resource(
 PROMPT = [{"role": "user", "content": "hello there"}]
 
 # Schema errors with an open issue, as (substring of "path: message", issue).
-KNOWN_GAPS = [
-    ("'created' is a required property", "#67"),
-    ("'owned_by' is a required property", "#67"),
-]
-ISSUE_67 = "#67: responses omit `created` (and `owned_by` on models)"
+KNOWN_GAPS: list[tuple[str, str]] = []
 ISSUE_55 = (
     "#55: request errors before the handler are axum plain-text 422s, not OpenAI 400s"
 )
@@ -117,7 +113,6 @@ def test_models_schema_apart_from_known_gaps(models_body):
     assert unknown_errors(schema_errors("ListModelsResponse", models_body)) == []
 
 
-@pytest.mark.xfail(reason=ISSUE_67, strict=True)
 def test_models_schema(models_body):
     assert schema_errors("ListModelsResponse", models_body) == []
 
@@ -128,7 +123,6 @@ def test_chat_schema_apart_from_known_gaps(chat_body):
     )
 
 
-@pytest.mark.xfail(reason=ISSUE_67, strict=True)
 def test_chat_schema(chat_body):
     assert schema_errors("CreateChatCompletionResponse", chat_body) == []
 
@@ -141,7 +135,6 @@ def test_chunk_schema_apart_from_known_gaps(chunk_bodies):
         )
 
 
-@pytest.mark.xfail(reason=ISSUE_67, strict=True)
 def test_chunk_schema(chunk_bodies):
     for chunk in chunk_bodies:
         assert schema_errors("CreateChatCompletionStreamResponse", chunk) == []

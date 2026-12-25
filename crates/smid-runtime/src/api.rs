@@ -18,6 +18,10 @@ pub struct ModelInfo {
     pub id: String,
     /// OpenAI object type (`"model"`).
     pub object: String,
+    /// Unix timestamp in seconds when the server started.
+    pub created: u64,
+    /// Organization that owns the model (`"smid"`).
+    pub owned_by: String,
 }
 
 /// `POST /v1/chat/completions` request.
@@ -142,6 +146,8 @@ pub struct ChatCompletionResponse {
     pub id: String,
     /// OpenAI object type (`"chat.completion"`).
     pub object: String,
+    /// Unix timestamp in seconds when the completion was created.
+    pub created: u64,
     /// Model that produced the completion.
     pub model: String,
     /// Generated choices.
@@ -181,6 +187,8 @@ pub struct ChatCompletionChunk {
     pub id: String,
     /// OpenAI object type (`"chat.completion.chunk"`).
     pub object: String,
+    /// Unix timestamp in seconds when the stream was created.
+    pub created: u64,
     /// Model producing the stream.
     pub model: String,
     /// Incremental choices.

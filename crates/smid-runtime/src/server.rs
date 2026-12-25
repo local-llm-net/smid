@@ -56,6 +56,15 @@ pub struct AppState {
     /// Fail closed on prompt-formatting/tokenization errors. Enabled by
     /// release campaigns through `SMID_REQUIRE_MODEL_ASSETS=1`.
     pub require_model_assets: bool,
+    /// Unix timestamp in seconds when the server state was initialized.
+    pub started_at: u64,
+}
+
+fn unix_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Serving-time scheduler policy overrides.
@@ -489,6 +498,7 @@ pub async fn serve_with_config(
         tokenizer,
         chat_format,
         require_model_assets,
+        started_at: unix_timestamp(),
     }));
 
     let app = Router::new()
@@ -612,6 +622,8 @@ async fn list_models(State(state): State<Arc<Mutex<AppState>>>) -> impl IntoResp
         data: vec![ModelInfo {
             id: state.model_id.clone(),
             object: "model".into(),
+            created: state.started_at,
+            owned_by: "smid".into(),
         }],
     })
 }
@@ -847,6 +859,7 @@ async fn blocking_response(
     let response = ChatCompletionResponse {
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
         object: "chat.completion".into(),
+        created: unix_timestamp(),
         model: model_id,
         choices: vec![Choice {
             index: 0,
@@ -935,6 +948,7 @@ async fn stream_response(
     model_id: String,
 ) -> Response {
     let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let created = unix_timestamp();
     // Normal completion drains parked output. Early client disconnect
     // cancels the still-running request so its KV pages and device cache
     // are reclaimed instead of decoding invisibly to max_tokens.
@@ -955,6 +969,7 @@ async fn stream_response(
                     let chunk = ChatCompletionChunk {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk".into(),
+                        created,
                         model: model_id.clone(),
                         choices: vec![ChunkChoice {
                             index: 0,
@@ -998,6 +1013,7 @@ async fn stream_response(
                     let chunk = ChatCompletionChunk {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk".into(),
+                        created,
                         model: model_id.clone(),
                         choices: vec![ChunkChoice {
                             index: 0,
@@ -1143,6 +1159,7 @@ mod tests {
             tokenizer: None,
             chat_format: Arc::new(ChatFormat::default()),
             require_model_assets: false,
+            started_at: 1_700_000_000,
         };
         let health = health_payload(
             &state,
@@ -1315,6 +1332,7 @@ mod tests {
             tokenizer: None,
             chat_format: Arc::new(ChatFormat::default()),
             require_model_assets: false,
+            started_at: 1_700_000_000,
         }));
 
         let response = chat_completions(State(state), Json(request())).await;
@@ -1663,5 +1681,81 @@ mod tests {
         let d2 = dec.push(9, "beta".into(), None);
         assert_eq!(d1, "alpha");
         assert_eq!(d2, "beta");
+    }
+
+    #[test]
+    fn openai_responses_include_created_and_owned_by() {
+        let model = serde_json::to_value(ModelInfo {
+            id: "test-model".into(),
+            object: "model".into(),
+            created: 1_700_000_000,
+            owned_by: "smid".into(),
+        })
+        .unwrap();
+        assert_eq!(model["created"], 1_700_000_000);
+        assert_eq!(model["owned_by"], "smid");
+
+        let completion = serde_json::to_value(ChatCompletionResponse {
+            id: "chatcmpl-1".into(),
+            object: "chat.completion".into(),
+            created: 1_700_000_001,
+            model: "test-model".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: Message {
+                    role: "assistant".into(),
+                    content: "ok".into(),
+                },
+                logprobs: None,
+                finish_reason: Some("stop".into()),
+            }],
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+            },
+        })
+        .unwrap();
+        assert_eq!(completion["created"], 1_700_000_001);
+
+        let stream_created = 1_700_000_002;
+        let first = serde_json::to_value(ChatCompletionChunk {
+            id: "chatcmpl-2".into(),
+            object: "chat.completion.chunk".into(),
+            created: stream_created,
+            model: "test-model".into(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    role: Some("assistant".into()),
+                    content: Some("hi".into()),
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        })
+        .unwrap();
+        let done = serde_json::to_value(ChatCompletionChunk {
+            id: "chatcmpl-2".into(),
+            object: "chat.completion.chunk".into(),
+            created: stream_created,
+            model: "test-model".into(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    role: None,
+                    content: None,
+                },
+                finish_reason: Some("stop".into()),
+            }],
+            usage: Some(Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+            }),
+        })
+        .unwrap();
+        assert_eq!(first["created"], stream_created);
+        assert_eq!(done["created"], first["created"]);
     }
 }
