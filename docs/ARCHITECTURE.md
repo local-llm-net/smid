@@ -67,3 +67,29 @@ document them as the ecosystem API ([ADR 0019](adr/0019-library-ops-split.md)).
 - Target identity includes SKU, workload, model revision, bundle / policy
   hashes, and source revision.
 - Optional paid jobs keep per-job / session ceilings and explicit confirmation.
+
+## Runtime HTTP Error Contract
+
+Every non-2xx response from `smid-runtime` returns `application/json` with the OpenAI-style envelope:
+
+```json
+{
+  "error": {
+    "message": "human-readable description",
+    "type": "invalid_request_error",
+    "param": null,
+    "code": null
+  }
+}
+```
+
+Stable `error.type` values:
+
+| `error.type` | Status | Meaning |
+| --- | --- | --- |
+| `invalid_request_error` | `400` | Malformed JSON, missing/invalid fields, or unsupported request shape (including extractor rejections). |
+| `model_input_error` | `400` | Chat-template rendering (e.g. `raise_exception`), prompt tokenization, or stop-string tokenization failure for the request. |
+| `context_length_exceeded` | `400` | Prompt tokens plus requested completion budget exceed the model context limit. |
+| `model_not_found` | `404` | Requested `model` does not match the loaded model id. |
+| `not_found` | `404` | Unknown HTTP route. |
+| `server_overloaded` | `429` | Admission queue is full (`Retry-After: 1`). |

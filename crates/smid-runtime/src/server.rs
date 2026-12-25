@@ -491,17 +491,27 @@ pub async fn serve_with_config(
         require_model_assets,
     }));
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(list_models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/smid/validate-fingerprint", post(validate_fingerprint))
-        .with_state(state);
+    let app = router(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("Smid runtime listening on {}", addr);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Build the runtime HTTP router for serving or in-process testing.
+pub(crate) fn router(state: Arc<Mutex<AppState>>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/smid/validate-fingerprint", post(validate_fingerprint))
+        .fallback(not_found)
+        .with_state(state)
+}
+
+async fn not_found() -> Response {
+    api_error(StatusCode::NOT_FOUND, "route not found".into(), "not_found")
 }
 
 fn health_payload(state: &AppState, scheduler: Option<SchedulerStats>) -> serde_json::Value {
@@ -618,8 +628,18 @@ async fn list_models(State(state): State<Arc<Mutex<AppState>>>) -> impl IntoResp
 
 async fn chat_completions(
     State(state): State<Arc<Mutex<AppState>>>,
-    Json(req): Json<ChatCompletionRequest>,
+    payload: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Json(req) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                rejection.body_text(),
+                "invalid_request_error",
+            );
+        }
+    };
     if let Err(message) = req.validate() {
         return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -749,11 +769,7 @@ async fn chat_completions(
 }
 
 fn model_input_error(message: String) -> Response {
-    api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        message,
-        "model_input_error",
-    )
+    api_error(StatusCode::BAD_REQUEST, message, "model_input_error")
 }
 
 fn overloaded_error(message: String) -> Response {
@@ -765,12 +781,24 @@ fn overloaded_error(message: String) -> Response {
 }
 
 fn api_error(status: StatusCode, message: String, error_type: &'static str) -> Response {
+    api_error_with_details(status, message, error_type, None, None)
+}
+
+fn api_error_with_details(
+    status: StatusCode,
+    message: String,
+    error_type: &'static str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Response {
     (
         status,
         Json(json!({
             "error": {
                 "message": message,
-                "type": error_type
+                "type": error_type,
+                "param": param,
+                "code": code
             }
         })),
     )
@@ -1092,7 +1120,19 @@ impl Drop for StreamDrainGuard {
     }
 }
 
-async fn validate_fingerprint(Json(req): Json<ValidateFingerprintRequest>) -> impl IntoResponse {
+async fn validate_fingerprint(
+    payload: Result<Json<ValidateFingerprintRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                rejection.body_text(),
+                "invalid_request_error",
+            );
+        }
+    };
     let mut max_divergence = 0.0f64;
     let mut missing = 0usize;
     let mut mismatch = 0usize;
@@ -1125,6 +1165,7 @@ async fn validate_fingerprint(Json(req): Json<ValidateFingerprintRequest>) -> im
         missing_samples: missing,
         mismatched_samples: mismatch,
     })
+    .into_response()
 }
 
 #[cfg(test)]
@@ -1317,7 +1358,7 @@ mod tests {
             require_model_assets: false,
         }));
 
-        let response = chat_completions(State(state), Json(request())).await;
+        let response = chat_completions(State(state), Ok(Json(request()))).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[RETRY_AFTER], "1");
         let stats = scheduler.lock().await.stats();
@@ -1663,5 +1704,128 @@ mod tests {
         let d2 = dec.push(9, "beta".into(), None);
         assert_eq!(d1, "alpha");
         assert_eq!(d2, "beta");
+    }
+
+    async fn read_json_response(response: Response) -> (StatusCode, String, serde_json::Value) {
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, content_type, json)
+    }
+
+    fn test_state(chat_format: ChatFormat, require_model_assets: bool) -> Arc<Mutex<AppState>> {
+        Arc::new(Mutex::new(AppState {
+            model_id: "test-model".into(),
+            binary: None,
+            engine: None,
+            scheduler: Arc::new(Mutex::new(Scheduler::new(SchedulerConfig::default()))),
+            default_max_tokens: 16,
+            scheduler_wake: Arc::new(SchedulerWake::default()),
+            tokenizer: None,
+            chat_format: Arc::new(chat_format),
+            require_model_assets,
+        }))
+    }
+
+    #[tokio::test]
+    async fn router_returns_json_error_for_malformed_json_missing_messages_unknown_route_and_template_exception(
+    ) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = router(test_state(ChatFormat::default(), false));
+        let (status, ct, body) = read_json_response(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{not json"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(ct.starts_with("application/json"), "{ct}");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"].get("param").is_some());
+        assert!(body["error"].get("code").is_some());
+
+        let (status, ct, body) = read_json_response(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"model":"test-model"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(ct.starts_with("application/json"), "{ct}");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+
+        let (status, ct, body) = read_json_response(
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(ct.starts_with("application/json"), "{ct}");
+        assert_eq!(body["error"]["type"], "not_found");
+
+        let format = ChatFormat::parse(
+            br#"{"chat_template": "{{ raise_exception('roles must alternate') }}"}"#,
+        )
+        .unwrap();
+        let app = router(test_state(format, true));
+        let (status, ct, body) = read_json_response(
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(ct.starts_with("application/json"), "{ct}");
+        assert_eq!(body["error"]["type"], "model_input_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("roles must alternate"),
+            "{body}"
+        );
     }
 }

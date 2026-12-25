@@ -45,9 +45,6 @@ KNOWN_GAPS = [
     ("'owned_by' is a required property", "#67"),
 ]
 ISSUE_67 = "#67: responses omit `created` (and `owned_by` on models)"
-ISSUE_55 = (
-    "#55: request errors before the handler are axum plain-text 422s, not OpenAI 400s"
-)
 ISSUE_68 = "#68: unsupported request parameters are silently ignored"
 ISSUE_69 = "#69: no POST /v1/completions"
 
@@ -260,7 +257,6 @@ def test_invalid_values_are_bad_requests(client, bad):
         client.chat.completions.create(model=MODEL, messages=PROMPT, **kwargs)
 
 
-@pytest.mark.xfail(reason=ISSUE_55, strict=True)
 def test_content_parts_or_malformed_body_is_bad_request(client):
     # Many OpenAI clients send content as a list of parts.
     with pytest.raises(openai.BadRequestError):
