@@ -393,8 +393,7 @@ impl SmidBinaryArchive {
         Self::parse_from_mmap(mmap)
     }
 
-    fn parse_from_mmap(mmap: memmap2::Mmap) -> Result<Self, ArchiveError> {
-        let bytes = &mmap[..];
+    fn parse_header_and_payload(bytes: &[u8]) -> Result<(&[u8], usize), ArchiveError> {
         if bytes.len() < HEADER_SIZE {
             return Err(ArchiveError::TooShort);
         }
@@ -423,11 +422,21 @@ impl SmidBinaryArchive {
                 ARCHIVE_KIND_BINARY, archive_kind
             )));
         }
-        let payload_len = u64::from_le_bytes([
+        let payload_len_u64 = u64::from_le_bytes([
             bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24],
-        ]) as usize;
-        let payload = &bytes[HEADER_SIZE..HEADER_SIZE + payload_len];
-        let raw_data_offset = HEADER_SIZE + payload_len;
+        ]);
+        let payload_len = usize::try_from(payload_len_u64).map_err(|_| ArchiveError::TooShort)?;
+        let raw_data_offset = HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or(ArchiveError::TooShort)?;
+        if raw_data_offset > bytes.len() {
+            return Err(ArchiveError::TooShort);
+        }
+        Ok((&bytes[HEADER_SIZE..raw_data_offset], raw_data_offset))
+    }
+
+    fn parse_from_mmap(mmap: memmap2::Mmap) -> Result<Self, ArchiveError> {
+        let (payload, raw_data_offset) = Self::parse_header_and_payload(&mmap[..])?;
         let mut data: rkyv::util::AlignedVec = rkyv::util::AlignedVec::with_capacity(payload.len());
         data.extend_from_slice(payload);
         let _: &rkyv::Archived<SmidBinary> = rkyv::access::<_, rkyv::rancor::Error>(&data)
@@ -443,39 +452,8 @@ impl SmidBinaryArchive {
 
     /// Parse a `.smid` binary from bytes. Returns the archive (owning both metadata and raw data).
     pub fn parse(bytes: &[u8]) -> Result<Self, ArchiveError> {
-        if bytes.len() < HEADER_SIZE {
-            return Err(ArchiveError::TooShort);
-        }
-        let magic = &bytes[0..5];
-        if magic != MAGIC {
-            return Err(ArchiveError::BadMagic(magic.to_vec()));
-        }
-        let rkyv_major = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
-        if rkyv_major != RKYV_MAJOR {
-            return Err(ArchiveError::RkyvVersionMismatch {
-                expected: RKYV_MAJOR,
-                found: rkyv_major,
-            });
-        }
-        let schema_ver = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
-        if schema_ver != SCHEMA_VERSION {
-            return Err(ArchiveError::SchemaVersionMismatch {
-                expected: SCHEMA_VERSION,
-                found: schema_ver,
-            });
-        }
-        let archive_kind = u32::from_le_bytes([bytes[13], bytes[14], bytes[15], bytes[16]]);
-        if archive_kind != ARCHIVE_KIND_BINARY {
-            return Err(ArchiveError::Deserialize(format!(
-                "expected binary archive kind {}, got {}",
-                ARCHIVE_KIND_BINARY, archive_kind
-            )));
-        }
-        let payload_len = u64::from_le_bytes([
-            bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24],
-        ]) as usize;
-        let payload = &bytes[HEADER_SIZE..HEADER_SIZE + payload_len];
-        let raw_data = bytes[HEADER_SIZE + payload_len..].to_vec();
+        let (payload, raw_data_offset) = Self::parse_header_and_payload(bytes)?;
+        let raw_data = bytes[raw_data_offset..].to_vec();
         let mut data: rkyv::util::AlignedVec = rkyv::util::AlignedVec::with_capacity(payload.len());
         data.extend_from_slice(payload);
         let _: &rkyv::Archived<SmidBinary> = rkyv::access::<_, rkyv::rancor::Error>(&data)
@@ -742,5 +720,57 @@ mod tests {
         let archive = SmidBinaryArchive::parse(&bytes).unwrap();
         let error = archive.ir_module().unwrap_err().to_string();
         assert!(error.contains("IR byte range overflows"));
+    }
+
+    fn archive_with_payload_len(payload_len: u64) -> Vec<u8> {
+        let mut bytes = serialize_binary(&SmidBinary::new("corrupt"), &[0u8; 4]).unwrap();
+        bytes[17..25].copy_from_slice(&payload_len.to_le_bytes());
+        bytes
+    }
+
+    fn write_temp_archive(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("smid-ir-{name}-{}.smid", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn parse_rejects_payload_len_past_end() {
+        let mut bytes = archive_with_payload_len(0);
+        let past_end = (bytes.len() as u64) * 2;
+        bytes[17..25].copy_from_slice(&past_end.to_le_bytes());
+        assert!(matches!(
+            SmidBinaryArchive::parse(&bytes),
+            Err(ArchiveError::TooShort)
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_payload_len_overflow() {
+        let bytes = archive_with_payload_len(u64::MAX);
+        assert!(matches!(
+            SmidBinaryArchive::parse(&bytes),
+            Err(ArchiveError::TooShort)
+        ));
+    }
+
+    #[test]
+    fn open_rejects_payload_len_past_end() {
+        let mut bytes = archive_with_payload_len(0);
+        let past_end = (bytes.len() as u64) * 2;
+        bytes[17..25].copy_from_slice(&past_end.to_le_bytes());
+        let path = write_temp_archive("open-past-end", &bytes);
+        let result = SmidBinaryArchive::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(result, Err(ArchiveError::TooShort)));
+    }
+
+    #[test]
+    fn open_rejects_payload_len_overflow() {
+        let bytes = archive_with_payload_len(u64::MAX);
+        let path = write_temp_archive("open-overflow", &bytes);
+        let result = SmidBinaryArchive::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(result, Err(ArchiveError::TooShort)));
     }
 }
