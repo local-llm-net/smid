@@ -42,7 +42,7 @@ pub struct MmluResult {
 /// B. {choice_b}
 /// C. {choice_c}
 /// D. {choice_d}
-/// Answer (letter only — just A, B, C, or D):
+/// Answer: (give just the letter — A, B, C, or D)
 /// ```
 ///
 /// The "letter only" hint is a smid-harness-specific add on top of the
@@ -94,11 +94,11 @@ pub fn extract_answer(output: &str) -> Option<char> {
         }
     }
 
-    // 3. Standalone letter patterns: " A.", " A ", "\nA" etc.
+    // 3. Require uppercase in prose so the article "a" cannot hide a later choice.
     let bytes = s.as_bytes();
     for i in 0..bytes.len() {
         let ch = bytes[i] as char;
-        if !matches!(ch, 'A'..='D' | 'a'..='d') {
+        if !matches!(ch, 'A'..='D') {
             continue;
         }
         let is_standalone = (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'.')
@@ -108,23 +108,21 @@ pub fn extract_answer(output: &str) -> Option<char> {
                 || bytes[i + 1] == b','
                 || bytes[i + 1] == b')');
         if is_standalone {
-            return Some(ch.to_ascii_uppercase());
+            return Some(ch);
         }
     }
 
-    // 4. Fallback: first/last char if it's A-D
-    if let Some(ch) = s.chars().next() {
-        if matches!(ch, 'A'..='D' | 'a'..='d') {
-            return Some(ch.to_ascii_uppercase());
-        }
-    }
-    if let Some(ch) = s.chars().last() {
-        if matches!(ch, 'A'..='D' | 'a'..='d') && s.len() <= 3 {
-            return Some(ch.to_ascii_uppercase());
+    // 4. Keep leading labels like "B: ..." without reading the first letter of a word.
+    if let [choice @ b'A'..=b'D', next, ..] = bytes {
+        if next.is_ascii_punctuation() {
+            return Some(*choice as char);
         }
     }
 
-    None
+    // A direct answer like "a" or "d." is unambiguous even in lowercase.
+    let mut answer = s.trim_matches(|c: char| c.is_ascii_punctuation()).chars();
+    let ch = answer.next()?.to_ascii_uppercase();
+    (matches!(ch, 'A'..='D') && answer.next().is_none()).then_some(ch)
 }
 
 /// Score a single MMLU question result.
@@ -323,13 +321,33 @@ mod tests {
     fn extract_answer_finds_letter() {
         assert_eq!(extract_answer("The answer is B."), Some('B'));
         assert_eq!(extract_answer("A"), Some('A'));
+        assert_eq!(extract_answer("B: oxygen"), Some('B'));
         assert_eq!(extract_answer("  C is correct"), Some('C'));
         assert_eq!(extract_answer("Let me think...\nD"), Some('D'));
     }
 
     #[test]
+    fn extract_answer_skips_articles_before_a_choice() {
+        assert_eq!(extract_answer("This is a tricky one, but B"), Some('B'));
+        assert_eq!(extract_answer("I'd pick a different option: C"), Some('C'));
+    }
+
+    #[test]
+    fn extract_answer_accepts_unambiguous_lowercase_choices() {
+        // A lone "a" answers the letter-only prompt directly.
+        assert_eq!(extract_answer(" a\n"), Some('A'));
+        assert_eq!(extract_answer("Answer: b"), Some('B'));
+        assert_eq!(extract_answer("The answer is c."), Some('C'));
+        assert_eq!(extract_answer("d."), Some('D'));
+    }
+
+    #[test]
     fn extract_answer_no_letter() {
         assert_eq!(extract_answer("I don't know"), None);
+        assert_eq!(extract_answer("a tricky one"), None);
+        assert_eq!(extract_answer("This is a tricky one"), None);
+        assert_eq!(extract_answer("bad"), None);
+        assert_eq!(extract_answer("red"), None);
     }
 
     #[test]
