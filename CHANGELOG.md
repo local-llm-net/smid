@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `smid-runtime` returns OpenAI-style JSON errors for every failure, and 4xx for request errors that were 500 (#55)
+
 ### Fixed
 
 - smid-runtime: chat choices carry `"logprobs": null` and stream deltas omit a null role, as the OpenAI schema requires ([#74](https://github.com/skelf-labs/smid/issues/74); [#75](https://github.com/skelf-labs/smid/pull/75), thanks @vashisht-k).
