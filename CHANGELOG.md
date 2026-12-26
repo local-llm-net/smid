@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - smid-runtime: chat choices carry `"logprobs": null` and stream deltas omit a null role, as the OpenAI schema requires ([#74](https://github.com/skelf-labs/smid/issues/74); [#75](https://github.com/skelf-labs/smid/pull/75), thanks @vashisht-k).
 - Ingest rejects `num_key_value_heads` values that are zero, larger than `num_attention_heads` or don't divide it, and a `num_hidden_layers` that doesn't match the checkpoint ([#49](https://github.com/skelf-labs/smid/issues/49); [#76](https://github.com/skelf-labs/smid/pull/76), thanks @atirupati7).
+- `.smid` format documentation now states that metadata offsets are relative to the raw-data section, matching the reader and writer ([#47](https://github.com/skelf-labs/smid/issues/47)).
 
 ## [0.1.2] - 2026-12-24
 
@@ -74,3 +75,4 @@ crates.io; use a git dependency
 [0.1.2]: https://github.com/skelf-labs/smid/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/skelf-labs/smid/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/skelf-labs/smid/releases/tag/v0.1.0
+
