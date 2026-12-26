@@ -7,7 +7,7 @@
 //!  N..M     RAW DATA   [u8]      cubin blobs, serialized IR, packed weights
 //! ```
 //!
-//! Offsets in the metadata are absolute (from the start of the file).
+//! Offsets in the metadata are relative to the start of the RAW DATA section, not the start of the file.
 
 use std::collections::HashMap;
 
@@ -742,5 +742,25 @@ mod tests {
         let archive = SmidBinaryArchive::parse(&bytes).unwrap();
         let error = archive.ir_module().unwrap_err().to_string();
         assert!(error.contains("IR byte range overflows"));
+    }
+
+
+    #[test]
+    fn metadata_offsets_are_relative_to_raw_data_section() {
+        let mut binary = SmidBinary::new("relative-offsets");
+        binary.weight_entries.push(WeightEntry {
+            name: "weight".into(),
+            hash: [0u8; 32],
+            shape: vec![2],
+            dtype: DType::Bf16,
+            offset: 0,
+            size: 4,
+        });
+        let bytes = serialize_binary(&binary, &[0x80, 0x3f, 0x00, 0x40]).unwrap();
+        let archive = SmidBinaryArchive::parse(&bytes).unwrap();
+        let weights = archive.weight_slices_with_dtype().unwrap();
+        assert_eq!(weights[0].bytes, archive.raw_data());
+        assert_eq!(weights[0].bytes.as_ptr(), archive.raw_data().as_ptr());
+        assert!(archive.raw_data_start() > 0);
     }
 }
